@@ -15,6 +15,9 @@
  *              bank of its own (SIDs 0x1080 mask 0x60), the queue table, CTRL_INIT; SYS_INIT and the firmware's
  *              image version asked; then shut down as step 3.
  *   5  SESSION an H.264 decoder session opened (SESSION_INIT) and closed (SESSION_END).
+ *   6  DECODE  venus-test.h264 (the image's fw/: a 320x240 clip of ffmpeg's testsrc, 10 frames) decoded in split mode
+ *              (UBWC reference frames on OUTPUT, linear NV12 on OUTPUT2), buffers in 40 MiB of low memory at IOVA
+ *              0x40400000; each frame's luma CRC32 said, to compare with ffmpeg's decode of the same clip.
  *
  * The register facts and the order are Yofuness/ios-sunfish's (MIT; phone/wifi/venus_core.c, docs/features/video.md:
  * the iOS 16.5 port of this phone, which decoded H.264 and HEVC with it), there from downstream msm-4.14's
@@ -962,6 +965,8 @@ say_fault(void)
 	say("venus: SMMU: bank FSR %#x FAR %#llx, global FSR %#x SYNR1 %#x\n", fsr, far, gfsr, gfsynr1);
 }
 
+static void (*on_packet)(int n);       /* step 6: sees every message (buffers done, events) before the `want' check */
+
 /* the debug queue drained, then the message queue until a packet of type `want' (0: only drained) */
 static bool
 q_wait(uint32_t want, uint32_t ms)
@@ -978,10 +983,15 @@ q_wait(uint32_t want, uint32_t ms)
 				say_sfr();
 				return false;
 			}
+			if (on_packet != NULL) {
+				on_packet(n);
+			}
 			if (want != 0 && pkt[1] == want) {
 				return true;
 			}
-			say("venus: message %#x (%u bytes)\n", pkt[1], pkt[0]);
+			if (on_packet == NULL) {
+				say("venus: message %#x (%u bytes)\n", pkt[1], pkt[0]);
+			}
 		}
 		if (n < 0) {
 			say("venus: a queue is broken\n");
@@ -1156,6 +1166,603 @@ session_test(void)
 	return pkt[0] < 16 || pkt[3] == 0;
 }
 
+/* ---- step 6: decode an H.264 clip (venus-test.h264 in the image's fw/), each frame's luma CRC said ---- */
+
+#define S_SET_PROP              0x11001u
+#define S_SET_BUFS              0x11002u
+#define S_LOAD_RES              0x211001u
+#define S_START                 0x211002u
+#define S_STOP                  0x211003u
+#define S_ETB                   0x211004u
+#define S_FTB                   0x211005u
+#define S_FLUSH                 0x211008u
+#define S_GET_PROP              0x211009u
+#define S_REL_BUFS              0x21100bu
+#define S_REL_RES               0x21100cu
+#define S_CONTINUE              0x21100du
+#define M_LOAD_DONE             0x221001u
+#define M_START_DONE            0x221002u
+#define M_STOP_DONE             0x221003u
+#define M_FLUSH_DONE            0x221006u
+#define M_EBD                   0x221007u
+#define M_FBD                   0x221008u
+#define M_PROP_INFO             0x221009u
+#define M_RELRES_DONE           0x22100au
+#define M_RELBUF_DONE           0x22100cu
+#define P_FRAME_SIZE            0x1001u
+#define P_FMT_SEL               0x1003u
+#define P_WORK_MODE             0x1015u
+#define P_WORK_ROUTE            0x1017u
+#define P_MULTI_STREAM          0x1003001u
+#define P_BUF_COUNT             0x201001u
+#define P_BUF_SIZE_MIN          0x20100cu
+#define P_BUF_REQ               0x202001u
+#define P_CROP                  0x0700000eu
+#define EV_SESSION_ERR          2u
+#define EV_SEQ_CHANGED          0x1000003u
+#define EV_INSUFFICIENT         0x1000002u
+#define EV_RELEASE_REF          0x1000006u
+#define B_INPUT                 1u
+#define B_OUTPUT                2u
+#define B_OUTPUT2               3u
+#define F_EOS                   0x1u
+#define F_EOF                   0x10u
+#define F_READONLY              0x200u
+#define F_DROP                  0x20000000u
+#define FLUSH_OUTPUT            0x1000002u
+#define FLUSH_ALL               0x1000004u
+#define CF_NV12                 2u
+#define CF_NV12_UBWC            0x8002u
+#define ERR_SCALE               0x1012u
+#define ERR_UPSCALE             0x1013u
+#define ARENA_SIZE              (40u << 20)     /* the session's buffers: low memory, shown after the queues */
+#define ARENA_IOVA              (IOVA_BASE + 0x400000u)
+#define TEST_W                  320u            /* venus-test.h264: ffmpeg testsrc 320x240, 10 frames, baseline */
+#define TEST_H                  240u
+
+struct vb {
+	uint32_t iova, size;
+	bool fw;                /* the firmware holds it */
+};
+
+static struct {
+	uint32_t w, h, ystride, yscan, rw, rh, rcount, top, err;
+	uint32_t req[16][8];
+	int nreq, nin, ndpb, nopb, nintl, frames, want, reconfig;
+	struct vb in[8], dpb[32], opb[32], intl[16];
+	uint32_t intl_type[16];
+	bool eos, hold, stopping, started;
+} dc;
+static uint8_t *arena;
+static uint64_t arena_pa;
+
+static uint32_t
+align_up(uint32_t v, uint32_t a)
+{
+	return (v + a - 1) & ~(a - 1);
+}
+
+static uint32_t
+balloc(uint32_t size)
+{
+	uint32_t at = align_up(dc.top, 0x10000);
+
+	if (size == 0 || at + size > ARENA_SIZE) {
+		say("venus: the buffer arena is full (%u + %u)\n", at, size);
+		return 0;
+	}
+	dc.top = at + size;
+	return ARENA_IOVA + at;
+}
+
+static uint8_t *
+host(uint32_t iova)
+{
+	return arena + (iova - ARENA_IOVA);
+}
+
+static bool
+sess_cmd(uint32_t type)
+{
+	const uint32_t c[3] = { 12, type, SESSION_ID };
+
+	return q_write(c);
+}
+
+static bool
+set_prop(uint32_t prop, uint32_t a, uint32_t b, uint32_t c, unsigned nbody)
+{
+	const uint32_t p[8] = { 20 + 4 * nbody, S_SET_PROP, SESSION_ID, 1, prop, a, b, c };
+
+	if (!q_write(p) || !q_wait(0, 20)) {
+		return false;
+	}
+	if (dc.err != 0) {
+		say("venus: property %#x refused (%#x)\n", prop, dc.err);
+		return false;
+	}
+	return true;
+}
+
+static bool
+get_bufreq(void)
+{
+	const uint32_t g[5] = { 20, S_GET_PROP, SESSION_ID, 1, P_BUF_REQ };
+
+	if (!q_write(g) || !q_wait(M_PROP_INFO, 1000) || pkt[0] < 20 + 32 || pkt[4] != P_BUF_REQ) {
+		say("venus: no buffer requirements\n");
+		return false;
+	}
+	dc.nreq = (int)MIN((pkt[0] - 20) / 32, 16u);
+	for (int i = 0; i < dc.nreq; i++) {
+		memcpy(dc.req[i], &pkt[5 + 8 * i], 32);
+	}
+	return true;
+}
+
+static uint32_t *
+req_of(uint32_t type)
+{
+	for (int i = 0; i < dc.nreq; i++) {
+		if (dc.req[i][0] == type) {
+			return dc.req[i];
+		}
+	}
+	return NULL;
+}
+
+static bool
+buf_cmd(uint32_t type, uint32_t iova, uint32_t size, bool release)
+{
+	bool out = type == B_OUTPUT || type == B_OUTPUT2;
+	const uint32_t p[10] = { out ? 40u : 36u, release ? S_REL_BUFS : S_SET_BUFS, SESSION_ID, type, size, 0,
+		                 release ? 1u : size, 1, iova, 0 };
+
+	return q_write(p);
+}
+
+static void
+ftb(uint32_t stream, struct vb *b)
+{
+	const uint32_t p[11] = { 44, S_FTB, SESSION_ID, stream, 0, b->size, 0, b->iova, b->iova, 0, 0 };
+
+	if (dc.stopping || dc.hold) {
+		return;
+	}
+	b->fw = true;
+	(void)q_write(p);
+}
+
+static void
+ftb_all(void)
+{
+	for (int i = 0; i < dc.ndpb; i++) {
+		if (!dc.dpb[i].fw) {
+			ftb(0, &dc.dpb[i]);
+		}
+	}
+	for (int i = 0; i < dc.nopb; i++) {
+		if (!dc.opb[i].fw) {
+			ftb(1, &dc.opb[i]);
+		}
+	}
+}
+
+static struct vb *
+find_vb(struct vb *v, int n, uint32_t iova)
+{
+	for (int i = 0; i < n; i++) {
+		if (v[i].iova == iova) {
+			return &v[i];
+		}
+	}
+	return NULL;
+}
+
+static uint32_t
+crc32_of(const volatile uint8_t *p, uint32_t len, uint32_t crc)
+{
+	crc = ~crc;
+	for (uint32_t i = 0; i < len; i++) {
+		crc ^= p[i];
+		for (int k = 0; k < 8; k++) {
+			crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1)));
+		}
+	}
+	return ~crc;
+}
+
+static void
+frame_out(uint32_t iova, const uint32_t *f)
+{
+	const volatile uint8_t *y = host(iova);
+	uint32_t crc = 0;
+
+	for (uint32_t row = 0; row < dc.h; row++) {
+		crc = crc32_of(y + (size_t)row * dc.ystride, dc.w, crc);
+	}
+	say("venus: frame %d: %ux%u, flags %#x, filled %u, picture type %#x, luma crc32 %08x\n", dc.frames, f[15], f[16],
+	    f[8], f[13], f[22], crc);
+	dc.frames++;
+}
+
+static void
+seq_changed(const uint32_t *p, int n)
+{
+	static const struct { uint32_t id, words; } sizes[] = {
+		{ P_FRAME_SIZE, 3 }, { 0x1005, 2 }, { 0x1003007, 2 }, { 0x1003009, 1 }, { 0x100300b, 3 }, { 0x100300a, 1 },
+		{ 0x1204004, 1 }, { P_BUF_REQ, 8 }, { P_CROP, 7 },
+	};
+	uint32_t count = p[5];
+	int k = 6;
+
+	dc.rw = dc.w;
+	dc.rh = dc.h;
+	dc.rcount = 0;
+	while (count-- > 0 && k < n) {
+		uint32_t id = p[k++], words = 0;
+
+		for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+			if (sizes[i].id == id) {
+				words = sizes[i].words;
+			}
+		}
+		if (words == 0 || k + (int)words > n) {
+			break;
+		}
+		if (id == P_FRAME_SIZE) {
+			dc.rw = p[k + 1];
+			dc.rh = p[k + 2];
+		} else if (id == P_BUF_REQ) {
+			dc.rcount = p[k + 3];
+		}
+		k += (int)words;
+	}
+	say("venus: the stream says %ux%u, %u capture buffers at least\n", dc.rw, dc.rh, dc.rcount);
+}
+
+static void
+dec_packet(int n)
+{
+	uint32_t p[64];
+
+	memcpy(p, pkt, 4u * (unsigned)MIN(n, 64));
+	if (p[1] == M_EBD && n >= 10) {
+		struct vb *b = find_vb(dc.in, dc.nin, p[7]);
+
+		if (b != NULL) {
+			b->fw = false;
+		}
+		if (p[3] != 0) {
+			say("venus: input %#x came back with error %#x\n", p[7], p[3]);
+		}
+	} else if (p[1] == M_FBD && n >= 25) {
+		bool frame = p[3] == 1;
+		struct vb *b = frame ? find_vb(dc.opb, dc.nopb, p[23]) : find_vb(dc.dpb, dc.ndpb, p[23]);
+
+		if (b != NULL) {
+			b->fw = false;
+		}
+		if (p[5] != 0) {
+			say("venus: output %#x came back with error %#x\n", p[23], p[5]);
+		}
+		if (frame && b != NULL && p[13] != 0 && !(p[8] & F_DROP) && dc.frames < dc.want && !dc.hold) {
+			frame_out(p[23], p);
+		}
+		if (p[8] & F_EOS) {
+			dc.eos = true;
+		}
+		if (b != NULL && !(p[8] & F_READONLY) && !dc.eos && dc.frames < dc.want) {
+			ftb(frame ? 1 : 0, b);
+		}
+	} else if (p[1] == HFI_MSG_EVENT_NOTIFY && n >= 6) {
+		if (p[3] == EV_SESSION_ERR) {
+			say("venus: session error %#x (%#x)\n", p[4], p[5]);
+			if (p[4] != ERR_SCALE && p[4] != ERR_UPSCALE) {
+				dc.err = p[4];
+			}
+		} else if (p[3] == EV_SEQ_CHANGED) {
+			say("venus: SEQUENCE_CHANGED (%s)\n", p[4] == EV_INSUFFICIENT ? "insufficient" : "sufficient");
+			seq_changed(p, MIN(n, 64));
+			dc.reconfig = p[4] == EV_INSUFFICIENT ? 2 : 1;
+		} else if (p[3] == EV_RELEASE_REF && n >= 9) {
+			struct vb *b = find_vb(dc.opb, dc.nopb, p[6]);
+
+			if (b != NULL && !b->fw && !dc.eos && dc.frames < dc.want) {
+				ftb(1, b);
+			}
+		} else {
+			say("venus: event %#x (%#x %#x)\n", p[3], p[4], p[5]);
+		}
+	}
+}
+
+static void
+nv12_layout(void)
+{
+	dc.ystride = align_up(dc.w, 128);
+	dc.yscan = align_up(dc.h, 32);
+}
+
+static bool
+alloc_outputs(uint32_t count)
+{
+	uint32_t *ro = req_of(B_OUTPUT), *r2 = req_of(B_OUTPUT2), n, nd, size, need = dc.ystride * dc.yscan * 3 / 2;
+
+	if (ro == NULL || r2 == NULL || ro[1] == 0 || r2[1] == 0) {
+		say("venus: no requirement for the output buffers\n");
+		return false;
+	}
+	n = MIN(MAX(MAX(count, r2[3]), r2[4]), 32u);
+	nd = MIN(MAX(MAX(count, ro[3]), ro[4]), 32u);
+	if (!set_prop(P_BUF_SIZE_MIN, B_OUTPUT, ro[1], 0, 2) || !set_prop(P_BUF_COUNT, B_OUTPUT, nd, nd, 3)) {
+		return false;
+	}
+	dc.ndpb = 0;
+	for (uint32_t i = 0; i < nd; i++) {
+		uint32_t at = balloc(ro[1]);
+
+		if (at == 0) {
+			return false;
+		}
+		dc.dpb[dc.ndpb++] = (struct vb){ at, ro[1], false };
+	}
+	size = MAX(r2[1], need);
+	if (!set_prop(P_BUF_SIZE_MIN, B_OUTPUT2, size, 0, 2) || !set_prop(P_BUF_COUNT, B_OUTPUT2, n, n, 3)) {
+		return false;
+	}
+	dc.nopb = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		uint32_t at = balloc(size);
+
+		if (at == 0) {
+			return false;
+		}
+		dc.opb[dc.nopb++] = (struct vb){ at, size, false };
+	}
+	say("venus: %d reference buffers of %u bytes, %d NV12 outputs of %u bytes\n", dc.ndpb, ro[1], dc.nopb, size);
+	return true;
+}
+
+static bool
+reconfig(void)
+{
+	int kind = dc.reconfig;
+	const uint32_t flush[4] = { 16, S_FLUSH, SESSION_ID, FLUSH_OUTPUT };
+
+	dc.reconfig = 0;
+	if (kind == 1) {
+		if (!sess_cmd(S_CONTINUE)) {
+			return false;
+		}
+		ftb_all();
+		return true;
+	}
+	dc.hold = true;
+	if (!q_write(flush) || !q_wait(M_FLUSH_DONE, 1000)) {
+		return false;
+	}
+	if (dc.rw != dc.w || dc.rh != dc.h) {
+		dc.w = dc.rw;
+		dc.h = dc.rh;
+		nv12_layout();
+	}
+	if (!set_prop(P_FRAME_SIZE, B_OUTPUT2, dc.w, dc.h, 3) || !get_bufreq() || !alloc_outputs(MAX(dc.rcount, 8u))) {
+		return false;
+	}
+	dc.hold = false;
+	ftb_all();
+	return sess_cmd(S_CONTINUE);
+}
+
+static bool
+dec_start(void)
+{
+	static const uint32_t internal[] = { 6, 7, 8, 4, 5 };       /* scratch, scratch_1, scratch_2, persist, persist_1 */
+	const uint32_t init[5] = { 20, HFI_CMD_SYS_SESSION_INIT, SESSION_ID, HFI_DOMAIN_DECODER, HFI_CODEC_H264 };
+	uint32_t *ri, nin, isz;
+
+	if (!q_write(init) || !q_wait(HFI_MSG_SYS_SESSION_INIT_DONE, 1000) || pkt[3] != 0) {
+		return false;
+	}
+	on_packet = dec_packet;
+	if (!set_prop(P_FRAME_SIZE, B_INPUT, dc.w, dc.h, 3) || !set_prop(P_FMT_SEL, B_OUTPUT, CF_NV12_UBWC, 0, 2) ||
+	    !set_prop(P_MULTI_STREAM, B_OUTPUT2, 1, 0, 2) || !set_prop(P_MULTI_STREAM, B_OUTPUT, 0, 0, 2) ||
+	    !set_prop(P_FRAME_SIZE, B_OUTPUT2, dc.w, dc.h, 3) || !set_prop(P_FMT_SEL, B_OUTPUT2, CF_NV12, 0, 2) || !get_bufreq()) {
+		return false;
+	}
+	ri = req_of(B_INPUT);
+	nin = MIN(ri != NULL && ri[5] > 4 ? ri[5] : 4u, 8u);
+	if (!set_prop(P_BUF_COUNT, B_INPUT, nin, nin, 3) || !set_prop(P_WORK_MODE, dc.w * dc.h <= 1280 * 720 ? 1 : 2, 0, 0, 1) ||
+	    !set_prop(P_WORK_ROUTE, 2, 0, 0, 1) || !get_bufreq()) {
+		return false;
+	}
+	for (unsigned t = 0; t < 5; t++) {
+		uint32_t *r = req_of(internal[t]), count = r != NULL ? (r[5] != 0 ? r[5] : r[3]) : 0;
+
+		for (uint32_t i = 0; r != NULL && r[1] != 0 && i < count && dc.nintl < 16; i++) {
+			uint32_t at = balloc(r[1]);
+
+			if (at == 0 || !buf_cmd(internal[t], at, r[1], false)) {
+				return false;
+			}
+			dc.intl[dc.nintl] = (struct vb){ at, r[1], true };
+			dc.intl_type[dc.nintl++] = internal[t];
+		}
+	}
+	if (!q_wait(0, 20) || dc.err != 0) {
+		return false;
+	}
+	ri = req_of(B_INPUT);
+	isz = align_up(ri != NULL && ri[1] != 0 ? ri[1] : 0x100000, 0x1000);
+	for (dc.nin = 0; dc.nin < (int)nin; dc.nin++) {
+		uint32_t at = balloc(isz);
+
+		if (at == 0) {
+			return false;
+		}
+		dc.in[dc.nin] = (struct vb){ at, isz, false };
+	}
+	if (!alloc_outputs(8)) {
+		return false;
+	}
+	say("venus: %u inputs of %u bytes, %d internal buffers; %u KiB of the arena used\n", nin, isz, dc.nintl, dc.top >> 10);
+	if (!sess_cmd(S_LOAD_RES) || !q_wait(M_LOAD_DONE, 1000) || !sess_cmd(S_START)) {
+		return false;
+	}
+	dc.started = true;
+	if (!q_wait(M_START_DONE, 1000)) {
+		return false;
+	}
+	ftb_all();
+	return true;
+}
+
+static bool
+etb(const uint8_t *au, uint32_t len, int n, bool eos)
+{
+	struct vb *b = NULL;
+
+	for (int i = 0; i < dc.nin && b == NULL; i++) {
+		if (!dc.in[i].fw) {
+			b = &dc.in[i];
+		}
+	}
+	if (b == NULL || len > b->size) {
+		return false;
+	}
+	for (uint32_t i = 0; i < len; i++) {
+		host(b->iova)[i] = au[i];
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	{
+		const uint32_t e[15] = { 60, S_ETB, SESSION_ID, 0, (uint32_t)n * 33333, eos ? F_EOS : F_EOF, 0, 0, 0, b->size,
+			                 eos ? 0 : len, (uint32_t)n + 1, b->iova, 0, 0 };
+
+		b->fw = true;
+		return q_write(e);
+	}
+}
+
+static void
+dec_close(void)
+{
+	const uint32_t flush[4] = { 16, S_FLUSH, SESSION_ID, FLUSH_ALL };
+	const uint32_t end[3] = { 12, HFI_CMD_SYS_SESSION_END, SESSION_ID };
+	bool ok = true;
+
+	dc.stopping = true;
+	if (dc.started) {
+		ok &= q_write(flush) && q_wait(M_FLUSH_DONE, 1000);
+		ok &= sess_cmd(S_STOP) && q_wait(M_STOP_DONE, 1000);
+		ok &= sess_cmd(S_REL_RES) && q_wait(M_RELRES_DONE, 1000);
+	}
+	for (int i = dc.nintl; i-- > 0;) {
+		ok &= buf_cmd(dc.intl_type[i], dc.intl[i].iova, dc.intl[i].size, true) && q_wait(M_RELBUF_DONE, 1000);
+	}
+	ok &= q_write(end) && q_wait(HFI_MSG_SYS_SESSION_END_DONE, 1000);
+	on_packet = NULL;
+	(void)q_wait(0, 50);
+	say("venus: the session closed %s\n", ok ? "cleanly" : "with something unanswered");
+}
+
+/* where the next start code (00 00 01, or 00 00 00 01) begins at or after `from'; `size' when there is none */
+static uint32_t
+start_code(const uint8_t *d, uint32_t size, uint32_t from)
+{
+	for (uint32_t i = from; i + 2 < size; i++) {
+		if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) {
+			return (i > from && d[i - 1] == 0) ? i - 1 : i;
+		}
+	}
+	return size;
+}
+
+/* the clip's access units: NAL units that are not slices go with the slice after them (one slice a frame) */
+static uint32_t
+next_au(const uint8_t *d, uint32_t size, uint32_t at)
+{
+	bool slice = false;
+
+	for (uint32_t p = start_code(d, size, at); p < size;) {
+		uint32_t h = p + (d[p + 2] == 1 ? 3 : 4), type;
+
+		if (h >= size) {
+			return size;
+		}
+		type = d[h] & 0x1f;
+		if (slice) {
+			return p;
+		}
+		slice = type == 1 || type == 5;
+		p = start_code(d, size, h);
+	}
+	return size;
+}
+
+static bool
+decode_test(void)
+{
+	uint64_t size = 0;
+	const uint8_t *clip = hakios_image_file("fw", "venus-test.h264", &size, NULL);
+	uint32_t at = 0;
+	int sent = 0, idle = 0;
+	bool eos_sent = false;
+
+	if (clip == NULL || size == 0) {
+		say("venus: no venus-test.h264 in the image's fw/\n");
+		return false;
+	}
+	if (arena == NULL) {
+		uint8_t *virt = NULL;
+
+		arena_pa = hakios_lowdma_take(ARENA_SIZE, &virt);
+		arena = virt;
+		if (arena_pa == 0 || !hakios_sm7150_smmu_space_map(space, ARENA_IOVA, arena_pa, ARENA_SIZE)) {
+			say("venus: no %u MiB of low memory for the buffers\n", ARENA_SIZE >> 20);
+			arena = NULL;
+			return false;
+		}
+	}
+	memset(&dc, 0, sizeof(dc));
+	dc.w = TEST_W;
+	dc.h = TEST_H;
+	dc.want = 10;
+	nv12_layout();
+	if (!dec_start()) {
+		say("venus: the decoder did not start\n");
+		dec_close();
+		return false;
+	}
+	while (dc.frames < dc.want && !dc.eos && dc.err == 0 && idle < 3000) {
+		int before = dc.frames;
+
+		if (dc.reconfig != 0 && !reconfig()) {
+			break;
+		}
+		while (!dc.hold && at < size) {
+			uint32_t end = next_au(clip, (uint32_t)size, at);
+
+			if (!etb(clip + at, end - at, sent, false)) {
+				break;
+			}
+			at = end;
+			sent++;
+		}
+		if (!dc.hold && at >= size && !eos_sent && etb(NULL, 0, sent, true)) {
+			eos_sent = true;
+		}
+		if (!q_wait(0, 5)) {
+			break;
+		}
+		idle = dc.frames != before ? 0 : idle + 5;
+	}
+	say("venus: %d access units sent, %d frames out%s%s\n", sent, dc.frames, dc.eos ? ", end of stream" : "",
+	    dc.err != 0 ? ", session error" : "");
+	dec_close();
+	return dc.frames == dc.want;
+}
+
 /* ---- the run ---- */
 
 static void
@@ -1191,6 +1798,9 @@ venus_thread(__unused void *parameter, __unused wait_result_t result)
 				if (up && steps >= 5) {
 					say("venus: step 5 %s\n", session_test() ? "done: an H.264 decoder session opened and closed" :
 					    "FAILED");
+				}
+				if (up && steps >= 6) {
+					say("venus: step 6 %s\n", decode_test() ? "done: the clip decoded" : "FAILED");
 				}
 			}
 			fw_stop();
