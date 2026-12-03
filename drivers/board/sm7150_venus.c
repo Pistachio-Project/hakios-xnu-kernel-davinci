@@ -8,7 +8,9 @@
  *   2  POWER   MM2 + MM3 bandwidth, gcc_video_ahb (HW_CTL cleared) and gcc_video_axi, video PLL0 at 480 MHz (L 0x19, or
  *              0x14 where the efuse disables multipipe), the iris clock 240 MHz, GDSCs mvsc and mvs0, the branch clocks;
  *              the wrapper's HW version read; then everything off again in the opposite order.
- *   (3 firmware through TrustZone, PAS 9; 4 the HFI queues and SYS_INIT: not written yet)
+ *   3  FIRMWARE venus.mdt and venus.bNN (the image's fw/) into the carveout at 0x94800000, authenticated and started by
+ *              TrustZone (PAS 9), the video memory protection set; the core's status read; then PAS shutdown.
+ *   (4 the HFI queues and SYS_INIT: not written yet)
  *
  * The register facts and the order are Yofuness/ios-sunfish's (MIT; phone/wifi/venus_core.c, docs/features/video.md:
  * the iOS 16.5 port of this phone, which decoded H.264 and HEVC with it), there from downstream msm-4.14's
@@ -21,6 +23,8 @@
 #include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <machine/machine_routines.h>
+#include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc */
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <sys/param.h>
@@ -28,11 +32,17 @@
 #include <sys/errno.h>
 #include "board.h"
 #include "mmio.h"
+#include "scm.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_putc(char c);
 extern kern_return_t thread_terminate(thread_t);
 extern int hakios_rpmh_bcm_votes(const char *const *names, unsigned n, uint32_t vote);       /* sm7150_rpmh.c */
+extern int hakios_rpmh_crypto_vote(uint32_t vote);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
+extern uint64_t kvtophys(vm_offset_t va);
+extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);  /* image.c */
 
 /* the global clock controller's video clocks */
 #define GCC_BASE                0x00100000u
@@ -80,6 +90,26 @@ extern int hakios_rpmh_bcm_votes(const char *const *names, unsigned n, uint32_t 
 #define CORE_BASE               0x0aa00000u
 #define CORE_SIZE               0x000e4000u
 #define WRAP_HW_VERSION         0xe0000u
+#define WRAP_INTR_STATUS        0xe000cu
+#define WRAP_CPU_CLKCFG         0xe2000u        /* clock_config_on_enable_vpu5 (venus_hfi.c) */
+#define WRAP_CPU_CGCDIS         0xe2010u
+#define WRAP_CPU_STATUS         0xe2014u
+#define CPU_CS                  0xd2000u
+#define CTRL_STATUS             (CPU_CS + 0x4c) /* bit 0 init done, 7:1 an error */
+#define VERSION_INFO            (CPU_CS + 0x58)
+
+/* the firmware: TrustZone's PAS 9, into the carveout the tree reserves (pil_video_region) */
+#define PAS_VENUS               9
+#define FW_MEMORY               0x94800000ull
+#define FW_SIZE                 0x00500000ull
+#define MDT_RELOC               (1u << 27)
+#define MDT_TYPE_HASH           (2u << 24)
+#define SCM_MP_VIDEO_VAR        SCM_CALL(12, 8) /* TZBSP_MEM_PROTECT_VIDEO_VAR: the content-protected ranges */
+#define CP_SIZE                 0x25800000u     /* (venus_hfi.c __protect_cp_mem: where the non-secure pool starts) */
+#define CP_NONPIXEL_START       0x01000000u
+#define CP_NONPIXEL_SIZE        0x24800000u
+#define LOAD_CHUNK              (64 * 1024)
+#define WIMG_WCOMB              0x6u    /* VM_WIMG_WCOMB (osfmk/arm/memory_types.h) */
 
 /* the application processors' SMMU: read only here */
 #define SMMU_BASE               0x15000000u
@@ -518,6 +548,181 @@ power_on(void)
 	return true;
 }
 
+/* ---- step 3: the firmware, through TrustZone ---- */
+
+struct elf32_phdr {
+	uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align;
+};
+
+static bool fw_running;         /* TrustZone holds the image and may have started it: PAS shutdown before power off */
+
+static int
+pas(const char *what, uint64_t command, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third)
+{
+	uint64_t answer = ~0ull;
+	int status = hakios_scm_call(SCM_64 | SCM_SIP | command, arguments, first, second, third, &answer);
+
+	say("venus: TrustZone %s: %d, answer %#llx\n", what, status, answer);
+	return status != 0 ? status : (int)answer;
+}
+
+/* bytes into the carveout (zeros when data is NULL), a write-combined window at a time */
+static bool
+fw_write(uint64_t offset, const uint8_t *data, uint64_t length)
+{
+	while (length != 0) {
+		uint64_t phys = FW_MEMORY + offset, base = phys & ~(uint64_t)PAGE_MASK;
+		uint64_t n = MIN(MIN(length, (uint64_t)LOAD_CHUNK), base + LOAD_CHUNK - phys);
+		volatile uint8_t *window;
+
+		if (offset + length > FW_SIZE) {
+			return false;
+		}
+		window = (volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)base, LOAD_CHUNK, WIMG_WCOMB);
+		if (window == NULL) {
+			return false;
+		}
+		for (uint64_t b = 0; b < n; b++) {
+			window[phys - base + b] = data != NULL ? data[b] : 0;
+		}
+		ml_io_unmap((vm_offset_t)window, LOAD_CHUNK);
+		offset += n;
+		length -= n;
+		if (data != NULL) {
+			data += n;
+		}
+	}
+	return true;
+}
+
+static void
+core_status(const char *when)
+{
+	if (!core_ok()) {
+		say("venus: %s: the core not read (a clock or GDSC is off)\n", when);
+		return;
+	}
+	say("venus: %s: CTRL_STATUS %#010x, VERSION_INFO %#010x, CPU_STATUS %#010x, INTR_STATUS %#010x\n", when,
+	    rd(core + CTRL_STATUS), rd(core + VERSION_INFO), rd(core + WRAP_CPU_STATUS), rd(core + WRAP_INTR_STATUS));
+}
+
+/* TrustZone gives the image up; only with the power on (collapsing under a live core hangs the bus) */
+static void
+fw_stop(void)
+{
+	if (!fw_running) {
+		return;
+	}
+	if (!core_ok()) {
+		say("venus: STOP: the firmware may run and the power is not all on: left as it is\n");
+		return;
+	}
+	(void)pas("shutdown", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, PAS_VENUS, 0, 0);
+	fw_running = false;
+}
+
+static bool
+fw_start(void)
+{
+	uint64_t mdt_size = 0, low = ~0ull, high = 0, total = 0;
+	const uint8_t *mdt = hakios_image_file("fw", "venus.mdt", &mdt_size, NULL);
+	const struct elf32_phdr *ph;
+	uint32_t count;
+	bool relocatable = false;
+	vm_offset_t header = 0;
+	vm_size_t header_size;
+	int status;
+
+	if (mdt == NULL || mdt_size < 52 || memcmp(mdt, "\177ELF\1", 5) != 0) {
+		say("venus: no venus.mdt in the image's fw/ (ios27/extract-firmware.sh)\n");
+		return false;
+	}
+	count = mdt[44] | mdt[45] << 8;
+	if (count < 2 || count > 32 || 52 + 32ull * count > mdt_size) {
+		say("venus: venus.mdt has %u segments: not an image\n", count);
+		return false;
+	}
+	ph = (const struct elf32_phdr *)(mdt + 52);
+	for (uint32_t i = 0; i < count; i++) {
+		if (ph[i].type != 1 || ph[i].memsz == 0 || (ph[i].flags & (7u << 24)) == MDT_TYPE_HASH) {
+			continue;
+		}
+		relocatable |= (ph[i].flags & MDT_RELOC) != 0;
+		low = MIN(low, (uint64_t)ph[i].paddr);
+		high = MAX(high, (uint64_t)ph[i].paddr + ph[i].memsz);
+	}
+	if (low >= high || high - low > FW_SIZE || (!relocatable && (low < FW_MEMORY || high > FW_MEMORY + FW_SIZE))) {
+		say("venus: the image (%#llx-%#llx, %s) does not fit the carveout %#llx+%#llx\n", low, high,
+		    relocatable ? "relocatable" : "fixed", FW_MEMORY, FW_SIZE);
+		return false;
+	}
+	say("venus: venus.mdt: %u segments, %#llx-%#llx, %s\n", count, low, high, relocatable ? "relocatable" : "fixed");
+	/* the header goes to TrustZone by its physical address: one run of pages */
+	header_size = round_page(mdt_size);
+	if (kmem_alloc_contig(kernel_map, &header, header_size, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) !=
+	    KERN_SUCCESS) {
+		return false;
+	}
+	memcpy((void *)header, mdt, (size_t)mdt_size);
+	(void)hakios_rpmh_crypto_vote(0x3fff);
+	/* clock_config_on_enable_vpu5: part of downstream's power on before the load */
+	wr(core + WRAP_CPU_CGCDIS, 0);
+	wr(core + WRAP_CPU_CLKCFG, 0);
+	(void)pas("is PAS 9 supported", SCM_PAS_IS_SUPPORTED, SCM_ONE_VALUE, PAS_VENUS, 0, 0);
+	status = pas("the header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_VENUS, kvtophys(header), 0);
+	kmem_free(kernel_map, header, header_size);
+	if (status != 0) {
+		return false;
+	}
+	fw_running = true;      /* (TrustZone holds the header: shut down from here on) */
+	if (relocatable && pas("the place", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_VENUS, FW_MEMORY, FW_SIZE) != 0) {
+		return false;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		uint64_t at = relocatable ? ph[i].paddr - low : ph[i].paddr - FW_MEMORY, size = 0;
+		const uint8_t *data;
+		char name[16];
+
+		if (ph[i].type != 1 || ph[i].memsz == 0 || (ph[i].flags & (7u << 24)) == MDT_TYPE_HASH) {
+			continue;
+		}
+		if (ph[i].filesz != 0) {
+			snprintf(name, sizeof(name), "venus.b%02u", i);
+			data = hakios_image_file("fw", name, &size, NULL);
+			if (data == NULL || size < ph[i].filesz || !fw_write(at, data, ph[i].filesz)) {
+				say("venus: %s missing, short or not written\n", name);
+				return false;
+			}
+			total += ph[i].filesz;
+		}
+		if (ph[i].memsz > ph[i].filesz && !fw_write(at + ph[i].filesz, NULL, ph[i].memsz - ph[i].filesz)) {
+			return false;
+		}
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	say("venus: %llu bytes loaded at %#llx\n", total, FW_MEMORY);
+	if (!core_ok()) {       /* authenticating and starting it unpowered resets the phone */
+		say("venus: STOP: a clock or GDSC went off before the start\n");
+		return false;
+	}
+	if (pas("authenticate and start", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, PAS_VENUS, 0, 0) != 0) {
+		return false;
+	}
+	{
+		uint64_t answer = ~0ull;
+
+		status = hakios_scm_call4(SCM_64 | SCM_SIP | SCM_MP_VIDEO_VAR, 4, 0, CP_SIZE, CP_NONPIXEL_START, CP_NONPIXEL_SIZE,
+		    &answer);
+		say("venus: TrustZone video memory protection (0, %#x, %#x, %#x): %d, answer %#llx\n", CP_SIZE, CP_NONPIXEL_START,
+		    CP_NONPIXEL_SIZE, status, answer);
+		if (status != 0) {
+			return false;
+		}
+	}
+	say("venus: TRUSTZONE HAS AUTHENTICATED AND STARTED THE VIDEO FIRMWARE\n");
+	return true;
+}
+
 /* ---- the run ---- */
 
 static void
@@ -541,8 +746,21 @@ venus_thread(__unused void *parameter, __unused wait_result_t result)
 	say("venus: the video engine, steps 1 to %u\n", steps);
 	step_probe();
 	if (steps >= 2 && power_on()) {
-		power_off();
-		say("venus: step 2 done: powered on and off\n");
+		if (steps >= 3) {
+			bool started = fw_start();
+
+			core_status("after the start");
+			if (started) {
+				sleep_ms(100);
+				core_status("100 ms later");
+			}
+			fw_stop();
+			say("venus: step 3 %s\n", started ? "done: the firmware started and was shut down" : "FAILED");
+		}
+		if (!fw_running) {
+			power_off();
+			say("venus: step 2 done: powered on and off\n");
+		}
 	}
 	say("venus: done\n");
 	thread_terminate(current_thread());
