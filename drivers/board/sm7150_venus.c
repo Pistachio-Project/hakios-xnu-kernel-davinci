@@ -14,6 +14,7 @@
  *   4  HFI     the queue block (3 MiB of the loader's low memory) shown to the core at IOVA 0x40000000 through an SMMU
  *              bank of its own (SIDs 0x1080 mask 0x60), the queue table, CTRL_INIT; SYS_INIT and the firmware's
  *              image version asked; then shut down as step 3.
+ *   5  SESSION an H.264 decoder session opened (SESSION_INIT) and closed (SESSION_END).
  *
  * The register facts and the order are Yofuness/ios-sunfish's (MIT; phone/wifi/venus_core.c, docs/features/video.md:
  * the iOS 16.5 port of this phone, which decoded H.264 and HEVC with it), there from downstream msm-4.14's
@@ -147,6 +148,13 @@ extern void hakios_sm7150_smmu_space_fault(const struct hakios_smmu_space *sp, u
 #define HFI_PROPERTY_SYS_IMAGE_VERSION 0x6u
 #define HFI_PROPERTY_PARAM_CODEC_SUPPORTED 0x1009u              /* { dec_codecs, enc_codecs } (mainline hfi_helper.h:444,1034) */
 #define HFI_PROPERTY_PARAM_MAX_SESSIONS_SUPPORTED 0x1010u      /* { max_sessions } */
+#define HFI_CMD_SYS_SESSION_INIT 0x10007u       /* {size, type, session, domain, codec} */
+#define HFI_CMD_SYS_SESSION_END 0x10008u
+#define HFI_MSG_SYS_SESSION_INIT_DONE 0x20006u
+#define HFI_MSG_SYS_SESSION_END_DONE 0x20007u
+#define HFI_DOMAIN_DECODER      2u
+#define HFI_CODEC_H264          2u
+#define SESSION_ID              0x76656e75u     /* any cookie: "venu" */
 
 /* the firmware: TrustZone's PAS 9, into the carveout the tree reserves (pil_video_region) */
 #define PAS_VENUS               9
@@ -1125,6 +1133,29 @@ say_codecs(void)
 	    have_sessions ? "" : " (property not found)", at == 4 ? "" : " (found by scan, not first: layout unverified)");
 }
 
+/* ---- step 5: a decoder session opened and closed ---- */
+
+static bool
+session_test(void)
+{
+	const uint32_t init[5] = { 20, HFI_CMD_SYS_SESSION_INIT, SESSION_ID, HFI_DOMAIN_DECODER, HFI_CODEC_H264 };
+	const uint32_t end[3] = { 12, HFI_CMD_SYS_SESSION_END, SESSION_ID };
+
+	if (!q_write(init) || !q_wait(HFI_MSG_SYS_SESSION_INIT_DONE, 1000)) {
+		return false;
+	}
+	say("venus: SESSION_INIT done: session %#x, error %#x\n", pkt[2], pkt[3]);
+	if (pkt[3] != 0) {
+		return false;
+	}
+	if (!q_write(end) || !q_wait(HFI_MSG_SYS_SESSION_END_DONE, 1000)) {
+		return false;
+	}
+	say("venus: SESSION_END done: session %#x, error %#x\n", pkt[2], pkt[0] >= 16 ? pkt[3] : 0);
+	(void)q_wait(0, 50);
+	return pkt[0] < 16 || pkt[3] == 0;
+}
+
 /* ---- the run ---- */
 
 static void
@@ -1157,6 +1188,10 @@ venus_thread(__unused void *parameter, __unused wait_result_t result)
 
 				core_status("after the HFI start");
 				say("venus: step 4 %s\n", up ? "done: SYS_INIT answered" : "FAILED");
+				if (up && steps >= 5) {
+					say("venus: step 5 %s\n", session_test() ? "done: an H.264 decoder session opened and closed" :
+					    "FAILED");
+				}
 			}
 			fw_stop();
 			say("venus: step 3 %s\n", started ? "done: the firmware started and was shut down" : "FAILED");
