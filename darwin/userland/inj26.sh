@@ -67,7 +67,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-statusbar.dylib -framework 
 $DYN -DHAKIOS_IOS27 -bundle -framework CoreFoundation -o "$O/HakiosAudio" "$RN/../components/audio/audio_plugin.c"
 # VideoToolbox's decoder for the phone's video hardware (components/video/video_decoder.c; arm64e: every process that
 # decodes video loads it, as /System/Library/VideoDecoders/ExampleIPB.videodecoder: mkimage26.py links it from /hakios/lib)
-$DYN -bundle -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -o "$O/HakiosVideo" "$RN/../components/video/video_decoder.c"
+$DYN -bundle -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOKit -framework IOSurface -framework VideoToolbox -o "$O/HakiosVideo" "$RN/../components/video/video_decoder.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-app.dylib -lobjc -o "$O/libhakios-app.dylib" "$O/src/inject_app.c"
 # the tweak loader of the package manager's prefix (components/tweaks/inject_tweaks.c, as on 16.5): SpringBoard's library
 # opens it when there is a /var/jb (inject_sb.c, load_tweaks), and etc/inject.conf names it for Settings
