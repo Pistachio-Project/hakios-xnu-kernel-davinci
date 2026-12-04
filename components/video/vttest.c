@@ -27,6 +27,7 @@ extern const CFStringRef kVTDecompressionPropertyKey_UsingHardwareAcceleratedVid
 
 static int frames, quiet;
 static uint32_t crcs[8];
+static double checking;        /* seconds in the callback reading the frames (lock, CRC, unlock): the test's own time */
 static int64_t last_pts = -1;
 static int out_of_order;
 
@@ -52,6 +53,7 @@ decoded(void *ref, void *frame_ref, OSStatus status, VTDecodeInfoFlags flags, CV
 		printf("vttest: frame %d: error %d\n", frames++, (int)status);
 		return;
 	}
+	const uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
 	{
 		const uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(image, 0);
@@ -77,6 +79,7 @@ decoded(void *ref, void *frame_ref, OSStatus status, VTDecodeInfoFlags flags, CV
 		last_pts = pts.value;
 	}
 	CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+	checking += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began) / 1e9;
 	frames++;
 }
 
@@ -231,6 +234,7 @@ run(const char *path)
 		}
 		printf("vttest: %d access units in, %d frames out%s, %.2f s (%.1f frames/s)\n", sent, frames,
 		    out_of_order ? ", SOME OUT OF ORDER" : "", s, s > 0 ? frames / s : 0);
+		printf("vttest: of that, %.2f s reading the frames for their CRCs (this test's own time)\n", checking);
 	}
 	VTDecompressionSessionInvalidate(session);
 	CFRelease(session);
