@@ -41,6 +41,8 @@ extern OSStatus VTRegisterVideoDecoderWithInfo(FourCharCode codec, CFDictionaryR
 extern const CFStringRef kVTVideoDecoder_IsHardwareAccelerated;
 extern const CFStringRef kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder;
 extern const void *VTVideoDecoderGetClassID(void);
+extern const CFStringRef kVTPropertyTypeKey, kVTPropertyType_Boolean, kVTPropertyReadWriteStatusKey,
+    kVTPropertyReadWriteStatus_ReadOnly;
 extern OSStatus VTDecoderSessionSetPixelBufferAttributes(VTVideoDecoderSession session, CFDictionaryRef attributes);
 extern CVPixelBufferPoolRef VTDecoderSessionGetPixelBufferPool(VTVideoDecoderSession session);
 extern OSStatus VTDecoderSessionEmitDecodedFrame(VTVideoDecoderSession session, VTVideoDecoderFrame frame, OSStatus status,
@@ -233,8 +235,17 @@ decode_frame(void *object, VTVideoDecoderFrame frame, CMSampleBufferRef sample, 
 static OSStatus
 copy_supported_properties(void *object, CFDictionaryRef *out)
 {
+	/* (VideoToolbox asks the decoder only for what this lists: without it a client's question whether the decoder is
+	 * hardware went unanswered and it was told no) */
+	const void *kinds[2] = { kVTPropertyTypeKey, kVTPropertyReadWriteStatusKey };
+	const void *values[2] = { kVTPropertyType_Boolean, kVTPropertyReadWriteStatus_ReadOnly };
+	CFDictionaryRef hardware = CFDictionaryCreate(NULL, kinds, values, 2, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	const void *keys[1] = { kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder }, *entries[1] = { hardware };
+
 	(void)object;
-	*out = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	*out = CFDictionaryCreate(NULL, keys, entries, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFRelease(hardware);
 	return 0;
 }
 
