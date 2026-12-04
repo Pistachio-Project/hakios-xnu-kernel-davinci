@@ -4,7 +4,7 @@
  * drivers/board/sm7150_venus.c's step 6 says for the clip decoded by the kernel, and ffmpeg for it on the computer.
  * CLIP: /hakios/share/venus-test.h264 when not given.
  *
- * hakios-vttest --boot: the same for every /hakios/share/venus-test*.h264 once the phone has started (60 s), when
+ * hakios-vttest --boot: the same for every /hakios/share/venus-test*.h264 once the phone has started (120 s: the first minutes are slow with the services settling, which timed every decoder far too slow), when
  * boot-arg vttest=1 asks for it; nothing otherwise (rc.jobs.ssh starts it). A clip of more than 12 frames gets its
  * CRCs eight to a line rather than a line a frame, and every clip the time its decode took.
  */
@@ -248,7 +248,7 @@ main(int argc, char **argv)
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 || strstr(args, "vttest=1") == NULL) {
 			return 0;
 		}
-		sleep(60);
+		sleep(120);
 		setvbuf(stdout, NULL, _IOLBF, 0);
 		{
 			DIR *dir = opendir("/hakios/share");
