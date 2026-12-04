@@ -56,6 +56,7 @@ extern struct hakios_smmu_space *hakios_sm7150_smmu_space(const uint32_t *sids, 
     uint64_t size);
 extern bool hakios_sm7150_smmu_space_map(struct hakios_smmu_space *sp, uint64_t iova, uint64_t pa, uint64_t bytes);
 extern int hakios_sm7150_smmu_space_bank(const struct hakios_smmu_space *sp);
+extern void hakios_sm7150_smmu_space_unmap(struct hakios_smmu_space *sp, uint64_t iova, uint64_t bytes);
 extern void hakios_sm7150_smmu_space_fault(const struct hakios_smmu_space *sp, uint32_t *fsr, uint64_t *far, uint32_t *gfsr,
     uint32_t *gfsynr1);
 
@@ -1215,8 +1216,10 @@ session_test(void)
 #define CF_NV12_UBWC            0x8002u
 #define ERR_SCALE               0x1012u
 #define ERR_UPSCALE             0x1013u
-#define ARENA_SIZE              (40u << 20)     /* the session's buffers: low memory, shown after the queues */
-#define ARENA_IOVA              (IOVA_BASE + 0x400000u)
+#define BUF_IOVA                (IOVA_BASE + 0x400000u)  /* the session's buffers, after the queues */
+#define BUF_IOVA_END            (IOVA_BASE + IOVA_SIZE)
+#define MEMS                    160
+#define READY                   32
 #define TEST_W                  320u            /* venus-test.h264: ffmpeg testsrc 320x240, 10 frames, baseline */
 #define TEST_H                  240u
 
@@ -1231,10 +1234,21 @@ static struct {
 	int nreq, nin, ndpb, nopb, nintl, frames, want, reconfig;
 	struct vb in[8], dpb[32], opb[32], intl[16];
 	uint32_t intl_type[16];
-	bool eos, hold, stopping, started;
+	bool eos, hold, stopping, started, service;
+	struct { uint32_t iova; uint64_t tag; uint32_t flags; } ready[READY];  /* service: decoded, not yet taken */
+	int nready;
 } dc;
-static uint8_t *arena;
-static uint64_t arena_pa;
+
+/*
+ * The session's buffers: wired kernel memory, shown to the core page by page in the space after the queues (they need
+ * be neither contiguous nor below 4 GiB behind the SMMU; the loader's low memory is kept for what does). The core does
+ * not snoop this processor's caches: what the processor wrote is pushed out before the core reads it (bclean), and
+ * what the core wrote is read after the cache's copy is thrown away (the same flush). All given back at a session's end.
+ */
+extern void flush_dcache64(uint64_t addr, unsigned count, int phys);
+static struct { vm_offset_t va; uint32_t iova, size; } mems[MEMS];
+static int nmems;
+static uint32_t iova_next = BUF_IOVA;
 
 static uint32_t
 align_up(uint32_t v, uint32_t a)
@@ -1245,20 +1259,74 @@ align_up(uint32_t v, uint32_t a)
 static uint32_t
 balloc(uint32_t size)
 {
-	uint32_t at = align_up(dc.top, 0x10000);
+	vm_offset_t va = 0;
+	uint32_t iova = iova_next;
 
-	if (size == 0 || at + size > ARENA_SIZE) {
-		say("venus: the buffer arena is full (%u + %u)\n", at, size);
+	size = (uint32_t)round_page(size);
+	if (size == 0 || nmems == MEMS || (uint64_t)iova + size > BUF_IOVA_END) {
+		say("venus: no room for a buffer of %u bytes (%d buffers, %u MiB used)\n", size, nmems,
+		    (iova_next - BUF_IOVA) >> 20);
 		return 0;
 	}
-	dc.top = at + size;
-	return ARENA_IOVA + at;
+	if (kmem_alloc(kernel_map, &va, size, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		say("venus: no memory for a buffer of %u bytes\n", size);
+		return 0;
+	}
+	flush_dcache64(va, size, 0);
+	for (uint32_t o = 0; o < size;) {
+		uint64_t pa = kvtophys(va + o);
+		uint32_t run = PAGE_SIZE;
+
+		while (o + run < size && kvtophys(va + o + run) == pa + run) {
+			run += PAGE_SIZE;
+		}
+		if (pa == 0 || !hakios_sm7150_smmu_space_map(space, iova + o, pa, run)) {
+			hakios_sm7150_smmu_space_unmap(space, iova, o);
+			kmem_free(kernel_map, va, size);
+			say("venus: a buffer could not be shown to the core\n");
+			return 0;
+		}
+		o += run;
+	}
+	mems[nmems].va = va;
+	mems[nmems].iova = iova;
+	mems[nmems++].size = size;
+	iova_next = iova + size;
+	dc.top = iova_next - BUF_IOVA;
+	return iova;
+}
+
+static void
+bfree_all(void)
+{
+	while (nmems > 0) {
+		nmems--;
+		hakios_sm7150_smmu_space_unmap(space, mems[nmems].iova, mems[nmems].size);
+		kmem_free(kernel_map, mems[nmems].va, mems[nmems].size);
+	}
+	iova_next = BUF_IOVA;
 }
 
 static uint8_t *
 host(uint32_t iova)
 {
-	return arena + (iova - ARENA_IOVA);
+	for (int i = 0; i < nmems; i++) {
+		if (iova >= mems[i].iova && iova - mems[i].iova < mems[i].size) {
+			return (uint8_t *)(mems[i].va + (iova - mems[i].iova));
+		}
+	}
+	return NULL;
+}
+
+/* (both ways: written by the processor, pushed out; written by the core, the cache's stale copy thrown away) */
+static void
+bflush(uint32_t iova, uint32_t bytes)
+{
+	uint8_t *p = host(iova);
+
+	if (p != NULL && bytes != 0) {
+		flush_dcache64((uint64_t)(uintptr_t)p, bytes, 0);
+	}
 }
 
 static bool
@@ -1378,6 +1446,8 @@ frame_out(uint32_t iova, const uint32_t *f)
 	const volatile uint8_t *y = host(iova);
 	uint32_t crc = 0;
 
+	bflush(iova, dc.ystride * dc.yscan);
+
 	for (uint32_t row = 0; row < dc.h; row++) {
 		crc = crc32_of(y + (size_t)row * dc.ystride, dc.w, crc);
 	}
@@ -1446,7 +1516,13 @@ dec_packet(int n)
 		if (p[5] != 0) {
 			say("venus: output %#x came back with error %#x\n", p[23], p[5]);
 		}
-		if (frame && b != NULL && p[13] != 0 && !(p[8] & F_DROP) && dc.frames < dc.want && !dc.hold) {
+		if (dc.service && frame && b != NULL && p[13] != 0 && !(p[8] & F_DROP) && dc.nready < READY) {
+			dc.ready[dc.nready].iova = p[23];
+			dc.ready[dc.nready].tag = ((uint64_t)p[6] << 32) | p[7];
+			dc.ready[dc.nready++].flags = p[8];
+			b->fw = true;   /* (ours until it is taken: not given back below) */
+			b = NULL;
+		} else if (frame && b != NULL && p[13] != 0 && !(p[8] & F_DROP) && dc.frames < dc.want && !dc.hold) {
 			frame_out(p[23], p);
 		}
 		if (p[8] & F_EOS) {
@@ -1618,6 +1694,8 @@ dec_start(void)
 	return true;
 }
 
+static bool etb_tagged(struct vb *b, uint32_t len, uint64_t tag, bool eos);
+
 static bool
 etb(const uint8_t *au, uint32_t len, int n, bool eos)
 {
@@ -1631,17 +1709,23 @@ etb(const uint8_t *au, uint32_t len, int n, bool eos)
 	if (b == NULL || len > b->size) {
 		return false;
 	}
-	for (uint32_t i = 0; i < len; i++) {
-		host(b->iova)[i] = au[i];
+	if (len != 0) {
+		memcpy(host(b->iova), au, len);
 	}
-	__asm__ volatile ("dsb sy" ::: "memory");
-	{
-		const uint32_t e[15] = { 60, S_ETB, SESSION_ID, 0, (uint32_t)n * 33333, eos ? F_EOS : F_EOF, 0, 0, 0, b->size,
-			                 eos ? 0 : len, (uint32_t)n + 1, b->iova, 0, 0 };
+	return etb_tagged(b, len, (uint64_t)n * 33333, eos);
+}
 
-		b->fw = true;
-		return q_write(e);
-	}
+/* the input buffer's first `len' bytes (written by the processor) to the core, with `tag' as its timestamp */
+static bool
+etb_tagged(struct vb *b, uint32_t len, uint64_t tag, bool eos)
+{
+	const uint32_t e[15] = { 60, S_ETB, SESSION_ID, (uint32_t)(tag >> 32), (uint32_t)tag, eos ? F_EOS : F_EOF, 0, 0, 0,
+		                 b->size, eos ? 0 : len, 1, b->iova, 0, 0 };
+
+	bflush(b->iova, len);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	b->fw = true;
+	return q_write(e);
 }
 
 static void
@@ -1713,17 +1797,7 @@ decode_test(void)
 		say("venus: no venus-test.h264 in the image's fw/\n");
 		return false;
 	}
-	if (arena == NULL) {
-		uint8_t *virt = NULL;
-
-		arena_pa = hakios_lowdma_take(ARENA_SIZE, &virt);
-		arena = virt;
-		if (arena_pa == 0 || !hakios_sm7150_smmu_space_map(space, ARENA_IOVA, arena_pa, ARENA_SIZE)) {
-			say("venus: no %u MiB of low memory for the buffers\n", ARENA_SIZE >> 20);
-			arena = NULL;
-			return false;
-		}
-	}
+	bfree_all();
 	memset(&dc, 0, sizeof(dc));
 	dc.w = TEST_W;
 	dc.h = TEST_H;
@@ -1732,6 +1806,7 @@ decode_test(void)
 	if (!dec_start()) {
 		say("venus: the decoder did not start\n");
 		dec_close();
+		bfree_all();
 		return false;
 	}
 	while (dc.frames < dc.want && !dc.eos && dc.err == 0 && idle < 3000) {
@@ -1760,8 +1835,181 @@ decode_test(void)
 	say("venus: %d access units sent, %d frames out%s%s\n", sent, dc.frames, dc.eos ? ", end of stream" : "",
 	    dc.err != 0 ? ", session error" : "");
 	dec_close();
+	bfree_all();
 	return dc.frames == dc.want;
 }
+
+/* ---- step 7: the service (iokit/Kernel/BoardVideo.cpp: HakiosVideo, for VideoToolbox's decoder) ---- */
+
+/*
+ * One decoder session at a time, for one client; the callers (BoardVideo.cpp) hold one lock around every call. The
+ * core is kept running from the boot on (bringing it down and up again between sessions is not tried yet). Nothing
+ * polls while no one asks: messages are read in the callers' calls.
+ */
+static bool svc_up, svc_dead;
+
+static bool
+svc_alive(void)
+{
+	return svc_up && !svc_dead;     /* (a session's error ends that session, not the service) */
+}
+
+int hakios_venus_open(uint32_t width, uint32_t height);
+int
+hakios_venus_open(uint32_t width, uint32_t height)
+{
+	if (!svc_alive()) {
+		return ENODEV;
+	}
+	if (dc.started || dc.service) {
+		return EBUSY;
+	}
+	if (width < 32 || height < 32 || width > 4096 || height > 2304) {
+		return EINVAL;
+	}
+	bfree_all();
+	memset(&dc, 0, sizeof(dc));
+	dc.w = width;
+	dc.h = height;
+	dc.want = 1 << 30;
+	dc.service = true;
+	nv12_layout();
+	if (!dec_start()) {
+		say("venus: a %ux%u session did not start\n", width, height);
+		dec_close();
+		bfree_all();
+		memset(&dc, 0, sizeof(dc));
+		return EIO;
+	}
+	say("venus: a %ux%u session for VideoToolbox, %u KiB of buffers\n", width, height, (iova_next - BUF_IOVA) >> 10);
+	return 0;
+}
+
+void hakios_venus_close(void);
+void
+hakios_venus_close(void)
+{
+	if (!dc.service) {
+		return;
+	}
+	dec_close();
+	bfree_all();
+	memset(&dc, 0, sizeof(dc));
+}
+
+/* the messages there are read; a reconfiguration the stream asked for done; false when the session cannot go on */
+static bool
+svc_pump(uint32_t ms)
+{
+	if (!q_wait(0, ms)) {
+		svc_dead = true;
+		return false;
+	}
+	if (dc.reconfig != 0 && !reconfig()) {
+		return false;
+	}
+	return dc.err == 0;
+}
+
+/* `len' bytes of the caller's (user space) at `data', one access unit in Annex B; eos: the empty end-of-stream buffer */
+int hakios_venus_decode(uint64_t data, uint32_t len, uint64_t tag, int eos);
+int
+hakios_venus_decode(uint64_t data, uint32_t len, uint64_t tag, int eos)
+{
+	struct vb *b = NULL;
+
+	if (!dc.service || !dc.started) {
+		return ENXIO;
+	}
+	for (uint32_t waited = 0; b == NULL; waited++) {
+		if (!svc_pump(0)) {
+			return EIO;
+		}
+		for (int i = 0; i < dc.nin && b == NULL; i++) {
+			if (!dc.in[i].fw) {
+				b = &dc.in[i];
+			}
+		}
+		if (b == NULL) {
+			if (waited >= 200) {
+				return EAGAIN;
+			}
+			sleep_ms(1);
+		}
+	}
+	if (!eos && (len == 0 || len > b->size || copyin((user_addr_t)data, host(b->iova), len) != 0)) {
+		return len > b->size ? E2BIG : EFAULT;
+	}
+	return etb_tagged(b, eos ? 0 : len, tag, eos != 0) ? 0 : EIO;
+}
+
+/* where a frame goes: its two planes in the kernel's view of a surface (BoardVideo.cpp) */
+struct hakios_venus_dst {
+	uint8_t *y, *c;
+	uint32_t y_stride, c_stride, y_rows, c_rows;
+};
+
+/*
+ * The oldest decoded frame copied into `dst' (rows of the frame's width; its rows, then half as many of chroma), its tag
+ * and flags returned, its buffer given back to the core. Waits up to `ms'. EAGAIN: none yet; ENOENT: the end of the
+ * stream and none left.
+ */
+int hakios_venus_frame(uint32_t ms, const struct hakios_venus_dst *dst, uint64_t *tag, uint32_t *flags, uint32_t *size);
+int
+hakios_venus_frame(uint32_t ms, const struct hakios_venus_dst *dst, uint64_t *tag, uint32_t *flags, uint32_t *size)
+{
+	struct vb *b;
+	const uint8_t *src;
+	uint32_t iova, w, h;
+
+	if (!dc.service || !dc.started) {
+		return ENXIO;
+	}
+	for (uint32_t t = 0; dc.nready == 0; t++) {
+		if (!svc_pump(0)) {
+			return EIO;
+		}
+		if (dc.nready != 0) {
+			break;
+		}
+		if (dc.eos) {
+			return ENOENT;
+		}
+		if (t >= ms) {
+			return EAGAIN;
+		}
+		sleep_ms(1);
+	}
+	iova = dc.ready[0].iova;
+	*tag = dc.ready[0].tag;
+	*flags = dc.ready[0].flags;
+	dc.nready--;
+	memmove(&dc.ready[0], &dc.ready[1], sizeof(dc.ready[0]) * (unsigned)dc.nready);
+	*size = (dc.w << 16) | dc.h;
+	bflush(iova, dc.ystride * dc.yscan * 3 / 2);
+	src = host(iova);
+	w = dc.w;
+	h = dc.h;
+	if (src != NULL && dst != NULL && dst->y != NULL && dst->c != NULL) {
+		for (uint32_t r = 0; r < h && r < dst->y_rows; r++) {
+			memcpy(dst->y + (size_t)r * dst->y_stride, src + (size_t)r * dc.ystride, MIN(w, dst->y_stride));
+		}
+		for (uint32_t r = 0; r < h / 2 && r < dst->c_rows; r++) {
+			memcpy(dst->c + (size_t)r * dst->c_stride, src + (size_t)dc.ystride * dc.yscan + (size_t)r * dc.ystride,
+			    MIN(w, dst->c_stride));
+		}
+	}
+	b = find_vb(dc.opb, dc.nopb, iova);
+	if (b != NULL) {
+		b->fw = false;
+		if (!dc.eos) {
+			ftb(1, b);
+		}
+	}
+	return 0;
+}
+
+extern void HakiosVideoStart(void);    /* iokit/Kernel/BoardVideo.cpp */
 
 /* ---- the run ---- */
 
@@ -1795,6 +2043,13 @@ venus_thread(__unused void *parameter, __unused wait_result_t result)
 
 				core_status("after the HFI start");
 				say("venus: step 4 %s\n", up ? "done: SYS_INIT answered" : "FAILED");
+				if (up && steps >= 7) {
+					svc_up = true;
+					HakiosVideoStart();
+					say("venus: step 7: the service is up (HakiosVideo); the core stays running\n");
+					thread_terminate(current_thread());
+					return;
+				}
 				if (up && steps >= 5) {
 					say("venus: step 5 %s\n", session_test() ? "done: an H.264 decoder session opened and closed" :
 					    "FAILED");
