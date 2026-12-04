@@ -1195,6 +1195,8 @@ session_test(void)
 #define P_WORK_MODE             0x1015u
 #define P_WORK_ROUTE            0x1017u
 #define P_MULTI_STREAM          0x1003001u
+#define P_OUTPUT_ORDER          0x1203005u      /* HFI_PROPERTY_PARAM_VDEC_OUTPUT_ORDER (Linux venus hfi_helper.h) */
+#define ORDER_DECODE            0x1000002u      /* HFI_OUTPUT_ORDER_DECODE */
 #define P_BUF_COUNT             0x201001u
 #define P_BUF_SIZE_MIN          0x20100cu
 #define P_BUF_REQ               0x202001u
@@ -1647,6 +1649,11 @@ dec_start(void)
 	    !set_prop(P_FRAME_SIZE, B_OUTPUT2, dc.w, dc.h, 3) || !set_prop(P_FMT_SEL, B_OUTPUT2, CF_NV12, 0, 2) || !get_bufreq()) {
 		return false;
 	}
+	/* VideoToolbox: frames in the order they were decoded, each before its sample's decode returns (as Apple's
+	 * decoders give them; a player orders them for display by their times). The test keeps the display order. */
+	if (dc.service && !set_prop(P_OUTPUT_ORDER, ORDER_DECODE, 0, 0, 1)) {
+		return false;
+	}
 	ri = req_of(B_INPUT);
 	nin = MIN(ri != NULL && ri[5] > 4 ? ri[5] : 4u, 8u);
 	if (!set_prop(P_BUF_COUNT, B_INPUT, nin, nin, 3) || !set_prop(P_WORK_MODE, dc.w * dc.h <= 1280 * 720 ? 1 : 2, 0, 0, 1) ||
@@ -1847,6 +1854,7 @@ decode_test(void)
  * polls while no one asks: messages are read in the callers' calls.
  */
 static bool svc_up, svc_dead;
+static struct { uint64_t decode_abs, frame_abs; uint32_t decodes, frames, empty, input_waits; } st;    /* a session's */
 
 static bool
 svc_alive(void)
@@ -1882,6 +1890,7 @@ hakios_venus_open(uint32_t width, uint32_t height)
 		return EIO;
 	}
 	say("venus: a %ux%u session for VideoToolbox, %u KiB of buffers\n", width, height, (iova_next - BUF_IOVA) >> 10);
+	memset(&st, 0, sizeof(st));
 	return 0;
 }
 
@@ -1889,9 +1898,15 @@ void hakios_venus_close(void);
 void
 hakios_venus_close(void)
 {
+	uint64_t ns_d, ns_f;
+
 	if (!dc.service) {
 		return;
 	}
+	absolutetime_to_nanoseconds(st.decode_abs, &ns_d);
+	absolutetime_to_nanoseconds(st.frame_abs, &ns_f);
+	say("venus: the session: %u decodes in %llu ms (%u waited for an input buffer), %u frames taken in %llu ms, "
+	    "%u asks found none\n", st.decodes, ns_d / 1000000, st.input_waits, st.frames, ns_f / 1000000, st.empty);
 	dec_close();
 	bfree_all();
 	memset(&dc, 0, sizeof(dc));
@@ -1917,11 +1932,16 @@ int
 hakios_venus_decode(uint64_t data, uint32_t len, uint64_t tag, int eos)
 {
 	struct vb *b = NULL;
+	uint64_t t0 = mach_absolute_time();
+	int r;
 
 	if (!dc.service || !dc.started) {
 		return ENXIO;
 	}
 	for (uint32_t waited = 0; b == NULL; waited++) {
+		if (waited == 1) {
+			st.input_waits++;
+		}
 		if (!svc_pump(0)) {
 			return EIO;
 		}
@@ -1940,7 +1960,10 @@ hakios_venus_decode(uint64_t data, uint32_t len, uint64_t tag, int eos)
 	if (!eos && (len == 0 || len > b->size || copyin((user_addr_t)data, host(b->iova), len) != 0)) {
 		return len > b->size ? E2BIG : EFAULT;
 	}
-	return etb_tagged(b, eos ? 0 : len, tag, eos != 0) ? 0 : EIO;
+	r = etb_tagged(b, eos ? 0 : len, tag, eos != 0) ? 0 : EIO;
+	st.decodes++;
+	st.decode_abs += mach_absolute_time() - t0;
+	return r;
 }
 
 /* where a frame goes: its two planes in the kernel's view of a surface (BoardVideo.cpp) */
@@ -1962,6 +1985,8 @@ hakios_venus_frame(uint32_t ms, const struct hakios_venus_dst *dst, uint64_t *ta
 	const uint8_t *src;
 	uint32_t iova, w, h;
 
+	uint64_t t0 = mach_absolute_time();
+
 	if (!dc.service || !dc.started) {
 		return ENXIO;
 	}
@@ -1972,11 +1997,10 @@ hakios_venus_frame(uint32_t ms, const struct hakios_venus_dst *dst, uint64_t *ta
 		if (dc.nready != 0) {
 			break;
 		}
-		if (dc.eos) {
-			return ENOENT;
-		}
-		if (t >= ms) {
-			return EAGAIN;
+		if (dc.eos || t >= ms) {
+			st.empty++;
+			st.frame_abs += mach_absolute_time() - t0;
+			return dc.eos ? ENOENT : EAGAIN;
 		}
 		sleep_ms(1);
 	}
@@ -2006,6 +2030,8 @@ hakios_venus_frame(uint32_t ms, const struct hakios_venus_dst *dst, uint64_t *ta
 			ftb(1, b);
 		}
 	}
+	st.frames++;
+	st.frame_abs += mach_absolute_time() - t0;
 	return 0;
 }
 

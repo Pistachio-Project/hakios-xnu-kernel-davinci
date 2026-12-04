@@ -21,10 +21,10 @@
  * a time: when there is no service, or another session has it, the decoder declines (at the creation or the start of
  * the session) and VideoToolbox takes the software one. Each sample (AVCC: units with a 1-, 2- or 4-byte length) goes
  * to the kernel as Annex B, the format description's parameter sets before the first; the frames come back, in the
- * order the stream shows them, into buffers of the session's pool (the IOSurface named to the kernel, which copies
- * the frame into its planes), each emitted to the VideoToolbox frame its tag says. A frame not out yet is waited for
- * while fewer are held back than the stream has shown it needs (reordered streams hold some back); finishing the
- * delayed frames ends the stream (end of stream, all frames taken), and the next sample starts the session again.
+ * order they were decoded (Venus's VDEC_OUTPUT_ORDER: as Apple's decoders give them) into buffers of the session's
+ * pool (the IOSurface named to the kernel, which copies the frame into its planes), each emitted to the VideoToolbox
+ * frame its tag says before that sample's decode returns. Finishing the delayed frames ends the stream (end of stream,
+ * all frames taken), and the next sample starts the session again.
  * boot-arg hakios_vdec=0: never used. Says once per process when it decodes, and why it declines when it does.
   */
 #include <CoreFoundation/CoreFoundation.h>
@@ -107,7 +107,7 @@ struct decoder {
 	io_connect_t kernel;
 	int32_t width, height;
 	uint32_t frames;
-	bool open, restart;
+	bool open, restart, told_emit;
 	uint8_t *params;                /* the parameter sets, Annex B */
 	size_t params_len;
 	int unit_length;                /* bytes of a NAL unit's length in a sample */
@@ -115,7 +115,7 @@ struct decoder {
 	size_t annexb_room;
 	uint64_t next_tag;
 	VTVideoDecoderFrame pending[PENDING];   /* by tag % PENDING */
-	int npending, hold;             /* sent and not yet out; how many the stream holds back */
+	int npending;                   /* sent and not yet out */
 };
 
 static struct base_class base_class;
@@ -282,15 +282,16 @@ start_session(void *object, VTVideoDecoderSession session, CMVideoFormatDescript
 static void
 say_layout(CVPixelBufferRef b, const struct decoder *d)
 {
-	static int told;
+	static int32_t told_w, told_h;
 	char line[240];
 	const uint8_t *y, *c;
 	size_t stride, want_stride = ((size_t)d->width + 127) & ~(size_t)127, want_c = want_stride * (((size_t)d->height + 31) & ~(size_t)31);
 
-	if (told) {
+	if (told_w == d->width && told_h == d->height) {
 		return;
 	}
-	told = 1;
+	told_w = d->width;
+	told_h = d->height;
 	CVPixelBufferLockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
 	y = CVPixelBufferGetBaseAddressOfPlane(b, 0);
 	c = CVPixelBufferGetBaseAddressOfPlane(b, 1);
@@ -340,7 +341,16 @@ take_frames(struct decoder *d, uint32_t ms)
 				d->pending[out[0] % PENDING] = NULL;
 				d->npending--;
 				d->frames++;
-				VTDecoderSessionEmitDecodedFrame(d->session, frame, 0, 0, b);
+				OSStatus emitted = VTDecoderSessionEmitDecodedFrame(d->session, frame, 0, 0, b);
+
+				if (emitted != 0 && !d->told_emit) {
+					char line[120];
+
+					d->told_emit = true;
+					snprintf(line, sizeof(line), "hakios-video: %s: VideoToolbox took a %dx%d frame with %d\n",
+					    getprogname(), d->width, d->height, (int)emitted);
+					say(line);
+				}
 			}
 		}
 		CVPixelBufferRelease(b);
@@ -390,7 +400,7 @@ decode_frame(void *object, VTVideoDecoderFrame frame, CMSampleBufferRef sample, 
 
 	(void)flags;
 	if (info != NULL) {
-		*info = 0x1;    /* kVTDecodeInfo_Asynchronous: frames may come later, in display order */
+		*info = 0;
 	}
 	if (!d->open) {
 		return VTDecoderSessionEmitDecodedFrame(d->session, frame, kVTCouldNotFindVideoDecoderErr, 0, NULL);
@@ -453,16 +463,17 @@ decode_frame(void *object, VTVideoDecoderFrame frame, CMSampleBufferRef sample, 
 		d->npending--;
 		return VTDecoderSessionEmitDecodedFrame(d->session, frame, -12909 /* kVTVideoDecoderBadDataErr */, 0, NULL);
 	}
-	/* what is out now; then, while more are held back than the stream needs, wait for one (a wait that brings none
-	 * means the stream holds one more back: reordered pictures) */
-	take_frames(d, 0);
-	while (d->npending > d->hold) {
-		if (take_frames(d, 50) <= 0) {
-			if (d->hold < 16) {
-				d->hold++;
-			}
+	/* the kernel gives frames back in decode order (VDEC_OUTPUT_ORDER): this sample's is the next; waited for, so
+	 * that it is emitted before this returns, as VideoToolbox expects of a decoder without temporal processing */
+	for (int i = 0; i < 20 && d->pending[tag % PENDING] == frame; i++) {
+		if (take_frames(d, 10) < 0) {
 			break;
 		}
+	}
+	if (d->pending[tag % PENDING] == frame) {       /* (none came: given up as dropped) */
+		d->pending[tag % PENDING] = NULL;
+		d->npending--;
+		VTDecoderSessionEmitDecodedFrame(d->session, frame, 0, 0x2, NULL);
 	}
 	return 0;
 }
