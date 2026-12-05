@@ -116,12 +116,17 @@ struct decoder {
 	uint64_t next_tag;
 	VTVideoDecoderFrame pending[PENDING];   /* by tag % PENDING */
 	int npending;                   /* sent and not yet out */
+	/* zero copy: buffers of the pool lent to the kernel for the core to decode into, by their surfaces' ids */
+	bool zc;
+	CVPixelBufferRef lent[64];
+	uint32_t lent_sid[64];
+	int nlent, full;                /* full: how many were lent when the kernel said it had enough (0: not said) */
 };
 
 static struct base_class base_class;
 static struct decoder_class decoder_class;
 static struct vtable vtable;
-static int enabled;
+static int enabled, zero_copy;
 
 /* the kernel's service, opened (MACH_PORT_NULL: none) */
 static io_connect_t
@@ -150,12 +155,82 @@ say(const char *text)
 	}
 }
 
+/* the kernel's session started (zero copy when d->zc) */
+static bool
+kernel_open(struct decoder *d)
+{
+	const uint64_t in[3] = { (uint64_t)d->width, (uint64_t)d->height, d->zc ? 1 : 0 };
+
+	return IOConnectCallScalarMethod(d->kernel, 0, in, 3, NULL, NULL) == KERN_SUCCESS;
+}
+
+/* ... and ended, the buffers lent to it let go (the kernel has unshown them from the core) */
+static void
+kernel_close(struct decoder *d)
+{
+	IOConnectCallScalarMethod(d->kernel, 3, NULL, 0, NULL, NULL);
+	for (int i = 0; i < d->nlent; i++) {
+		CVPixelBufferRelease(d->lent[i]);
+	}
+	d->nlent = 0;
+	d->full = 0;
+}
+
+/* zero copy: buffers of the pool lent to the kernel until it has enough; false when it will not have them (they are
+ * not laid out as the core writes) */
+static bool
+lend_more(struct decoder *d)
+{
+	CVPixelBufferPoolRef pool = d->zc ? VTDecoderSessionGetPixelBufferPool(d->session) : NULL;
+
+	while (pool != NULL && d->nlent < 64 && !(d->full != 0 && d->nlent >= d->full)) {
+		CVPixelBufferRef b = NULL;
+		IOSurfaceRef surface;
+		uint64_t in[1];
+		kern_return_t kr;
+
+		if (CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &b) != 0 || b == NULL ||
+		    (surface = CVPixelBufferGetIOSurface(b)) == NULL) {
+			if (b != NULL) {
+				CVPixelBufferRelease(b);
+			}
+			return true;
+		}
+		in[0] = IOSurfaceGetID(surface);
+		kr = IOConnectCallScalarMethod(d->kernel, 4, in, 1, NULL, NULL);
+		if (kr != KERN_SUCCESS) {
+			CVPixelBufferRelease(b);
+			if (kr == kIOReturnNoSpace) {
+				d->full = d->nlent;
+			}
+			return kr != kIOReturnBadArgument;
+		}
+		d->lent[d->nlent] = b;
+		d->lent_sid[d->nlent++] = (uint32_t)in[0];
+	}
+	return true;
+}
+
+/* the pool's buffers not as the core writes: the session again, copied into them by the kernel */
+static void
+zc_check(struct decoder *d)
+{
+	if (!d->zc || lend_more(d)) {
+		return;
+	}
+	say("hakios-video: the pool's buffers are not laid out as Venus writes: copying\n");
+	kernel_close(d);
+	d->zc = false;
+	d->open = kernel_open(d);
+	d->next_tag = 0;
+}
+
 static void
 shut(struct decoder *d)
 {
 	if (d->kernel != MACH_PORT_NULL) {
 		if (d->open) {
-			IOConnectCallScalarMethod(d->kernel, 3, NULL, 0, NULL, NULL);
+			kernel_close(d);
 		}
 		IOServiceClose(d->kernel);
 		d->kernel = MACH_PORT_NULL;
@@ -249,15 +324,13 @@ start_session(void *object, VTVideoDecoderSession session, CMVideoFormatDescript
 	}
 	d->kernel = open_service();
 	if (d->kernel != MACH_PORT_NULL) {
-		const uint64_t in[2] = { (uint64_t)size.width, (uint64_t)size.height };
-		kern_return_t kr = IOConnectCallScalarMethod(d->kernel, 0, in, 2, NULL, NULL);
-
-		d->open = kr == KERN_SUCCESS;
+		d->zc = zero_copy;
+		d->open = kernel_open(d);
 		if (!d->open) {
 			char line[120];
 
-			snprintf(line, sizeof(line), "hakios-video: %s: the hardware said %#x to %dx%d: declined\n", getprogname(), kr,
-			    size.width, size.height);
+			snprintf(line, sizeof(line), "hakios-video: %s: the hardware would not decode %dx%d: declined\n",
+			    getprogname(), size.width, size.height);
 			say(line);
 		}
 	}
@@ -271,11 +344,15 @@ start_session(void *object, VTVideoDecoderSession session, CMVideoFormatDescript
 	put_int(a, kCVPixelBufferWidthKey, size.width);
 	put_int(a, kCVPixelBufferHeightKey, size.height);
 	put_int(a, kCVPixelBufferBytesPerRowAlignmentKey, 128);
+	put_int(a, kCVPixelBufferPlaneAlignmentKey, 4096);     /* (planes on pages: what the core is given, zero copy) */
 	put_int(a, kCVPixelBufferExtendedPixelsBottomKey, ((size.height + 31) & ~31) - size.height);
 	CFDictionarySetValue(a, kCVPixelBufferIOSurfacePropertiesKey, surface);
 	status = VTDecoderSessionSetPixelBufferAttributes(session, a);
 	CFRelease(surface);
 	CFRelease(a);
+	if (status == 0) {
+		zc_check(d);
+	}
 	return status;
 }
 
@@ -304,6 +381,67 @@ say_layout(CVPixelBufferRef b, const struct decoder *d)
 	say(line);
 }
 
+/* the frame of tag `tag' (if still waited for) emitted with `b' */
+static void
+emit(struct decoder *d, uint64_t tag, CVPixelBufferRef b)
+{
+	VTVideoDecoderFrame frame = d->pending[tag % PENDING];
+
+	if (frame != NULL) {
+		d->pending[tag % PENDING] = NULL;
+		d->npending--;
+		d->frames++;
+		OSStatus emitted = VTDecoderSessionEmitDecodedFrame(d->session, frame, 0, 0, b);
+
+		if (emitted != 0 && !d->told_emit) {
+			char line[120];
+
+			d->told_emit = true;
+			snprintf(line, sizeof(line), "hakios-video: %s: VideoToolbox took a %dx%d frame with %d\n",
+			    getprogname(), d->width, d->height, (int)emitted);
+			say(line);
+		}
+	}
+}
+
+/* zero copy: the frames the core wrote into lent buffers, each emitted (as take_frames) */
+static int
+take_lent(struct decoder *d, uint32_t ms)
+{
+	int taken = 0;
+
+	for (;;) {
+		uint64_t in[1] = { taken == 0 ? ms : 0 }, out[5] = { 0, 0, 0, 0, 0 };
+		uint32_t n_out = 5;
+		CVPixelBufferRef b = NULL;
+		kern_return_t kr;
+
+		(void)lend_more(d);
+		kr = IOConnectCallScalarMethod(d->kernel, 5, in, 1, out, &n_out);
+		if (kr != KERN_SUCCESS) {
+			return kr == kIOReturnUnderrun ? -1 : taken;
+		}
+		for (int i = 0; i < d->nlent; i++) {
+			if (d->lent_sid[i] == (uint32_t)out[3]) {
+				b = d->lent[i];
+				d->nlent--;
+				d->lent[i] = d->lent[d->nlent];
+				d->lent_sid[i] = d->lent_sid[d->nlent];
+				break;
+			}
+		}
+		d->full = 0;
+		if (b == NULL) {
+			continue;
+		}
+		if (out[4] != 0) {
+			emit(d, out[0], b);
+			taken++;
+		}
+		CVPixelBufferRelease(b);
+	}
+}
+
 /* frames out of the kernel into buffers of the pool, each emitted to its VideoToolbox frame; `ms': how long to wait for
  * the first. Returns how many; -1 at the end of the stream */
 static int
@@ -312,6 +450,9 @@ take_frames(struct decoder *d, uint32_t ms)
 	CVPixelBufferPoolRef pool = VTDecoderSessionGetPixelBufferPool(d->session);
 	int taken = 0;
 
+	if (d->zc) {
+		return take_lent(d, ms);
+	}
 	for (;;) {
 		CVPixelBufferRef b = NULL;
 		IOSurfaceRef surface;
@@ -334,25 +475,7 @@ take_frames(struct decoder *d, uint32_t ms)
 			return kr == kIOReturnUnderrun ? -1 : taken;
 		}
 		say_layout(b, d);
-		{
-			VTVideoDecoderFrame frame = d->pending[out[0] % PENDING];
-
-			if (frame != NULL) {
-				d->pending[out[0] % PENDING] = NULL;
-				d->npending--;
-				d->frames++;
-				OSStatus emitted = VTDecoderSessionEmitDecodedFrame(d->session, frame, 0, 0, b);
-
-				if (emitted != 0 && !d->told_emit) {
-					char line[120];
-
-					d->told_emit = true;
-					snprintf(line, sizeof(line), "hakios-video: %s: VideoToolbox took a %dx%d frame with %d\n",
-					    getprogname(), d->width, d->height, (int)emitted);
-					say(line);
-				}
-			}
-		}
+		emit(d, out[0], b);
 		CVPixelBufferRelease(b);
 		taken++;
 	}
@@ -406,15 +529,17 @@ decode_frame(void *object, VTVideoDecoderFrame frame, CMSampleBufferRef sample, 
 		return VTDecoderSessionEmitDecodedFrame(d->session, frame, kVTCouldNotFindVideoDecoderErr, 0, NULL);
 	}
 	if (d->restart) {       /* (after the end of the stream: a new one, parameter sets again) */
-		const uint64_t size[2] = { (uint64_t)d->width, (uint64_t)d->height };
-
-		IOConnectCallScalarMethod(d->kernel, 3, NULL, 0, NULL, NULL);
-		d->open = IOConnectCallScalarMethod(d->kernel, 0, size, 2, NULL, NULL) == KERN_SUCCESS;
+		kernel_close(d);
+		d->open = kernel_open(d);
 		d->restart = false;
 		d->next_tag = 0;
 		if (!d->open) {
 			return VTDecoderSessionEmitDecodedFrame(d->session, frame, kVTCouldNotFindVideoDecoderErr, 0, NULL);
 		}
+	}
+	zc_check(d);    /* (the pool is made late: the first buffers are lent here) */
+	if (!d->open) {
+		return VTDecoderSessionEmitDecodedFrame(d->session, frame, kVTCouldNotFindVideoDecoderErr, 0, NULL);
 	}
 	/* Annex B: the parameter sets before the first sample, a start code in place of every unit's length */
 	if (d->annexb_room < len * 2 + d->params_len + 64) {
@@ -529,6 +654,7 @@ ExampleIPBDecoderRegister(void)
 	OSStatus status;
 
 	enabled = !(sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "hakios_vdec=0") != NULL);
+	zero_copy = strstr(args, "hakios_vzc=0") == NULL;      /* (the kernel copying each frame: to compare) */
 	base_class.version = 1;
 	base_class.storage = sizeof(struct decoder);
 	base_class.invalidate = invalidate;

@@ -3247,6 +3247,36 @@ hakios_sm7150_smmu_space_bank(const struct hakios_smmu_space *sp)
 	return sp != NULL ? sp->bank : -1;
 }
 
+/*
+ * The same without the TLB invalidation, for many runs at a time (a surface's scattered pages): `pa' ~0 clears the
+ * entries. hakios_sm7150_smmu_space_sync() after the last: the entries are seen, and a cleared one's old translation
+ * is gone. (A new entry where there was none needs no invalidation; the sync is for the clears and the barrier.)
+ */
+bool hakios_sm7150_smmu_space_set(struct hakios_smmu_space *sp, uint64_t iova, uint64_t pa, uint64_t bytes);
+bool
+hakios_sm7150_smmu_space_set(struct hakios_smmu_space *sp, uint64_t iova, uint64_t pa, uint64_t bytes)
+{
+	bool clear = pa == ~0ull;
+
+	if (sp == NULL || ((iova | (clear ? 0 : pa) | bytes) & 0xfff) != 0 || iova < sp->iova ||
+	    iova + bytes > sp->iova + sp->size) {
+		return false;
+	}
+	for (uint64_t o = 0; o < bytes; o += 0x1000) {
+		sp->l3[(iova - sp->iova + o) >> 12] = clear ? 0 : (pa + o) | (1u << 10) | (2u << 8) | (1u << 6) | 3u;
+	}
+	return true;
+}
+
+void hakios_sm7150_smmu_space_sync(struct hakios_smmu_space *sp);
+void
+hakios_sm7150_smmu_space_sync(struct hakios_smmu_space *sp)
+{
+	if (sp != NULL) {
+		smmu_space_tlb(sp);
+	}
+}
+
 /* the space's fault status and address; the global fault status and syndrome */
 void hakios_sm7150_smmu_space_fault(const struct hakios_smmu_space *sp, uint32_t *fsr, uint64_t *far, uint32_t *gfsr,
     uint32_t *gfsynr1);

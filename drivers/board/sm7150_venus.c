@@ -57,6 +57,8 @@ extern struct hakios_smmu_space *hakios_sm7150_smmu_space(const uint32_t *sids, 
 extern bool hakios_sm7150_smmu_space_map(struct hakios_smmu_space *sp, uint64_t iova, uint64_t pa, uint64_t bytes);
 extern int hakios_sm7150_smmu_space_bank(const struct hakios_smmu_space *sp);
 extern void hakios_sm7150_smmu_space_unmap(struct hakios_smmu_space *sp, uint64_t iova, uint64_t bytes);
+extern bool hakios_sm7150_smmu_space_set(struct hakios_smmu_space *sp, uint64_t iova, uint64_t pa, uint64_t bytes);
+extern void hakios_sm7150_smmu_space_sync(struct hakios_smmu_space *sp);
 extern void hakios_sm7150_smmu_space_fault(const struct hakios_smmu_space *sp, uint32_t *fsr, uint64_t *far, uint32_t *gfsr,
     uint32_t *gfsynr1);
 
@@ -1220,6 +1222,9 @@ session_test(void)
 #define ERR_UPSCALE             0x1013u
 #define BUF_IOVA                (IOVA_BASE + 0x400000u)  /* the session's buffers, after the queues */
 #define BUF_IOVA_END            (IOVA_BASE + IOVA_SIZE)
+#define LENT_IOVA               (IOVA_BASE + 0x8000000u) /* lent surfaces (dc.zc), a slot each: the top 128 MiB */
+#define TAIL_BYTES              0x10000u        /* shown after a lent surface up to the size the core asked for */
+#define SMMU_PG                 0x1000u         /* the SMMU's page (the kernel's is 16 KiB): a lent surface's grain */
 #define MEMS                    160
 #define READY                   32
 #define TEST_W                  320u            /* venus-test.h264: ffmpeg testsrc 320x240, 10 frames, baseline */
@@ -1239,6 +1244,17 @@ static struct {
 	bool eos, hold, stopping, started, service;
 	struct { uint32_t iova; uint64_t tag; uint32_t flags; } ready[READY];  /* service: decoded, not yet taken */
 	int nready;
+	/*
+	 * zc: the NV12 outputs are not ours but surfaces of VideoToolbox's pool the client lends (hakios_venus_lend), which
+	 * the core writes itself; opb[i] is then lent surface i: its id, its pixels in the kernel, its slot of the space.
+	 * Ones the core gave back unwritten for good (a reconfiguration) wait in `empty' to be given back to the client.
+	 */
+	bool zc;
+	uint32_t opb_size, opb_want, slot_bytes, nslots, slots, tail_iova;
+	uint32_t lent_sid[32], lent_slot[32];
+	vm_offset_t lent_va[32];
+	uint32_t empty[64];
+	int nempty;
 } dc;
 
 /*
@@ -1265,7 +1281,7 @@ balloc(uint32_t size)
 	uint32_t iova = iova_next;
 
 	size = (uint32_t)round_page(size);
-	if (size == 0 || nmems == MEMS || (uint64_t)iova + size > BUF_IOVA_END) {
+	if (size == 0 || nmems == MEMS || (uint64_t)iova + size > (dc.zc ? LENT_IOVA : BUF_IOVA_END)) {
 		say("venus: no room for a buffer of %u bytes (%d buffers, %u MiB used)\n", size, nmems,
 		    (iova_next - BUF_IOVA) >> 20);
 		return 0;
@@ -1562,6 +1578,106 @@ nv12_layout(void)
 	dc.yscan = align_up(dc.h, 32);
 }
 
+/* ---- zero copy: the outputs are lent surfaces (dc.zc) ---- */
+
+static void
+lent_drop(int i, bool empty)
+{
+	hakios_sm7150_smmu_space_set(space, dc.opb[i].iova, ~0ull, dc.slot_bytes);
+	dc.slots &= ~(1u << dc.lent_slot[i]);
+	if (empty && dc.nempty < 64) {
+		dc.empty[dc.nempty++] = dc.lent_sid[i];
+	}
+	dc.nopb--;
+	dc.opb[i] = dc.opb[dc.nopb];
+	dc.lent_sid[i] = dc.lent_sid[dc.nopb];
+	dc.lent_slot[i] = dc.lent_slot[dc.nopb];
+	dc.lent_va[i] = dc.lent_va[dc.nopb];
+}
+
+/* the core's output size and count, (again) at a start or a reconfiguration: every surface lent before is given back */
+static bool
+lent_layout(uint32_t size, uint32_t n, uint32_t dpb_size)
+{
+	while (dc.nopb > 0) {
+		lent_drop(dc.nopb - 1, true);
+	}
+	hakios_sm7150_smmu_space_sync(space);
+	if (dc.tail_iova == 0 && (dc.tail_iova = balloc(TAIL_BYTES)) == 0) {
+		return false;
+	}
+	dc.opb_size = size;
+	dc.opb_want = n;
+	dc.slot_bytes = (uint32_t)round_page(size);
+	dc.nslots = (uint32_t)MIN(32ull, (IOVA_BASE + IOVA_SIZE - LENT_IOVA) / dc.slot_bytes);
+	say("venus: %d reference buffers of %u bytes; NV12 outputs of %u bytes lent by the client, %u of %u slots\n", dc.ndpb,
+	    dpb_size, size, MIN(n, dc.nslots), dc.nslots);
+	return dc.nslots > 0;
+}
+
+/*
+ * A surface of the client's (BoardVideo.cpp) to decode into: its NV12 at `va' (`bytes' of it from there in the kernel,
+ * wired), rows of `ystride' bytes, chroma `coff' bytes after. Shown to the core in a slot of its own and given to it;
+ * held until hakios_venus_take() gives it back (or the session ends). ENOSPC: enough are lent; EINVAL: not the layout
+ * the core writes.
+ */
+int hakios_venus_lend(uint32_t sid, uint64_t va, uint64_t bytes, uint32_t ystride, uint64_t coff);
+int
+hakios_venus_lend(uint32_t sid, uint64_t va, uint64_t bytes, uint32_t ystride, uint64_t coff)
+{
+	uint32_t need = dc.ystride * dc.yscan * 3 / 2, slot, iova, mapped, o;
+	int i;
+
+	if (!dc.service || !dc.started || !dc.zc) {
+		return ENXIO;
+	}
+	if (dc.eos || dc.opb_size == 0 || dc.nopb >= (int)MIN(dc.opb_want, dc.nslots) || dc.nopb >= 32) {
+		return ENOSPC;
+	}
+	mapped = (uint32_t)MIN((bytes + SMMU_PG - 1) & ~(uint64_t)(SMMU_PG - 1), (uint64_t)dc.slot_bytes);
+	if ((va & (SMMU_PG - 1)) != 0 || ystride != dc.ystride || coff != (uint64_t)dc.ystride * dc.yscan || bytes < need ||
+	    dc.slot_bytes - mapped > TAIL_BYTES) {
+		say("venus: surface %u refused: at %#llx, %llu bytes, rows %u, chroma at +%llu; the core writes rows %u, chroma "
+		    "at +%u, %u bytes, %u asked\n", sid, va & (SMMU_PG - 1), bytes, ystride, coff, dc.ystride, dc.ystride * dc.yscan,
+		    need, dc.opb_size);
+		return EINVAL;
+	}
+	for (slot = 0; slot < dc.nslots && (dc.slots & (1u << slot)); slot++) {
+	}
+	if (slot == dc.nslots) {
+		return ENOSPC;
+	}
+	iova = LENT_IOVA + slot * dc.slot_bytes;
+	for (o = 0; o < mapped;) {
+		uint64_t pa = kvtophys((vm_offset_t)va + o);
+		uint32_t run = SMMU_PG;
+
+		while (o + run < mapped && kvtophys((vm_offset_t)va + o + run) == pa + run) {
+			run += SMMU_PG;
+		}
+		if (pa == 0 || !hakios_sm7150_smmu_space_set(space, iova + o, pa, run)) {
+			hakios_sm7150_smmu_space_set(space, iova, ~0ull, o);
+			hakios_sm7150_smmu_space_sync(space);
+			return EFAULT;
+		}
+		o += run;
+	}
+	for (; o < dc.slot_bytes; o += SMMU_PG) {     /* (the rest of what the core asked for: the tail, shared) */
+		hakios_sm7150_smmu_space_set(space, iova + o, kvtophys((vm_offset_t)host(dc.tail_iova) + (o - mapped)), SMMU_PG);
+	}
+	hakios_sm7150_smmu_space_sync(space);
+	/* (nothing of the processor's may be written back over the core's frame: the zeros a new surface was made with) */
+	flush_dcache64(va, need, 0);
+	i = dc.nopb++;
+	dc.opb[i] = (struct vb){ iova, dc.opb_size, false };
+	dc.lent_sid[i] = sid;
+	dc.lent_slot[i] = slot;
+	dc.lent_va[i] = (vm_offset_t)va;
+	dc.slots |= 1u << slot;
+	ftb(1, &dc.opb[i]);
+	return 0;
+}
+
 static bool
 alloc_outputs(uint32_t count)
 {
@@ -1588,6 +1704,9 @@ alloc_outputs(uint32_t count)
 	size = MAX(r2[1], need);
 	if (!set_prop(P_BUF_SIZE_MIN, B_OUTPUT2, size, 0, 2) || !set_prop(P_BUF_COUNT, B_OUTPUT2, n, n, 3)) {
 		return false;
+	}
+	if (dc.zc) {
+		return lent_layout(size, n, ro[1]);
 	}
 	dc.nopb = 0;
 	for (uint32_t i = 0; i < n; i++) {
@@ -1862,9 +1981,9 @@ svc_alive(void)
 	return svc_up && !svc_dead;     /* (a session's error ends that session, not the service) */
 }
 
-int hakios_venus_open(uint32_t width, uint32_t height);
+int hakios_venus_open(uint32_t width, uint32_t height, int zc);
 int
-hakios_venus_open(uint32_t width, uint32_t height)
+hakios_venus_open(uint32_t width, uint32_t height, int zc)
 {
 	if (!svc_alive()) {
 		return ENODEV;
@@ -1881,6 +2000,7 @@ hakios_venus_open(uint32_t width, uint32_t height)
 	dc.h = height;
 	dc.want = 1 << 30;
 	dc.service = true;
+	dc.zc = zc != 0;
 	nv12_layout();
 	if (!dec_start()) {
 		say("venus: a %ux%u session did not start\n", width, height);
@@ -1889,7 +2009,8 @@ hakios_venus_open(uint32_t width, uint32_t height)
 		memset(&dc, 0, sizeof(dc));
 		return EIO;
 	}
-	say("venus: a %ux%u session for VideoToolbox, %u KiB of buffers\n", width, height, (iova_next - BUF_IOVA) >> 10);
+	say("venus: a %ux%u session for VideoToolbox%s, %u KiB of buffers\n", width, height, dc.zc ? " (zero copy)" : "",
+	    (iova_next - BUF_IOVA) >> 10);
 	memset(&st, 0, sizeof(st));
 	return 0;
 }
@@ -1908,6 +2029,10 @@ hakios_venus_close(void)
 	say("venus: the session: %u decodes in %llu ms (%u waited for an input buffer), %u frames taken in %llu ms, "
 	    "%u asks found none\n", st.decodes, ns_d / 1000000, st.input_waits, st.frames, ns_f / 1000000, st.empty);
 	dec_close();
+	while (dc.zc && dc.nopb > 0) {  /* (after the core stopped: unshown before the client lets them go) */
+		lent_drop(dc.nopb - 1, false);
+	}
+	hakios_sm7150_smmu_space_sync(space);
 	bfree_all();
 	memset(&dc, 0, sizeof(dc));
 }
@@ -1987,7 +2112,7 @@ hakios_venus_frame(uint32_t ms, const struct hakios_venus_dst *dst, uint64_t *ta
 
 	uint64_t t0 = mach_absolute_time();
 
-	if (!dc.service || !dc.started) {
+	if (!dc.service || !dc.started || dc.zc) {
 		return ENXIO;
 	}
 	for (uint32_t t = 0; dc.nready == 0; t++) {
@@ -2030,6 +2155,65 @@ hakios_venus_frame(uint32_t ms, const struct hakios_venus_dst *dst, uint64_t *ta
 			ftb(1, b);
 		}
 	}
+	st.frames++;
+	st.frame_abs += mach_absolute_time() - t0;
+	return 0;
+}
+
+/*
+ * zc: the oldest decoded frame's surface (its id), its tag and flags; the surface no longer the core's. A surface given
+ * back unwritten (filled 0: the session was reconfigured) comes first. Waits up to `ms'. EAGAIN: none yet; ENOENT: the
+ * end of the stream and none left.
+ */
+int hakios_venus_take(uint32_t ms, uint32_t *sid, uint64_t *tag, uint32_t *flags, uint32_t *size, int *filled);
+int
+hakios_venus_take(uint32_t ms, uint32_t *sid, uint64_t *tag, uint32_t *flags, uint32_t *size, int *filled)
+{
+	uint64_t t0 = mach_absolute_time();
+	uint32_t iova;
+	int i;
+
+	if (!dc.service || !dc.started || !dc.zc) {
+		return ENXIO;
+	}
+	for (uint32_t t = 0; dc.nready == 0 && dc.nempty == 0; t++) {
+		if (!svc_pump(0)) {
+			return EIO;
+		}
+		if (dc.nready != 0 || dc.nempty != 0) {
+			break;
+		}
+		if (dc.eos || t >= ms) {
+			st.empty++;
+			st.frame_abs += mach_absolute_time() - t0;
+			return dc.eos ? ENOENT : EAGAIN;
+		}
+		sleep_ms(1);
+	}
+	*size = (dc.w << 16) | dc.h;
+	if (dc.nempty != 0) {
+		*sid = dc.empty[--dc.nempty];
+		*tag = 0;
+		*flags = 0;
+		*filled = 0;
+		return 0;
+	}
+	iova = dc.ready[0].iova;
+	*tag = dc.ready[0].tag;
+	*flags = dc.ready[0].flags;
+	dc.nready--;
+	memmove(&dc.ready[0], &dc.ready[1], sizeof(dc.ready[0]) * (unsigned)dc.nready);
+	for (i = 0; i < dc.nopb && dc.opb[i].iova != iova; i++) {
+	}
+	if (i == dc.nopb) {
+		return EIO;
+	}
+	/* (what the core wrote, read past the cache's stale lines) */
+	flush_dcache64(dc.lent_va[i], dc.ystride * dc.yscan * 3 / 2, 0);
+	*sid = dc.lent_sid[i];
+	*filled = 1;
+	lent_drop(i, false);
+	hakios_sm7150_smmu_space_sync(space);
 	st.frames++;
 	st.frame_abs += mach_absolute_time() - t0;
 	return 0;
