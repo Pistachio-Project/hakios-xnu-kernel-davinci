@@ -9574,9 +9574,10 @@ hm_spec_off(void)
 	return off != 0;
 }
 
-/* metal_speccap=N: the contents of an uber shader's deciding bytes a pipeline keeps a program for (64 when absent; at most
- * 4096). Past them its draws take the uber shader itself, several ms each: run 231748 had its 64 compiled (1 ms each, from
- * the stage cache) and then drew 1472 draws on the uber shader, one of the deciding bytes taking more values than that */
+/* metal_speccap=N: the contents of an uber shader's deciding bytes a pipeline keeps a program for (1024 when absent, 64 until
+ * 2026-12-07; at most 4096). Past them its draws take the uber shader itself, several ms each: run 231748 had its 64 compiled (1 ms
+ * each, from the stage cache) and then drew 1472 draws on the uber shader, one of the deciding bytes taking more values than that;
+ * with 1024 (runs 232923, 233622) 356 and then 189, the rest waiting for a first compile */
 static unsigned
 hm_spec_cap(void)
 {
@@ -9586,10 +9587,10 @@ hm_spec_cap(void)
 		char args[1024] = {0}, *at;
 		size_t size = sizeof(args) - 1;
 
-		cap = 64;
+		cap = 1024;
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_speccap=")) != NULL) {
 			cap = atoi(at + strlen("metal_speccap="));
-			if (cap < 1) cap = 64;
+			if (cap < 1) cap = 1024;
 			if (cap > 4096) cap = 4096;
 		}
 	}
