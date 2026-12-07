@@ -624,7 +624,7 @@ static BOOL hm_fps_on(void);                          /* metal_fps: command buff
 static BOOL hm_gmem_on(void);                         /* metal_gmem=1: tiled rendering where a pass allows it */
 static unsigned hm_dirty_groups(void);                /* metal_dirty_groups=MASK: the tracked register groups, a bit each */
 static BOOL hm_full_state(void);                      /* metal_full_state=1: every draw encodes all its register state (no dirty tracking) */
-static BOOL hm_binning_on(void);
+static unsigned hm_binning_level(void);
 static unsigned hm_overlap(void);                        /* metal_overlap=N: passes given to the GPU while the buffer is still encoded */
 static unsigned hm_pass_sync(void);                      /* metal_gmem_binning=1: the hardware's binning in GMEM passes */
 static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM's refinements off, by bit */
@@ -6393,10 +6393,10 @@ HM_REFUSES_OUT_LOUD
 		hakios_metal_cb_set_profile(_cb, hm_fps_on());
 		hakios_metal_cb_set_gmem(_cb, hm_gmem_on() || hm_gmem_draws() != 0);
 		HM_ONCE("gmem: tiled passes %s; metal_gmem_draws=%u (a pass lighter than half that goes to sysmem); hardware binning (VSC, tiles skip draws "
-			"they miss) %s (metal_gmem_binning=1 turns it on)\n", (hm_gmem_on() || hm_gmem_draws() != 0) ? "on" : "off", hm_gmem_draws(),
-			hm_binning_on() ? "on" : "off");
+			"they miss) %s (metal_gmem_binning=1 turns it on, 2 bins corner passes too)\n", (hm_gmem_on() || hm_gmem_draws() != 0) ? "on" : "off", hm_gmem_draws(),
+			hm_binning_level() >= 2 ? "on, corner passes too" : hm_binning_level() == 1 ? "on" : "off");
 		hakios_metal_cb_set_gmem_min_draws(_cb, hm_gmem_draws());
-		hakios_metal_cb_set_gmem_binning(_cb, hm_binning_on());
+		hakios_metal_cb_set_gmem_binning(_cb, (int)hm_binning_level());
 		hakios_metal_cb_set_pass_sync(_cb, hm_pass_sync());
 		{
 			static int glassTold;   /* boot-args metal_glass_lod=Q (quarters of a mip level coarser; 4 = one more downsample level) and metal_glass_nearmip=1 */
@@ -6997,10 +6997,11 @@ hm_gmem_on(void)
 
 /*
  * The hardware's binning in a GMEM pass -- a pass over the draws first, so that each tile is given only the draws that
- * reach it -- off unless boot-arg metal_gmem_binning=1 (and metal_gmem_off's 16 off with it). With it, an alert drawn
- * over the home screen was left out of every other frame while a finger moved on it (a recording, frame by frame: 7 and
- * 26 frames in 750 shown between two without the alert, each drawn anew); with every draw in every tile, none in 1057
- * (metal_gmem_cycle=0,8192,16,8208@12, logs/172853-run.log), at the same number of frames.
+ * reach it -- is on with boot-arg metal_gmem_binning=1, which is the davinci board.dts default (metal_gmem_off's 16 turns it
+ * off). The alert left out of every other frame while a finger moved on it (a recording: 7 and 26 frames in 750 shown without
+ * it) was the bin indexing of a pass tiled over a corner of the screen, fixed in 6d7ddb06 (logs 061609/062532/065726, now
+ * pruned) by not binning such passes. metal_gmem_binning=2 bins them too, on the window's own grid (gmemAlignToBins), opt-in
+ * until a person has looked at the screen.
  */
 /* boot-arg metal_pass_sync=0|1|2 (default 1): what a pass's tail waits for. 0: the wait for idle, the colour (and depth) CCU flush
  * with its wait, the cache flush with its wait, after every pass. 1: the cache flush only after a pass whose stages store to
@@ -7052,18 +7053,24 @@ hm_overlap(void)
 	return (unsigned)n;
 }
 
-static BOOL
-hm_binning_on(void)
+static unsigned
+hm_binning_level(void)
 {
-	static int on = -1;
+	static int level = -1;
 
-	if (on < 0) {
+	if (level < 0) {
 		char args[1024] = {0};
 		size_t size = sizeof(args) - 1;
 
-		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_gmem_binning=1") != NULL;
+		level = 0;
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
+			if (strstr(args, "metal_gmem_binning=2") != NULL)
+				level = 2;
+			else if (strstr(args, "metal_gmem_binning=1") != NULL)
+				level = 1;
+		}
 	}
-	return on != 0 && (hm_gmem_off() & 16) == 0;
+	return (hm_gmem_off() & 16) != 0 ? 0 : (unsigned)level;
 }
 
 /*
@@ -7148,7 +7155,7 @@ hm_fps_draws(void)
 
 /* boot-arg metal_gmem_off=N: GMEM's refinements off by the bits of N (hakios_metal_cb_set_gmem_off; 8: the choice of GMEM
  * or sysmem by what each costs, hakios_metal_cb_set_gmem_tuned; 16: the hardware's binning, where metal_gmem_binning=1
- * turns it on (hm_binning_on), hakios_metal_cb_set_gmem_binning; 32: every fragment texture the null one, wrong pictures but each draw's time without
+ * turns it on (hm_binning_level), hakios_metal_cb_set_gmem_binning; 32: every fragment texture the null one, wrong pictures but each draw's time without
  * its texture reads, hakios_metal_cb_set_null_fs_textures; 64: no barrier before a tile's fetch, the rasterizer's
  * ordering alone; 128: every draw of a GMEM pass in that ordering, no barrier; 256: CoreAnimation's path_blit and path_clear
  * as it asks for them, as metal_paths=0 does; 512: a pass's fetching draws counted as any other against metal_gmem_draws,

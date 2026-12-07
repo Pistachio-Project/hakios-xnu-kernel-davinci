@@ -266,6 +266,28 @@ uint8_t* FakeGpu::at(uint64_t iova, uint64_t length) {
     return nullptr;
 }
 
+// The VSC bins primitives on a grid from the window's corner; a tile must be handed the streams of the bin under its own window
+// scissor (6d7ddb06: a corner pass's tile (0,0) was given the streams of window bin (0,0), somewhere else on the screen).
+void FakeGpu::checkTileStreams(uint32_t w0, uint64_t drawOffset) {
+    using namespace a6xx;
+    const uint32_t pitch = reg(REG_A6XX_VSC_DRAW_STRM_PITCH);
+    if (pitch == 0) return fault("a tile's streams with VSC_DRAW_STRM_PITCH 0");
+    const uint32_t pipe = uint32_t(drawOffset / pitch);
+    if (pipe >= 32) return fault("a tile's streams of a pipe past the VSC's 32");
+    const uint32_t cfg = reg(REG_A6XX_VSC_PIPE_CONFIG_REG + pipe);
+    const uint32_t X = cfg & 0x3ff, Y = (cfg >> 10) & 0x3ff, W = (cfg >> 20) & 0x3f, H = (cfg >> 26) & 0x3f;
+    const uint32_t size = (w0 >> 16) & 0x3f, n = (w0 >> 22) & 0x1f;
+    const uint32_t bs = reg(REG_A6XX_VSC_BIN_SIZE), bw = (bs & 0xff) << 5, bh = ((bs >> 8) & 0x1ff) << 4;
+    const uint32_t tl = reg(REG_A6XX_GRAS_SC_WINDOW_SCISSOR_TL);
+    const uint32_t tx = fieldOf(tl, A6XX_GRAS_SC_WINDOW_SCISSOR_TL_X__MASK, A6XX_GRAS_SC_WINDOW_SCISSOR_TL_X__SHIFT);
+    const uint32_t ty = fieldOf(tl, A6XX_GRAS_SC_WINDOW_SCISSOR_TL_Y__MASK, A6XX_GRAS_SC_WINDOW_SCISSOR_TL_Y__SHIFT);
+    const uint32_t bx = W != 0 ? X + n % W : 0, by = W != 0 ? Y + n / W : 0;
+    if (W == 0 || size != W * H || n >= size || bx * bw != tx || by * bh != ty) {
+        fault("a tile given the visibility streams of another bin (pipe " + std::to_string(pipe) + " n " + std::to_string(n) + " -> bin " + std::to_string(bx) + "," +
+              std::to_string(by) + "; tile at " + std::to_string(tx) + "," + std::to_string(ty) + ")");
+    }
+}
+
 void FakeGpu::fault(const std::string& why) {
     stats_.faults++;
     stats_.lastFault = why;
@@ -2235,6 +2257,21 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                     inTile_ = false;
                 }
                 break;
+            case CP_SET_BIN_DATA5: {
+                // the same by addresses (fd6_emit_tile_prep): draw, draw-sizes and prim streams, 64 bits each
+                if (h.count != 7 || !inTile_) {
+                    fault("CP_SET_BIN_DATA5 not of 7 words or outside a tile");
+                    return false;
+                }
+                checkTileStreams(p[0], (uint64_t(p[1]) | uint64_t(p[2]) << 32) - reg64(REG_A6XX_VSC_DRAW_STRM_ADDRESS));
+                if (binQueued_ >= 2) {
+                    fault("a third tile's streams with two not let go by RM6_BIN_END_OF_DRAWS: the phone hangs here");
+                    return false;
+                }
+                binQueued_++;
+                stats_.binData++;
+                break;
+            }
             case CP_SET_BIN_DATA5_OFFSET: {
                 // a tile's streams, at offsets from VSC_DRAW_STRM_ADDRESS, VSC_DRAW_STRM_SIZE_ADDRESS and VSC_PRIM_STRM_ADDRESS
                 if (h.count != 4 || !inTile_ || at(reg64(REG_A6XX_VSC_DRAW_STRM_ADDRESS) + p[1], 4) == nullptr ||
@@ -2242,6 +2279,7 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                     fault("CP_SET_BIN_DATA5_OFFSET not of 4 words, outside a tile, or its streams outside every buffer");
                     return false;
                 }
+                checkTileStreams(p[0], p[1]);
                 // The phone's command processor holds two tiles' streams: a third handed over before RM6_BIN_END_OF_DRAWS
                 // let one go hangs it, its draws stuck in PC (probe --bin-trace: tiles 0 and 1 drew, 2 hung, the same
                 // counted from the last tile)

@@ -236,7 +236,7 @@ public:
         return std::max(draws + kFetchWeight * fetches, gmemMinDraws_);
     }
     // render::Options::gmemBinning for this buffer's draws besides each draw's own (either asks for it)
-    void setGmemBinning(bool on) { gmemBinning_ = on; }
+    void setGmemBinning(int level) { gmemBinning_ = level != 0; gmemBinCorners_ = level >= 2; }
     // an attachment a pass only clears (no draw of its like writes or reads it) is left out of GMEM and cleared by the 2D engine's fill (metal_gmem_clear2d=1):
     // CoreAnimation's main pass clears two colour attachments it never draws into, which cost it 56 bins and 17 MB of stores where one attachment is 14 bins
     void setGmemClear2d(bool on) { gmemClear2d_ = on; }
@@ -294,6 +294,7 @@ private:
     uint32_t gmemOff_ = 0;
     uint32_t gmemMinDraws_ = 0;
     bool gmemBinning_ = false;
+    bool gmemBinCorners_ = false;   // (setGmemBinning(2): corner passes binned too)
     uint8_t passSync_ = 0;
     bool gmemClear2d_ = false;
     bool nullFsTextures_ = false;

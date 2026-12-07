@@ -132,7 +132,7 @@ What made the frames faster, in the order it was found (each commit has its meas
    uber shader itself, 17.7 ms for one full-screen draw. A specialisation took 1.3–6 s on the phone; now about
    0.3 s (the folded branches taken away early, unread scratch dropped, the front end's NIR kept per module).
 5. **Binning** in GMEM passes (the hardware gives each tile only the draws that reach it), redwood's default;
-   a pass tiled over a corner of the screen is not binned, which had left the low-battery alert out of frames.
+   a pass tiled over a corner of the screen is not binned, which had left the low-battery alert out of frames. `metal_gmem_binning=2` bins such passes too, on the window's own bin grid (opt-in until a person has looked at the screen).
 6. **One frame at a time no more.** The window server wraps its display's page in a texture anew every frame;
    the plug-in opened the surface's buffer in the kernel and closed it after the frame, and the close waited for
    the GPU's lock with the next frame's wrap waiting behind it. The last four surface buffers are kept now

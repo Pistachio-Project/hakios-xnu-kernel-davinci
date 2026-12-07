@@ -6271,6 +6271,64 @@ TEST(a_pass_tiled_over_a_corner_is_not_binned) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
+// With metal_gmem_binning=2 a corner pass's grid is laid on the window's bin grid (gmemAlignToBins): its corner at a multiple of
+// the bin size, the same bins, the area unchanged, every pixel of the area in a bin
+TEST(a_corner_pass_is_aligned_to_the_window_bins) {
+    Rig r;
+    auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    RenderPass a;
+    a.color0 = t.get();
+    render::GmemPlan p;
+    CHECK(render::gmemPlan(a, &p, nullptr));
+    const uint32_t area[4] = {300, 1000, 399, 1049};
+    CHECK(render::gmemTiles(&p, area));
+    render::GmemPlan q = p;
+    CHECK(render::gmemAlignToBins(&q));
+    CHECK_EQ(q.binW, p.binW);
+    CHECK_EQ(q.binH, p.binH);
+    CHECK_EQ(q.x0 % q.binW, 0u);
+    CHECK_EQ(q.y0 % q.binH, 0u);
+    CHECK(q.x0 <= 300 && q.y0 <= 1000);
+    CHECK(q.x0 + q.cols * q.binW > 399);
+    CHECK(q.y0 + q.rows * q.binH > 1049);
+    for (int k = 0; k < 4; k++) CHECK_EQ(q.area[k], area[k]);
+}
+
+TEST(a_corner_pass_is_binned_on_the_window_grid_when_asked) {
+    const uint32_t views[2][4] = {{300, 1000, 100, 50}, {700, 2000, 300, 300}};
+    for (const auto& vw : views) {
+        Rig r;
+        auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        fillCoords(*t);
+        RenderPass a;
+        a.color0 = t.get();
+        render::Options o;
+        o.gmemBinning = true;
+        o.gmemBinCorners = true;
+        auto cb = r.queue->commandBuffer();
+        Draw d = wholeDraw(3);
+        d.viewport = Viewport{float(vw[0]), float(vw[1]), float(vw[2]), float(vw[3]), 0, 1};
+        CHECK(cb->draw(flatProgram(), a, d, Bindings{}, Bindings{}, o));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto s = r.fake->stats();
+        CHECK_EQ(s.faults, 0u);
+        if (s.faults) std::printf("       %s\n", s.lastFault.c_str());
+        CHECK(s.binningPasses == 1 && s.binData == s.tiles && s.tiles >= 1);
+        CHECK_EQ(cb->counts().binnedPasses, 1u);
+        CHECK_EQ(coordsWrong(*t), 0u);
+        // without the switch the same pass is not binned
+        render::Options off = o;
+        off.gmemBinCorners = false;
+        auto c2 = r.queue->commandBuffer();
+        CHECK(c2->draw(flatProgram(), a, d, Bindings{}, Bindings{}, off));
+        c2->commit();
+        c2->waitUntilCompleted();
+        CHECK_EQ(c2->counts().binnedPasses, 0u);
+    }
+}
+
 // A pass whose streams overran their pitch turns the binning off for the queue: the command processor's compare marks
 // the word (render::kVscOverflowAt), the queue reads it when the buffer completes, and the next pass draws every draw
 TEST(a_visibility_stream_overflow_turns_the_binning_off) {

@@ -545,7 +545,7 @@ void hakios_metal_cb_set_gmem_off(hakios_metal_cb *cb, unsigned bits);
 void hakios_metal_cb_set_gmem_tuned(hakios_metal_cb *cb, int on);
 /* GMEM only for a pass whose like had at least DRAWS draws the last time (CommandBuffer::setGmemMinDraws); 0: off */
 void hakios_metal_cb_set_gmem_min_draws(hakios_metal_cb *cb, unsigned draws);
-/* CB's GMEM passes binned by the hardware first, each tile drawing only the draws that reach it (CommandBuffer::setGmemBinning) */
+/* CB's GMEM passes binned by the hardware first, each tile drawing only the draws that reach it (CommandBuffer::setGmemBinning); ON 1 binning, 2 binning with corner passes too */
 void hakios_metal_cb_set_gmem_binning(hakios_metal_cb *cb, int on);
 /* the tail of each pass: 0 the full flush and wait for idle (default), 1 the cache flush only for stages that store to buffers,
  * 2 also no wait for idle ahead of the flush events (boot-arg metal_pass_sync) */

@@ -44,6 +44,8 @@ beside the code, so the file named in each heading has the full explanation.
 | `gpu_private` | gpu_private=1: the ring and the page of fences for the core's privileged accesses alone, as Linux maps them (MSM_BO_MAP_PRIV): CP_APRIV_CNTL makes the ring's own fetches and writes privileged, and a program's command buffer, run unprivileged, then cannot write into the ring or forge a fence. |
 | `gpu_recover` | gpu_recover=1: a submission the core never finishes does not cost the rest of the run. |
 | `gpu_va` | gpu_va: 0 (the default) as it has always been. |
+| `metal_gmem_binning` | metal_gmem_binning=1: the hardware's binning in GMEM passes (each tile draws only the draws that reach it), the davinci board default; =2: passes tiled over a corner of the screen are binned too, on the window's bin grid (gmemAlignToBins), opt-in until looked at; metal_gmem_off's 16 turns it off. |
+| `metal_gmem_off` / `metal_gmem_cycle` | Bits of GMEM's refinements turned off, and a cycle through such values: the bit list is the comment at hm_gmem_off in components/metal/plugin/plugin/HakiosMetalCA.m. |
 
 ### `bsd/dev/board/backlight.c`
 

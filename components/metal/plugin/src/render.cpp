@@ -2609,6 +2609,19 @@ bool gmemTiles(GmemPlan* plan, const uint32_t area[4]) {
     return true;
 }
 
+bool gmemAlignToBins(GmemPlan* plan) {
+    GmemPlan p = *plan;
+    if (p.binW == 0 || p.binH == 0) return false;
+    p.x0 = p.area[0] / p.binW * p.binW;
+    p.y0 = p.area[1] / p.binH * p.binH;
+    p.cols = divUp(p.area[2] + 1 - p.x0, p.binW);
+    p.rows = divUp(p.area[3] + 1 - p.y0, p.binH);
+    const uint32_t gcols = p.x0 / p.binW + p.cols, grows = p.y0 / p.binH + p.rows;
+    if (gcols > 1023 || grows > 1023) return false;   // (VSC_BIN_COUNT's and VSC_PIPE_CONFIG's 10-bit X/Y)
+    *plan = p;
+    return true;
+}
+
 bool gmemShare(GmemPlan* plan, uint32_t touched) {
     const uint32_t top = kGmemCcuColorOffset & ~0x3fffu;
     bool changed = false;
@@ -2733,8 +2746,11 @@ bool gmemDrawOk(const Program& program, const RenderPass& pass, const Draw& draw
 }
 
 void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& plan, const std::vector<std::pair<uint64_t, uint32_t>>& bodies,
-                uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear, const uint32_t (*clearWords)[4], uint64_t vsc, const BinTiming* timing) {
+                uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear, const uint32_t (*clearWords)[4], uint64_t vscArg, const BinTiming* timing) {
     const auto [W, H] = windowOf(pass);
+    // a plan whose corner is not on the window's bin grid cannot be binned (the caller's bug): drawn without, every draw in every tile
+    const bool aligned = plan.binW != 0 && plan.binH != 0 && plan.x0 % plan.binW == 0 && plan.y0 % plan.binH == 0;
+    const uint64_t vsc = aligned ? vscArg : 0;
     // the colour cache out of the tiles' way (it is not pipelined: after a WFI, as the sysmem value is written)
     stream.waitForIdle();
     reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlGmem());
@@ -2773,10 +2789,13 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     const uint32_t bin = binControlGmem(o.binControlLrzFeedback, plan.binW, plan.binH);
     // The pipes: as fd's gmem layout groups bins (freedreno_gmem.c: tpp_y up by 2 until the rows fit the pipes, then
     // tpp_x up by 1), and each tile's place in its pipe the order the tiles are drawn in
+    // the VSC's grid is the window's, from its corner (6d7ddb06): the plan's tiles are bins (bx0 + tx, by0 + ty) of it
+    const uint32_t bx0 = vsc != 0 ? plan.x0 / plan.binW : 0, by0 = vsc != 0 ? plan.y0 / plan.binH : 0;
+    const uint32_t gcols = bx0 + plan.cols, grows = by0 + plan.rows;
     uint32_t tppX = 1, tppY = 1;
-    while (divUp(plan.rows, tppY) > kNumVscPipes) tppY += 2;
-    while (divUp(plan.rows, tppY) * divUp(plan.cols, tppX) > kNumVscPipes) tppX++;
-    const uint32_t pipesX = divUp(plan.cols, tppX);
+    while (divUp(grows, tppY) > kNumVscPipes) tppY += 2;
+    while (divUp(grows, tppY) * divUp(gcols, tppX) > kNumVscPipes) tppX++;
+    const uint32_t pipesX = divUp(gcols, tppX);
     const uint64_t drawStrm = vsc, drawSizes = vsc + uint64_t(kNumVscPipes) * kVscDrawPitch, primStrm = drawSizes + kVscSizesBytes;
     auto crumb = [&](uint32_t v) {
         if (o.gmemBinningTrace && vsc != 0) stream.memWrite(drawSizes + kVscTraceAt, &v, 1);
@@ -2797,13 +2816,13 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         reg(stream, REG_A6XX_RB_BIN_CONTROL2, A6XX_RB_BIN_CONTROL2_BINW(plan.binW) | A6XX_RB_BIN_CONTROL2_BINH(plan.binH));
         reg(stream, REG_A6XX_VSC_BIN_SIZE, vscBinSize(plan.binW, plan.binH));
         reg64(stream, REG_A6XX_VSC_DRAW_STRM_SIZE_ADDRESS, drawSizes);
-        reg(stream, REG_A6XX_VSC_BIN_COUNT, vscBinCount(plan.cols, plan.rows));
+        reg(stream, REG_A6XX_VSC_BIN_COUNT, vscBinCount(gcols, grows));
         {
             uint32_t pipes[kNumVscPipes] = {};
             uint32_t p = 0;
-            for (uint32_t y = 0; y < plan.rows; y += tppY) {
-                for (uint32_t x = 0; x < plan.cols; x += tppX) {
-                    pipes[p++] = vscPipeConfig(x, y, std::min(tppX, plan.cols - x), std::min(tppY, plan.rows - y));
+            for (uint32_t y = 0; y < grows; y += tppY) {
+                for (uint32_t x = 0; x < gcols; x += tppX) {
+                    pipes[p++] = vscPipeConfig(x, y, std::min(tppX, gcols - x), std::min(tppY, grows - y));
                 }
             }
             stream.registers(REG_A6XX_VSC_PIPE_CONFIG_REG, pipes, kNumVscPipes);
@@ -2830,7 +2849,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         // binning off from then on (CommandBuffer::finish) -- this frame is what it is, the next ones draw every draw
         {
             uint32_t used = 0;
-            for (uint32_t y = 0; y < plan.rows; y += tppY) used += divUp(plan.cols, tppX);
+            for (uint32_t y = 0; y < grows; y += tppY) used += divUp(gcols, tppX);
             const uint64_t flag = drawSizes + kVscOverflowAt;
             for (uint32_t p = 0; p < used; p++) {
                 for (uint32_t k = 0; k < 2; k++) {
@@ -2872,10 +2891,11 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             const bool streams = vsc != 0 && (o.gmemBinningStage == 0 || o.gmemBinningStage >= 3);
             if (streams) {
                 // this tile's streams: its pipe's, and its place in the pipe (fd6_emit_tile_prep)
-                const uint32_t pipe = (ty / tppY) * pipesX + tx / tppX;
-                const uint32_t px = (tx / tppX) * tppX, py = (ty / tppY) * tppY;
-                const uint32_t pw = std::min(tppX, plan.cols - px), ph = std::min(tppY, plan.rows - py);
-                const uint32_t n = (ty - py) * pw + (tx - px);
+                const uint32_t gx = bx0 + tx, gy = by0 + ty;
+                const uint32_t pipe = (gy / tppY) * pipesX + gx / tppX;
+                const uint32_t px = (gx / tppX) * tppX, py = (gy / tppY) * tppY;
+                const uint32_t pw = std::min(tppX, gcols - px), ph = std::min(tppY, grows - py);
+                const uint32_t n = (gy - py) * pw + (gx - px);
                 crumb(0x100 + ty * plan.cols + tx);
                 stream.waitForMe();
                 command1(stream, CP_SET_MODE, 0);
@@ -3936,7 +3956,11 @@ void CommandBuffer::closePass() {
         // alert left out of most frames while a finger moved on it. Such a pass draws every draw in its few tiles: its
         // draws' USE_VISIBILITY is ignored under CP_SET_VISIBILITY_OVERRIDE 1.
         uint64_t vsc = 0;
-        if ((open_->options.gmemBinning || gmemBinning_) && queue_.binningOk() && plan.x0 == 0 && plan.y0 == 0) {
+        // (with metal_gmem_binning=2 such a pass is laid on the window's grid instead: gmemAlignToBins)
+        const bool binning = (open_->options.gmemBinning || gmemBinning_) && queue_.binningOk();
+        const bool corners = open_->options.gmemBinCorners || gmemBinCorners_;
+        if (binning && (plan.x0 != 0 || plan.y0 != 0) && corners) render::gmemAlignToBins(&plan);
+        if (binning && plan.x0 % plan.binW == 0 && plan.y0 % plan.binH == 0 && (corners || (plan.x0 == 0 && plan.y0 == 0))) {
             std::shared_ptr<Buffer> v = queue_.vscBuffer(&why);
             if (v == nullptr) {
                 retirePass();

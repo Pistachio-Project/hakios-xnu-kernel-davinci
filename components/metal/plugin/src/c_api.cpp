@@ -1017,8 +1017,8 @@ void hakios_metal_cb_set_gmem_min_draws(hakios_metal_cb* cb, unsigned draws) {
 }
 
 void hakios_metal_cb_set_gmem_binning(hakios_metal_cb* cb, int on) {
-    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemBinning(on != 0); });
-    cb->cb->setGmemBinning(on != 0);
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemBinning(on); });
+    cb->cb->setGmemBinning(on);
 }
 
 void hakios_metal_cb_set_gmem_clear2d(hakios_metal_cb* cb, int on) {

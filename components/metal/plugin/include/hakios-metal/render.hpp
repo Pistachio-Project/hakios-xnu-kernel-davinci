@@ -532,6 +532,8 @@ struct Options {
                                  // it, rather than every draw in every tile (SpringBoard's 141-161-draw passes: 17-20 ms to 14-17).
                                  // Each tile's streams are let go by RM6_BIN_END_OF_DRAWS after its draws: the command processor
                                  // holds two, and the third tile without it hung (probe --bin-trace)
+    bool gmemBinCorners = false; // a GMEM pass tiled over a corner of the screen is binned too, its grid laid on the window's bin grid
+                                 // (gmemAlignToBins), instead of drawing every draw in each tile
     uint8_t gmemBinningStage = 0;   // (the bisect of that on the phone: 1 the binning pass without its draws, 2 with them but the tiles
                                     // ignoring the streams, 3 the streams given but the draws ignoring them, 4 all but
                                     // CP_SKIP_IB2_ENABLE_GLOBAL, 5 the streams given under override 1, 6 all but the streams
@@ -585,6 +587,10 @@ uint32_t gmemNeeds(const Program& program, const RenderPass& pass);
 // (gmemPlan picks the width; a fetch's descriptor holds it), as tall as every attachment's room holds. A pass whose draws touch a corner of the screen is drawn in the
 // tiles over that corner, and loads and stores no more. False when no bin fits (the plan unchanged).
 bool gmemTiles(GmemPlan* plan, const uint32_t area[4]);
+// PLAN's grid (binW and binH as they are, the area unchanged) moved so that its corner is at a multiple of the bin size from the
+// window's corner, as the hardware's binning pass places bins. False, PLAN untouched, if the grid from the window's corner would
+// exceed the VSC's fields.
+bool gmemAlignToBins(GmemPlan* plan);
 // PLAN's GMEM given to the attachments in TOUCHED alone (a mask: the draws write or read them, or the tiles clear them):
 // each takes the shares of the untouched ones after it up to the next touched one's base, and an untouched one has no
 // bin (bpp 0), so gmemTiles fits taller bins. The bases stay where the draws were encoded with them. False when it
