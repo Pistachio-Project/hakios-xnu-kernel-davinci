@@ -1298,6 +1298,7 @@ HM_REFUSES_OUT_LOUD
 	int _specBinding;
 	unsigned _specLength;
 	NSMutableDictionary *_specialised;
+	BOOL _specCapSaid;            /* (metal_fps: the line about its 64 contents said) */
 	/* which of those bytes choose the path (hakios_metal_function_control_bytes, once: 1 each), when known; the rest --
 	 * colours, opacities, sizes, which change every frame of an animation -- are read by the specialised program as by
 	 * the uber shader, and a specialisation is one for each content of the bytes that choose */
@@ -9762,6 +9763,19 @@ hm_spec_queue(void)
 			start = YES;
 		} else if (have == nil) {
 			capped = YES;
+			if (!_specCapSaid && hm_fps_on()) {
+				/* (once a pipeline: what fills its 64 -- contents still compiling, programs, and the last content's bytes) */
+				unsigned pending = 0, programs = 0;
+				char hex[2 * 256 + 1] = "";
+				for (id v in [_specialised objectEnumerator]) {
+					if ([v isKindOfClass:[NSValue class]]) programs++;
+					else pending++;
+				}
+				for (unsigned i = 0; i < _specLength && i < 256; i++) snprintf(hex + 2 * i, 3, "%02x", chosen[i]);
+				_specCapSaid = YES;
+				hm_print("specialise: %s (pipeline %p): 64 contents taken (%u programs, %u still compiling) at a new one: %s\n",
+					 hakios_metal_program_name(_program), (void *)self, programs, pending, hex);
+			}
 		}
 	}
 	if (start && hm_spec_sync() >= 1 && hm_spec_cheap()) {
