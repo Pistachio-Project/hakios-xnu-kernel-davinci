@@ -3805,6 +3805,17 @@ hm_pipe_account(double ms, BOOL compute)
 	if (compute) __atomic_fetch_add(&hm_compute_pipes, 1, __ATOMIC_RELAXED);
 }
 static unsigned hm_spec_used, hm_spec_fallback;   /* draws of uber pipelines with a specialised program / on the uber shader itself (the fps report) */
+/* (metal_fps) why those fallback draws were: the bytes that choose not known yet, the content's program compiling, 64 contents
+ * already; and what the programs cost -- how long each waited on its queue and compiled, the fold's wait, the ones compiled in the
+ * draw (metal_specsync) -- since the last line */
+static unsigned hm_spec_why[3];
+static struct {
+	pthread_mutex_t lock;
+	unsigned compiled, folds, inDraw;
+	uint64_t waitNs, waitMax, compNs, compMax, foldNs, foldMax, drawNs, drawMax;
+	uint32_t recent[8];   /* the last 8 compiles' times, queued and in a draw (hm_spec_cheap) */
+	unsigned total;
+} hm_spec_stat = { PTHREAD_MUTEX_INITIALIZER };
 
 /* the stage cache's misses, one line each as compiled (compiler.cpp: cacheNote): the stage's name, the first 12 hex digits of
  * its key (the same stage compiled again at the next boot has the same key if it is the same stage: a key that changes
@@ -7644,6 +7655,28 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				}
 			}
 			{
+				unsigned why[3], compiled, folds, inDraw;
+				uint64_t waitNs, waitMax, compNs, compMax, foldNs, foldMax, drawNs, drawMax;
+
+				for (unsigned i = 0; i < 3; i++) why[i] = __atomic_exchange_n(&hm_spec_why[i], 0, __ATOMIC_RELAXED);
+				pthread_mutex_lock(&hm_spec_stat.lock);
+				compiled = hm_spec_stat.compiled, folds = hm_spec_stat.folds, inDraw = hm_spec_stat.inDraw;
+				waitNs = hm_spec_stat.waitNs, waitMax = hm_spec_stat.waitMax, compNs = hm_spec_stat.compNs, compMax = hm_spec_stat.compMax;
+				foldNs = hm_spec_stat.foldNs, foldMax = hm_spec_stat.foldMax, drawNs = hm_spec_stat.drawNs, drawMax = hm_spec_stat.drawMax;
+				hm_spec_stat.compiled = hm_spec_stat.folds = hm_spec_stat.inDraw = 0;
+				hm_spec_stat.waitNs = hm_spec_stat.waitMax = hm_spec_stat.compNs = hm_spec_stat.compMax = 0;
+				hm_spec_stat.foldNs = hm_spec_stat.foldMax = hm_spec_stat.drawNs = hm_spec_stat.drawMax = 0;
+				pthread_mutex_unlock(&hm_spec_stat.lock);
+				if (why[0] + why[1] + why[2] + compiled + folds + inDraw != 0) {
+					hm_print("fps: ... uber shader fallbacks: %u with the bytes that choose not known yet, %u while their program compiled, %u past "
+						 "64 contents; %u programs compiled behind the draws (%.1f ms queued on average, %.1f at most; %.1f ms compiling, %.1f at "
+						 "most), %u in a draw (metal_specsync: %.1f ms on average, %.1f at most); %u folds found (%.0f ms on average, %.0f at most)\n",
+						 why[0], why[1], why[2], compiled, compiled ? waitNs / 1e6 / compiled : 0.0, waitMax / 1e6,
+						 compiled ? compNs / 1e6 / compiled : 0.0, compMax / 1e6, inDraw, inDraw ? drawNs / 1e6 / inDraw : 0.0, drawMax / 1e6,
+						 folds, folds ? foldNs / 1e6 / folds : 0.0, foldMax / 1e6);
+				}
+			}
+			{
 				unsigned long long hits, misses, trimmed, cachedKb;
 
 				hakios_metal_texture_pool_counts(&hits, &misses, &trimmed, &cachedKb);
@@ -9528,6 +9561,75 @@ hm_spec_off(void)
 	return off != 0;
 }
 
+/* boot-arg metal_specsync=N (0, off, by default): 1 compiles an uber pipeline's new content in the draw that first needs it,
+ * not behind it on a queue, once the compiles so far have shown themselves cheap (hm_spec_cheap); 2 asks for the bytes that
+ * choose the path when the pipeline is made, not at its first draw. The variants that drew 1072 of 1271 uber draws of run
+ * 144100 on the uber shader (37 to 62 ms a pass) took 1 ms each to compile: it is the time they wait on their utility queues,
+ * behind 0.15-1 s translations of the uber shader, that leaves the frames (fps: ... uber shader fallbacks) */
+static unsigned
+hm_spec_sync(void)
+{
+	static int sync = -1;
+
+	if (sync < 0) {
+		char args[1024] = {0}, *at;
+		size_t size = sizeof(args) - 1;
+
+		sync = 0;
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_specsync=")) != NULL) {
+			sync = atoi(at + strlen("metal_specsync="));
+			if (sync < 0) sync = 0;
+		}
+	}
+	return (unsigned)sync;
+}
+
+/* the last HM_SPEC_CHEAP_N programs of any uber pipeline took HM_SPEC_CHEAP_US or less to compile (the stage cache's hits: a
+ * file read; a miss is 64 to 480 ms and 1 s at most, which a frame must not wait for) */
+#define HM_SPEC_CHEAP_N 4
+#define HM_SPEC_CHEAP_US 4000
+static BOOL
+hm_spec_cheap(void)
+{
+	BOOL cheap = YES;
+
+	pthread_mutex_lock(&hm_spec_stat.lock);
+	if (hm_spec_stat.total < HM_SPEC_CHEAP_N) cheap = NO;
+	for (unsigned i = 0; cheap && i < HM_SPEC_CHEAP_N; i++) {
+		cheap = hm_spec_stat.recent[(hm_spec_stat.total - 1 - i) % 8] <= (uint32_t)HM_SPEC_CHEAP_US * 1000;
+	}
+	pthread_mutex_unlock(&hm_spec_stat.lock);
+	return cheap;
+}
+
+/* a program compiled: WAIT ns on its queue (0 in a draw), COMPILE ns compiling; INDRAW when it was the draw that compiled it */
+static void
+hm_spec_compiled(uint64_t wait, uint64_t compile, BOOL inDraw)
+{
+	pthread_mutex_lock(&hm_spec_stat.lock);
+	hm_spec_stat.recent[hm_spec_stat.total++ % 8] = (uint32_t)MIN(compile, (uint64_t)UINT32_MAX);
+	if (inDraw) {
+		hm_spec_stat.inDraw++;
+		hm_spec_stat.drawNs += compile;
+		if (compile > hm_spec_stat.drawMax) hm_spec_stat.drawMax = compile;
+	} else {
+		hm_spec_stat.compiled++;
+		hm_spec_stat.waitNs += wait, hm_spec_stat.compNs += compile;
+		if (wait > hm_spec_stat.waitMax) hm_spec_stat.waitMax = wait;
+		if (compile > hm_spec_stat.compMax) hm_spec_stat.compMax = compile;
+	}
+	pthread_mutex_unlock(&hm_spec_stat.lock);
+}
+
+static uint64_t
+hm_spec_now(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
 /* An uber shader -- a fragment stage of thousands of instructions that reads a small constant buffer -- takes its path
  * through them by that buffer's bytes in every fragment: CoreAnimation's fixed_frag_lph_cpf is 15 000 instructions and
  * one of its draws took 9.6 ms over 1.2 million pixels with its textures' reads gone or not, when the path its
@@ -9555,6 +9657,7 @@ hm_spec_off(void)
 	_fsConstantCount = count < 64 ? count : 64;
 	memcpy(_fsConstants, constants, _fsConstantCount * sizeof(*constants));
 	_specialised = [[NSMutableDictionary alloc] init];
+	if (hm_spec_sync() >= 2) [self hakiosAskFold];
 }
 
 /* the program for a draw whose fragment buffers are BUFFERS: the one compiled for what the deciding buffer holds, or
@@ -9564,16 +9667,14 @@ hm_spec_off(void)
  * of tens of microseconds) all that time; every thread has its own compiler (hakios-metal's compiler.cpp), so they
  * compile at once on the cores the window server leaves. 64 contents at most a pipeline; past them the pipeline's own. */
 #define HM_SPEC_QUEUES 3
-- (hakios_metal_program *)hakiosProgramFor:(hakios_metal_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count
+/* the queue the next compile is given to (HM_SPEC_QUEUES of them, in turn) */
+static dispatch_queue_t
+hm_spec_queue(void)
 {
 	static dispatch_queue_t compiling[HM_SPEC_QUEUES];
 	static unsigned turn;
 	static dispatch_once_t once;
 
-	if (_specBinding < 0 || (unsigned)_specBinding >= count || buffers[_specBinding] == NULL) return _program;
-	const uint8_t *bytes = (const uint8_t *)hakios_metal_buffer_contents(buffers[_specBinding]);
-	const uint64_t length = hakios_metal_buffer_length(buffers[_specBinding]), at = offsets[_specBinding];
-	if (bytes == NULL || at > length || length - at < _specLength) return _program;
 	dispatch_once(&once, ^{
 		for (unsigned i = 0; i < HM_SPEC_QUEUES; i++) {
 			/* (utility: three threads compiling for tens of seconds at the window server's own priority took the cores its
@@ -9582,42 +9683,67 @@ hm_spec_off(void)
 				DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
 		}
 	});
-	/* the bytes that choose the path, found once (a translation of the uber shader: on a queue of the compiles, the frame
-	 * drawn meanwhile by its own program); with boot-arg metal_spec_whole=1, every byte, as before */
+	return compiling[__atomic_fetch_add(&turn, 1, __ATOMIC_RELAXED) % HM_SPEC_QUEUES];
+}
+
+/* the bytes that choose the path, asked for once (a translation of the uber shader on a queue of the compiles: the frames
+ * meanwhile are drawn by the pipeline's own program); with metal_specsync=2 when the pipeline is made, by the first draw
+ * otherwise. Answers whether it was asked now */
+- (BOOL)hakiosAskFold
+{
 	BOOL ask = NO;
 	@synchronized(self) {
 		if (!_specFoldKnown && !_specFoldAsked) _specFoldAsked = ask = YES;
 	}
-	if (ask) {
-		[self retain];
-		dispatch_async(compiling[__atomic_fetch_add(&turn, 1, __ATOMIC_RELAXED) % HM_SPEC_QUEUES], ^{
-			uint8_t fold[256];
-			static int whole = -1;
-			if (whole < 0) whole = hm_boot_arg_set("metal_spec_whole=1");
-			int ok = !whole ? hakios_metal_function_control_bytes([_fsAir bytes], [_fsAir length], _fsConstants, _fsConstantCount,
-									      (unsigned)_specBinding, _specLength, fold) : -1;
-			unsigned control = 0;
-			for (unsigned i = 0; i < _specLength; i++) {
-				if (ok != 0) fold[i] = 1;   /* (not said: every byte, as before) */
-				control += fold[i] != 0;
-			}
-			if (hm_fps_on()) {
-				hm_print("specialise: %s: %u of the %u bytes of its buffer %d choose its path%s\n", hakios_metal_program_name(_program),
-					 control, _specLength, _specBinding, ok != 0 ? (whole ? " (metal_spec_whole=1)" : " (not said: all of them)") : "");
-			}
-			@synchronized(self) {
-				memcpy(_specFold, fold, _specLength);
-				_specFoldKnown = YES;
-			}
-			[self release];
-		});
+	if (!ask) return NO;
+	const uint64_t asked = hm_spec_now();
+	[self retain];
+	dispatch_async(hm_spec_queue(), ^{
+		uint8_t fold[256];
+		static int whole = -1;
+		if (whole < 0) whole = hm_boot_arg_set("metal_spec_whole=1");
+		int ok = !whole ? hakios_metal_function_control_bytes([_fsAir bytes], [_fsAir length], _fsConstants, _fsConstantCount,
+								      (unsigned)_specBinding, _specLength, fold) : -1;
+		unsigned control = 0;
+		for (unsigned i = 0; i < _specLength; i++) {
+			if (ok != 0) fold[i] = 1;   /* (not said: every byte, as before) */
+			control += fold[i] != 0;
+		}
+		if (hm_fps_on()) {
+			hm_print("specialise: %s: %u of the %u bytes of its buffer %d choose its path%s\n", hakios_metal_program_name(_program),
+				 control, _specLength, _specBinding, ok != 0 ? (whole ? " (metal_spec_whole=1)" : " (not said: all of them)") : "");
+		}
+		@synchronized(self) {
+			memcpy(_specFold, fold, _specLength);
+			_specFoldKnown = YES;
+		}
+		const uint64_t took = hm_spec_now() - asked;
+		pthread_mutex_lock(&hm_spec_stat.lock);
+		hm_spec_stat.folds++;
+		hm_spec_stat.foldNs += took;
+		if (took > hm_spec_stat.foldMax) hm_spec_stat.foldMax = took;
+		pthread_mutex_unlock(&hm_spec_stat.lock);
+		[self release];
+	});
+	return YES;
+}
+
+- (hakios_metal_program *)hakiosProgramFor:(hakios_metal_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count
+{
+	if (_specBinding < 0 || (unsigned)_specBinding >= count || buffers[_specBinding] == NULL) return _program;
+	const uint8_t *bytes = (const uint8_t *)hakios_metal_buffer_contents(buffers[_specBinding]);
+	const uint64_t length = hakios_metal_buffer_length(buffers[_specBinding]), at = offsets[_specBinding];
+	if (bytes == NULL || at > length || length - at < _specLength) return _program;
+	[self hakiosAskFold];
+	if (!_specFoldKnown) {
+		__atomic_fetch_add(&hm_spec_why[0], 1, __ATOMIC_RELAXED);
+		return _program;
 	}
-	if (!_specFoldKnown) return _program;
 	uint8_t chosen[256];
 	for (unsigned i = 0; i < _specLength; i++) chosen[i] = _specFold[i] != 0 ? bytes[at + i] : 0;
 	NSData *key = [NSData dataWithBytes:chosen length:_specLength];
 	hakios_metal_program *found = _program;
-	BOOL start = NO;
+	BOOL start = NO, capped = NO;
 
 	@synchronized(self) {
 		id have = [_specialised objectForKey:key];
@@ -9627,11 +9753,34 @@ hm_spec_off(void)
 		} else if (have == nil && [_specialised count] < 64) {
 			[_specialised setObject:[NSNull null] forKey:key];
 			start = YES;
+		} else if (have == nil) {
+			capped = YES;
 		}
 	}
+	if (start && hm_spec_sync() >= 1 && hm_spec_cheap()) {
+		/* (metal_specsync: here and now, as cheap as the last ones were: the frame is not drawn by the uber shader meanwhile) */
+		const uint64_t t0 = hm_spec_now();
+		hakios_metal_program *p = hakios_metal_program_specialize_part(_program, [_fsAir bytes], [_fsAir length], _fsConstants,
+									      _fsConstantCount, (unsigned)_specBinding, [key bytes], _specFold,
+									      [key length]);
+		const uint64_t took = hm_spec_now() - t0;
+
+		if (p == NULL) {
+			hm_print("specialise: %s for its buffer %d: %s; its own program goes on\n", hakios_metal_program_name(_program), _specBinding,
+				 hakios_metal_error());
+			__atomic_fetch_add(&hm_spec_why[1], 1, __ATOMIC_RELAXED);
+			return _program;
+		}
+		hm_spec_compiled(0, took, YES);
+		@synchronized(self) {
+			[_specialised setObject:[NSValue valueWithPointer:p] forKey:key];
+		}
+		return p;
+	}
 	if (start) {
+		const uint64_t queued = hm_spec_now();
 		[self retain];
-		dispatch_async(compiling[__atomic_fetch_add(&turn, 1, __ATOMIC_RELAXED) % HM_SPEC_QUEUES], ^{
+		dispatch_async(hm_spec_queue(), ^{
 			struct timespec t0, t1;
 
 			clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -9683,12 +9832,17 @@ hm_spec_off(void)
 					 hakios_metal_program_stage_words(_program, 1), (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6,
 					 (unsigned long)[_fsAir length], (unsigned long long)fnv, what);
 			}
+			if (p != NULL) {
+				hm_spec_compiled((uint64_t)(t0.tv_sec * 1000000000ll + t0.tv_nsec) - queued,
+						 (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec)), NO);
+			}
 			@synchronized(self) {
 				if (p != NULL) [_specialised setObject:[NSValue valueWithPointer:p] forKey:key];
 			}
 			[self release];
 		});
 	}
+	if (found == _program) __atomic_fetch_add(&hm_spec_why[capped ? 2 : 1], 1, __ATOMIC_RELAXED);
 	return found;
 }
 
