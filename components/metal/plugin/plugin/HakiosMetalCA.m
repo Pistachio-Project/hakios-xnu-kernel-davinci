@@ -9601,7 +9601,8 @@ hm_spec_cap(void)
 
 /* boot-arg metal_specsync=N (0, off, by default): 1 compiles an uber pipeline's new content in the draw that first needs it,
  * not behind it on a queue, once the compiles so far have shown themselves cheap (hm_spec_cheap); 2 asks for the bytes that
- * choose the path when the pipeline is made, not at its first draw. The variants that drew 1072 of 1271 uber draws of run
+ * choose the path when the pipeline is made, not at its first draw; 3 is 2, and a new content's program is taken from the
+ * stage cache in the draw that first needs it (never compiled there: a content not in the cache is queued as with 0). The variants that drew 1072 of 1271 uber draws of run
  * 144100 on the uber shader (37 to 62 ms a pass) took 1 ms each to compile: it is the time they wait on their utility queues,
  * behind 0.15-1 s translations of the uber shader, that leaves the frames (fps: ... uber shader fallbacks) */
 static unsigned
@@ -9815,7 +9816,7 @@ hm_spec_queue(void)
 			}
 		}
 	}
-	if (start && hm_spec_sync() >= 1 && hm_spec_cheap()) {
+	if (start && (hm_spec_sync() == 1 || hm_spec_sync() == 2) && hm_spec_cheap()) {
 		/* (metal_specsync: here and now, as cheap as the last ones were: the frame is not drawn by the uber shader meanwhile) */
 		const uint64_t t0 = hm_spec_now();
 		hakios_metal_program *p = hakios_metal_program_specialize_part(_program, [_fsAir bytes], [_fsAir length], _fsConstants,
@@ -9834,6 +9835,22 @@ hm_spec_queue(void)
 			[_specialised setObject:[NSValue valueWithPointer:p] forKey:key];
 		}
 		return p;
+	}
+	if (start && hm_spec_sync() >= 3) {
+		/* (metal_specsync=3: from the stage cache in the draw -- a file read and a link, ~1 ms -- never a compile: a content
+		 * no cache holds goes on to the queue below, as with 0) */
+		const uint64_t t0 = hm_spec_now();
+		hakios_metal_program *p = hakios_metal_program_specialize_cached(_program, [_fsAir bytes], [_fsAir length], _fsConstants,
+										 _fsConstantCount, (unsigned)_specBinding, [key bytes], _specFold,
+										 [key length]);
+
+		if (p != NULL) {
+			hm_spec_compiled(0, hm_spec_now() - t0, YES);
+			@synchronized(self) {
+				[_specialised setObject:[NSValue valueWithPointer:p] forKey:key];
+			}
+			return p;
+		}
 	}
 	if (start) {
 		const uint64_t queued = hm_spec_now();

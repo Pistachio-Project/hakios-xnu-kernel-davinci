@@ -1567,6 +1567,56 @@ TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
     rmdir(base);
 }
 
+TEST(a_cached_stage_is_given_without_a_compile_and_a_miss_compiles_nothing) {
+    // cachedStage (metal_specsync=3's draw-thread lookup) reads the cache and never compiles: a miss is nullptr
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the cache did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_flat_vs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    char base[] = "/tmp/hakios-metal-cached-test-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    unsetenv("HAKIOS_METAL_CACHE");
+    unsetenv("HAKIOS_METAL_CACHE_SEED");
+    CHECK(cachedStage(bc.data(), bc.size()) == nullptr);
+    auto count = [&] {
+        size_t n = 0;
+        if (DIR* dir = opendir(base)) {
+            while (dirent* e = readdir(dir)) {
+                if (e->d_name[0] != '.') n++;
+            }
+            closedir(dir);
+        }
+        return n;
+    };
+    setenv("HAKIOS_METAL_CACHE", base, 1);
+    uint64_t misses = compileStats().misses;
+    CHECK(cachedStage(bc.data(), bc.size()) == nullptr);
+    CHECK_EQ(count(), size_t(0));
+    CHECK_EQ(uint64_t(compileStats().misses), misses);
+    std::string why;
+    auto compiled = compileStage(bc.data(), bc.size(), &why);
+    CHECK(compiled != nullptr);
+    CHECK_EQ(count(), size_t(1));
+    misses = compileStats().misses;
+    auto cached = cachedStage(bc.data(), bc.size());
+    CHECK(cached != nullptr);
+    CHECK(cached != nullptr && compiled != nullptr && cached->words == compiled->words && cached->stage.k.numWords == compiled->stage.k.numWords);
+    CHECK_EQ(uint64_t(compileStats().misses), misses);
+    unsetenv("HAKIOS_METAL_CACHE");
+    if (DIR* dir = opendir(base)) {
+        std::vector<std::string> names;
+        while (dirent* e = readdir(dir)) {
+            if (e->d_name[0] != '.') names.push_back(e->d_name);
+        }
+        closedir(dir);
+        for (const std::string& n : names) remove((std::string(base) + "/" + n).c_str());
+    }
+    rmdir(base);
+}
+
 TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
     // The cache's files are read back as they lie: a count that its file cannot hold (four billion words) was a vector
     // resized to it before anything was checked, and a Stage past compileStage's limits (1000 inputs, which the draw

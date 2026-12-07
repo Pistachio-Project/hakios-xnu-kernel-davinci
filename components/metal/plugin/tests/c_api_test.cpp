@@ -549,6 +549,22 @@ TEST(c_api_texture_dispatch) {
 
 // --- programs and draws through C ------------------------------------------------------------------------------------------
 
+TEST(c_api_specialize_cached_refuses_without_a_cache) {
+    CHECK(hakios_metal_program_specialize_cached(nullptr, nullptr, 0, nullptr, 0, 0, nullptr, nullptr, 0) == nullptr);
+    CHECK(hakios_metal_error()[0] != '\0');
+    if (!hakios_metal_has_compiler()) return;
+    std::vector<uint8_t> vsBc = readFile("out/host/kernels/tri_flat_vs.bc"), fsBc = readFile("out/host/kernels/tri_flat_fs.bc");
+    unsetenv("HAKIOS_METAL_CACHE");
+    unsetenv("HAKIOS_METAL_CACHE_SEED");
+    hakios_metal_program* base = hakios_metal_program_new_bitcode(vsBc.data(), vsBc.size(), fsBc.data(), fsBc.size(), 70);
+    CHECK(base != nullptr);
+    if (base == nullptr) return;
+    uint8_t bytes16[16] = {0};
+    CHECK(hakios_metal_program_specialize_cached(base, fsBc.data(), fsBc.size(), nullptr, 0, 0, bytes16, nullptr, 16) == nullptr);
+    CHECK(hakios_metal_error()[0] != '\0');
+    hakios_metal_program_free(base);
+}
+
 TEST(c_api_program_and_draw) {
     hakios_metal_device* d = hakios_metal_open_fake();
     // a render target through C: usage bit 4 (HAKIOS_METAL_TEXTURE_USAGE_RENDER_TARGET) alone and with read; a bit above it refused

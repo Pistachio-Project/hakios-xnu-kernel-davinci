@@ -331,6 +331,10 @@ hakios_metal_program *hakios_metal_program_specialize(hakios_metal_program *base
  * others hold. FOLD NULL: every byte, as hakios_metal_program_specialize. */
 hakios_metal_program *hakios_metal_program_specialize_part(hakios_metal_program *base, const void *fs_bitcode, size_t fs_size,
     const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned binding, const void *bytes, const uint8_t *fold, size_t length);
+/* ...the same, but only from the stage cache (the writable directory, its read-ahead, a seed): NULL, with nothing compiled, when
+ * no file holds it. Cheap enough for a draw: a file read and a link. */
+hakios_metal_program *hakios_metal_program_specialize_cached(hakios_metal_program *base, const void *fs_bitcode, size_t fs_size,
+    const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned binding, const void *bytes, const uint8_t *fold, size_t length);
 /* Which of the LENGTH bytes of the fragment function's constant buffer at [[buffer(BINDING)]] its control flow depends on
  * (compiler.hpp: knownBufferControlBytes): MASK gets LENGTH bytes, 1 where so. 0, or -1 with the reason. */
 int hakios_metal_function_control_bytes(const void *fs_bitcode, size_t fs_size, const hakios_metal_constant *fs_constants,

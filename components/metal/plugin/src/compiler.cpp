@@ -79,6 +79,7 @@ bool knownBufferControlBytes(const void*, size_t, const FunctionConstants&, uint
 }
 
 std::string stageCacheFileName(const void*, size_t, const FunctionConstants&, uint32_t, const KnownBuffer*) { return {}; }
+std::unique_ptr<CompiledStage> cachedStage(const void*, size_t, const FunctionConstants&, uint32_t, const KnownBuffer*) { return nullptr; }
 bool takeCacheNote(std::string*) { return false; }
 
 #else
@@ -1741,6 +1742,52 @@ void prefetchUsed(const std::string& name) {
     const bool closed = fclose(f) == 0;
     if (!ok || !closed || rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
 }
+
+// (metal_cache_read=0: written, not read: every stage compiled again, for the NIR lines)
+bool cacheReadOn() {
+    static const bool on = [] { const char* e = getenv("HAKIOS_METAL_CACHE_READ"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
+
+// The stage NAME from the writable cache (CACHED: its file), the read-ahead or a seed, and nullptr when none holds it. It
+// never compiles and never makes a compiler (theCompiler()), so the window server's draw thread may call it: a file read.
+std::unique_ptr<CompiledStage> stageFromCache(const std::string& name, const std::string& cached, std::chrono::steady_clock::time_point t0) {
+    CompileStats& stats = compileStats();
+    auto sinceT0 = [&] {
+        return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+    };
+    if (!cached.empty() && cacheReadOn()) {
+        prefetchStart();
+        std::string ahead;
+        std::unique_ptr<CompiledStage> s;
+        if (prefetchTake(name, &ahead)) {
+            s = stageCacheParse(ahead);
+            if (s != nullptr) stats.prefetched++;
+        }
+        if (s == nullptr) s = stageCacheLoad(cached, false);
+        if (s != nullptr) {
+            stats.hitsCache++;
+            stats.loadUs += sinceT0();
+            prefetchUsed(name);
+            return s;
+        }
+    }
+    if (!name.empty()) {
+        const char* seed = cacheReadOn() ? getenv("HAKIOS_METAL_CACHE_SEED") : nullptr;
+        for (const char* p = seed; p != nullptr && *p != 0;) {
+            const char* colon = strchr(p, ':');
+            const std::string dir(p, colon != nullptr ? size_t(colon - p) : strlen(p));
+            p = colon != nullptr ? colon + 1 : nullptr;
+            if (dir.empty()) continue;
+            if (std::unique_ptr<CompiledStage> s = stageCacheLoad(dir + name, true)) {
+                stats.hitsSeed++;
+                stats.loadUs += sinceT0();
+                return s;
+            }
+        }
+    }
+    return nullptr;
+}
 }  // namespace
 
 bool takeCacheNote(std::string* out) {
@@ -1753,6 +1800,13 @@ bool takeCacheNote(std::string* out) {
 
 std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known) {
     return stageCacheName(bitcode, size, constants, iboBase, known);
+}
+
+std::unique_ptr<CompiledStage> cachedStage(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string name = stageCacheName(bitcode, size, constants, iboBase, known);
+    if (name.empty()) return nullptr;
+    return stageFromCache(name, stageCacheWritable(name), t0);
 }
 
 bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t binding, size_t length,
@@ -1838,37 +1892,7 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
     const std::string name = stageCacheName(bitcode, size, constants, iboBase, known);
     const std::string cached = stageCacheWritable(name);
     if (name.empty()) stats.noCache++;
-    static const bool readCache = [] { const char* e = getenv("HAKIOS_METAL_CACHE_READ"); return e == nullptr || e[0] != '0'; }();   // (metal_cache_read=0: written, not read: every stage compiled again, for the NIR lines)
-    if (!cached.empty() && readCache) {
-        prefetchStart();
-        std::string ahead;
-        std::unique_ptr<CompiledStage> s;
-        if (prefetchTake(name, &ahead)) {
-            s = stageCacheParse(ahead);
-            if (s != nullptr) stats.prefetched++;
-        }
-        if (s == nullptr) s = stageCacheLoad(cached, false);
-        if (s != nullptr) {
-            stats.hitsCache++;
-            stats.loadUs += since(t0);
-            prefetchUsed(name);
-            return s;
-        }
-    }
-    if (!name.empty()) {
-        const char* seed = readCache ? getenv("HAKIOS_METAL_CACHE_SEED") : nullptr;
-        for (const char* p = seed; p != nullptr && *p != 0;) {
-            const char* colon = strchr(p, ':');
-            const std::string dir(p, colon != nullptr ? size_t(colon - p) : strlen(p));
-            p = colon != nullptr ? colon + 1 : nullptr;
-            if (dir.empty()) continue;
-            if (std::unique_ptr<CompiledStage> s = stageCacheLoad(dir + name, true)) {
-                stats.hitsSeed++;
-                stats.loadUs += since(t0);
-                return s;
-            }
-        }
-    }
+    if (std::unique_ptr<CompiledStage> s = stageFromCache(name, cached, t0)) return s;
     const auto t1 = std::chrono::steady_clock::now();
     // (why it is compiled: no file under this key, or one that was there and was not believed -- the owner, the mode, the
     // format -- which would be a cache that is written and never read)

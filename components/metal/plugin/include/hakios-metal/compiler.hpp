@@ -151,6 +151,10 @@ struct KnownBuffer {
 };
 std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants = {},
                                            uint32_t iboBase = 0, const KnownBuffer* known = nullptr);
+// The stage compileStage would give from the writable cache, its read-ahead or a seed, and nothing compiled: no compiler is
+// made on the calling thread. nullptr when none holds it or no cache is configured.
+std::unique_ptr<CompiledStage> cachedStage(const void* bitcode, size_t size, const FunctionConstants& constants = {},
+                                           uint32_t iboBase = 0, const KnownBuffer* known = nullptr);
 // Which bytes of the constant buffer at [[buffer(BINDING)]] (LENGTH of them) the function's control flow depends on: what
 // an if's or a loop's condition is computed from, and what a memory access's address is, followed back through the
 // arithmetic to reads of that buffer at constant offsets (*MASK: LENGTH bytes, 1 where so). Reads whose values only go

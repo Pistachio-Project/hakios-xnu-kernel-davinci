@@ -1412,24 +1412,18 @@ int hakios_metal_function_control_bytes(const void* fsBitcode, size_t fsSize, co
     return 0;
 }
 
-hakios_metal_program* hakios_metal_program_specialize_part(hakios_metal_program* base, const void* fsBitcode, size_t fsSize,
-                                                          const hakios_metal_constant* fsConstants, unsigned fsCount, unsigned binding,
-                                                          const void* bytes, const uint8_t* fold, size_t length) {
-    if (base == nullptr || fsBitcode == nullptr || fsSize == 0 || bytes == nullptr) {
-        failed("a specialisation needs the program, its fragment function's bitcode and the buffer's bytes");
-        return nullptr;
-    }
-    std::string why;
+// (specialize_part's and specialize_cached's shared parts: the bytes that choose, and the program linked round the stage)
+static KnownBuffer knownOf(unsigned binding, const void* bytes, const uint8_t* fold, size_t length) {
     KnownBuffer known;
     known.binding = binding;
     known.bytes.assign(static_cast<const uint8_t*>(bytes), static_cast<const uint8_t*>(bytes) + length);
     if (fold != nullptr) known.fold.assign(fold, fold + length);
+    return known;
+}
+
+static hakios_metal_program* specialisedWith(hakios_metal_program* base, std::unique_ptr<CompiledStage> fs) {
+    std::string why;
     const Program& was = base->program->program;
-    std::unique_ptr<CompiledStage> fs = compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), was.fsIboBase, &known);
-    if (fs == nullptr) {
-        failed(why);
-        return nullptr;
-    }
     std::unique_ptr<CompiledProgram> p = linkProgram(base->program->vs, std::move(fs), PixelFormat(base->color), &why);
     if (p == nullptr) {
         failed(why);
@@ -1444,6 +1438,41 @@ hakios_metal_program* hakios_metal_program_specialize_part(hakios_metal_program*
     r->program = std::move(p);
     r->color = base->color;
     return r;
+}
+
+hakios_metal_program* hakios_metal_program_specialize_part(hakios_metal_program* base, const void* fsBitcode, size_t fsSize,
+                                                          const hakios_metal_constant* fsConstants, unsigned fsCount, unsigned binding,
+                                                          const void* bytes, const uint8_t* fold, size_t length) {
+    if (base == nullptr || fsBitcode == nullptr || fsSize == 0 || bytes == nullptr) {
+        failed("a specialisation needs the program, its fragment function's bitcode and the buffer's bytes");
+        return nullptr;
+    }
+    std::string why;
+    KnownBuffer known = knownOf(binding, bytes, fold, length);
+    const Program& was = base->program->program;
+    std::unique_ptr<CompiledStage> fs = compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), was.fsIboBase, &known);
+    if (fs == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    return specialisedWith(base, std::move(fs));
+}
+
+// As specialize_part, but only from the stage cache: nothing is compiled, no compiler is made, and NULL says no file held it
+hakios_metal_program* hakios_metal_program_specialize_cached(hakios_metal_program* base, const void* fsBitcode, size_t fsSize,
+                                                            const hakios_metal_constant* fsConstants, unsigned fsCount, unsigned binding,
+                                                            const void* bytes, const uint8_t* fold, size_t length) {
+    if (base == nullptr || fsBitcode == nullptr || fsSize == 0 || bytes == nullptr) {
+        failed("a specialisation needs the program, its fragment function's bitcode and the buffer's bytes");
+        return nullptr;
+    }
+    KnownBuffer known = knownOf(binding, bytes, fold, length);
+    std::unique_ptr<CompiledStage> fs = cachedStage(fsBitcode, fsSize, constantsOf(fsConstants, fsCount), base->program->program.fsIboBase, &known);
+    if (fs == nullptr) {
+        failed("not in the stage cache: nothing compiled");
+        return nullptr;
+    }
+    return specialisedWith(base, std::move(fs));
 }
 
 int hakios_metal_program_stage_regs(hakios_metal_program* p, unsigned stage, int* fullRegs, int* halfRegs, unsigned* pvtmemBytes, unsigned* branchstack) {
