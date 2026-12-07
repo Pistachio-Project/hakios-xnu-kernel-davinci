@@ -2345,16 +2345,16 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 	__asm__ volatile ("dsb sy" ::: "memory");
 	/* the flip before this one has latched (or is waited for, here, before the pipe's registers are written) */
 	uint64_t waitBegan = mach_absolute_time();
-	bool settled = hakios_display_scanout_latched();
+	bool latched = hakios_display_scanout_latched();
+	bool settled;
 
-	if (settled) {
+	if (latched) {
 		gScanoutSettled++;
 	} else {
 		gScanoutWaits++;
 	}
-	if (!hakios_display_scanout_settle()) {
-		settled = false;
-	}
+	/* (a flip not yet taken over is waited for here: settled once that wait succeeds, dropped only when it times out) */
+	settled = hakios_display_scanout_settle();
 	waitBegan = mach_absolute_time() - waitBegan;
 	gScanoutWaited += waitBegan;
 	gScanoutWaitedMax = waitBegan > gScanoutWaitedMax ? waitBegan : gScanoutWaitedMax;
@@ -2875,6 +2875,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				    "ring=%u: surface let go %llu us after its successor's flip on average (%llu at most) over %llu; %llu swaps deferred, %llu completed by the 34 ms limit without a seen latch, %llu frames dropped (the flip before not taken over yet); kick (fb_kick): %llu drains of autorefresh before a flush, %llu us on average (%llu at most), %llu flushes not taken in 60 ms\n", st[0], st[1], st[2],
 				    st[5] ? st[3] / st[5] / 1000 : 0, st[4] / 1000, st[6], st[7], gScanoutRing,
 				    gScanoutReleaseN ? gScanoutReleaseSum / gScanoutReleaseN / 1000 : 0, gScanoutReleaseMax / 1000, gScanoutReleaseN, gScanoutDeferredCount, gScanoutTimedOut, gScanoutDropped, st[8], st[8] ? st[9] / st[8] / 1000 : 0, st[10] / 1000, st[11]);
+				IOLog("MiniIOMobileFramebuffer: fb_scanout drops: %llu frames dropped (flip before not taken over in 60 ms), %llu drains, %llu us on average (%llu at most)\n",
+				    gScanoutDropped, st[8], st[8] ? st[9] / st[8] / 1000 : 0, st[10] / 1000);
 				gScanoutDeferredCount = gScanoutTimedOut = gScanoutDropped = 0;
 				gScanoutReleaseSum = gScanoutReleaseMax = gScanoutReleaseN = 0;
 			}
