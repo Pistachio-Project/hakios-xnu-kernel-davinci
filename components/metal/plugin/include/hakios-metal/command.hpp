@@ -201,7 +201,10 @@ public:
     // kGmemFetchWeight: a pass's fetching draws count once, as any other draw, against setGmemMinDraws (gmemWeight)
     // kGmemHeavyBarrier: a tile's fetch barrier with a wait for idle before its CACHE_INVALIDATE as well
     // (render::Options::fbReadBarrierLight off)
-    // kGmemFetchNoWait: a tile's fetch barrier as the CACHE_INVALIDATE alone, without its wait for idle (fd6_draw.cc's form); with kGmemFetchNoBarrier or kGmemOrderAll it changes nothing
+    // kGmemFetchNoWait: a tile's fetch barrier as the CACHE_INVALIDATE alone, without its wait for idle (fd6_draw.cc's form) -- now
+    // the default, the bit still accepted; kGmemFetchWait: the barrier's wait for idle after the event as before (run 001017: the
+    // event alone, 44.3 fps against 41.2/41.8, 14.5 ms GPU a frame against 15.8, and a person watching saw no wrong picture on the
+    // home screen's icons, the app switcher, Control Center or Spotlight); with kGmemFetchNoBarrier or kGmemOrderAll neither changes anything
     // kGmemSysmemUnordered: a fetching draw in sysmem with the barrier alone, its own primitives unordered
     // (render::Options::fbReadOrderedSysmem off: a wrong picture wherever one draw's primitives overlap)
     // kGmemAlwaysDual: a pass whose like cleared the bar last time recorded both ways all the same, as before
@@ -210,7 +213,7 @@ public:
     enum : uint32_t { kGmemWholeArea = 1, kGmemEveryAttachment = 2, kGmemFetchBarrier = 4, kGmemFetchNoBarrier = 64, kGmemOrderAll = 128,
                       kGmemFetchWeight = 512, kGmemHeavyBarrier = 1024, kGmemNoShare = 8192, kGmemSysmemUnordered = 16384,
                       kGmemAlwaysDual = 32768, kGmemNoLikely = 65536,
-                      kGmemFetchNoWait = 131072 };
+                      kGmemFetchNoWait = 131072, kGmemFetchWait = 262144 };
     void setGmemOff(uint32_t bits) { gmemOff_ = bits; }
     // GMEM or sysmem for each pass by CommandQueue::preferGmem (each pass stamped for it) rather than GMEM whenever a
     // pass can have it: what the plug-in asks; off by default, so that a test gets the mode it asks for

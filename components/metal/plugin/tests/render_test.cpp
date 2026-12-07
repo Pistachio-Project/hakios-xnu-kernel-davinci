@@ -4500,6 +4500,7 @@ TEST(a_draw_that_reads_its_target_gets_the_target_as_a_texture_and_a_barrier_bef
         }
         CHECK_EQ((nsc & A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK) >> A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__SHIFT, uint32_t(FLUSH_PER_OVERLAP));
         CHECK_EQ(uint32_t(CommandBuffer::kGmemFetchNoWait), 131072u);
+        CHECK_EQ(uint32_t(CommandBuffer::kGmemFetchWait), 262144u);
         uint32_t sc = 0;
         for (size_t i = 0; i < next.words().size();) {
             const pm4::Header h = pm4::decode(next.words()[i]);

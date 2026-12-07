@@ -3494,7 +3494,8 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
     if (gmem && (gmemOff_ & (kGmemFetchNoBarrier | kGmemOrderAll))) encodeOptions.fbReadBarrier = false;
     if (gmem && (gmemOff_ & kGmemOrderAll)) encodeOptions.fbReadOrderAll = true;
     if (gmem && (gmemOff_ & kGmemHeavyBarrier)) encodeOptions.fbReadBarrierLight = false;
-    if (gmem && (gmemOff_ & kGmemFetchNoWait)) encodeOptions.fbReadBarrierNoWait = true;
+    // (the event alone by default -- run 001017, see kGmemFetchWait; metal_gmem_off 262144: the wait after it as before)
+    if (gmem && !(gmemOff_ & kGmemFetchWait)) encodeOptions.fbReadBarrierNoWait = true;
     const bool afterFetch = joins && open_->lastFetched;
     // (a binned pass's draws are skipped by the tiles they miss: USE_VISIBILITY, which an override of 1 ignores)
     if (gmem && (options.gmemBinning || gmemBinning_) && queue_.binningOk() && options.gmemBinningStage < 3) encodeOptions.visCullUse = true;
