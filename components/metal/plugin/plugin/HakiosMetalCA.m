@@ -3651,6 +3651,8 @@ hm_bench_frame(double frame, BOOL hitch)
 static void
 hm_bench_long(double gap)
 {
+	/* (outside the window not even the lock: the window's end prints its steps under it, while this runs under hm_fps.lock) */
+	if (!hm_bench_active) return;
 	pthread_mutex_lock(&hm_bench_lock);
 	if (hm_bench_active) {
 		hm_bench.longs++;
