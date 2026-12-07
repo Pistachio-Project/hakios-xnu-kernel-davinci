@@ -1426,6 +1426,57 @@ display_link_rates(void)
 	    dl_max ? "; " DL_FULL_FOR "'s at the panel's rate (dl_max=1)" : "");
 }
 
+/*
+ * The home screen's Clock icon without its sweeping seconds hand. -[SBHClockApplicationIconImageView
+ * _resetDisplayLink] (SpringBoardHome) makes a CADisplayLink on the main run loop that asks for 10..120 a second,
+ * preferred 10, and every tick of it moves the hand's layer: SpringBoard commits, the window server draws the whole
+ * screen again, at exactly 100 ms from one to the next whether or not anything else moves (the 99-104 ms frames
+ * of ui_bench with the phase fixed for the whole run). The one place that makes the link is the icon's timer set-up,
+ * which does so only while -sweepsSecondHand is YES (it is NO in Low Power Mode, and the icon then keeps a 1 second
+ * timer, _resetTickTimer, instead): so with sb_sweep=0 among the boot-args that answers NO. Nothing else of the
+ * link's is asked of -sweepsSecondHand. The hand moves once a second, the way it does in Low Power Mode.
+ * Without the boot-arg nothing is changed. Hooked before the first icon view is made, so no link exists yet.
+ */
+static BOOL (*original_sweeps_second_hand)(id, SEL);
+static bool sweep_said;
+
+static BOOL
+sweeps_second_hand_no(__unused id self, __unused SEL selector)
+{
+	if (!__atomic_exchange_n(&sweep_said, true, __ATOMIC_RELAXED)) {
+		say("hakios: Clock icon: sweepsSecondHand answered NO for the first time (the 1 s tick, no 10 a second link; the original says %s)\n",
+		    original_sweeps_second_hand != NULL && original_sweeps_second_hand(self, selector) ? "YES" : "NO");
+	}
+	return NO;
+}
+
+static void
+clock_sweep_off(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	Class clock = objc_getClass("SBHClockApplicationIconImageView");
+	Method m;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || !boot_arg(arguments, "sb_sweep=0")) {
+		return;
+	}
+	m = clock != NULL ? class_getInstanceMethod(clock, sel_registerName("sweepsSecondHand")) : NULL;
+	if (m == NULL) {
+		say("hakios: Clock icon: sweepsSecondHand left as it was (%s not found; sb_sweep=0)\n",
+		    clock != NULL ? "the method" : "SBHClockApplicationIconImageView");
+		return;
+	}
+	if (!same_types(method_getTypeEncoding(m), "B16@0:8")) {
+		say("hakios: Clock icon: -sweepsSecondHand takes %s here, not B16@0:8; left alone (sb_sweep=0)\n",
+		    method_getTypeEncoding(m) != NULL ? method_getTypeEncoding(m) : "?");
+		return;
+	}
+	original_sweeps_second_hand = (BOOL (*)(id, SEL))method_getImplementation(m);
+	method_setImplementation(m, (IMP)sweeps_second_hand_no);
+	say("hakios: Clock icon: sweepsSecondHand answers NO, a 1 s tick instead of the 10 a second link (sb_sweep=0)\n");
+}
+
 
 /*
  * Boot-arg touch_lat=1 (or 2): when a touch event reaches SpringBoard's -[UIApplication sendEvent:], how long after the
@@ -1542,6 +1593,7 @@ hakios_springboard_init(void)
 	touch_latency_in_springboard();
 	/* (the rates SpringBoard's display links and animations ask the window server for: dl_max, anim_max) */
 	display_link_rates();
+	clock_sweep_off();
 	/*
 	 * Everything the Metal driver says, it says with printf, and SpringBoard's standard output
 	 * goes nowhere -- so inside this process every refusal our driver prints has been invisible.
