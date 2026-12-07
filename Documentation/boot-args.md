@@ -18,7 +18,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `sb_sweep` | sb_sweep=0: the home screen's Clock icon does not sweep its seconds hand: -[SBHClockApplicationIconImageView sweepsSecondHand] answers NO (as in Low Power Mode), so the icon keeps a 1 s tick instead of a display link asking for 10..120 a second, preferred 10, whose ticks are the 100 ms commits of an idle ui_bench. Default: as iOS has it (it sweeps). Log: "hakios: Clock icon: sweepsSecondHand answers NO" at the start, "... answered NO for the first time" when SpringBoard first asks. |
+| `sb_sweep` | By default the home screen's Clock icon does not sweep its seconds hand: -[SBHClockApplicationIconImageView sweepsSecondHand] answers NO (as in Low Power Mode), so the icon keeps a 1 s tick instead of a display link asking for 10..120 a second, preferred 10, whose ticks are the 100 ms commits of an idle ui_bench. sb_sweep=1: as iOS has it (it sweeps); sb_sweep=0 is the default and accepted. Log: "hakios: Clock icon: sweepsSecondHand answers NO" at the start, "... answered NO for the first time" when SpringBoard first asks. |
 
 ### `bsd/dev/board/adreno.c`
 

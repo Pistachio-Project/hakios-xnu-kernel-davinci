@@ -1433,9 +1433,10 @@ display_link_rates(void)
  * screen again, at exactly 100 ms from one to the next whether or not anything else moves (the 99-104 ms frames
  * of ui_bench with the phase fixed for the whole run). The one place that makes the link is the icon's timer set-up,
  * which does so only while -sweepsSecondHand is YES (it is NO in Low Power Mode, and the icon then keeps a 1 second
- * timer, _resetTickTimer, instead): so with sb_sweep=0 among the boot-args that answers NO. Nothing else of the
- * link's is asked of -sweepsSecondHand. The hand moves once a second, the way it does in Low Power Mode.
- * Without the boot-arg nothing is changed. Hooked before the first icon view is made, so no link exists yet.
+ * timer, _resetTickTimer, instead): so by default that answers NO. Nothing else of the link's is asked of
+ * -sweepsSecondHand. The hand moves once a second, the way it does in Low Power Mode. sb_sweep=1 among the
+ * boot-args leaves it as iOS has it (it sweeps). Hooked before the first icon view is made, so no link exists yet.
+ * (run 230840: 1 tick of an idle ui_bench left instead of 95; the user agreed to the 1 s hand, 2026-12-08)
  */
 static BOOL (*original_sweeps_second_hand)(id, SEL);
 static bool sweep_said;
@@ -1458,23 +1459,23 @@ clock_sweep_off(void)
 	Class clock = objc_getClass("SBHClockApplicationIconImageView");
 	Method m;
 
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || !boot_arg(arguments, "sb_sweep=0")) {
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || boot_arg(arguments, "sb_sweep=1")) {
 		return;
 	}
 	m = clock != NULL ? class_getInstanceMethod(clock, sel_registerName("sweepsSecondHand")) : NULL;
 	if (m == NULL) {
-		say("hakios: Clock icon: sweepsSecondHand left as it was (%s not found; sb_sweep=0)\n",
+		say("hakios: Clock icon: sweepsSecondHand left as it was (%s not found)\n",
 		    clock != NULL ? "the method" : "SBHClockApplicationIconImageView");
 		return;
 	}
 	if (!same_types(method_getTypeEncoding(m), "B16@0:8")) {
-		say("hakios: Clock icon: -sweepsSecondHand takes %s here, not B16@0:8; left alone (sb_sweep=0)\n",
+		say("hakios: Clock icon: -sweepsSecondHand takes %s here, not B16@0:8; left alone\n",
 		    method_getTypeEncoding(m) != NULL ? method_getTypeEncoding(m) : "?");
 		return;
 	}
 	original_sweeps_second_hand = (BOOL (*)(id, SEL))method_getImplementation(m);
 	method_setImplementation(m, (IMP)sweeps_second_hand_no);
-	say("hakios: Clock icon: sweepsSecondHand answers NO, a 1 s tick instead of the 10 a second link (sb_sweep=0)\n");
+	say("hakios: Clock icon: sweepsSecondHand answers NO, a 1 s tick instead of the 10 a second link (sb_sweep=1: as iOS has it)\n");
 }
 
 
