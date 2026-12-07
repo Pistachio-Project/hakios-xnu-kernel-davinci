@@ -3814,7 +3814,7 @@ static unsigned hm_spec_used, hm_spec_fallback;   /* draws of uber pipelines wit
 /* (metal_fps) why those fallback draws were: the bytes that choose not known yet, the content's program compiling, 64 contents
  * already; and what the programs cost -- how long each waited on its queue and compiled, the fold's wait, the ones compiled in the
  * draw (metal_specsync) -- since the last line */
-static unsigned hm_spec_why[3];
+static unsigned hm_spec_why[5];
 static struct {
 	pthread_mutex_t lock;
 	unsigned compiled, folds, inDraw;
@@ -7663,10 +7663,10 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				}
 			}
 			{
-				unsigned why[3], compiled, folds, inDraw;
+				unsigned why[5], compiled, folds, inDraw;
 				uint64_t waitNs, waitMax, compNs, compMax, foldNs, foldMax, drawNs, drawMax;
 
-				for (unsigned i = 0; i < 3; i++) why[i] = __atomic_exchange_n(&hm_spec_why[i], 0, __ATOMIC_RELAXED);
+				for (unsigned i = 0; i < 5; i++) why[i] = __atomic_exchange_n(&hm_spec_why[i], 0, __ATOMIC_RELAXED);
 				pthread_mutex_lock(&hm_spec_stat.lock);
 				compiled = hm_spec_stat.compiled, folds = hm_spec_stat.folds, inDraw = hm_spec_stat.inDraw;
 				waitNs = hm_spec_stat.waitNs, waitMax = hm_spec_stat.waitMax, compNs = hm_spec_stat.compNs, compMax = hm_spec_stat.compMax;
@@ -7675,6 +7675,11 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				hm_spec_stat.waitNs = hm_spec_stat.waitMax = hm_spec_stat.compNs = hm_spec_stat.compMax = 0;
 				hm_spec_stat.foldNs = hm_spec_stat.foldMax = hm_spec_stat.drawNs = hm_spec_stat.drawMax = 0;
 				pthread_mutex_unlock(&hm_spec_stat.lock);
+				if (why[3] + why[4] != 0) {
+					/* (a line of its own: the one below is compared with earlier runs as it is) */
+					hm_print("fps: ... uber shader fallbacks before the bytes are read: %u with no buffer at the binding that chooses, %u with it "
+						 "shorter than the bytes that choose (or no contents)\n", why[3], why[4]);
+				}
 				if (why[0] + why[1] + why[2] + compiled + folds + inDraw != 0) {
 					hm_print("fps: ... uber shader fallbacks: %u with the bytes that choose not known yet, %u while their program compiled, %u past "
 						 "64 contents; %u programs compiled behind the draws (%.1f ms queued on average, %.1f at most; %.1f ms compiling, %.1f at "
@@ -9738,10 +9743,17 @@ hm_spec_queue(void)
 
 - (hakios_metal_program *)hakiosProgramFor:(hakios_metal_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count
 {
-	if (_specBinding < 0 || (unsigned)_specBinding >= count || buffers[_specBinding] == NULL) return _program;
+	if (_specBinding < 0) return _program;
+	if ((unsigned)_specBinding >= count || buffers[_specBinding] == NULL) {
+		if (_specialised != nil) __atomic_fetch_add(&hm_spec_why[3], 1, __ATOMIC_RELAXED);
+		return _program;
+	}
 	const uint8_t *bytes = (const uint8_t *)hakios_metal_buffer_contents(buffers[_specBinding]);
 	const uint64_t length = hakios_metal_buffer_length(buffers[_specBinding]), at = offsets[_specBinding];
-	if (bytes == NULL || at > length || length - at < _specLength) return _program;
+	if (bytes == NULL || at > length || length - at < _specLength) {
+		if (_specialised != nil) __atomic_fetch_add(&hm_spec_why[4], 1, __ATOMIC_RELAXED);
+		return _program;
+	}
 	[self hakiosAskFold];
 	if (!_specFoldKnown) {
 		__atomic_fetch_add(&hm_spec_why[0], 1, __ATOMIC_RELAXED);
