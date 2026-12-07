@@ -20,6 +20,13 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `sb_sweep` | By default the home screen's Clock icon does not sweep its seconds hand: -[SBHClockApplicationIconImageView sweepsSecondHand] answers NO (as in Low Power Mode), so the icon keeps a 1 s tick instead of a display link asking for 10..120 a second, preferred 10, whose ticks are the 100 ms commits of an idle ui_bench. sb_sweep=1: as iOS has it (it sweeps); sb_sweep=0 is the default and accepted. Log: "hakios: Clock icon: sweepsSecondHand answers NO" at the start, "... answered NO for the first time" when SpringBoard first asks. |
 
+### `components/metal/plugin/plugin/HakiosMetalCA.m`
+
+| Argument | What the source says |
+| --- | --- |
+| `metal_gmem_binning` | metal_gmem_binning=1: the hardware's binning in GMEM passes (each tile draws only the draws that reach it), the davinci board default; =2: passes tiled over a corner of the screen are binned too, on the window's bin grid (gmemAlignToBins), opt-in until looked at; metal_gmem_off's 16 turns it off. |
+| `metal_gmem_off` / `metal_gmem_cycle` | Bits of GMEM's refinements turned off, and a cycle through such values: the bit list is the comment at hm_gmem_off in components/metal/plugin/plugin/HakiosMetalCA.m. |
+
 ### `bsd/dev/board/adreno.c`
 
 | Argument | What the source says |
@@ -44,8 +51,6 @@ beside the code, so the file named in each heading has the full explanation.
 | `gpu_private` | gpu_private=1: the ring and the page of fences for the core's privileged accesses alone, as Linux maps them (MSM_BO_MAP_PRIV): CP_APRIV_CNTL makes the ring's own fetches and writes privileged, and a program's command buffer, run unprivileged, then cannot write into the ring or forge a fence. |
 | `gpu_recover` | gpu_recover=1: a submission the core never finishes does not cost the rest of the run. |
 | `gpu_va` | gpu_va: 0 (the default) as it has always been. |
-| `metal_gmem_binning` | metal_gmem_binning=1: the hardware's binning in GMEM passes (each tile draws only the draws that reach it), the davinci board default; =2: passes tiled over a corner of the screen are binned too, on the window's bin grid (gmemAlignToBins), opt-in until looked at; metal_gmem_off's 16 turns it off. |
-| `metal_gmem_off` / `metal_gmem_cycle` | Bits of GMEM's refinements turned off, and a cycle through such values: the bit list is the comment at hm_gmem_off in components/metal/plugin/plugin/HakiosMetalCA.m. |
 
 ### `bsd/dev/board/backlight.c`
 

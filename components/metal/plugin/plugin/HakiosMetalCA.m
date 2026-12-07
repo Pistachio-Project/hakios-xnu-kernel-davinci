@@ -7061,14 +7061,15 @@ hm_binning_level(void)
 	if (level < 0) {
 		char args[1024] = {0};
 		size_t size = sizeof(args) - 1;
+		int found = 0;   /* (stored once: another thread's first call must not see a 0 before the 1 or 2) */
 
-		level = 0;
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
 			if (strstr(args, "metal_gmem_binning=2") != NULL)
-				level = 2;
+				found = 2;
 			else if (strstr(args, "metal_gmem_binning=1") != NULL)
-				level = 1;
+				found = 1;
 		}
+		level = found;
 	}
 	return (hm_gmem_off() & 16) != 0 ? 0 : (unsigned)level;
 }
