@@ -9574,6 +9574,28 @@ hm_spec_off(void)
 	return off != 0;
 }
 
+/* metal_speccap=N: the contents of an uber shader's deciding bytes a pipeline keeps a program for (64 when absent; at most
+ * 4096). Past them its draws take the uber shader itself, several ms each: run 231748 had its 64 compiled (1 ms each, from
+ * the stage cache) and then drew 1472 draws on the uber shader, one of the deciding bytes taking more values than that */
+static unsigned
+hm_spec_cap(void)
+{
+	static int cap = -1;
+
+	if (cap < 0) {
+		char args[1024] = {0}, *at;
+		size_t size = sizeof(args) - 1;
+
+		cap = 64;
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_speccap=")) != NULL) {
+			cap = atoi(at + strlen("metal_speccap="));
+			if (cap < 1) cap = 64;
+			if (cap > 4096) cap = 4096;
+		}
+	}
+	return (unsigned)cap;
+}
+
 /* boot-arg metal_specsync=N (0, off, by default): 1 compiles an uber pipeline's new content in the draw that first needs it,
  * not behind it on a queue, once the compiles so far have shown themselves cheap (hm_spec_cheap); 2 asks for the bytes that
  * choose the path when the pipeline is made, not at its first draw. The variants that drew 1072 of 1271 uber draws of run
@@ -9770,7 +9792,7 @@ hm_spec_queue(void)
 
 		if ([have isKindOfClass:[NSValue class]]) {
 			found = (hakios_metal_program *)[have pointerValue];
-		} else if (have == nil && [_specialised count] < 64) {
+		} else if (have == nil && [_specialised count] < hm_spec_cap()) {
 			[_specialised setObject:[NSNull null] forKey:key];
 			start = YES;
 		} else if (have == nil) {
@@ -9785,8 +9807,8 @@ hm_spec_queue(void)
 				}
 				for (unsigned i = 0; i < _specLength && i < 256; i++) snprintf(hex + 2 * i, 3, "%02x", chosen[i]);
 				_specCapSaid = YES;
-				hm_print("specialise: %s (pipeline %p): 64 contents taken (%u programs, %u still compiling) at a new one: %s\n",
-					 hakios_metal_program_name(_program), (void *)self, programs, pending, hex);
+				hm_print("specialise: %s (pipeline %p): %u contents taken (%u programs, %u still compiling) at a new one: %s\n",
+					 hakios_metal_program_name(_program), (void *)self, hm_spec_cap(), programs, pending, hex);
 			}
 		}
 	}
