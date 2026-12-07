@@ -169,12 +169,19 @@ uptime(void)
 }
 
 static int bench_step;
+static int bench_step_token = -1;
 
+/* the step number is also the state of the notification com.hakios.ui_bench.step, which the Metal plug-in in backboardd reads to
+ * tell the steps' frames apart ("ui_bench step N:" lines): set before the post, so a reader woken by it sees this number */
 static void
 mark(const char *what)
 {
 	printf("ui_bench: step %d: %s at uptime %.3f\n", ++bench_step, what, uptime());
 	fflush(stdout);
+	if (bench_step_token >= 0) {
+		notify_set_state(bench_step_token, (uint64_t)bench_step);
+		notify_post("com.hakios.ui_bench.step");
+	}
 }
 
 static void
@@ -193,6 +200,10 @@ bench(void)
 		start = atoi(at + 12);
 	}
 	printf("ui_bench: %d rounds, unlock at uptime %d s\n", rounds, start);
+	if (notify_register_check("com.hakios.ui_bench.step", &bench_step_token) != NOTIFY_STATUS_OK) {
+		bench_step_token = -1;
+		printf("ui_bench: no step number for the plug-in (notify_register_check failed)\n");
+	}
 	while (uptime() < start) {
 		usleep(500000);
 	}

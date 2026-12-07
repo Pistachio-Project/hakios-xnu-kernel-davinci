@@ -3588,10 +3588,31 @@ static pthread_mutex_t hm_bench_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile int hm_bench_active;
 static struct { unsigned bins[500]; unsigned frames, hitches; double worst, began; unsigned longs; double longWorst, longSum; } hm_bench;
 
+/* ...and per step of the script (rwtouch's mark() sets the number as the state of the notification
+ * "com.hakios.ui_bench.step" and posts it; the commit thread only reads hm_bench_step, nothing per frame crosses a process).
+ * A "tick" is a frame 100 ms (+-1.5 ms) after the one before: the 10 Hz commit of an idle display link, which the pacing counts
+ * as a frame of a screen that moves; the lines below keep them apart. Step 0 is what came before the first step's notice,
+ * and the last slot takes every step from there on. */
+#define HM_BENCH_STEPS 512
+#define HM_BENCH_DUMP 6000
+static volatile unsigned hm_bench_step;
+static int hm_bench_step_token = -1;
+static struct {
+	unsigned frames, slow20, slow50, ticks, longs;   /* frames counted; of them 20-50 ms, 50-250 ms (ticks not among them), ticks; gaps of 250 ms or more */
+	double sum, tickSum, longSum, worst;   /* seconds: of the frames counted, of the ticks among them, of the gaps of 250 ms or more; the longest frame (ticks too) */
+} hm_bench_steps[HM_BENCH_STEPS];
+static unsigned hm_bench_tickBins[500];   /* the frames of the window but the ticks, for the summary line without them */
+static unsigned hm_bench_tickFrames;
+static double hm_bench_tickWorst;
+static struct { uint16_t us100, step; } hm_bench_dump[HM_BENCH_DUMP];   /* every frame counted, in 0.1 ms (0xffff: a gap of 250 ms or more) */
+static unsigned hm_bench_dumped, hm_bench_dumpLost;
+
 static void
 hm_bench_frame(double frame, BOOL hitch)
 {
 	const unsigned bin = (unsigned)(frame * 2000.0) < 499 ? (unsigned)(frame * 2000.0) : 499;
+	const unsigned step = hm_bench_step < HM_BENCH_STEPS ? hm_bench_step : HM_BENCH_STEPS - 1;
+	const BOOL tick = frame >= 0.0985 && frame <= 0.1015;
 
 	pthread_mutex_lock(&hm_bench_lock);
 	if (hm_bench_active) {
@@ -3599,6 +3620,25 @@ hm_bench_frame(double frame, BOOL hitch)
 		hm_bench.frames++;
 		if (frame > hm_bench.worst) hm_bench.worst = frame;
 		if (hitch) hm_bench.hitches++;
+		hm_bench_steps[step].frames++;
+		hm_bench_steps[step].sum += frame;
+		if (frame > hm_bench_steps[step].worst) hm_bench_steps[step].worst = frame;
+		if (tick) {
+			hm_bench_steps[step].ticks++;
+			hm_bench_steps[step].tickSum += frame;
+		} else {
+			hm_bench_tickBins[bin]++;
+			hm_bench_tickFrames++;
+			if (frame > hm_bench_tickWorst) hm_bench_tickWorst = frame;
+			if (frame > 0.050) hm_bench_steps[step].slow50++;
+			else if (frame > 0.020) hm_bench_steps[step].slow20++;
+		}
+		if (hm_bench_dumped < HM_BENCH_DUMP) {
+			hm_bench_dump[hm_bench_dumped].us100 = (uint16_t)(frame * 1e4 + 0.5);
+			hm_bench_dump[hm_bench_dumped++].step = (uint16_t)step;
+		} else {
+			hm_bench_dumpLost++;
+		}
 	}
 	pthread_mutex_unlock(&hm_bench_lock);
 }
@@ -3613,8 +3653,74 @@ hm_bench_long(double gap)
 		hm_bench.longs++;
 		hm_bench.longSum += gap;
 		if (gap > hm_bench.longWorst) hm_bench.longWorst = gap;
+		{
+			const unsigned step = hm_bench_step < HM_BENCH_STEPS ? hm_bench_step : HM_BENCH_STEPS - 1;
+
+			hm_bench_steps[step].longs++;
+			hm_bench_steps[step].longSum += gap;
+			if (hm_bench_dumped < HM_BENCH_DUMP) {
+				hm_bench_dump[hm_bench_dumped].us100 = 0xffff;
+				hm_bench_dump[hm_bench_dumped++].step = (uint16_t)step;
+			} else {
+				hm_bench_dumpLost++;
+			}
+		}
 	}
 	pthread_mutex_unlock(&hm_bench_lock);
+}
+
+/* the lines for the steps and for the window without its ticks, then the frames one by one (what the pacing figures are made of) */
+static void
+hm_bench_steps_print(void)
+{
+	double total = 0, low1 = 0, low01 = 0, tickTime = 0;
+	unsigned ticks = 0, n1 = hm_bench_tickFrames / 100 ? hm_bench_tickFrames / 100 : 1, n01 = hm_bench_tickFrames / 1000 ? hm_bench_tickFrames / 1000 : 1;
+	unsigned k1 = 0, k01 = 0, lineStep = 0;
+	char line[900];
+	size_t at = 0;
+
+	for (unsigned k = 0; k < HM_BENCH_STEPS; k++) {
+		const typeof(hm_bench_steps[0]) *t = &hm_bench_steps[k];
+
+		if (t->frames == 0 && t->longs == 0) continue;
+		ticks += t->ticks;
+		tickTime += t->tickSum;
+		hm_print("fps: ... ui_bench step %u%s: %u frames in %.0f ms while something moved, %.1f fps (%.1f fps without its %u ticks), frames of "
+			 "20-50 ms %u, 50-250 ms %u, gaps of 250 ms or more %u (%.0f ms), ticks %u, longest frame %.1f ms\n", k,
+			 k == HM_BENCH_STEPS - 1 ? " or later" : "", t->frames, t->sum * 1e3, t->sum > 0 ? t->frames / t->sum : 0.0,
+			 t->sum > t->tickSum ? (t->frames - t->ticks) / (t->sum - t->tickSum) : 0.0, t->ticks, t->slow20, t->slow50, t->longs,
+			 t->longSum * 1e3, t->ticks, t->worst * 1e3);
+	}
+	for (unsigned b = 0; b < 500; b++) total += hm_bench_tickBins[b] * ((b + 0.5) / 2000.0);
+	for (int b = 499; b >= 0 && (k1 < n1 || k01 < n01); b--) {
+		for (unsigned i = 0; i < hm_bench_tickBins[b] && (k1 < n1 || k01 < n01); i++) {
+			const double t = (b + 0.5) / 2000.0;
+
+			if (k1 < n1) { low1 += t; k1++; }
+			if (k01 < n01) { low01 += t; k01++; }
+		}
+	}
+	hm_print("fps: ... frame pacing (ui_bench window, ticks left out): %u frames, %.1f fps avg, 1%% low %.1f fps, 0.1%% low %.1f fps, "
+		 "worst %.1f ms; left out: %u ticks (frames 100 ms +-1.5 ms after the one before), %.0f ms\n", hm_bench_tickFrames,
+		 total > 0 ? hm_bench_tickFrames / total : 0.0, k1 ? k1 / low1 : 0.0, k01 ? k01 / low01 : 0.0, hm_bench_tickWorst * 1e3, ticks,
+		 tickTime * 1e3);
+	/* every frame in 0.1 ms, a line a step at most as long as a line may be; P: a gap of 250 ms or more */
+	for (unsigned i = 0; i < hm_bench_dumped; i++) {
+		if (at != 0 && (hm_bench_dump[i].step != lineStep || at > sizeof(line) - 16)) {
+			hm_print("fps: ... ui_bench frames, step %u, 0.1 ms each:%s\n", lineStep, line);
+			at = 0;
+		}
+		if (at == 0) {
+			lineStep = hm_bench_dump[i].step;
+			line[0] = 0;
+		}
+		if (hm_bench_dump[i].us100 == 0xffff) at += (size_t)snprintf(line + at, sizeof(line) - at, " P");
+		else at += (size_t)snprintf(line + at, sizeof(line) - at, " %u", hm_bench_dump[i].us100);
+	}
+	if (at != 0) hm_print("fps: ... ui_bench frames, step %u, 0.1 ms each:%s\n", lineStep, line);
+	if (hm_bench_dumpLost != 0) {
+		hm_print("fps: ... ui_bench frames: %u more not listed (the list holds %u)\n", hm_bench_dumpLost, HM_BENCH_DUMP);
+	}
 }
 
 static void
@@ -3626,6 +3732,16 @@ hm_bench_window(BOOL start)
 	pthread_mutex_lock(&hm_bench_lock);
 	if (start) {
 		memset(&hm_bench, 0, sizeof(hm_bench));
+		memset(hm_bench_steps, 0, sizeof(hm_bench_steps));
+		memset(hm_bench_tickBins, 0, sizeof(hm_bench_tickBins));
+		hm_bench_tickFrames = hm_bench_dumped = hm_bench_dumpLost = 0;
+		hm_bench_tickWorst = 0;
+		{
+			uint64_t state = 0;
+
+			/* (the step the script is at already: its notice may come after the window's own) */
+			if (hm_bench_step_token >= 0 && notify_get_state(hm_bench_step_token, &state) == NOTIFY_STATUS_OK) hm_bench_step = (unsigned)state;
+		}
 		hm_bench.began = up.tv_sec + up.tv_nsec / 1e9;
 		hm_bench_active = 1;
 		hm_print("fps: ... ui_bench window begins at uptime %.3f s\n", hm_bench.began);
@@ -3654,6 +3770,7 @@ hm_bench_window(BOOL start)
 				 k1 ? k1 / low1 : 0.0, k01 ? k01 / low01 : 0.0, hm_bench.worst * 1e3, hm_bench.hitches);
 			hm_print("fps: ... frame pacing (ui_bench window), gaps of 250 ms or more between frames, not in the figures above: %u, %.0f ms in all, "
 				 "the longest %.1f ms\n", hm_bench.longs, hm_bench.longSum * 1e3, hm_bench.longWorst * 1e3);
+			hm_bench_steps_print();
 		}
 	}
 	pthread_mutex_unlock(&hm_bench_lock);
@@ -3668,6 +3785,13 @@ hm_bench_register(void)
 				 ^(int t) { (void)t; hm_bench_window(YES); });
 	notify_register_dispatch("com.hakios.ui_bench.end", &token_end, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
 				 ^(int t) { (void)t; hm_bench_window(NO); });
+	/* the step number: rwtouch sets it as the state of this name and posts it; one serial queue, so the numbers arrive in order */
+	notify_register_dispatch("com.hakios.ui_bench.step", &hm_bench_step_token, dispatch_queue_create("hakios.ui_bench.step", DISPATCH_QUEUE_SERIAL),
+				 ^(int t) {
+					 uint64_t state = 0;
+
+					 if (notify_get_state(t, &state) == NOTIFY_STATUS_OK) hm_bench_step = (unsigned)state;
+				 });
 }
 
 static unsigned hm_pipelines_total;   /* pipelines built in this process (the hitch lines) */
@@ -7897,7 +8021,7 @@ hm_fps_commit(double seconds)
 					hm_fps.framesAll++;
 					if (frame > hm_fps.frameWorst) hm_fps.frameWorst = frame;
 					if (frame > hm_fps.frameWorstAll) hm_fps.frameWorstAll = frame;
-					hitch = frame > 0.1;
+					hitch = frame >= 0.09995;   /* (a frame of 100.0 ms is one; > 0.1 left it out) */
 					if (hm_bench_active) hm_bench_frame(frame, hitch);
 				} else {
 					hm_fps.idleFrames++;

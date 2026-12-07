@@ -174,6 +174,11 @@ Look the equivalents up for your SoC; don't copy them.
 - **Read the pauses, not just the fps.** The ui_bench fps figure leaves out every gap of 250 ms or more.
   Two variants that looked best (8-bit render targets, GPU 610 MHz) had 11-13 s freezes hidden from the
   average. Always report the "gaps of 250 ms or more" total and the longest gap next to the fps.
+- **Per step, and without the idle 10 Hz commits.** The ui_bench window also prints "ui_bench step N: ..."
+  (N is rwtouch's "ui_bench: step N", passed as the state of the notification com.hakios.ui_bench.step), a
+  "frame pacing (ui_bench window, ticks left out)" line (a tick is a frame 100 ms +-1.5 ms after the one
+  before: the idle display link, which the older pacing line counts as a moving frame) and the frames one
+  by one in 0.1 ms ("ui_bench frames, step N" lines, at most 6000). Hitches are frames of 100.0 ms or more.
 - **Visual checks for "free" GPU savings.** 8-bit stand-ins for 16-bit float render targets (`metal_rt8=2`)
   and a coarser glass blur level (`metal_glass_lod=4`) together gave Liquid Glass a black backdrop. The
   benchmark can't see that: have a person look before you make any rendering change the default.
