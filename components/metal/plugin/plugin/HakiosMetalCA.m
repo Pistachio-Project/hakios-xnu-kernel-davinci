@@ -9607,7 +9607,8 @@ hm_spec_cap(void)
 	return (unsigned)cap;
 }
 
-/* boot-arg metal_specsync=N (0, off, by default): 1 compiles an uber pipeline's new content in the draw that first needs it,
+/* boot-arg metal_specsync=N (3 by default since run 010531 -- uber draws 148 -> 6, its 56k slow passes 12 -> 3, and a person
+ * watching saw no glitch and no jitter at the first Control Center and Spotlight; 0: off, as before): 1 compiles an uber pipeline's new content in the draw that first needs it,
  * not behind it on a queue, once the compiles so far have shown themselves cheap (hm_spec_cheap); 2 asks for the bytes that
  * choose the path when the pipeline is made, not at its first draw; 3 is 2, and a new content's program is taken from the
  * stage cache in the draw that first needs it (never compiled there: a content not in the cache is queued as with 0). The variants that drew 1072 of 1271 uber draws of run
@@ -9622,10 +9623,10 @@ hm_spec_sync(void)
 		char args[1024] = {0}, *at;
 		size_t size = sizeof(args) - 1;
 
-		sync = 0;
+		sync = 3;
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_specsync=")) != NULL) {
 			sync = atoi(at + strlen("metal_specsync="));
-			if (sync < 0) sync = 0;
+			if (sync < 0) sync = 3;
 		}
 	}
 	return (unsigned)sync;
