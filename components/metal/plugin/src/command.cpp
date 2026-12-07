@@ -8,6 +8,7 @@
 #include <mutex>
 #include <cstring>
 #if defined(__APPLE__)
+#include <mach/mach.h>
 #include <pthread/qos.h>
 #endif
 
@@ -1048,7 +1049,27 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
     // it as it was). Woken by the core's interrupt it waited 7 to 40 ms for a core behind the window server's own busy threads.
     {
         const char* q = getenv("HAKIOS_METAL_WAITER_QOS");
-        if (q == nullptr || q[0] != '0') pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        const char* wp = getenv("HAKIOS_METAL_WAITER_PRIO");
+        const int prio = wp != nullptr && wp[0] != 0 ? atoi(wp) : 0;
+        bool fixed = false;
+        if (prio > 0) {
+            // (metal_wprio=N) A fixed priority N, as CoreAnimation's render threads have theirs (54, 55). The class below
+            // does not give it to a daemon: the kernel lowers USER_INTERACTIVE to USER_INITIATED there, priority 37, which
+            // the cores' busy stretches leave without a core for 40 ms to seconds. thread_policy (the kernel's
+            // thread_set_mode_and_absolute_pri) drops the thread's QoS, sets the mode to fixed (no decay) and the
+            // importance that makes N of the task's base priority; the QoS call is made only if that failed.
+            mach_port_t self = mach_thread_self();
+            policy_rr_base_data_t base;
+            base.base_priority = prio;
+            fixed = thread_policy(self, POLICY_RR, reinterpret_cast<policy_base_t>(&base), POLICY_RR_BASE_COUNT, FALSE) == KERN_SUCCESS;
+            policy_rr_info_data_t info;
+            mach_msg_type_number_t n = POLICY_RR_INFO_COUNT;
+            const bool got = fixed && thread_info(self, THREAD_SCHED_RR_INFO, reinterpret_cast<thread_info_t>(&info), &n) == KERN_SUCCESS;
+            fprintf(stderr, "HakiosMetal: the completion waiter asked for fixed priority %d: %s; its base priority is %d\n", prio,
+                    fixed ? "set" : "refused, it keeps its class", got ? int(info.base_priority) : -1);
+            mach_port_deallocate(mach_task_self(), self);
+        }
+        if (!fixed && (q == nullptr || q[0] != '0')) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     }
 #endif
     std::unique_lock<std::mutex> g(lock_);

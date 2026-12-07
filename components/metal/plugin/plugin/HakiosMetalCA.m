@@ -2566,6 +2566,9 @@ hm_own_cache_dir(const char *dir)
 			setenv("HAKIOS_METAL_INFLIGHT", at + strlen("metal_inflight=") , 1);   /* (to the next space, atoi-style: strtoul stops there) */
 		}
 		if (hm_boot_arg_set("metal_waiter_qos=0")) setenv("HAKIOS_METAL_WAITER_QOS", "0", 1);
+		/* boot-arg metal_wprio=N: the completion waiter thread at fixed priority N (CoreAnimation's own threads have 54 and 55) instead of
+		 * the class USER_INTERACTIVE, which a daemon gets as USER_INITIATED, 37 (default: the class) */
+		if ((at = strstr(args, "metal_wprio=")) != NULL) setenv("HAKIOS_METAL_WAITER_PRIO", at + strlen("metal_wprio="), 1);
 		if (hm_boot_arg_set("metal_cache_read=0")) setenv("HAKIOS_METAL_CACHE_READ", "0", 1);
 		/* boot-arg metal_split_draws=N: a program but the window server gives the GPU its buffers in slices of about N draws (default 0: whole) */
 		if ((at = strstr(args, "metal_split_draws=")) != NULL && !hm_window_server()) setenv("HAKIOS_METAL_SPLIT_DRAWS", at + strlen("metal_split_draws="), 1);
@@ -7470,10 +7473,12 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 					 * the first pass began, between passes, after the last -- is the GPU doing something else (another process's
 					 * submission ahead of it in the one ring), the kernel's wait, or the commit's own delay: the number that tells a
 					 * heavy buffer from one that waited */
-					if (latency > 0.05 && cbPasses != 0) {
-						static unsigned slowTold;
+					/* (a buffer with no timed pass -- a blit, a compute, a pass the GPU's timestamps do not cover -- has the line too, with
+					 * its own count of 200: the interrupt-to-waiter time is the same measure for it) */
+					if (latency > 0.05) {
+						static unsigned slowTold, slowTold0;
 
-						if (slowTold++ < 400) {
+						if (cbPasses != 0 ? slowTold++ < 400 : slowTold0++ < 200) {
 							hm_print("fps: ... SLOW CB at uptime %.3f s: commit to completion %.0f ms; its %u timed passes took %.1f ms on the GPU and %.1f ms "
 								 "lay between them; %.0f ms of the rest is before its first pass or after its last (queued behind other work, or the commit's "
 								 "and the wake-up's own delay)\n", hm_now(), latency * 1e3, cbPasses, cbPassUs / 1e3, cbGapUs / 1e3,
