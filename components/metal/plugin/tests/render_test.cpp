@@ -4462,6 +4462,44 @@ TEST(a_draw_that_reads_its_target_gets_the_target_as_a_texture_and_a_barrier_bef
         CHECK(ot != nullptr && render::encodeInPass(next, fb, pass, wholeDraw(6), Bindings{}, Bindings{}, o.vsProgram->gpuAddress(), o.fsProgram->gpuAddress(),
                                                     ot->gpuAddress(), static_cast<uint8_t*>(ot->contents()), &owhy, ord, &plan, true));
         CHECK(invalidates(first) == 1 && invalidates(next) == 0);
+        // fbReadBarrierNoWait: the event alone, no wait for idle after it (nor before it, with the heavy form on too)
+        auto waits = [&](const pm4::Stream& st) {
+            uint32_t n = 0;
+            for (size_t i = 0; i < st.words().size();) {
+                const pm4::Header h = pm4::decode(st.words()[i]);
+                n += h.kind == pm4::Header::kCommand && h.opcode == CP_WAIT_FOR_IDLE;
+                i += 1 + h.count;
+            }
+            return n;
+        };
+        auto enc = [&](pm4::Stream& st, const render::Options& op, bool afterFetch) {
+            return ot != nullptr && render::encodeInPass(st, fb, pass, wholeDraw(6), Bindings{}, Bindings{}, o.vsProgram->gpuAddress(), o.fsProgram->gpuAddress(),
+                                                         ot->gpuAddress(), static_cast<uint8_t*>(ot->contents()), &owhy, op, &plan, afterFetch);
+        };
+        render::Options onw = ord, ohv = ord, ohvnw = ord;
+        onw.fbReadBarrierNoWait = true;
+        ohv.fbReadBarrierLight = false;
+        ohvnw.fbReadBarrierLight = false;
+        ohvnw.fbReadBarrierNoWait = true;
+        pm4::Stream nw, hv, hvnw, nwAfter;
+        CHECK(enc(nw, onw, false));
+        CHECK(enc(hv, ohv, false));
+        CHECK(enc(hvnw, ohvnw, false));
+        CHECK(enc(nwAfter, onw, true));
+        CHECK(invalidates(nw) == 1);
+        CHECK(waits(nw) + 1 == waits(first));
+        CHECK(waits(hv) == waits(first) + 1);
+        CHECK(waits(hvnw) == waits(nw));
+        CHECK(invalidates(nwAfter) == 0 && waits(nwAfter) == waits(next));
+        uint32_t nsc = 0;
+        for (size_t i = 0; i < nw.words().size();) {
+            const pm4::Header h = pm4::decode(nw.words()[i]);
+            if (h.kind == pm4::Header::kRegisters)
+                for (uint32_t k = 0; k < h.count; k++) if (h.reg + k == REG_A6XX_GRAS_SC_CNTL) nsc = nw.words()[i + 1 + k];
+            i += 1 + h.count;
+        }
+        CHECK_EQ((nsc & A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK) >> A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__SHIFT, uint32_t(FLUSH_PER_OVERLAP));
+        CHECK_EQ(uint32_t(CommandBuffer::kGmemFetchNoWait), 131072u);
         uint32_t sc = 0;
         for (size_t i = 0; i < next.words().size();) {
             const pm4::Header h = pm4::decode(next.words()[i]);
@@ -4500,6 +4538,31 @@ TEST(a_draw_that_reads_its_target_gets_the_target_as_a_texture_and_a_barrier_bef
         }
     }
     CHECK(inval != size_t(-1) && inval < draw);
+    {
+        // the sysmem barrier is untouched by fbReadBarrierNoWait
+        render::Options nwOpts = barrier;
+        nwOpts.fbReadBarrierNoWait = true;
+        Encoded e2(r, fb, pass, wholeDraw(6), nwOpts);
+        CHECK(e2.ok);
+        size_t flush2 = size_t(-1);
+        for (size_t i = e2.find(CP_EVENT_WRITE); i != size_t(-1); i = e2.find(CP_EVENT_WRITE, i + 1)) {
+            if ((e2.stream.words()[i + 1] & CP_EVENT_WRITE_0_EVENT__MASK) == PC_CCU_FLUSH_COLOR_TS &&
+                e2.stream.words()[i + 2] == uint32_t(e2.table->gpuAddress() + render::kTableFbReadFlushAt)) {
+                flush2 = i;
+                break;
+            }
+        }
+        const size_t draw2 = e2.find(CP_DRAW_INDX_OFFSET);
+        CHECK(flush2 != size_t(-1) && flush2 < draw2);
+        size_t inval2 = size_t(-1);
+        for (size_t i = e2.find(CP_EVENT_WRITE, flush2 == size_t(-1) ? 0 : flush2); i != size_t(-1); i = e2.find(CP_EVENT_WRITE, i + 1)) {
+            if ((e2.stream.words()[i + 1] & CP_EVENT_WRITE_0_EVENT__MASK) == CACHE_INVALIDATE) {
+                inval2 = i;
+                break;
+            }
+        }
+        CHECK(inval2 != size_t(-1) && inval2 < draw2);
+    }
     // ...and a draw that does not read its target has neither: the barrier is the fetch's
     Encoded plain(r, flatProgram(), pass, wholeDraw(6));
     bool plainFlush = false;

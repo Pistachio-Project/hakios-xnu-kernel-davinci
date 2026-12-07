@@ -511,6 +511,8 @@ struct Options {
                                        // the barrier alone, which orders nothing between one draw's own primitives
     bool fbReadBarrierLight = true;    // ...in GMEM the barrier as turnip's tu6_emit_flushes has it: CACHE_INVALIDATE then
                                        // the wait for idle (off: a wait for idle before it as well, as before)
+    bool fbReadBarrierNoWait = false;  // ...in GMEM the barrier as fd6_draw.cc's has it: the CACHE_INVALIDATE event alone, no wait for idle
+                                       // before or after it (it goes down the pipeline behind the draws before it); overrides fbReadBarrierLight=false
     bool tailDepthFlush = true;  // with a depth attachment: PC_CCU_FLUSH_DEPTH_TS writing a value + the wait for it
     bool tailLrzFlush = true;    // LRZ_FLUSH, 1 word
     bool tailCacheFlush = true;  // CACHE_FLUSH_TS + CP_WAIT_MEM_GTE, as compute's tail

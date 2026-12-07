@@ -1747,10 +1747,11 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // (the CACHE_INVALIDATE event goes down the pipeline behind the draws before it, as turnip's barrier has it -- its
     // events, then the one wait: the home screen's main pass, 117 draws in 56 tiles, 18.19 ms with a wait before it as
     // well, 17.57 without, its paths the same to the pixel, metal_gmem_cycle=0,1024@20, logs/085911-run.log)
+    // (fbReadBarrierNoWait: the event alone, as fd6_draw.cc's barrier for CoreAnimation's label shadows over icons on a642l -- "a UCHE invalidate alone" mended it; metal_gmem_off 131072)
     if (barrier && gmem != nullptr) {
-        if (!o.fbReadBarrierLight) stream.waitForIdle();
+        if (!o.fbReadBarrierLight && !o.fbReadBarrierNoWait) stream.waitForIdle();
         event(stream, CACHE_INVALIDATE);
-        stream.waitForIdle();
+        if (!o.fbReadBarrierNoWait) stream.waitForIdle();
     }
     if (barrier && gmem == nullptr) {
         stream.waitForIdle();
@@ -3493,6 +3494,7 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
     if (gmem && (gmemOff_ & (kGmemFetchNoBarrier | kGmemOrderAll))) encodeOptions.fbReadBarrier = false;
     if (gmem && (gmemOff_ & kGmemOrderAll)) encodeOptions.fbReadOrderAll = true;
     if (gmem && (gmemOff_ & kGmemHeavyBarrier)) encodeOptions.fbReadBarrierLight = false;
+    if (gmem && (gmemOff_ & kGmemFetchNoWait)) encodeOptions.fbReadBarrierNoWait = true;
     const bool afterFetch = joins && open_->lastFetched;
     // (a binned pass's draws are skipped by the tiles they miss: USE_VISIBILITY, which an override of 1 ignores)
     if (gmem && (options.gmemBinning || gmemBinning_) && queue_.binningOk() && options.gmemBinningStage < 3) encodeOptions.visCullUse = true;
@@ -3515,6 +3517,7 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         sysOptions.fbReadBarrier = options.fbReadBarrier;
         sysOptions.fbReadOrderAll = false;
         sysOptions.fbReadBarrierLight = options.fbReadBarrierLight;
+        sysOptions.fbReadBarrierNoWait = options.fbReadBarrierNoWait;
         if (!render::encodeInPass(bodySys, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, sysTable.gpuAddress(), sysTable.contents(), &why,
                                   sysOptions, nullptr, joins && open_->lastFetched, groupsSys)) {
             gmemClears_ = 0;
