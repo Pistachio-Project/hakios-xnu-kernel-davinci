@@ -9610,7 +9610,7 @@ hm_spec_cap(void)
 /* boot-arg metal_specsync=N (3 by default since run 010531 -- uber draws 148 -> 6, its 56k slow passes 12 -> 3, and a person
  * watching saw no glitch and no jitter at the first Control Center and Spotlight; 0: off, as before): 1 compiles an uber pipeline's new content in the draw that first needs it,
  * not behind it on a queue, once the compiles so far have shown themselves cheap (hm_spec_cheap); 2 asks for the bytes that
- * choose the path when the pipeline is made, not at its first draw; 3 is 2, and a new content's program is taken from the
+ * choose the path when the pipeline is made, not at its first draw; 3: the fold at the first draw as with 0, and a new content's program is taken from the
  * stage cache in the draw that first needs it (never compiled there: a content not in the cache is queued as with 0). The variants that drew 1072 of 1271 uber draws of run
  * 144100 on the uber shader (37 to 62 ms a pass) took 1 ms each to compile: it is the time they wait on their utility queues,
  * behind 0.15-1 s translations of the uber shader, that leaves the frames (fps: ... uber shader fallbacks) */
@@ -9705,7 +9705,9 @@ hm_spec_now(void)
 	_fsConstantCount = count < 64 ? count : 64;
 	memcpy(_fsConstants, constants, _fsConstantCount * sizeof(*constants));
 	_specialised = [[NSMutableDictionary alloc] init];
-	if (hm_spec_sync() >= 2) [self hakiosAskFold];
+	/* (2 only: with 3 every pipeline made asked for its fold -- 9 folds of 4.5 s CPU against 1, run 012737 -- and the light
+	 * windows ran some 3 fps under 0's, 41.9-44.5 against 46.6; 3 folds at the first draw, as 0 does) */
+	if (hm_spec_sync() == 2) [self hakiosAskFold];
 }
 
 /* the program for a draw whose fragment buffers are BUFFERS: the one compiled for what the deciding buffer holds, or
