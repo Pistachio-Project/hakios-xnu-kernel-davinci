@@ -4410,7 +4410,7 @@ hm_compress_rt_ok(void)
 }
 
 /*
- * Boot-arg metal_rt8=1 (an experiment; the default is metal_rt8=2, below): GPU-private intermediate render targets of RGBA16Float or RG16Float --
+ * Boot-arg metal_rt8=1 (an experiment, default off): GPU-private intermediate render targets of RGBA16Float or RG16Float --
  * Liquid Glass's blur and backdrop passes -- are stored as RGBA8Unorm or RG8Unorm, half the bytes to draw and to sample.
  * The texture still answers the format asked (pixelFormat); the core, and so the tex descriptor, the RB's MRT format, the
  * clears, the blends and the GMEM bytes a pixel, all follow the 8-bit format the texture really is (every one reads
@@ -4433,11 +4433,7 @@ hm_rt8_mode(void)
 {
 	static int mode = -1;
 
-	/* 2 by default since 2026-12-08: two rounds against the same build, 45.4/44.5 fps against 41.8/42.4, GPU 12.0/13.3 ms a frame
-	 * against 14.6/14.2, the heavy windows 47.2/40.8 against 37.2/38.2 (runs 095809, 102207 vs 095107, 101237): the main pass in
-	 * 28 tiles, not 56; a person watching 003116 (rt8=2 with metal_glass_lod=4) saw no wrong picture. (2026-11-27's black glass
-	 * backdrop with metal_rt8=2 + metal_glass_lod=4 was before c4af1eb2.) metal_rt8=0: off, as before */
-	if (mode < 0) mode = hm_boot_arg_set("metal_rt8=1") ? 1 : hm_boot_arg_set("metal_rt8=3") ? 3 : hm_boot_arg_set("metal_rt8=0") ? 0 : 2;
+	if (mode < 0) mode = hm_boot_arg_set("metal_rt8=1") ? 1 : hm_boot_arg_set("metal_rt8=2") ? 2 : hm_boot_arg_set("metal_rt8=3") ? 3 : 0;   /* off by default: with metal_rt8=2 + metal_glass_lod=4 (2026-11-27) Liquid Glass showed a black backdrop */
 	return mode;
 }
 static BOOL
