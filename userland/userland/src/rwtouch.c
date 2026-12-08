@@ -238,9 +238,12 @@ bench(void)
 		}
 		/* (the Weather and Calendar widgets on the first page moved Settings to the fourth row, first; the
 		 * old place, third row second, is Games now, and the drags after it pulled down Spotlight's search) */
+		/* (a tap 2 s after the home button that closed Control Center was lost once, run 220051: a second more
+		 * for SpringBoard to settle, and a press of 100 ms) */
+		usleep(1000000);
 		mark("open Settings (tap its icon: fourth row, first)");
 		post(HAKIOS_TOUCH_DOWN, 0.16, 0.685);
-		usleep(60000);
+		usleep(100000);
 		post(HAKIOS_TOUCH_UP, 0.16, 0.685);
 		usleep(4000000);
 		for (int k = 0; k < 5; k++) {
