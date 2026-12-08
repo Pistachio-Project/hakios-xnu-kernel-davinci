@@ -236,10 +236,12 @@ bench(void)
 			button(HAKIOS_BUTTON_HOME, 80);
 			usleep(2000000);
 		}
-		mark("open Settings (tap its icon: third row, second)");
-		post(HAKIOS_TOUCH_DOWN, 0.385, 0.57);
+		/* (the Weather and Calendar widgets on the first page moved Settings to the fourth row, first; the
+		 * old place, third row second, is Games now, and the drags after it pulled down Spotlight's search) */
+		mark("open Settings (tap its icon: fourth row, first)");
+		post(HAKIOS_TOUCH_DOWN, 0.16, 0.685);
 		usleep(60000);
-		post(HAKIOS_TOUCH_UP, 0.385, 0.57);
+		post(HAKIOS_TOUCH_UP, 0.16, 0.685);
 		usleep(4000000);
 		for (int k = 0; k < 5; k++) {
 			mark("Settings list scrolled down");
