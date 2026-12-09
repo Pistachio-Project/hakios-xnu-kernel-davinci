@@ -158,11 +158,13 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 
 /* when a finger last touched the screen, in absolute time */
 uint64_t hakios_touch_last;
+extern void hakios_cpufreq_hint(void);  /* board/cpufreq.c: the interface moves (gov_thermal=1; else nothing) */
 
 void
 hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 {
 	hakios_touch_last = mach_absolute_time();
+	hakios_cpufreq_hint();
 	touch_post(type, finger, x, y, true);
 }
 

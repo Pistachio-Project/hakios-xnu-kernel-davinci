@@ -9,6 +9,7 @@
 #define _IOKIT_MINIIOSURFACE_H
 
 #include <IOKit/IOService.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 
@@ -82,13 +83,18 @@ struct minisurf_shared {
 	uint8_t  reserved15[3];
 	uint64_t useCount;                      /* 0x18 two 32-bit counters, one per category */
 	uint32_t valuesSeed;                    /* 0x20 */
-	uint32_t ycbcrMatrix;                   /* 0x24 */
+	uint32_t ycbcrMatrix;                   /* 0x24 (iOS 27: the wiring assertion count, which nothing here counts) */
 	uint32_t valuesSize;                    /* 0x28 room needed to fetch the values; 0 = none */
 	uint8_t  pixelSizeCasting;              /* 0x2c */
 	uint8_t  displayable;                   /* 0x2d */
 	uint8_t  sysMemOnly;                    /* 0x2e */
 	uint8_t  reserved2f;
-	uint8_t  attachments[0x70];             /* 0x30 the "bulk attachments" */
+	/*
+	 * 0x30 the "bulk attachments": 0x70 bytes at 0x30 (15 fields) as Darwin 16.5's IOSurface lays them out; iOS 26/27's
+	 * has 22 fields in 0x84 bytes at 0x34 instead (and the YCbCr matrix is the byte at 0x3a of them). The area is
+	 * large enough for both; MiniIOSurface.cpp's attachmentBase() picks the one the clients use.
+	 */
+	uint8_t  attachments[0x88];
 };
 
 struct minisurf_aux {
@@ -131,7 +137,17 @@ public:
 	 */
 	IOBufferMemoryDescriptor *      snapshot;
 	uint32_t                        snapshotSeed;
+	/*
+	 * (boot-arg snap_hold=1) snapshotLock serializes a new write lock with the snapshot copy, `writers` counts the write
+	 * locks taken and not yet released by any client, and the snapshot is not copied again while there are any: the seed
+	 * changes at lock time, before the pixels are ready. NULL (snap_hold=0, the default): the copy is made when the seed
+	 * differs, as before.
+	 */
+	IOLock *                        snapshotLock;
+	uint32_t                        writers;
+	bool                            refreshSnapshot(void);  /* true: the snapshot was copied again (call it with the GPU lock held) */
 	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; BoardGPU.cpp) */
+	uint32_t                        cpuSynced;      /* ...the one a lock last waited for and took out of the processor's cache (surf_lock_sync) */
 	/*
 	 * The display's driver is copying the pixels to the panel (MiniIOMobileFramebuffer show()): a submission that has the
 	 * GPU draw into them waits until it is done (BoardGPU.cpp submit). The window server draws its next frame into the
@@ -218,6 +234,8 @@ extern "C" void MiniIOSurfaceVolatile(uint32_t * idle, uint64_t * idleBytes, uin
 void            MiniIOSurfaceScanoutSize(uint32_t width, uint32_t height);
 /* Clear the memory that is kept of surfaces that are gone, for the next ones: when the caller has a moment. */
 void            MiniIOSurfaceClearKept(void);
+/* (surf_lock_sync) locks that found the GPU's drawing newer than the cache, those that had to wait, the time they waited in us; zeroed by the call */
+void            MiniIOSurfaceLockReport(uint64_t * syncs, uint64_t * waits, uint64_t * waitedUs);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);

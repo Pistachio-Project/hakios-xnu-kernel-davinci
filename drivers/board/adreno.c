@@ -137,6 +137,7 @@ bool a618_gpu_irq_on(void);
 void a618_gpu_noticed(uint32_t fence);
 uint32_t a618_gpu_last(void);
 void a618_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
+uint64_t a618_gpu_ring_wait(void);
 uint32_t a618_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
 void a618_gpu_fence_times(uint32_t fence, uint64_t out[8]);
 void a618_gpu_watchdog(void);
@@ -3868,6 +3869,13 @@ hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 	gpu_timed_count = 0;
 }
 
+/* ns the last hakios_gpu_submit() calls waited for ring space (a618 only), cleared by asking; under the GPU lock */
+uint64_t
+hakios_gpu_ring_wait(void)
+{
+	return gpu_is_a618() ? a618_gpu_ring_wait() : 0;
+}
+
 /*
  * Command buffers for the 3D core to run, in order: each an address and a count of words. As
  * Linux's a6xx_submit puts them in the ring. Returns the submission's number; 0: the ring is
@@ -5525,6 +5533,24 @@ bool hakios_display_te_alive(void);
 
 static vm_offset_t te_top, te_pp, te_itear, te_intf;
 static void (*te_callback)(uint64_t at);
+/*
+ * The display's underruns (a test of whether the pipe's fetch kept up), seen at each refresh interrupt: the top block's status has
+ * them whether enabled or not (Linux dpu_hw_interrupts.c reads it whole, clears it whole, then masks it with the enabled ones):
+ * INTF_0..3 UNDERRUN = BIT(24), BIT(26), BIT(28), BIT(30). Read and cleared here, counted: hakios_display_underruns().
+ */
+#define TE_INTF_UNDERRUNS       (1u << 24 | 1u << 26 | 1u << 28 | 1u << 30)
+static uint64_t te_underruns, te_underrun_at[16];
+
+/* The refresh interrupts that found an underrun so far, and when the first 16 of them came (mach_absolute_time) */
+uint64_t hakios_display_underruns(uint64_t at[16]);
+uint64_t
+hakios_display_underruns(uint64_t at[16])
+{
+	for (int i = 0; at != NULL && i < 16; i++) {
+		at[i] = te_underrun_at[i];
+	}
+	return __atomic_load_n(&te_underruns, __ATOMIC_SEQ_CST);
+}
 static bool te_attached;
 static uint64_t te_spurious, te_intf_count;
 
@@ -5539,6 +5565,14 @@ te_handler(__unused void *context, __unused uint32_t intid)
 
 		if (status & TE_PP0_RD_PTR) {
 			wr(te_top + TE_INTR_CLEAR, TE_PP0_RD_PTR);
+		}
+		if (status & TE_INTF_UNDERRUNS) {
+			uint64_t k = __atomic_fetch_add(&te_underruns, 1, __ATOMIC_SEQ_CST);
+
+			if (k < 16) {
+				te_underrun_at[k] = at;
+			}
+			wr(te_top + TE_INTR_CLEAR, status & TE_INTF_UNDERRUNS);
 		}
 		if (istatus) {
 			wr(te_itear + TE_ITEAR_CLEAR, istatus);

@@ -2130,6 +2130,18 @@ static volatile bool gpu_pm_low;
 static uint32_t gpu_pm_event;
 static uint32_t gpu_pm_on, gpu_pm_idle_ms = 80, gpu_pm_floor = 4;
 static bool gpu_pm_dark;
+/*
+ * NAP (boot-arg gpu_nap_ms=N; default 0: off): N ms after the last submission is done the core is asked for its lowest level
+ * (gpu_nap_low, folded into gpu_level_apply), and a618_gpu_submit puts it back, synchronously, before the work reaches the ring.
+ */
+static TUNABLE(uint32_t, gpu_nap_ms, "gpu_nap_ms", 8);   /* default 8 since 2026-12-09 (davinci A/B: no fps cost; gpu_nap_ms=0 turns it off) */
+static volatile bool gpu_nap_low;
+static uint32_t gpu_nap_event;
+static struct {
+	uint64_t wakes, wake_total_ns, wake_max_ns, naps, fails;
+} gpu_nap_stat;
+static void gpu_nap_wake(void);
+static void gpu_nap_thread(void *arg, wait_result_t result);
 static struct {
 	uint64_t at, ticks[GPU_SPEEDS];
 	uint32_t changes, busy, looks, submissions_seen;
@@ -2692,6 +2704,123 @@ llc_scids(void)
 /* ---- step 20: the 3D core's registers, its command processor started, its first command ------------------- */
 
 /*
+ * HARDWARE CLOCK GATING (boot-arg gpu_hwcg=1; default 0: as before, the blocks' clocks are left as the reset leaves them).
+ * linux/kgsl a6xx_hwcg_set(on) for the A615 family (a615_hwcg_regs in adreno_a6xx.c, which the A618 uses: adreno_is_a615_family):
+ * the per-block RBBM_CLOCK_* registers (SP, TP, UCHE, RB, CCU, RAC, TSE/RAS, GPC, VFD, HLSQ, GMU_GX) tell each block to gate its
+ * own clock when it has nothing to do (the mode words, with the hysteresis and delay in the HYST/DELAY words), and the top
+ * switch RBBM_CLOCK_CNTL (0x8aa8aa82 for the A618) arms it. It is done by the host with the GMU up, as kgsl does it: the GMU's own
+ * AO clock gating (GMU_AO_GMU_CGC_*: 0x222, 0x111, 0x555 for the A615 family) first, then the SP clock off
+ * (GMU_GX_SPTPRAC_CLOCK_CONTROL bit 0), the table, the SP clock on, and the top switch. Nothing here changes a PLL, a rail or a
+ * frequency: the registers only let logic that is idle stop toggling. The GX rail must be on (these registers are inside the
+ * GX domain): step_core_start has the core powered.
+ * Not redone after a reset because this driver has none (a618_gpu_recover is false: the GPU is brought up once, by the steps);
+ * gpu_hwcg_apply() is idempotent and is the one place to call if a recover is ever added.
+ */
+static TUNABLE(uint32_t, gpu_hwcg, "gpu_hwcg", 1);   /* default 1 since 2026-12-09 (davinci A/B: no fps cost; gpu_hwcg=0 turns it off) */
+#define RBBM_CLOCK_CNTL         GPU_WORD(0x00ae)
+#define RBBM_CLOCK_CNTL_ON      0x8aa8aa82u     /* kgsl __get_rbbm_clock_cntl_on(), not an A630 or A610/A612 */
+#define GMU_GX_SPTPRAC_CLOCK_CONTROL GMU_WORD(0x0080)
+#define GMU_AO_GMU_CGC_MODE_CNTL GMU_WORD(0x9309)
+#define GMU_AO_GMU_CGC_DELAY_CNTL GMU_WORD(0x930a)
+#define GMU_AO_GMU_CGC_HYST_CNTL GMU_WORD(0x930b)
+static const struct {
+	uint32_t word, value;
+} a618_hwcg[] = {
+	{ 0x000b0, 0x02222222 },	/* rbbm_clock_cntl_sp0 */
+	{ 0x000b4, 0x02222220 },	/* rbbm_clock_cntl2_sp0 */
+	{ 0x000b8, 0x00000080 },	/* rbbm_clock_delay_sp0 */
+	{ 0x000bc, 0x0000f3cf },	/* rbbm_clock_hyst_sp0 */
+	{ 0x000c0, 0x02222222 },	/* rbbm_clock_cntl_tp0 */
+	{ 0x000c1, 0x02222222 },	/* rbbm_clock_cntl_tp1 */
+	{ 0x000c4, 0x22222222 },	/* rbbm_clock_cntl2_tp0 */
+	{ 0x000c5, 0x22222222 },	/* rbbm_clock_cntl2_tp1 */
+	{ 0x000c8, 0x22222222 },	/* rbbm_clock_cntl3_tp0 */
+	{ 0x000c9, 0x22222222 },	/* rbbm_clock_cntl3_tp1 */
+	{ 0x000cc, 0x00022222 },	/* rbbm_clock_cntl4_tp0 */
+	{ 0x000cd, 0x00022222 },	/* rbbm_clock_cntl4_tp1 */
+	{ 0x000e0, 0x77777777 },	/* rbbm_clock_hyst_tp0 */
+	{ 0x000e1, 0x77777777 },	/* rbbm_clock_hyst_tp1 */
+	{ 0x000e4, 0x77777777 },	/* rbbm_clock_hyst2_tp0 */
+	{ 0x000e5, 0x77777777 },	/* rbbm_clock_hyst2_tp1 */
+	{ 0x000e8, 0x77777777 },	/* rbbm_clock_hyst3_tp0 */
+	{ 0x000e9, 0x77777777 },	/* rbbm_clock_hyst3_tp1 */
+	{ 0x000ec, 0x00077777 },	/* rbbm_clock_hyst4_tp0 */
+	{ 0x000ed, 0x00077777 },	/* rbbm_clock_hyst4_tp1 */
+	{ 0x000d0, 0x11111111 },	/* rbbm_clock_delay_tp0 */
+	{ 0x000d1, 0x11111111 },	/* rbbm_clock_delay_tp1 */
+	{ 0x000d4, 0x11111111 },	/* rbbm_clock_delay2_tp0 */
+	{ 0x000d5, 0x11111111 },	/* rbbm_clock_delay2_tp1 */
+	{ 0x000d8, 0x11111111 },	/* rbbm_clock_delay3_tp0 */
+	{ 0x000d9, 0x11111111 },	/* rbbm_clock_delay3_tp1 */
+	{ 0x000dc, 0x00011111 },	/* rbbm_clock_delay4_tp0 */
+	{ 0x000dd, 0x00011111 },	/* rbbm_clock_delay4_tp1 */
+	{ 0x0010b, 0x22222222 },	/* rbbm_clock_cntl_uche */
+	{ 0x0010c, 0x22222222 },	/* rbbm_clock_cntl2_uche */
+	{ 0x0010d, 0x22222222 },	/* rbbm_clock_cntl3_uche */
+	{ 0x0010e, 0x00222222 },	/* rbbm_clock_cntl4_uche */
+	{ 0x00110, 0x00000004 },	/* rbbm_clock_hyst_uche */
+	{ 0x0010f, 0x00000002 },	/* rbbm_clock_delay_uche */
+	{ 0x000f0, 0x22222222 },	/* rbbm_clock_cntl_rb0 */
+	{ 0x000f4, 0x00002222 },	/* rbbm_clock_cntl2_rb0 */
+	{ 0x000f8, 0x00002020 },	/* rbbm_clock_cntl_ccu0 */
+	{ 0x000f9, 0x00002220 },	/* rbbm_clock_cntl_ccu1 */
+	{ 0x000fa, 0x00002220 },	/* rbbm_clock_cntl_ccu2 */
+	{ 0x000fb, 0x00002220 },	/* rbbm_clock_cntl_ccu3 */
+	{ 0x00100, 0x00040f00 },	/* rbbm_clock_hyst_rb_ccu0 */
+	{ 0x00101, 0x00040f00 },	/* rbbm_clock_hyst_rb_ccu1 */
+	{ 0x00102, 0x00040f00 },	/* rbbm_clock_hyst_rb_ccu2 */
+	{ 0x00103, 0x00040f00 },	/* rbbm_clock_hyst_rb_ccu3 */
+	{ 0x00104, 0x05022022 },	/* rbbm_clock_cntl_rac */
+	{ 0x00105, 0x00005555 },	/* rbbm_clock_cntl2_rac */
+	{ 0x00106, 0x00000011 },	/* rbbm_clock_delay_rac */
+	{ 0x00107, 0x00445044 },	/* rbbm_clock_hyst_rac */
+	{ 0x00108, 0x04222222 },	/* rbbm_clock_cntl_tse_ras_rbbm */
+	{ 0x00114, 0x00222222 },	/* rbbm_clock_mode_gpc */
+	{ 0x00111, 0x00002222 },	/* rbbm_clock_mode_vfd */
+	{ 0x0010a, 0x00000000 },	/* rbbm_clock_hyst_tse_ras_rbbm */
+	{ 0x00116, 0x04104004 },	/* rbbm_clock_hyst_gpc */
+	{ 0x00113, 0x00000000 },	/* rbbm_clock_hyst_vfd */
+	{ 0x0011c, 0x00000000 },	/* rbbm_clock_delay_hlsq */
+	{ 0x00109, 0x00004000 },	/* rbbm_clock_delay_tse_ras_rbbm */
+	{ 0x00115, 0x00000200 },	/* rbbm_clock_delay_gpc */
+	{ 0x00112, 0x00002222 },	/* rbbm_clock_delay_vfd */
+	{ 0x00117, 0x00000002 },	/* rbbm_clock_delay_hlsq_2 */
+	{ 0x0011b, 0x00002222 },	/* rbbm_clock_mode_hlsq */
+	{ 0x00118, 0x00000222 },	/* rbbm_clock_cntl_gmu_gx */
+	{ 0x00119, 0x00000111 },	/* rbbm_clock_delay_gmu_gx */
+	{ 0x0011a, 0x00000555 },	/* rbbm_clock_hyst_gmu_gx */
+};
+
+static void
+gpu_hwcg_apply(void)
+{
+	uint32_t before, after, sp;
+
+	if (!gpu_hwcg || !gx_on()) {
+		return;
+	}
+	before = rd(gpu.base + RBBM_CLOCK_CNTL);
+	if (before == RBBM_CLOCK_CNTL_ON) {
+		hakios_say("adreno: gpu_hwcg=1: RBBM_CLOCK_CNTL already %#x, nothing to do\n", before);
+		return;
+	}
+	wr(gmu.base + GMU_AO_GMU_CGC_MODE_CNTL, 0x00000222);
+	wr(gmu.base + GMU_AO_GMU_CGC_DELAY_CNTL, 0x00000111);
+	wr(gmu.base + GMU_AO_GMU_CGC_HYST_CNTL, 0x00000555);
+	sp = rd(gmu.base + GMU_GX_SPTPRAC_CLOCK_CONTROL);
+	wr(gmu.base + GMU_GX_SPTPRAC_CLOCK_CONTROL, sp & ~1u);          /* the SP clock off while its gating is written */
+	for (unsigned i = 0; i < sizeof(a618_hwcg) / sizeof(a618_hwcg[0]); i++) {
+		wr(gpu.base + GPU_WORD(a618_hwcg[i].word), a618_hwcg[i].value);
+	}
+	wr(gmu.base + GMU_GX_SPTPRAC_CLOCK_CONTROL, rd(gmu.base + GMU_GX_SPTPRAC_CLOCK_CONTROL) | 1u);
+	wr(gpu.base + RBBM_CLOCK_CNTL, RBBM_CLOCK_CNTL_ON);
+	after = rd(gpu.base + RBBM_CLOCK_CNTL);
+	hakios_say("adreno: gpu_hwcg=1: %u gating registers written (sptprac clock control was %#x), RBBM_CLOCK_CNTL %#x -> %#x "
+	    "(wanted %#x)%s\n", (unsigned)(sizeof(a618_hwcg) / sizeof(a618_hwcg[0])), sp, before, after, RBBM_CLOCK_CNTL_ON,
+	    after == RBBM_CLOCK_CNTL_ON ? "" : ": DOES NOT HOLD");
+}
+
+/*
  * linux a6xx_gpu.c hw_init with the A618's values (a6xx_catalog.c: prim_fifo_threshold, the
  * defaults of the A615 family; UBWC 2.0 with highest bank bit 14: ubwc_config.c for sm7150), less
  * clock gating, the protection of registers against user programs and interrupts: those matter
@@ -2717,6 +2846,7 @@ step_core_start(void)
 		put(&gpu, "address mode: 64 bits", GPU_WORD(address_modes[i]), 1);
 	}
 	put(&gpu, "rbbm_vbif_client_qos_cntl", RBBM_VBIF_CLIENT_QOS_CNTL, 3);
+	gpu_hwcg_apply();               /* (gpu_hwcg=1 only) */
 	llc_scids();
 	put(&gpu, "rbbm_perfctr_gpu_busy_masked", RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffff);
 	put64(&gpu, "uche_write_range_max", UCHE_WRITE_RANGE_MAX, 0x1fffffffff000ull + 0xfc0);
@@ -3224,6 +3354,18 @@ a618_gpu_last(void)
 	return gpu_fence;
 }
 
+/* ns this thread has waited for ring space in a618_gpu_submit since it was last asked (under the GPU lock): taken and cleared by the user client */
+static uint64_t gpu_ring_wait_ns;
+
+uint64_t
+a618_gpu_ring_wait(void)
+{
+	uint64_t ns = gpu_ring_wait_ns;
+
+	gpu_ring_wait_ns = 0;
+	return ns;
+}
+
 /*
  * Command buffers for the 3D core to run, in order: each an address and a count of words, put
  * in the ring as linux a6xx_submit puts them. Returns the submission's number; 0: the ring is
@@ -3233,13 +3375,23 @@ uint32_t
 a618_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
 	uint32_t wanted = 16 + 4 * count, room = 0;
+	uint64_t ring_began = 0;
 
 	for (int i = 0; i < 20000; i++) {
 		room = (rd(gpu.base + CP_RB_RPTR) + RING_WORDS - ring_at - 1) % RING_WORDS;
 		if (room >= wanted) {
 			break;
 		}
+		if (ring_began == 0) {
+			ring_began = mach_absolute_time();
+		}
 		sleep_us(100);
+	}
+	if (ring_began != 0) {
+		uint64_t ns;
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - ring_began, &ns);
+		gpu_ring_wait_ns += ns;         /* (under the GPU lock, like the call itself) */
 	}
 	if (room < wanted) {
 		return 0;
@@ -3248,6 +3400,9 @@ a618_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 		gpu_fence = 1;
 	}
 	gpu_submissions++;
+	if (gpu_nap_ms != 0) {
+		gpu_nap_wake();         /* (before the ring is written: the core is back at its level before it sees the work) */
+	}
 	gpu_submitted_at = mach_absolute_time();
 	if (gpu_pm_low) {
 		thread_wakeup((event_t)&gpu_pm_event);  /* (pm_gpu=1: the core was let down while idle: up to the top before the work is done) */
@@ -3577,6 +3732,11 @@ gpu_keep(void)
 			hakios_say("adreno: pm_gpu=1: the 3D core's level by its load (idle %u ms: lowest; busy: %u MHz; floor level %u)\n",
 			    gpu_pm_idle_ms, gpu_speeds[gpu_speed].khz / 1000, gpu_pm_floor);
 		}
+		if (gpu_nap_ms != 0 && kernel_thread_start(gpu_nap_thread, NULL, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+			hakios_say("adreno: gpu_nap_ms=%u: the 3D core is asked for its lowest level after that long without work, "
+			    "and back before the next submission\n", gpu_nap_ms);
+		}
 		PE_parse_boot_argn("adreno_clk", &clock_log, sizeof(clock_log));
 		if (clock_log && kernel_thread_start(gpu_clock_thread, NULL, &thread) == KERN_SUCCESS) {
 			thread_deallocate(thread);
@@ -3801,6 +3961,9 @@ gpu_level_apply(const char *why)
 	if (gpu_pm_level != 0 && gpu_pm_level < want) {
 		want = gpu_pm_level;
 	}
+	if (gpu_nap_low) {
+		want = 1;       /* (gpu_nap_ms: only ever lowers) */
+	}
 	if (want < 1) {
 		want = 1;
 	}
@@ -3973,6 +4136,92 @@ gpu_pm_thread(__unused void *arg, __unused wait_result_t result)
 			gpu_pm_stat.changes = 0;
 			gpu_pm_stat.busy = gpu_pm_stat.looks = gpu_pm_stat.submissions_seen = 0;
 			said = now;
+		}
+	}
+}
+
+/*
+ * NAP (gpu_nap_ms=N). What is gated, and what is not: the 3D core's clock (gpu_cc_gx_gfx3d_clk and its RCG) belongs to the GMU's
+ * firmware, which sets it with the rail's voltage from the DCVS request (OOB_DCVS, the one the thermal limiter uses); the host
+ * cannot stop that clock behind the firmware's back (it would also stall the GMU's own accesses to the GX domain, and the firmware
+ * would still think the old level is running). So nap is "drop to the lowest OPP": level 1, 180 MHz and its voltage, by exactly the
+ * request gpu_level_apply makes for the thermal cap. It never raises anything: the nap only lowers min(asked, thermal cap,
+ * governor), and waking removes the nap and asks for that same min again. Idle means: no submission for N ms, the last one's fence
+ * written, and RBBM_STATUS not busy, checked under gpu_dcvs_lock, which a618_gpu_submit also takes (before gpu_submitted_at is set),
+ * so a submission cannot slip in between the check and the drop. The fine-grained gating of the idle blocks is gpu_hwcg's.
+ * The wake is timed with mach_absolute_time (the OOB handshake polls every 100 us, so expect 100 us to some ms; the line
+ * "adreno: nap:" every 5 s has the average and the largest, in us).
+ */
+static void
+gpu_nap_wake(void)
+{
+	uint64_t t0, ns;
+
+	lck_mtx_lock(&gpu_dcvs_lock);
+	gpu_submitted_at = mach_absolute_time();        /* (under the lock: the nap thread's check of it cannot be stale) */
+	if (gpu_nap_low) {
+		t0 = mach_absolute_time();
+		gpu_nap_low = false;
+		if (gpu_level_apply(NULL)) {
+			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+			gpu_nap_stat.wakes++;
+			gpu_nap_stat.wake_total_ns += ns;
+			if (ns > gpu_nap_stat.wake_max_ns) {
+				gpu_nap_stat.wake_max_ns = ns;
+			}
+		} else {
+			gpu_nap_low = true;     /* (the GMU did not answer: still down, to be asked again by the next submission) */
+			gpu_nap_stat.fails++;
+		}
+	}
+	lck_mtx_unlock(&gpu_dcvs_lock);
+}
+
+static void
+gpu_nap_thread(__unused void *arg, __unused wait_result_t result)
+{
+	uint64_t said = mach_absolute_time(), period;
+
+	nanoseconds_to_absolutetime(5 * NSEC_PER_SEC, &period);
+	for (;;) {
+		uint64_t now, deadline;
+		uint32_t wait_ms = gpu_nap_ms < 2 ? 1 : gpu_nap_ms / 2;
+
+		if (gpu_nap_low) {
+			wait_ms = 1000;         /* (a submission wakes the core itself; this is for the log line) */
+		}
+		clock_interval_to_deadline(wait_ms, NSEC_PER_MSEC, &deadline);
+		assert_wait_deadline((event_t)&gpu_nap_event, THREAD_UNINT, deadline);
+		thread_block(THREAD_CONTINUE_NULL);
+		if (!gpu_kept) {
+			(void)thread_terminate(current_thread());
+			thread_block(THREAD_CONTINUE_NULL);
+		}
+		if (!gpu_nap_low && a618_gpu_idle_ms() >= gpu_nap_ms) {
+			lck_mtx_lock(&gpu_dcvs_lock);
+			if (!gpu_nap_low && gpu_kept && gpu_applied > 1 && a618_gpu_idle_ms() >= gpu_nap_ms &&
+			    a618_gpu_done(gpu_fence) && gx_on() && !(rd(gpu.base + RBBM_STATUS) & RBBM_STATUS_BUSY)) {
+				gpu_nap_low = true;
+				if (gpu_level_apply(NULL)) {
+					gpu_nap_stat.naps++;
+				} else {
+					gpu_nap_low = false;
+					gpu_nap_stat.fails++;
+				}
+			}
+			lck_mtx_unlock(&gpu_dcvs_lock);
+		}
+		now = mach_absolute_time();
+		if (now - said >= period) {
+			said = now;
+			if (gpu_nap_stat.naps != 0 || gpu_nap_stat.fails != 0) {
+				hakios_say("adreno: nap: gpu_nap_ms=%u: %llu naps, %llu wakes, wake avg %llu us, max %llu us, %llu failed; now %s\n",
+				    gpu_nap_ms, gpu_nap_stat.naps, gpu_nap_stat.wakes,
+				    gpu_nap_stat.wakes ? gpu_nap_stat.wake_total_ns / gpu_nap_stat.wakes / 1000 : 0,
+				    gpu_nap_stat.wake_max_ns / 1000, gpu_nap_stat.fails, gpu_nap_low ? "napping (lowest level)" : "awake");
+				gpu_nap_stat.naps = gpu_nap_stat.wakes = gpu_nap_stat.wake_total_ns = gpu_nap_stat.wake_max_ns =
+				    gpu_nap_stat.fails = 0;
+			}
 		}
 	}
 }

@@ -84,6 +84,27 @@ hakios_alloc_note(const char * who, uint32_t selector, int64_t delta)
 }
 
 extern "C" void MiniIOSurfaceSuspects(char * buf, size_t len);
+extern "C" int MiniIOMobileFramebufferScanoutHolds(const MiniIOSurface * s);
+extern "C" uint64_t MiniIOMobileFramebufferSinceFlipUs(void);
+/*
+ * Boot-arg gpu_scanout_wait=1: a submission that draws into the surface the display let go of last (fb_scanout=2 ring 2: the one
+ * before the panel's, released once its successor's flip is taken over) waits until it is let go, 34 ms at most. Counted either way
+ * (and one that draws into the panel's own surface, which it cannot wait for: its successor needs this submission's frame).
+ * gpu_scanout_wait=2 (the default since run 152109): one that draws into the panel's own surface waits too, 50 ms at most, until
+ * the next flip lets it go. That was the black area and the torn frames at an application's launch and in the app switcher
+ * (backboardd drawing into the surface on the panel 12 to 54 ms after its flip): gone by eye, 13 to 65 waits per 5 s, 3 to 6 ms
+ * each on average, 23 ms at most, none given up. gpu_scanout_wait=0: no wait (as before).
+ */
+static TUNABLE(uint32_t, gGPUScanoutWait, "gpu_scanout_wait", 2);
+struct scanout_hit {
+	char name[17];
+	uint8_t which;
+	uint32_t pid, sid, fence, drawn, bos, sinceFlip, flags;
+};
+static struct scanout_hit gScanoutHits[8];
+static unsigned gScanoutHitCount;
+#define GPU_SCANOUT_WAIT_MS     34
+#define GPU_SCANOUT_HELD_MS     50
 extern "C" void MiniIOSurfaceExtra(uint64_t * snapshots, uint64_t * held, uint64_t * kept);
 /* The 5 s `memtop` lines: how many of the IOKit objects that hold memory there are alive, and what of it our own drivers know of
  * (the IOKit tag's total is in the memtags line; what is neither here nor in the GPU and surface figures is somebody else's) */
@@ -220,6 +241,7 @@ extern "C" void hakios_gpu_irq_wake(void);
 extern "C" void hakios_gpu_irq_wake_fence(uint32_t fence);
 uint32_t hakios_gpu_last(void);
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
+uint64_t hakios_gpu_ring_wait(void);
 void hakios_gpu_report(const char * why);
 bool hakios_gpu_recover(void);
 void hakios_gpu_stop(void);
@@ -439,7 +461,67 @@ static struct {
 	uint32_t made, given_again;             /* buffers of their own made for programs, and of those kept ones given again */
 	uint64_t making;                        /* ... and the time it took to make the others */
 	uint32_t shownWaits;                    /* submissions that waited for the display's copy of a surface they draw into */
+	uint32_t heldWrites, prevWrites;        /* submissions that drew into the surface on the panel / the one before it, still held */
+	uint32_t prevWaits, prevTimeouts;       /* ... of the latter, those that waited (gpu_scanout_wait=1), and those that gave up */
+	uint64_t prevWaited, prevWaitedMax;     /* ns */
 } gGPUStat;
+
+/*
+ * Where a submission stalls, per 5 s window (printed with the submissions summary), and any single one over 50 ms at once.
+ * Under gGPULock, all of it: the time to take the lock is measured outside it and noted once it is held.
+ */
+enum { STALL_LOCK_WAIT, STALL_LOCK_HELD, STALL_RING_WAIT, STALL_SHOWN_WAIT, STALL_KINDS };
+#define STALL_SAY_US 50000
+static struct { uint64_t n, total, max, at; } gStall[STALL_KINDS];     /* us; at: uptime ms of the max */
+static const char * const gStallName[STALL_KINDS] = { "LOCK WAIT", "LOCK HELD", "RING WAIT", "SHOWN WAIT" };
+
+static void
+stallNote(int kind, uint64_t ns, const char * program)
+{
+	uint64_t us = ns / NSEC_PER_USEC, now;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+	gStall[kind].n++;
+	gStall[kind].total += us;
+	if (us >= gStall[kind].max) {
+		gStall[kind].max = us;
+		gStall[kind].at = now / NSEC_PER_MSEC;
+	}
+	if (us > STALL_SAY_US) {
+		IOLog("HakiosGPU: STALL %s %llu us at %llu ms (program %s)\n", gStallName[kind], us, now / NSEC_PER_MSEC, program);
+	}
+}
+
+/* gGPULock taken, the time it took noted; *heldFrom: when it was got (stallUnlock() notes how long it was held) */
+static void
+stallLock(uint64_t * heldFrom, const char * program)
+{
+	uint64_t began = mach_absolute_time(), ns;
+
+	IOLockLock(gGPULock);
+	*heldFrom = mach_absolute_time();
+	absolutetime_to_nanoseconds(*heldFrom - began, &ns);
+	stallNote(STALL_LOCK_WAIT, ns, program);
+}
+
+static uint64_t
+heldNs(uint64_t heldFrom)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time() - heldFrom, &ns);
+	return ns;
+}
+
+static void
+stallUnlock(uint64_t heldFrom, const char * program)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time() - heldFrom, &ns);
+	stallNote(STALL_LOCK_HELD, ns, program);
+	IOLockUnlock(gGPULock);
+}
 
 /*
  * Boot-arg gpu_wait=N: how a wait for the core spends its time between two looks. 0: spinning 200 us (as before: a thread that
@@ -1711,10 +1793,7 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 		/* the copy made with the surface (MiniIOSurface.h `snapshot`), again if its maker has written it since */
 		IOBufferMemoryDescriptor * copy = s->snapshot;
 
-		if (s->shared()->seed != s->snapshotSeed) {
-			memcpy(copy->getBytesNoCopy(), s->kpixels, (size_t) length);
-			s->snapshotSeed = s->shared()->seed;
-		}
+		s->refreshSnapshot();   /* (again if its maker has written it since; with snap_hold, not while a writer holds it) */
 		uint64_t mapped = copy->getLength();
 
 		request->size = mapped;
@@ -1902,7 +1981,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	uint64_t addresses[GPU_SUBMIT_CMDS];
 	const uint8_t * kernels[GPU_SUBMIT_CMDS];
 	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
-	uint64_t began, nanos, again, enteredNs;
+	uint64_t began, nanos, again, enteredNs, heldFrom = 0, shownBegan = 0;
 	IOReturn ret = kIOReturnBadArgument;
 
 	absolutetime_to_nanoseconds(mach_absolute_time(), &enteredNs);
@@ -1923,7 +2002,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		ret = kIOReturnVMError;
 		goto out;
 	}
-	IOLockLock(gGPULock);
+	stallLock(&heldFrom, fProcName);
 	/*
 	 * A surface this submission draws into that the display's driver is copying to the panel right now: waited for, the
 	 * lock let go meanwhile (MiniIOSurface shownReading). A copy takes some 10 ms at most; past GPU_SHOWN_WAIT_MS the
@@ -1944,15 +2023,101 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		}
 		if (waited == 0) {
 			gGPUStat.shownWaits++;
+			shownBegan = mach_absolute_time();
 		}
-		IOLockUnlock(gGPULock);
+		stallUnlock(heldFrom, fProcName);
 		delay_for_interval(100, NSEC_PER_USEC);
-		IOLockLock(gGPULock);
+		stallLock(&heldFrom, fProcName);
+	}
+	if (shownBegan != 0) {
+		uint64_t ns;
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - shownBegan, &ns);
+		stallNote(STALL_SHOWN_WAIT, ns, fProcName);
+	}
+	{
+		/* the surfaces the display may still fetch (MiniIOMobileFramebufferScanoutHolds), drawn into: counted, and waited for */
+		int worst = 0;
+		uint64_t began = mach_absolute_time();
+		bool waited = false;
+
+		for (uint32_t i = 0; i < request->nr_bos; i++) {
+			struct gpu_buffer * b = buffer(bos[i].handle);
+			uint32_t flags = bos[i].flags;
+
+			if (b != NULL && b->surface != NULL &&
+			    ((flags & MSM_SUBMIT_BO_WRITE) != 0 || (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
+				int h = MiniIOMobileFramebufferScanoutHolds(b->surface);
+				if (h != 0) {
+					/* who draws into a surface the panel may still fetch: the first ones of each 5 s, said with the summary */
+					unsigned k = gScanoutHitCount++;
+
+					if (k < 8) {
+						struct scanout_hit * x = &gScanoutHits[k];
+
+						memcpy(x->name, fProcName, sizeof(x->name));
+						x->pid = fPid;
+						x->sid = b->surface->sid;
+						x->which = (uint8_t) h;
+						x->fence = request->fence;
+						x->drawn = b->surface->drawn;
+						x->bos = request->nr_bos;
+						x->sinceFlip = (uint32_t) MiniIOMobileFramebufferSinceFlipUs();
+						x->flags = flags;
+					}
+				}
+				worst = h == 1 || worst == 1 ? 1 : (h != 0 ? h : worst);
+			}
+		}
+		if (worst == 1) {
+			gGPUStat.heldWrites++;
+		} else if (worst == 2) {
+			gGPUStat.prevWrites++;
+		}
+		/* gpu_scanout_wait=2: the panel's own surface too, until the flip after it has taken over (backboardd draws its next
+		 * frame into the surface on the panel when its frames come late: torn pictures, black bands with clear2d) */
+		const uint64_t limit = (worst == 1 ? GPU_SCANOUT_HELD_MS : GPU_SCANOUT_WAIT_MS) * NSEC_PER_MSEC;
+
+		while ((worst == 2 && gGPUScanoutWait != 0) || (worst == 1 && gGPUScanoutWait >= 2)) {
+			uint64_t ns;
+			bool still = false;
+
+			absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+			if (ns >= limit) {
+				gGPUStat.prevTimeouts++;
+				break;
+			}
+			waited = true;
+			stallUnlock(heldFrom, fProcName);
+			delay_for_interval(100, NSEC_PER_USEC);
+			stallLock(&heldFrom, fProcName);
+			for (uint32_t i = 0; i < request->nr_bos && !still; i++) {
+				struct gpu_buffer * b = buffer(bos[i].handle);
+				uint32_t flags = bos[i].flags;
+
+				still = b != NULL && b->surface != NULL &&
+				    ((flags & MSM_SUBMIT_BO_WRITE) != 0 || (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0) &&
+				    MiniIOMobileFramebufferScanoutHolds(b->surface) >= worst;
+			}
+			if (!still) {
+				break;
+			}
+		}
+		if (waited) {
+			uint64_t ns;
+
+			absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+			gGPUStat.prevWaits++;
+			gGPUStat.prevWaited += ns;
+			gGPUStat.prevWaitedMax = ns > gGPUStat.prevWaitedMax ? ns : gGPUStat.prevWaitedMax;
+		}
 	}
 	if (gGPUFairMs != 0 && fYields && fLastFence != 0 && !hakios_gpu_done(fLastFence)) {
 		uint64_t waited = mach_absolute_time();
 
+		stallNote(STALL_LOCK_HELD, (heldNs(heldFrom)), fProcName);   /* (gpuWait() lets the lock go while it waits: what was held ends here) */
 		(void)gpuWait(fLastFence, gGPUFairMs);
+		heldFrom = mach_absolute_time();
 		gGPUFairWaits++;
 		gGPUFairWaited += mach_absolute_time() - waited;
 	}
@@ -1962,7 +2127,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		uint64_t waited = mach_absolute_time();
 
 		if (last >= 2 && !hakios_gpu_done(last - 1)) {
+			stallNote(STALL_LOCK_HELD, (heldNs(heldFrom)), fProcName);   /* (gpuWait() lets the lock go while it waits: what was held ends here) */
 			(void)gpuWait(last - 1, gGPUPrioMs);
+			heldFrom = mach_absolute_time();
 			gGPUPrioWaits++;
 			gGPUPrioWaited += mach_absolute_time() - waited;
 		}
@@ -2002,12 +2169,10 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			 * surface under a lock since, and then out of the cache; never merely because time has passed, which
 			 * would copy whatever the maker has drawn into that memory since */
 			if (s->snapshot != NULL && b->memory == s->snapshot) {
-				if (seed == s->snapshotSeed) {
+				if (!s->refreshSnapshot()) {
 					continue;
 				}
-				memcpy(s->snapshot->getBytesNoCopy(), s->kpixels, (size_t) s->info.allocSize);
-				s->snapshotSeed = seed;
-				b->seed = seed;
+				b->seed = s->snapshotSeed;
 				b->pushed = began;
 			} else if (seed == b->seed && !b->seen && began - b->pushed < again) {
 				continue;
@@ -2058,7 +2223,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 				IOLog("HakiosGPU: command buffer %u of a submission: buffer %u, offset %u, %u bytes, %u relocations: not taken\n",
 				    i, cmds[i].submit_idx, cmds[i].submit_offset, cmds[i].size, cmds[i].nr_relocs);
 			}
-			IOLockUnlock(gGPULock);
+			stallUnlock(heldFrom, fProcName);
 			goto out;
 		}
 		addresses[count] = b->address + cmds[i].submit_offset;
@@ -2070,7 +2235,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		if (gpuRefusalSaid()) {
 			IOLog("HakiosGPU: a submission of %u command buffers, none of them for this GPU: not taken\n", request->nr_cmds);
 		}
-		IOLockUnlock(gGPULock);
+		stallUnlock(heldFrom, fProcName);
 		goto out;
 	}
 	{
@@ -2091,6 +2256,13 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		gGPUReported = !hakios_gpu_recover();
 		if (!gGPUReported) {
 			request->fence = hakios_gpu_submit(addresses, words, count);
+		}
+	}
+	{
+		uint64_t ringNs = hakios_gpu_ring_wait();       /* (the wait for room in the ring, a618_gpu_submit(), under the lock) */
+
+		if (ringNs != 0) {
+			stallNote(STALL_RING_WAIT, ringNs, fProcName);
 		}
 	}
 	if (request->fence != 0) {
@@ -2188,8 +2360,39 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		    gGPUStat.waits, gGPUStat.waits ? waiting / NSEC_PER_USEC / gGPUStat.waits : 0, gGPUStat.over,
 		    gGPUStat.surfaces, gGPUStat.surfaces ? taking / NSEC_PER_USEC / gGPUStat.surfaces : 0, fBufferCount,
 		    fBufferBytes >> 20, gGPUStat.shownWaits);
+		{
+			char said[STALL_KINDS][96];
+
+			for (int k = 0; k < STALL_KINDS; k++) {
+				snprintf(said[k], sizeof(said[k]), "%llu avg %llu max %llu us (at %llu ms)", gStall[k].n,
+				    gStall[k].n ? gStall[k].total / gStall[k].n : 0, gStall[k].max, gStall[k].at);
+			}
+			IOLog("HakiosGPU: stalls in these 5 s: lock wait %s; lock held %s; ring wait %s; shown wait %s\n", said[STALL_LOCK_WAIT],
+			    said[STALL_LOCK_HELD], said[STALL_RING_WAIT], said[STALL_SHOWN_WAIT]);
+			bzero(gStall, sizeof(gStall));
+		}
+		for (unsigned k = 0; k < gScanoutHitCount && k < 8; k++) {
+			const struct scanout_hit * x = &gScanoutHits[k];
+
+			IOLog("HakiosGPU: hit %s[%u] f%u sid %u %s drawn %u bos %u flags %#x flip %u us ago\n", x->name, x->pid, x->fence, x->sid,
+			    x->which == 1 ? "panel" : "prev", x->drawn, x->bos, x->flags, x->sinceFlip);
+		}
+		gScanoutHitCount = 0;
+		printf("HakiosGPU: scanout: %u submissions drew into the surface on the panel, %u into the one before it still held; %u of "
+		    "those waited (gpu_scanout_wait=%u), %llu us on average, %llu at most, %u gave up at %u ms\n", gGPUStat.heldWrites,
+		    gGPUStat.prevWrites, gGPUStat.prevWaits, gGPUScanoutWait, gGPUStat.prevWaits ? gGPUStat.prevWaited / gGPUStat.prevWaits / 1000 : 0,
+		    gGPUStat.prevWaitedMax / 1000, gGPUStat.prevTimeouts, GPU_SCANOUT_WAIT_MS);
 		IOLog("HakiosGPU: gpu memory: %lld buffers of all clients, %lld MB, of which %lld MB kept for reuse; pages free %u, wired %u (%u MB)\n", gAllBuffers,
 		    gAllBufferBytes >> 20, gAllKeptBytes >> 20, vm_page_free_count, vm_page_wire_count, (unsigned) (((uint64_t) vm_page_wire_count * PAGE_SIZE) >> 20));
+		{
+			uint64_t syncs, waits, waitedUs;
+
+			MiniIOSurfaceLockReport(&syncs, &waits, &waitedUs);
+			if (syncs != 0 || waits != 0) {
+				IOLog("HakiosGPU: surface locks (surf_lock_sync): %llu found the GPU's drawing newer than the cache, %llu of them waited for it, %llu us each\n",
+				    syncs, waits, waits ? waitedUs / waits : 0);
+			}
+		}
 		{
 			char held[200] = "";
 			size_t n = 0;
@@ -2238,7 +2441,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		}
 		bzero(&gGPUStat, sizeof(gGPUStat));
 	}
-	IOLockUnlock(gGPULock);
+	stallUnlock(heldFrom, fProcName);
 	ret = request->fence != 0 ? kIOReturnSuccess : kIOReturnTimeout;
 out:
 	if (bos != NULL) {

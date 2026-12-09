@@ -22,6 +22,7 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/board/input.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
@@ -536,8 +537,21 @@ static bool park_wanted;
  * at the speed it had, with GOV_HEADROOM_PCT to spare: up at once, to the top at once from GOV_UP_BUSY, and down
  * only after GOV_DOWN_LOOKS looks wanted it, to the most any of them wanted. A group with a core the kernel has
  * not got -- the small one, whose core 0 is the loader's, serving the flash while the kernel runs -- stays at
- * its top row. Not with thermal=2, which holds the rows back itself. At the run's end every group is put back
- * at its top row (hakios_ddr_quiesce, on every way back).
+ * its top row. Not with thermal=2, which holds the rows back itself, unless boot-arg gov_thermal=1 (default 1 since
+ * 2026-12-09; gov_thermal=0: as said): then the governor runs under thermal=2 too, thermal.c giving a governed group a ceiling
+ * (hakios_cpufreq_pm_cap) instead of writing its row, and the governor never asks above it; and while the interface
+ * moves (hakios_cpufreq_hint(), below) no governed group stays below gov_hint_pct of its top speed. At the run's end
+ * every group is put back at its top row (hakios_ddr_quiesce, on every way back).
+ *
+ * gov_loader_group=1 (boot-arg, with gov_thermal=1; default 0): the group with a core of the loader's (bootcpu=: core 0, which
+ * spins serving the flash's reads, load not seen) is governed too, never below pm_foreign_pct (default 45) of its top speed;
+ * default: it stays at its top row, or thermal.c's, as before. A lower clock there makes each flash read through the loader
+ * (ufs_native=0) slower: the loader's core looks for a request with a counted spin, and a ReadBlocks takes its time at its speed.
+ *
+ * gov_thermal=1 (boot-arg; default 1 since 2026-12-09, 0 turns it off): see above. gov_hint_pct=N (boot-arg and sysctl kern.hakios.gov_hint_pct; default
+ * 100, 0 to 100): the floor, in percent of a group's top speed, while the interface moved in the last GOV_HINT_MS.
+ * Every 5 s a line "tl: gov_thermal" tells each group's row and MHz now, its mean and lowest, its mean while the
+ * interface moved and while it did not, the ceiling thermal gave it, and how many hints came.
  */
 #define GOV_HEADROOM_PCT        125
 #define GOV_UP_BUSY             90
@@ -548,6 +562,9 @@ static struct gov_group {
 	uint32_t rows, khz[GOV_ROWS], top, row, down_looks, down_most;
 	uint32_t cores;                 /* the kernel's cores in it, by cpu number */
 	uint64_t looks_at[GOV_ROWS];    /* (for the log: how many looks at each row) */
+	/* gov_thermal=1: since the last "tl: gov_thermal" line */
+	uint64_t gt_looks, gt_khz, gt_still_looks, gt_still_khz, gt_move_looks, gt_move_khz;
+	uint32_t gt_min_khz;
 	/* pm_gov=1 (below): */
 	uint32_t cap;                   /* the thermal limiter's row, the most that may be asked (thermal=2) */
 	uint32_t want;                  /* what the load asks for, before the caps */
@@ -556,6 +573,23 @@ static struct gov_group {
 	uint64_t boosts, looks_pm;
 } gov[CPUFREQ_GROUPS];
 static bool gov_on;
+/*
+ * gov_thermal=1 (the plain governor under thermal=2, held under thermal.c's ceiling, and the hint). On by default since
+ * 2026-12-09; gov_thermal=0: the governor is then what it was (off with thermal=2).
+ */
+#define GOV_HINT_MS             200             /* the interface counts as moving this long after a hint */
+#define GOV_HINT_PCT            100
+static uint32_t gov_thermal = 1;                /* boot-arg gov_thermal; default 1 since 2026-12-09 (davinci A/B: no fps cost), gov_thermal=0 turns it off */
+static uint32_t gov_loader_group;               /* boot-arg gov_loader_group (with gov_thermal=1): the group with the loader's core governed too */
+static bool gov_thermal_active;                 /* gov_thermal=1, and the plain governor is the one running (pm_gov has its own touch boost) */
+static uint32_t gov_hint_pct = GOV_HINT_PCT;    /* boot-arg and sysctl kern.hakios.gov_hint_pct */
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_hint_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_hint_pct, 0,
+    "the governed groups' floor while the interface moves, in % of their top speed (gov_thermal=1)");
+static volatile uint64_t gov_hint_at;           /* mach_absolute_time() of the last hint */
+static uint64_t gov_hint_span;                  /* GOV_HINT_MS in absolute time */
+static uint64_t gov_hints;                      /* hints since the last "tl: gov_thermal" line */
+static uint32_t gov_looks_moving, gov_looks_all;        /* ... and the looks under one, of all looks */
 
 static LCK_GRP_DECLARE(gov_lock_group, "hakios-cpugov");
 static LCK_MTX_DECLARE(gov_lock, &gov_lock_group);
@@ -684,15 +718,51 @@ hakios_cpufreq_pm_cap(uint32_t domain, uint32_t row)
 {
 	struct gov_group *g;
 
-	if (!pm_gov || !gov_on || domain >= CPUFREQ_GROUPS || gov[domain].base == 0) {
+	if (!(pm_gov || gov_thermal_active) || !gov_on || domain >= CPUFREQ_GROUPS || gov[domain].base == 0) {
 		return false;
 	}
 	g = &gov[domain];
 	lck_mtx_lock(&gov_lock);
 	g->cap = row;
-	pm_apply(g, g->was_boosted);
+	if (pm_gov) {
+		pm_apply(g, g->was_boosted);
+	} else if (g->row > MIN(row, g->top)) {
+		/* (gov_thermal=1: a ceiling come down under the row: there at once, not at the next look) */
+		gov_set(g, MIN(row, g->top));
+		g->down_looks = 0;
+		g->down_most = 0;
+	}
 	lck_mtx_unlock(&gov_lock);
 	return true;
+}
+
+/*
+ * thermal.c's way in (hakios_thermal_init, read_table()): true when the governor has group D under gov_thermal=1, and TOP is its top row. The
+ * group's row goes up and down with its load by the time thermal.c looks, so its top is this one, not what the register reads then.
+ * False (and TOP untouched) for everything else: with gov_thermal=0 and with pm_gov=1 as before.
+ */
+bool
+hakios_cpufreq_governed(uint32_t domain, uint32_t *top)
+{
+	if (!gov_thermal_active || !gov_on || domain >= CPUFREQ_GROUPS || gov[domain].base == 0) {
+		return false;
+	}
+	*top = gov[domain].top;
+	return true;
+}
+
+/*
+ * The interface moves: a touch sample (input.c hakios_touch_post), a frame handed to the panel (MiniIOMobileFramebuffer
+ * present()). Any context but an interrupt's; cheap. Nothing unless gov_thermal=1.
+ */
+void
+hakios_cpufreq_hint(void)
+{
+	if (!gov_thermal_active) {
+		return;
+	}
+	gov_hint_at = mach_absolute_time();
+	os_atomic_inc(&gov_hints, relaxed);
 }
 
 /* the groups the kernel has every core of: their tables, and the governor on (cpufreq=1 has raised them) */
@@ -709,6 +779,9 @@ gov_start(void)
 	pm_gov = false;
 	PE_parse_boot_argn("cpu_gov", &on, sizeof(on));
 	PE_parse_boot_argn("thermal", &thermal, sizeof(thermal));
+	PE_parse_boot_argn("gov_thermal", &gov_thermal, sizeof(gov_thermal));
+	PE_parse_boot_argn("gov_hint_pct", &gov_hint_pct, sizeof(gov_hint_pct));
+	PE_parse_boot_argn("gov_loader_group", &gov_loader_group, sizeof(gov_loader_group));
 	PE_parse_boot_argn("pm_gov", &pm_gov, sizeof(pm_gov));
 	PE_parse_boot_argn("pm_floor_pct", &pm_floor_pct, sizeof(pm_floor_pct));
 	PE_parse_boot_argn("pm_soft_start", &pm_soft_start, sizeof(pm_soft_start));
@@ -722,10 +795,12 @@ gov_start(void)
 		on = 1;
 		thermal = 0;            /* (the limiter hands its rows over: hakios_cpufreq_pm_cap()) */
 	}
-	if (!on || thermal >= 2) {
+	if (!on || (thermal >= 2 && !gov_thermal)) {
 		printf("cpufreq: every group at its top row (%s)\n", !on ? "cpu_gov=0" : "thermal=2 holds them back itself");
 		return;
 	}
+	gov_thermal_active = gov_thermal != 0 && !pm_gov;
+	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
 	for (unsigned int i = 0; i < topology->num_cpus && i < 32; i++) {
 		int d = domain_of(topology->cpus[i].phys_id);
 
@@ -738,8 +813,8 @@ gov_start(void)
 		struct gov_group *g = &gov[d];
 		uint32_t top_khz = 0;
 
-		if (had[d] == 0 || (had[d] != board->cpufreq.domain_cores[d] && !pm_gov)) {
-			continue;               /* (none of ours, or a core of the loader's in it) */
+		if (had[d] == 0 || (had[d] != board->cpufreq.domain_cores[d] && !pm_gov && !(gov_thermal_active && gov_loader_group))) {
+			continue;               /* (none of ours, or a core of the loader's in it, unless gov_loader_group=1) */
 		}
 		g->foreign = had[d] != board->cpufreq.domain_cores[d];
 		g->cap = UINT32_MAX;
@@ -761,7 +836,8 @@ gov_start(void)
 		g->row = MIN(rd(g->base + layout->perf_state), g->top);
 		g->want = g->row;
 		gov_on = true;
-		printf("cpufreq: group %u (cores %#x) by its load%s: %u rows, %u to %u MHz%s\n", d, g->cores, pm_gov ? " (pm_gov=1)" : "",
+		printf("cpufreq: group %u (cores %#x) by its load%s: %u rows, %u to %u MHz%s\n", d, g->cores,
+		    pm_gov ? " (pm_gov=1)" : gov_thermal_active ? " (gov_thermal=1: under thermal's ceiling, hint floor held)" : "",
 		    g->rows, g->khz[0] / 1000, g->khz[g->top] / 1000, g->foreign ? ", a core of the loader's: held at no less than pm_foreign_pct" : "");
 	}
 }
@@ -770,6 +846,14 @@ gov_start(void)
 static void
 gov_look(const uint32_t *busy)
 {
+	const uint64_t hint = gov_hint_at;
+	const bool moving = gov_thermal_active && hint != 0 && mach_absolute_time() - hint < gov_hint_span;
+
+	if (gov_thermal_active) {
+		lck_mtx_lock(&gov_lock);        /* (against thermal.c's ceiling: hakios_cpufreq_pm_cap) */
+		gov_looks_all++;
+		gov_looks_moving += moving;
+	}
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
 		struct gov_group *g = &gov[d];
 		uint32_t most = 0, want, need;
@@ -789,6 +873,17 @@ gov_look(const uint32_t *busy)
 		if (most >= GOV_UP_BUSY) {
 			want = g->top;
 		}
+		if (gov_thermal_active) {
+			/* the interface moves: not below the floor; and never above thermal's ceiling, which has the last word */
+			if (moving) {
+				want = MAX(want, pm_row_at_pct(g, MIN(gov_hint_pct, 100u)));
+			}
+			if (g->foreign) {
+				/* the loader's core, spinning on the flash's requests, is not seen: pm_foreign_pct at least */
+				want = MAX(want, pm_row_at_pct(g, MIN(pm_foreign_pct, 100u)));
+			}
+			want = MIN(want, MIN(g->cap, g->top));
+		}
 		if (want >= g->row) {
 			gov_set(g, want);
 			g->down_looks = 0;
@@ -801,8 +896,59 @@ gov_look(const uint32_t *busy)
 				g->down_most = 0;
 			}
 		}
+		if (gov_thermal_active) {
+			uint32_t khz;
+
+			if (g->row > MIN(g->cap, g->top)) {
+				gov_set(g, MIN(g->cap, g->top));
+				g->down_looks = 0;
+				g->down_most = 0;
+			}
+			khz = g->khz[g->row];
+			g->gt_looks++;
+			g->gt_khz += khz;
+			g->gt_min_khz = g->gt_min_khz == 0 ? khz : MIN(g->gt_min_khz, khz);
+			if (moving) {
+				g->gt_move_looks++;
+				g->gt_move_khz += khz;
+			} else {
+				g->gt_still_looks++;
+				g->gt_still_khz += khz;
+			}
+		}
 		g->looks_at[g->row]++;
 	}
+	if (gov_thermal_active) {
+		lck_mtx_unlock(&gov_lock);
+	}
+}
+
+/* gov_thermal=1: the 5 s line, then the counters start again */
+static void
+gov_report_thermal(void)
+{
+	char line[400];
+	size_t at = 0;
+
+	line[0] = '\0';
+	for (uint32_t d = 0; d < CPUFREQ_GROUPS && at < sizeof(line) - 120; d++) {
+		struct gov_group *g = &gov[d];
+
+		if (g->base == 0 || g->gt_looks == 0) {
+			continue;
+		}
+		at += (size_t)snprintf(line + at, sizeof(line) - at,
+		    " g%u row %u/%u %u MHz (ceiling row %u, lowest %u, mean %llu, while moving %llu, while still %llu MHz);", d, g->row, g->top,
+		    g->khz[g->row] / 1000, MIN(g->cap, g->top), g->gt_min_khz / 1000, g->gt_khz / g->gt_looks / 1000,
+		    g->gt_move_looks ? g->gt_move_khz / g->gt_move_looks / 1000 : 0ull,
+		    g->gt_still_looks ? g->gt_still_khz / g->gt_still_looks / 1000 : 0ull);
+		g->gt_looks = g->gt_khz = g->gt_still_looks = g->gt_still_khz = g->gt_move_looks = g->gt_move_khz = 0;
+		g->gt_min_khz = 0;
+	}
+	hakios_tl("tl: gov_thermal: %llu hints, %u of %u looks while the interface moved (floor %u%%);%s\n", gov_hints, gov_looks_moving,
+	    gov_looks_all, MIN(gov_hint_pct, 100u), line);
+	gov_hints = 0;
+	gov_looks_moving = gov_looks_all = 0;
 }
 
 /* pm_gov=1: a look (see above). NOW is mach_absolute_time(). */
@@ -970,7 +1116,7 @@ static void
 park_thread(void *arg __unused, wait_result_t wr __unused)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
-	uint64_t idle_before[MAX_CPUS] = { 0 }, then = mach_absolute_time(), said = then, said_pm = then, ten;
+	uint64_t idle_before[MAX_CPUS] = { 0 }, then = mach_absolute_time(), said = then, said_pm = then, said_gt = then, ten;
 	uint32_t big = 0, all = 0, calm = 0;
 	bool parked;
 
@@ -1067,6 +1213,10 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		if (pm_gov && gov_on && now - said_pm >= ten / 2) {
 			gov_report_pm();
 			said_pm = now;
+		}
+		if (gov_thermal_active && gov_on && now - said_gt >= ten / 2) {
+			gov_report_thermal();
+			said_gt = now;
 		}
 		if (now - said >= ten) {
 			char rows[96] = "";

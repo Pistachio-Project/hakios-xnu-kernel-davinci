@@ -46,6 +46,7 @@ said(const char *format, ...)
 #pragma GCC diagnostic ignored "-Wformat"
 LCK_MTX_DECLARE(hakios_rsc_lock, 0);       /* (board/soc.c's, which this test does not take in: the RPMh slots' lock) */
 #define printf said
+void hakios_cpufreq_hint(void) { }
 #include "board/input.c"
 #undef printf
 #pragma GCC diagnostic pop
