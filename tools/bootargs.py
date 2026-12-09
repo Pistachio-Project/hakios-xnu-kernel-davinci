@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Documentation/boot-args.md, written from the kernel's sources: every boot argument the kernel reads, where it is
-read, and what the comment beside it says.
+"""Documentation/boot-args.md, written from the sources: every boot argument read by the kernel, the drivers, init, the
+injected userland libraries and the Metal plug-in, where it is read, and what the comment beside it says.
 
   tools/bootargs.py              print the reference
   tools/bootargs.py --write      write Documentation/boot-args.md
   tools/bootargs.py --check      fail if Documentation/boot-args.md is not what the sources say (`make check`)
 
 A boot argument is found by its read (PE_parse_boot_argn, PE_parse_boot_arg_str, TUNABLE) in
-kernel/overlay and in the lines kernel/patches add. Its description is the comment in the same file that
+kernel/overlay (drivers/, ... included) and in the lines kernel/patches add; in userland/, components/ and init/ by
+the helpers that read kern.bootargs (boot_arg, boot_arg_is, boot_arg_is_set, boot_arg_number, hm_boot_arg_set,
+hm_boot_arg_uint) and by strstr(args|arguments, "name=..."). Its description is the comment in the same file that
 names it as `name=`: so an argument is documented by writing that comment, once, where the code is.
+
+What no comment can say (a measured result, a run id, a status) goes in Documentation/boot-args.notes, kept by hand and
+never rewritten: one `name: text` per line (a line that starts with a space carries on the one above; `#` starts a
+comment line). The text is appended to every row of that argument; `file::name: text` limits it to one file.
 """
 import re
 import sys
@@ -30,6 +36,13 @@ def overlay_files():
                 yield path, prefix + str(path.relative_to(base))
 PATCHES = ROOT / 'kernel/patches'
 OUT = ROOT / 'Documentation/boot-args.md'
+NOTES = ROOT / 'Documentation/boot-args.notes'
+# where the other readers are: the Darwin side's libraries, the Metal plug-in and the other components, init
+USER_DIRS = ('userland', 'components', 'init')
+USER_READ = re.compile(r'\bstrstr\(\s*(?:args|arguments)\s*,\s*"([A-Za-z0-9_]+)|'
+                       r'\b(?:hm_)?boot_arg(?:_is_set|_set|_is|_number|_uint)?\(\s*(?:(?:args|arguments)\s*,\s*)?"([A-Za-z0-9_]+)')
+LINE_COMMENT = re.compile(r'(?<![:"])//[^\n]*')
+NOTE = re.compile(r'^(?:(\S+?)::)?([A-Za-z0-9_]+):\s*(.*)$')
 
 READ = re.compile(r'(?:PE_parse_boot_argn|PE_parse_boot_arg_str|PE_parse_boot_arg)\(\s*"([A-Za-z0-9_]+)"|'
                   r'TUNABLE(?:_WRITEABLE|_DEV_WRITEABLE|_DT)?\([^;]*?"([A-Za-z0-9_]+)"')
@@ -100,6 +113,44 @@ def describe(name, lines):
     return best[:300].rstrip() + ('…' if len(best) > 300 else '')
 
 
+def user_files():
+    for top in USER_DIRS:
+        for path in sorted((ROOT / top).rglob('*')):
+            if path.is_file() and path.suffix in SOURCES + ('.mm', '.hpp') and 'tests' not in path.relative_to(ROOT).parts:
+                yield path
+
+
+def collect_user(found):
+    """The readers outside the kernel's tree: userland/, components/, init/"""
+    for path in user_files():
+        text = path.read_text(errors='replace')
+        code = LINE_COMMENT.sub('', COMMENT.sub(lambda m: '\n' * m.group(0).count('\n'), text))
+        names = sorted({a or b for a, b in USER_READ.findall(code)})
+        if names:
+            lines = comment_lines(text)
+            found[str(path.relative_to(ROOT))] = {name: describe(name, lines) for name in names}
+
+
+def read_notes():
+    """{(file or None, name): text} from Documentation/boot-args.notes"""
+    notes, key = {}, None
+    if not NOTES.exists():
+        return notes
+    for line in NOTES.read_text().split('\n'):
+        if line.startswith('#') or not line.strip():
+            continue
+        if line[0] in ' \t' and key:
+            notes[key] += ' ' + line.strip()
+            continue
+        match = NOTE.match(line)
+        if match:
+            key = (match.group(1), match.group(2))
+            notes[key] = match.group(3).strip()
+        else:
+            print(f'Documentation/boot-args.notes: not `name: text`, left out: {line[:60]}', file=sys.stderr)
+    return notes
+
+
 def collect():
     """{file: {name: description}} over the overlay and the patches' added lines."""
     found = {}
@@ -124,6 +175,7 @@ def collect():
             if names:
                 comments = comment_lines(text)
                 found.setdefault(file, {}).update({name: describe(name, comments) for name in sorted(set(names))})
+    collect_user(found)
     return found
 
 
@@ -142,6 +194,10 @@ AREAS = [
     ('Storage and file systems', (B + 'ufs', B + 'virtio_blk', B + 'sparse', B + 'image', B + 'apfs_check', 'bsd/miscfs/',
                                   'bsd/dev/memdev', 'bsd/vfs/')),
 ]
+AREAS.append(('Darwin userland: injected libraries and programs', ('userland/',)))
+AREAS.append(('Metal plug-in', ('components/metal/',)))
+AREAS.append(('Other components: audio, brightness, tweaks, wallpaper ...', ('components/',)))
+AREAS.append(('init', ('init/',)))
 REST = 'Kernel core, processes and diagnostics'
 
 
@@ -157,13 +213,23 @@ def cell(text):
 
 
 def render(found):
+    notes = read_notes()
+    known = {(None, n) for names in found.values() for n in names} | {(f, n) for f, names in found.items() for n in names}
+    stale = sorted(k[1] for k in notes if k not in known)
+    if stale:
+        print('Documentation/boot-args.notes names no boot argument the sources read: ' + ', '.join(stale), file=sys.stderr)
+    for file, names in found.items():
+        for name, text in names.items():
+            extra = ' '.join(t for t in (notes.get((None, name)), notes.get((file, name))) if t)
+            if extra:
+                names[name] = (text + ' ' if text else '') + extra
     total = sum(len(names) for names in found.values())
     bare = sum(1 for names in found.values() for text in names.values() if not text)
     out = ['# Boot arguments',
            '',
-           '<!-- GENERATED by tools/bootargs.py from kernel/overlay and kernel/patches: do not edit. `make docs` rewrites it. -->',
+           '<!-- GENERATED by tools/bootargs.py from the sources (kernel/overlay, kernel/patches, init, userland, components) and Documentation/boot-args.notes: do not edit. `make docs` rewrites it. -->',
            '',
-           f'Every boot argument the kernel reads: {total} of them, by the file that reads them. The text is the comment',
+           f'Every boot argument the system reads: {total} of them, by the file that reads them. The text is the comment',
            'beside the code, so the file named in each heading has the full explanation.',
            '',
            '- Pass them with `--boot-arg NAME=VALUE` to the boot tool, or in the loader\'s command line.',
@@ -171,6 +237,7 @@ def render(found):
            '  hardware do nothing until asked.',
            *([f'- {bare} arguments have no comment naming them yet and show "—".'] if bare else []),
            '- To document an argument, write a comment with `name=` in it next to where it is read, then run `make docs`.',
+           '- Measured results and statuses go in `Documentation/boot-args.notes` (`name: text`), which `make docs` keeps.',
            '- Apple\'s own boot arguments (`debug=`, `serial=`, `-v` ...) work as in any XNU and are not listed.',
            '']
     by_area = {}

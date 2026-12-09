@@ -1,0 +1,36 @@
+# Hand-written notes for Documentation/boot-args.md: what no source comment says (measured results, run ids, status).
+# tools/bootargs.py appends the text to the argument's row(s); `make docs` never rewrites this file.
+#   name: text               every row of that argument
+#   file::name: text         only the row under that file
+# A line that starts with a space carries on the line above. A name no source reads is reported when the reference is made.
+# "davinci A/B" figures are ui_bench fps on the Mi 9T; the A/B base was 51.9 / 51.5 fps.
+
+sb_sweep: Default is 0 (accepted as such). The icon keeps a 1 s tick instead of a display link asking for 10..120 a second (preferred 10), whose ticks are the 100 ms commits of an idle ui_bench. Log: "hakios: Clock icon: sweepsSecondHand answers NO" at the start, "... answered NO for the first time" when SpringBoard first asks.
+sb_clip_hold: Seen in 2 of 18 closes on 01.12 (clipped to the upper 46%, the "half" of the close animation). Status: opt-in, no fps effect expected.
+sb_focus: UIFocusSystem's focus search was 48 % of the main thread's samples in turns of 30 ms and more (frames of 25 to 60 ms as a page swipe begins and ends); the arrow keys between home-screen icons are lost with =0. Status: opt-in.
+sb_pages: Ten swipes there and back: frames over 20 ms 33-35 (930-993 ms in them) -> 15 (465 ms). davinci A/B: 51.4 fps (base 51.9/51.5, no fps change; the gain is in swipe frames). Status: opt-in.
+ca_warm_bg: Without it, on the first boot after the Metal plug-in's compiler changed (cold stage cache), two uber shaders took 14 s each and every process that asked +[CADisplay displays] meanwhile was refused and aborted in query_displays. The addresses are iOS 27.2's cache. davinci A/B: 50.5 fps (below base 51.9/51.5). Status: rejected for fps, opt-in for cold-cache first boots only.
+waitstack: Also waitstack=sb (SpringBoard's main thread through each run-loop turn longer than WS_TURN_MS), waitstack=sbfull (also every sample's whole stack) and waitstack=metal (a profile of where the window server's threads spend time inside the Metal plug-in: innermost HakiosMetal frame, its caller, the pc when outside it; a few hundred keys instead of waitstack=1's running stacks, whose table overflowed at 512). Samples every 2 ms, stacks said every 5 s. Default off. Status: debugging tool, a sampling cost while on, so not for fps A/B runs.
+metal_gmem_binning: =2: passes tiled over a corner of the screen are binned too, on the window's bin grid (gmemAlignToBins). Status: =1 the davinci board default; =2 opt-in until looked at.
+metal_fetch_barrier: davinci A/B: 51.6 fps (no gain). Status: opt-in, rejected as a speed-up.
+metal_gmem_clear2d: Default 1 since 2026-12-09. The black area at an application's launch and in the app switcher it once seemed to cause was backboardd drawing into the surface still on the panel, held back now by gpu_scanout_wait=2 (run 152109: no glitch by eye). davinci A/B: 51.4 fps (within noise). Status: default.
+metal_gmem_skip_empty: Needs metal_gmem_binning=1. davinci A/B: 53.8 fps, the best of the list. Status: opt-in pending a visual check.
+metal_gmem_tile_wfi: davinci A/B: =0 52.6 fps. Status: opt-in (=0) pending a visual check.
+metal_pipe_warm: Records the kernels in pipewarm-PROCESS.bin of the cache directory (HAKIOS_METAL_CACHE) and rebuilds them on a background thread at the next start. Without it iconservicesagent's CoreImage kernels were compiled again at every request (5 to 150 ms inside frames, the "COMPILE" hitches). Status: opt-in, no A/B figure.
+metal_prewarm: N / 2 MB texture cache, N / 4 to the buffer pools of the first two queues that present; 64 is the suggestion. Status: opt-in, no A/B figure.
+metal_sched_wait: Default 1. Without it CoreAnimation swapped a frame whose work was not in the kernel, the panel showed it at once and it was drawn into while shown (torn pictures, black bands in the app switcher and at app launch). Status: default.
+surf_w30r: Default 1. VideoToolbox pictures whose 2 padding bits are zero are not transparent. Status: default.
+gpu_hwcg: davinci A/B: 51.5 fps (no change). Status: opt-in (power only).
+gpu_nap_ms: davinci A/B: =8 51.9 fps, wake 0.13-0.34 ms. Status: opt-in (power/heat).
+gpu_scanout_wait: =0|1|2, default 2 since run 152109: 2 waits for a submission drawing into the panel's own surface, 50 ms at most, until the next flip lets it go. Removed the black area and torn frames at app launch and in the app switcher (backboardd drawing into the on-panel surface 12 to 54 ms after its flip): 13 to 65 waits per 5 s, 3 to 6 ms each on average, 23 ms at most, none given up. Status: default.
+snap_hold: Status: opt-in, no A/B figure.
+surf_ios27: Default 0 until its own A/B run: serves iOS 26/27's IOSurface protocol (12-byte request and reply headers, 22 bulk attachment fields in 0x84 bytes at 0x34 of the shared page, 0xa0-byte requests) once a program is given the wide surface description (returnSurface26). davinci A/B: =1 52.3 fps. Status: opt-in pending its own A/B.
+surf_lock_sync: Without it SpringBoard took a scene's snapshot while the window server's GPU work for it was still running (some passes in the JPEG, the later ones not). Status: opt-in, no A/B figure.
+llcc: davinci A/B: llcc=2 51.7 fps (no gain). Status: opt-in.
+gov_hint_pct: Only matters with gov_thermal=1.
+gov_loader_group: A lower clock there slows every flash read through the loader (ufs_native=0).
+gov_thermal: A "tl: gov_thermal" line every 5 s gives each group's row, MHz, mean and lowest. davinci A/B: 51.8 fps (run 172626) with the big cores averaging about 1330-1410 MHz instead of 2208 (2208 while the interface moves, 1100-1200 while still; heat not compared in that run). Status: opt-in; with gpu_hwcg and gpu_nap_ms (the cooling trio) 52.2 fps (run 180347).
+icons_reset: Status: a recovery switch, not a performance one.
+metal_specsync: Run 002314 (default =3): its fallbacks waited 26-98 ms in the queue for 0.7-1.3 ms loads.
+amp_keep: MASK, a bit per scheduling bucket (1 the fixed priorities, 2 FG, 4 IN; default 7): threads of those buckets are placed on their P cluster whatever its load and an idle E processor does not steal them; the buckets below spill to E. amp_keep=3 lets user-initiated threads spill too (shorter pauses, about 3 fps less in ui_bench).
+amp_edges: With amp=1 the Edge scheduler's edges between the P and E clusters are set up (sched_edge_cpu_init_completed(), which only AppleARMSMP reaches on Apple's kernels; without it nothing migrates from the P cluster to E, no idle E processor steals from it, and amp_spill is not read). amp_edges=0 leaves them unset, as they were until 2026-11-28.
