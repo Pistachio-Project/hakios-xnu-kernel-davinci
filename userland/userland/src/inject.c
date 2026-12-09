@@ -1627,6 +1627,8 @@ dc_report(void *unused)
 #include <mach-o/dyld_images.h>
 #include <os/log.h>
 #include <mach-o/loader.h>
+#include <mach-o/dyld.h>
+#include <time.h>
 
 #define DS_SLOTS 256
 static struct {
@@ -1926,12 +1928,13 @@ dyld_count_start(const char *arguments)
  * the frame is drawn by IOMFBServer::thread_body's run loop on display_timer_callback; a frame_info thread beside it;
  * the render thread found waiting on the Metal plug-in's surface lock inside MetalContext::get_surface.)
  */
-#define WS_SLOTS 512
+#define WS_SLOTS 4096   /* (was 512: the running keys of one block alone overflowed it; ~800 KB of bss, window server only) */
 #define WS_DEPTH 20
 #define WS_THREADS 96
 static struct {
 	uint64_t key;
 	uint32_t count;
+	bool running;                   /* the thread's cpu time advanced since the previous tick (R), or not (W) */
 	char name[20];
 	uintptr_t frames[WS_DEPTH];
 } ws_seen[WS_SLOTS];
@@ -1939,6 +1942,9 @@ static struct {
 	mach_port_name_t port;
 	uint64_t cpu;
 	unsigned changed, seen;         /* (seen: the last look that found it; a thread gone is let go, its slot reused) */
+	uint64_t changed_ns;            /* (when, by the uptime clock: how long ago it last ran, for the wait window) */
+	unsigned run_samples, wait_samples, entry_samples;      /* this block's samples of the thread: R, W, and the W ones that are entries */
+	char name[20];
 } ws_threads[WS_THREADS];
 
 static void
@@ -2028,6 +2034,10 @@ ws_clamp(size_t used, size_t size)
 	return used < size - 1 ? used : size - 1;
 }
 
+/* (the samples of threads whose slot was reused within a block: reported as "thread [gone]") */
+static unsigned ws_gone_run, ws_gone_wait, ws_gone_entry;
+#define WS_WAIT_NS 200000000ull         /* a thread not running is sampled (W) every tick for this long after it last ran */
+
 static void
 ws_turn_say(uintptr_t cache, size_t cache_length)
 {
@@ -2104,6 +2114,66 @@ ws_turn_say(uintptr_t cache, size_t cache_length)
 	ws_turn_samples = 0;
 }
 
+/*
+ * waitstack=metal: a profile of where the window server's threads spend their time inside the Metal plug-in. A running
+ * sample is counted by the innermost frame in HakiosMetal (where the plug-in is, or what it called), its caller in
+ * HakiosMetal, and the pc when that is outside the plug-in (memcpy, malloc, a lock): a few hundred keys, not one per
+ * instruction as waitstack=1's running stacks, whose table overflowed at 512: now 4096 slots). Said as waitstack=1's lines
+ * are, the frames "?3 PC LR" (the real pc and lr when the thread is outside the plug-in) or "?3 LIBPC HakiosMetal+A
+ * HakiosMetal+B" (LIBPC ?4 when the pc is in the plug-in).
+ */
+static bool ws_metal_on;
+static uintptr_t ws_metal_lo, ws_metal_hi;
+/*
+ * A thread is sampled while it runs and for 200 ms after it last ran (a longer-idle thread is parked, not busy; waitstack=sb's
+ * main thread: 25 ticks). The key says which: R (its cpu time advanced since the previous tick: it was running) or W (not:
+ * it is waiting; W counts wait TIME up to the 200 ms cap after its last run, a wait entry being its first tick, which the
+ * thread line counts apart as "entries"), "hakios: waitstack: N [name] R|W frames...". A thread whose slot was reused within
+ * the block adds to "thread [gone]" (its samples are in the keys all the same). Running samples outside the plug-in carry the
+ * real pc and lr (not 4 KB pages). Per block: the 24 most frequent running keys, then the 24 most frequent waiting ones,
+ * then "hakios: waitstack: thread [name] R running W waiting (E of them entries) samples" for each thread seen.
+ */
+
+static bool
+ws_metal_find(void)
+{
+	if (ws_metal_hi != 0) return true;
+	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+		const char *name = _dyld_get_image_name(i);
+		const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+		const struct load_command *lc;
+
+		if (name == NULL || mh == NULL || strstr(name, "HakiosMetal.bundle/HakiosMetal") == NULL) continue;
+		lc = (const struct load_command *)(mh + 1);
+		const struct segment_command_64 *text = NULL;
+		const struct uuid_command *uuid = NULL;
+
+		for (uint32_t k = 0; k < mh->ncmds; k++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize)) {
+			if (lc->cmd == LC_SEGMENT_64 && strcmp(((const struct segment_command_64 *)lc)->segname, "__TEXT") == 0) {
+				text = (const struct segment_command_64 *)lc;
+			} else if (lc->cmd == LC_UUID) {
+				uuid = (const struct uuid_command *)lc;
+			}
+		}
+		if (text != NULL) {
+			char id[40] = "-";
+
+			if (uuid != NULL) {
+				snprintf(id, sizeof(id), "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+				    uuid->uuid[0], uuid->uuid[1], uuid->uuid[2], uuid->uuid[3], uuid->uuid[4], uuid->uuid[5],
+				    uuid->uuid[6], uuid->uuid[7], uuid->uuid[8], uuid->uuid[9], uuid->uuid[10], uuid->uuid[11],
+				    uuid->uuid[12], uuid->uuid[13], uuid->uuid[14], uuid->uuid[15]);
+			}
+			ws_metal_lo = (uintptr_t)mh;
+			ws_metal_hi = (uintptr_t)mh + text->vmsize;
+			say("hakios: waitstack=metal: the plug-in %s at %p, %llu KB of text, LC_UUID %s\n", name, (void *)mh,
+			    (unsigned long long)(text->vmsize >> 10), id);
+			return true;
+		}
+	}
+	return false;
+}
+
 static void *
 ws_sampler(void *unused)
 {
@@ -2114,6 +2184,25 @@ ws_sampler(void *unused)
 
 	(void)unused;
 	pthread_setname_np("hakios.waitstack");
+	/*
+	 * waitstack=metal: the sampler on the realtime band. The window server's render thread runs at 54 (fixed) and a
+	 * sampler at 31 then runs only once it has stopped: 22000 samples in 5 s caught it running some 25 times while ps
+	 * gave it 83% of a core. A time-constraint thread preempts it, as a profiler's interrupt would.
+	 */
+	if (ws_metal_on) {
+		mach_timebase_info_data_t tb;
+		thread_time_constraint_policy_data_t tc;
+
+		mach_timebase_info(&tb);
+		tc.period = (uint32_t)(2000000ull * tb.denom / tb.numer);
+		tc.computation = (uint32_t)(1000000ull * tb.denom / tb.numer);
+		tc.constraint = (uint32_t)(2000000ull * tb.denom / tb.numer);
+		tc.preemptible = 1;
+		if (thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tc,
+		    THREAD_TIME_CONSTRAINT_POLICY_COUNT) != KERN_SUCCESS) {
+			say("hakios: waitstack=metal: the sampler could not be made realtime: its samples miss the render thread\n");
+		}
+	}
 	for (;;) {
 		thread_act_array_t threads;
 		mach_msg_type_number_t count = 0;
@@ -2121,6 +2210,10 @@ ws_sampler(void *unused)
 
 		usleep(2000);
 		ticks++;
+		/* (looked for here, with no thread stopped: dyld's list is behind its lock, which a stopped thread may hold) */
+		if (ws_metal_on && ws_metal_hi == 0 && ticks % 500 == 1) {
+			(void)ws_metal_find();
+		}
 		if (task_threads(mach_task_self(), &threads, &count) == KERN_SUCCESS) {
 			for (mach_msg_type_number_t t = 0; t < count; t++) {
 				thread_basic_info_data_t basic;
@@ -2130,7 +2223,7 @@ ws_sampler(void *unused)
 				mach_msg_type_number_t sn = ARM_THREAD_STATE64_COUNT;
 				uint64_t cpu;
 				unsigned slot;
-				bool active;
+				bool active, running;
 
 				if (threads[t] == self || thread_info(threads[t], THREAD_BASIC_INFO, (thread_info_t)&basic, &bn) != KERN_SUCCESS) {
 					mach_port_deallocate(mach_task_self(), threads[t]);
@@ -2147,6 +2240,9 @@ ws_sampler(void *unused)
 						mach_port_deallocate(mach_task_self(), threads[t]);
 						continue;
 					}
+					ws_gone_run += ws_threads[slot].run_samples;
+					ws_gone_wait += ws_threads[slot].wait_samples;
+					ws_gone_entry += ws_threads[slot].entry_samples;
 					ws_threads[slot].port = 0;
 				}
 				ws_threads[slot].seen = ticks;
@@ -2154,11 +2250,28 @@ ws_sampler(void *unused)
 					ws_threads[slot].port = threads[t];
 					ws_threads[slot].cpu = cpu;
 					ws_threads[slot].changed = 0;
+					ws_threads[slot].changed_ns = 0;
+					ws_threads[slot].run_samples = ws_threads[slot].wait_samples = ws_threads[slot].entry_samples = 0;
+					ws_threads[slot].name[0] = 0;
 				} else if (ws_threads[slot].cpu != cpu) {
 					ws_threads[slot].cpu = cpu;
 					ws_threads[slot].changed = ticks;
+					ws_threads[slot].changed_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 				}
-				active = ws_threads[slot].changed != 0 && ticks - ws_threads[slot].changed <= 25;
+				/*
+				 * R: the cpu time advanced since the previous tick (it was running). W: it did not (it is waiting), and
+				 * is sampled every tick for WS_WAIT_NS after it last ran, so W counts wait TIME as waitstack always did,
+				 * not only the entry into the wait (the first W tick after a run is also counted as an entry, E, in the
+				 * thread's line). A parked thread, idle for longer, is not sampled. SpringBoard's main thread in
+				 * waitstack=sb keeps its 25 ticks: the long turns that mode explains wait on locks and mach_msg.
+				 */
+				running = ws_threads[slot].changed == ticks;
+				if (threads[t] == ws_main && ws_turn_on) {
+					active = ws_threads[slot].changed != 0 && ticks - ws_threads[slot].changed <= 25;
+				} else {
+					active = ws_threads[slot].changed != 0 &&
+					    (running || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - ws_threads[slot].changed_ns <= WS_WAIT_NS);
+				}
 				if (!active || thread_suspend(threads[t]) != KERN_SUCCESS) {
 					mach_port_deallocate(mach_task_self(), threads[t]);
 					continue;
@@ -2236,7 +2349,29 @@ ws_sampler(void *unused)
 					thread_info(threads[t], THREAD_EXTENDED_INFO, (thread_info_t)&ext, &en);
 					/* CoreAnimation's threads (waitstack=1): the two innermost frames, a 0, and the outermost ones -- which
 					 * of the run loop's callouts it is in; every other thread its innermost frames */
-					if ((strncmp(ext.pth_name, "com.apple.coreanim", 18) == 0 || threads[t] == ws_main) && n > WS_DEPTH) {
+					uint32_t insn = 0;
+					vm_size_t insn_read = 0;
+					if (ws_metal_on && ws_metal_hi != 0 &&
+					    !(vm_read_overwrite(mach_task_self(), (vm_address_t)(all[0] - 4), 4, (vm_address_t)(uintptr_t)&insn,
+					    &insn_read) == KERN_SUCCESS && insn_read == 4 && insn == 0xd4001001u)) {
+						unsigned m = 0;
+
+						while (m < n && (all[m] < ws_metal_lo || all[m] >= ws_metal_hi)) m++;
+						if (m == n) {
+							/* (not in the plug-in: its real pc and lr, which the shared cache's symbols name) */
+							frames[got++] = 3;
+							frames[got++] = all[0];
+							frames[got++] = n > 1 ? all[1] : 4;
+						} else {
+							unsigned c = m + 1;
+
+							while (c < n && (all[c] < ws_metal_lo || all[c] >= ws_metal_hi)) c++;
+							frames[got++] = 3;
+							frames[got++] = m == 0 ? 4 : all[0];   /* (4: the pc is in the plug-in itself) */
+							frames[got++] = all[m];
+							frames[got++] = c < n ? all[c] : 4;
+						}
+					} else if ((strncmp(ext.pth_name, "com.apple.coreanim", 18) == 0 || threads[t] == ws_main) && n > WS_DEPTH) {
 						uint32_t before = 0;
 						vm_size_t read = 0;
 						/* in a system call (the instruction before the pc an svc): where it waits; running: anywhere, 2 */
@@ -2265,10 +2400,18 @@ ws_sampler(void *unused)
 					for (unsigned i = 0; i < WS_DEPTH; i++) {
 						key = (key ^ frames[i]) * 1099511628211ull;
 					}
+					key = (key ^ (running ? 'R' : 'W')) * 1099511628211ull;
 					for (const char *c = ext.pth_name; *c != 0 && c < ext.pth_name + 19; c++) {
 						key = (key ^ (uint8_t)*c) * 1099511628211ull;
 					}
 					samples++;
+					strlcpy(ws_threads[slot].name, ext.pth_name, sizeof(ws_threads[slot].name));
+					if (running) {
+						ws_threads[slot].run_samples++;
+					} else {
+						ws_threads[slot].wait_samples++;
+						if (ws_threads[slot].changed + 1 == ticks) ws_threads[slot].entry_samples++;
+					}
 					{
 						unsigned i = (unsigned)(key % WS_SLOTS), k = 0;
 
@@ -2281,6 +2424,7 @@ ws_sampler(void *unused)
 						} else {
 							if (ws_seen[i].count == 0) {
 								ws_seen[i].key = key;
+								ws_seen[i].running = running;
 								memcpy(ws_seen[i].frames, frames, sizeof(frames));
 								strlcpy(ws_seen[i].name, ext.pth_name, sizeof(ws_seen[i].name));
 							}
@@ -2305,21 +2449,22 @@ ws_sampler(void *unused)
 			continue;
 		}
 		say("hakios: waitstack: %u samples of busy threads in 5 s (%u stacks past %u)\n", samples, lost, WS_SLOTS);
+		for (unsigned pass = 0; pass < 2; pass++)
 		for (unsigned k = 0; k < 24; k++) {
 			unsigned best = WS_SLOTS;
 			char line[900];
 			size_t used;
 
 			for (unsigned i = 0; i < WS_SLOTS; i++) {
-				if (ws_seen[i].count != 0 && (best == WS_SLOTS || ws_seen[i].count > ws_seen[best].count)) {
+				if (ws_seen[i].count != 0 && ws_seen[i].running == (pass == 0) && (best == WS_SLOTS || ws_seen[i].count > ws_seen[best].count)) {
 					best = i;
 				}
 			}
 			if (best == WS_SLOTS || ws_seen[best].count < 5) {
 				break;
 			}
-			used = (size_t)snprintf(line, sizeof(line), "hakios: waitstack: %u [%s]", ws_seen[best].count,
-			    ws_seen[best].name[0] != 0 ? ws_seen[best].name : "-");
+			used = (size_t)snprintf(line, sizeof(line), "hakios: waitstack: %u [%s] %c", ws_seen[best].count,
+			    ws_seen[best].name[0] != 0 ? ws_seen[best].name : "-", ws_seen[best].running ? 'R' : 'W');
 			for (unsigned i = 0; i < WS_DEPTH && ws_seen[best].frames[i] != 0 && used < sizeof(line) - 40; i++) {
 				if (ws_seen[best].frames[i] == 1 || ws_seen[best].frames[i] == 2) {
 					used += (size_t)snprintf(line + used, sizeof(line) - used, ws_seen[best].frames[i] == 1 ? " |" : " run");
@@ -2332,6 +2477,25 @@ ws_sampler(void *unused)
 			write(2, line, strlen(line));
 			ws_seen[best].count = 0;
 		}
+		for (unsigned i = 0; i < WS_THREADS; i++) {
+			char line[160];   /* (a 19-character thread name and three counts need about 106) */
+
+			if (ws_threads[i].port != 0 && ws_threads[i].run_samples + ws_threads[i].wait_samples != 0) {
+				snprintf(line, sizeof(line), "hakios: waitstack: thread [%s] %u running %u waiting (%u of them entries) samples\n",
+				    ws_threads[i].name[0] != 0 ? ws_threads[i].name : "-", ws_threads[i].run_samples,
+				    ws_threads[i].wait_samples, ws_threads[i].entry_samples);
+				write(2, line, strlen(line));
+			}
+			ws_threads[i].run_samples = ws_threads[i].wait_samples = ws_threads[i].entry_samples = 0;
+		}
+		if (ws_gone_run + ws_gone_wait != 0) {
+			char line[160];
+
+			snprintf(line, sizeof(line), "hakios: waitstack: thread [gone] %u running %u waiting (%u of them entries) samples\n",
+			    ws_gone_run, ws_gone_wait, ws_gone_entry);
+			write(2, line, strlen(line));
+		}
+		ws_gone_run = ws_gone_wait = ws_gone_entry = 0;
 		memset(ws_seen, 0, sizeof(ws_seen));
 		samples = lost = 0;
 	}
@@ -2343,7 +2507,8 @@ wait_stack_start(const char *arguments)
 {
 	pthread_t thread;
 
-	if (strstr(arguments, "waitstack=1") == NULL) {
+	ws_metal_on = strstr(arguments, "waitstack=metal") != NULL;
+	if (strstr(arguments, "waitstack=1") == NULL && !ws_metal_on) {
 		return;
 	}
 	ws_main = mach_thread_self();   /* (called from the constructor, on the main thread) */
@@ -2351,6 +2516,72 @@ wait_stack_start(const char *arguments)
 		pthread_detach(thread);
 	}
 	say("hakios: waitstack=1: the stacks of the busy threads sampled every 2 ms, said every 5 s\n");
+}
+
+/*
+ * Boot-arg ca_warm_bg=1: the window server's shader warm-up off its main thread. CoreAnimation's renderer, made inside
+ * +[CAWindowServer serverWithOptions:] (AccelServer::renderer()), warms its Metal pipelines up:
+ * CA::OGL::MetalContext::warmup_shaders queues them on its pipeline queue and waits for them all (dispatch_barrier_sync),
+ * and only after that does backboardd's StartWindowServer let other processes see the displays. On an iPhone that is
+ * milliseconds; here, on the first boot after the Metal plug-in's compiler has changed (its stage cache holds nothing
+ * of this build), it translated CoreAnimation's two uber shaders, 14 s each, and every process that asked
+ * +[CADisplay displays] meanwhile was refused and then aborted in query_displays. The warm-up is a virtual function
+ * whose base does nothing, and the pipelines it asks for are built on the pipeline queue as CoreAnimation builds any
+ * other asynchronously: a thread of its own waits for them as well as the main thread did. Left alone when the slot does
+ * not hold this build's function. (The addresses are this cache's iOS 27.2: __ZTVN2CA3OGL12MetalContextE and
+ * __ZN2CA3OGL12MetalContext14warmup_shadersEb in the symbols of ours.)
+ */
+#define VT27_METAL_CONTEXT      0x1e224df10UL   /* vtable for CA::OGL::MetalContext */
+#define VT27_WARMUP_SLOT        0xf0            /* its warmup_shaders(bool) */
+#define CA27_WARMUP_SHADERS     0x1845d5db8UL   /* CA::OGL::MetalContext::warmup_shaders(bool) */
+#define CA27_WARMUP_DIVERSITY   0x59b           /* the slot's signature: key IA, its address blended with this */
+
+static void (*warmup_original)(void *context, bool flag);
+
+static void
+warmup_in_the_background(void *context, bool flag)
+{
+	static dispatch_queue_t queue;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		queue = dispatch_queue_create("hakios.ca-warmup",
+		    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+	});
+	say("hakios: CoreAnimation's shader warm-up goes on off the window server's main thread\n");
+	dispatch_async(queue, ^{
+		const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+		warmup_original(context, flag);
+		say("hakios: CoreAnimation's shader warm-up done in %.2f s\n",
+		    (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1e9);
+	});
+}
+
+static void
+warmup_off_the_main_thread(uintptr_t cache, size_t cache_length)
+{
+	uintptr_t *entry = (uintptr_t *)(VT27_METAL_CONTEXT + 0x10 + VT27_WARMUP_SLOT + slide);
+	vm_address_t page = (vm_address_t)entry & ~(vm_address_t)(vm_page_size - 1);
+	uintptr_t found;
+
+	if ((uintptr_t)entry < cache || (uintptr_t)entry + sizeof(*entry) > cache + cache_length) {
+		say("hakios: CoreAnimation's warm-up: the table is not in this cache; left alone\n");
+		return;
+	}
+	found = (uintptr_t)ptrauth_strip((void *)*entry, ptrauth_key_asia);
+	if (found != CA27_WARMUP_SHADERS + slide) {
+		say("hakios: CoreAnimation's warm-up: found %#lx, expected %#lx; left alone\n", found - slide, CA27_WARMUP_SHADERS);
+		return;
+	}
+	if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+		say("hakios: CoreAnimation's warm-up: the table cannot be made writable; left alone\n");
+		return;
+	}
+	warmup_original = (void (*)(void *, bool))ptrauth_sign_unauthenticated((void *)found, ptrauth_key_function_pointer, 0);
+	*entry = (uintptr_t)ptrauth_sign_unauthenticated(ptrauth_strip((void *)&warmup_in_the_background, ptrauth_key_function_pointer),
+	    ptrauth_key_asia, ptrauth_blend_discriminator(entry, CA27_WARMUP_DIVERSITY));
+	vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
 }
 
 __attribute__((constructor))
@@ -2404,6 +2635,9 @@ hakios_init(void)
 		edr_stub_start(arguments);
 		dyld_count_start(arguments);
 		wait_stack_start(arguments);
+		if (strstr(arguments, "ca_warm_bg=1") != NULL) {
+			warmup_off_the_main_thread((uintptr_t)cache, length);
+		}
 		/*
 		 * Boot-arg caenv=NAME=VALUE (as many as wanted): into the window server's environment, for
 		 * CoreAnimation's own switches (CA_LOG_TRIPLE_BUFFERING=1, CA_FORCE_DOUBLE_BUFFERING=1 ...).
