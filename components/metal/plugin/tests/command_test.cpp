@@ -4,6 +4,8 @@
 #include <cerrno>
 #include <cstring>
 #include <random>
+#include <set>
+#include <thread>
 
 #include "hakios-metal/command.hpp"
 #include "hakios-metal/fake_gpu.hpp"
@@ -361,4 +363,216 @@ TEST(big_copies_are_cut_into_packets_the_gpu_takes) {
     CHECK_EQ(static_cast<uint32_t*>(b->contents())[(4u << 20) - 1], uint32_t(((4u << 20) - 1) * 2654435761u));
     CHECK_EQ(static_cast<uint8_t*>(a->contents())[(16 << 20) - 1], 0x77);
     CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
+// --- metal_async_submit -----------------------------------------------------------------------------------------
+
+namespace {
+// a fake GPU whose Nth submission the "driver" refuses (EIO), and which records the order of the submissions' first bytes
+struct RefusingGpu : FakeGpu {
+    RefusingGpu() : FakeGpu(true, 100, true) {}
+    int call(uint32_t request, void* data, size_t size) override {
+        if (request == kGemSubmit) {
+            std::lock_guard<std::mutex> g(m);
+            submitters.insert(std::this_thread::get_id());
+            if (++calls == refuseAt) return EIO;
+        }
+        return FakeGpu::call(request, data, size);
+    }
+    std::mutex m;
+    int calls = 0, refuseAt = 0;
+    std::set<std::thread::id> submitters;
+};
+}  // namespace
+
+TEST(async_submit_keeps_commit_order_and_the_scheduled_stage) {
+    Rig r(true, 200);
+    r.queue->setAsyncSubmit(true);
+    CHECK(r.queue->asyncSubmit());
+    auto b = buffer(r, 65536);
+    std::vector<int> order, scheduledOrder;
+    std::mutex m;
+    std::vector<std::shared_ptr<CommandBuffer>> all;
+    r.fake->pause();
+    for (int i = 0; i < 40; i++) {
+        auto cb = r.queue->commandBuffer();
+        cb->fill(*b, 0, 4, uint8_t(i));   // every one the same word: the last one committed is the one left
+        cb->fill(*b, 4 * (i + 1), 4, uint8_t(i));
+        cb->addCompletedHandler([&, i](CommandBuffer&) { std::lock_guard<std::mutex> g(m); order.push_back(i); });
+        CHECK(cb->onScheduled([&, i](CommandBuffer& c) {
+            std::lock_guard<std::mutex> g(m);
+            scheduledOrder.push_back(i);
+            CHECK(c.status() == CommandBuffer::kScheduled);   // (with its fence: the waiter may take it from here)
+        }));
+        cb->commit();
+        all.push_back(cb);
+    }
+    // (not asked to wait for a completion: the scheduled stage is what the commit leaves to the submitter, and it does not need the GPU)
+    for (auto& cb : all) CHECK(cb->waitUntilScheduled(5000000000ll));
+    r.fake->resume();
+    for (auto& cb : all) cb->waitUntilCompleted();
+    CHECK_EQ(order.size(), size_t(40));
+    CHECK_EQ(scheduledOrder.size(), size_t(40));
+    bool inOrder = true;
+    for (int i = 0; i < 40; i++) inOrder = inOrder && order[i] == i && scheduledOrder[i] == i;
+    CHECK(inOrder);
+    auto* p = static_cast<uint8_t*>(b->contents());
+    CHECK_EQ(p[0], 39);
+    CHECK_EQ(p[4 * 40], 39);
+    for (auto& cb : all) CHECK(cb->status() == CommandBuffer::kCompleted);
+    // a handler on a buffer that is scheduled already is refused (the caller does its work itself)
+    CHECK(!all[0]->onScheduled([](CommandBuffer&) {}));
+}
+
+TEST(async_submit_refused_submission_ends_in_error_and_later_ones_still_run) {
+    auto f = std::make_unique<RefusingGpu>();
+    RefusingGpu* fake = f.get();
+    fake->refuseAt = 3;
+    Gpu gpu(std::move(f));
+    std::string why;
+    auto q = CommandQueue::make(gpu, &why);
+    q->setAsyncSubmit(true);
+    auto b = newBuffer(gpu, 4096, &why);
+    CHECK(b != nullptr);
+    std::vector<std::shared_ptr<CommandBuffer>> all;
+    std::atomic<int> scheduledCalls{0}, completedCalls{0};
+    for (int i = 0; i < 6; i++) {
+        auto cb = q->commandBuffer();
+        cb->fill(*b, 4 * i, 4, uint8_t(i + 1));
+        cb->onScheduled([&](CommandBuffer&) { scheduledCalls++; });
+        cb->addCompletedHandler([&](CommandBuffer&) { completedCalls++; });
+        cb->commit();
+        all.push_back(cb);
+    }
+    for (auto& cb : all) cb->waitUntilCompleted();
+    CHECK_EQ(scheduledCalls.load(), 6);    // (the error one too: nobody waits for ever for a stage that will not come)
+    CHECK_EQ(completedCalls.load(), 6);
+    for (int i = 0; i < 6; i++) {
+        if (i == 2) {
+            CHECK(all[i]->status() == CommandBuffer::kError);
+            CHECK(all[i]->error().find("the driver refused the submission") != std::string::npos);
+        } else {
+            CHECK(all[i]->status() == CommandBuffer::kCompleted);
+        }
+    }
+    auto* p = static_cast<uint8_t*>(b->contents());
+    CHECK_EQ(p[0], 1);
+    CHECK_EQ(p[8], 0);     // the refused one did not run
+    CHECK_EQ(p[12], 4);
+    CHECK_EQ(p[20], 6);
+    // every driver call came from the submitter, one thread, not the one that committed
+    CHECK_EQ(fake->submitters.size(), size_t(1));
+    CHECK(fake->submitters.count(std::this_thread::get_id()) == 0);
+    q.reset();
+}
+
+TEST(async_submit_off_submits_inside_commit) {
+    Rig r(true);
+    auto b = buffer(r, 4096);
+    auto cb = r.queue->commandBuffer();
+    cb->fill(*b, 0, 4, 7);
+    cb->commit();
+    CHECK(cb->scheduled());   // the default: scheduled when commit returns
+    cb->waitUntilCompleted();
+}
+
+// A scheduled handler that is slow: no completion handler of that buffer may start before it has returned, in either mode (the waiter can
+// find the buffer done while the handler is still running on the submitting thread)
+TEST(scheduled_handlers_return_before_any_completed_handler_starts) {
+    for (int async = 0; async < 2; async++) {
+        Rig r(true, 0);
+        r.queue->setAsyncSubmit(async != 0);
+        auto b = buffer(r, 4096);
+        std::vector<std::shared_ptr<CommandBuffer>> all;
+        std::atomic<int> bad{0}, schedDone{0}, completedRuns{0};
+        std::vector<std::unique_ptr<std::atomic<bool>>> done;
+        for (int i = 0; i < 50; i++) done.push_back(std::make_unique<std::atomic<bool>>(false));
+        for (int i = 0; i < 50; i++) {
+            auto cb = r.queue->commandBuffer();
+            cb->fill(*b, 4 * i, 4, uint8_t(i + 1));
+            std::atomic<bool>* flag = done[i].get();
+            cb->onScheduled([flag, &schedDone](CommandBuffer&) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));   // (long enough for the GPU to finish the buffer meanwhile)
+                flag->store(true);
+                schedDone++;
+            });
+            cb->addCompletedHandler([flag, &bad, &completedRuns](CommandBuffer& c) {
+                if (!flag->load()) bad++;
+                if (c.status() != CommandBuffer::kCompleted) bad++;
+                completedRuns++;
+            });
+            cb->commit();
+            all.push_back(cb);
+        }
+        for (auto& cb : all) cb->waitUntilCompleted();
+        CHECK_EQ(bad.load(), 0);
+        CHECK_EQ(schedDone.load(), 50);
+        CHECK_EQ(completedRuns.load(), 50);
+    }
+}
+
+namespace {
+// a driver whose submit takes a while: the commits pile up behind the submitter
+struct SlowSubmitGpu : FakeGpu {
+    SlowSubmitGpu() : FakeGpu(true, 0, true) {}
+    int call(uint32_t request, void* data, size_t size) override {
+        if (request == kGemSubmit) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        return FakeGpu::call(request, data, size);
+    }
+};
+}  // namespace
+
+TEST(async_submit_switched_off_drains_what_is_pending_and_keeps_the_commit_order) {
+    auto f = std::make_unique<SlowSubmitGpu>();
+    Gpu gpu(std::move(f));
+    std::string why;
+    auto q = CommandQueue::make(gpu, &why);
+    q->setAsyncSubmit(true);
+    auto b = newBuffer(gpu, 4096, &why);
+    CHECK(b != nullptr);
+    std::vector<std::shared_ptr<CommandBuffer>> all;
+    for (int i = 0; i < 15; i++) {
+        auto cb = q->commandBuffer();
+        cb->fill(*b, 0, 4, uint8_t(i + 1));   // the word left is that of the last one the GPU ran
+        cb->commit();
+        all.push_back(cb);
+    }
+    q->setAsyncSubmit(false);   // returns with every one of them in the driver
+    for (auto& cb : all) CHECK(cb->scheduled());
+    {
+        auto cb = q->commandBuffer();           // synchronous now: behind them, not past them
+        cb->fill(*b, 0, 4, 99);
+        cb->commit();
+        CHECK(cb->scheduled());
+        all.push_back(cb);
+    }
+    for (auto& cb : all) cb->waitUntilCompleted();
+    CHECK_EQ(static_cast<uint8_t*>(b->contents())[0], 99);
+    q.reset();
+}
+
+// a commit racing the switch: whatever came first is run first
+TEST(async_submit_a_synchronous_commit_waits_for_pending_ones) {
+    auto f = std::make_unique<SlowSubmitGpu>();
+    Gpu gpu(std::move(f));
+    std::string why;
+    auto q = CommandQueue::make(gpu, &why);
+    q->setAsyncSubmit(true);
+    auto b = newBuffer(gpu, 4096, &why);
+    CHECK(b != nullptr);
+    std::vector<std::shared_ptr<CommandBuffer>> all;
+    for (int i = 0; i < 10; i++) {
+        auto cb = q->commandBuffer();
+        cb->fill(*b, 0, 4, uint8_t(i + 1));
+        cb->commit();
+        all.push_back(cb);
+    }
+    q->setAsyncSubmit(false);
+    auto last = q->commandBuffer();
+    last->fill(*b, 0, 4, 77);
+    last->commit();
+    all.push_back(last);
+    for (auto& cb : all) cb->waitUntilCompleted();
+    CHECK_EQ(static_cast<uint8_t*>(b->contents())[0], 77);
+    q.reset();
 }

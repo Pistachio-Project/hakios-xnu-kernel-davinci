@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -129,10 +130,46 @@ std::unique_ptr<Transport> openKernelGpu(std::string* why);
 
 // whether the machine is short of memory (checked once a second at most): the caches of memory the plug-in keeps for reuse then keep nothing
 bool memoryLow();
+// whether it has been short for SECONDS in a row (memory made ahead is given back only for a lasting shortage, not a dip)
+bool memoryLowFor(unsigned seconds);
+unsigned memoryLowSeconds();   // how long it has been short, in whole seconds (0: it is not)
+constexpr unsigned kPrewarmKeepSeconds = 3;
+// the 5 s line's account of memory (read and reset by the report): the milliseconds memoryLow() was true, the episodes of it that began,
+// the fewest free MB seen (~0: no sample), and the KB the memory-short trim of the texture cache threw away
+struct MemoryAccount { uint64_t lowMs, episodes, minFreeMb, trimmedKb; };
+MemoryAccount takeMemoryAccount();
+// the three sizes the texture cache made afresh most in the window (bytes 0: fewer than three), with how many times each
+struct FreshTop { uint64_t bytes[3]; uint32_t count[3]; };
+FreshTop takeFreshTop();
+#if !defined(__APPLE__)
+void setMemoryLowForTest(int seconds);   // (host tests: the shortage's length so far; 0 is none)
+#endif
 // whether this process is the window server (backboardd), which draws every frame and keeps the full caches; the others (SpringBoard, iconservicesagent, apps) keep a quarter of them unless the HAKIOS_METAL_*_MB variables say otherwise
 bool windowServerProcess();
 class Gpu;
 extern std::atomic<uint64_t> gRecycleHits, gRecycleMisses, gRecycleTrimmed, gRecycleCached;
+// pre-warm (boot-arg metal_prewarm=N): the texture memory cache's hits that were served by memory made ahead, and its bytes; kept apart from gRecycleHits (which they are part of)
+extern std::atomic<uint64_t> gPrewarmServed, gPrewarmServedBytes;
+// the same for the command queues' buffer pools (command.cpp), and the plug-in's line writer for pre-warm (null: none)
+extern std::atomic<uint64_t> gPrewarmPoolServed, gPrewarmPoolServedBytes;
+extern std::atomic<uint64_t> gPrewarmHeld;   // the bytes of every Gpu's texture cache made ahead and not yet used
+extern std::atomic<void (*)(const char*)> gPrewarmLog;
+// boot-arg metal_async_free=1 (Gpu::setAsyncFree): the Bos that are let go and cannot be recycled have their unmap and close done by a
+// thread of the Gpu's, not by the thread that dropped them. The tally since the last call, any thread, counters only:
+// closes done there, their bytes, the most Bos waiting at once, and the ones done inline (queue full by bytes, memory short)
+extern std::atomic<uint64_t> gAsyncFreeCloses, gAsyncFreeBytes, gAsyncFreeQueueMax, gAsyncFreeInline;
+void prewarmLog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+// the (size, flags) of memory the texture cache had to make afresh, as many at once as a 5 s window saw at most, kept in a file
+// (DIR/prewarm-sizes.txt) so that the next boot can make them ahead: what the first open of Control Center needed. The file is
+// tied to this build (a line with its id: another build's is not read) and decays: a class not seen for 8 boots is dropped, and
+// its count falls by one every second boot. The frame path only bumps atomic counters (noteFresh); the file is read and written,
+// and the window folded in, by closeSizeWindow on the pre-warm thread, never under a lock the frame path takes.
+struct SizeClass { uint64_t size; uint32_t flags; uint32_t count; };
+std::vector<SizeClass> learnedSizeClasses(const char* dir);   // the file's (merged into this run's tally)
+void closeSizeWindow(const char* dir);                          // the window's peaks into the tally, and the file when they changed
+std::string sizesBuildId();                                     // the first line's id of the file: this build's
+void forgetSizeLearning();                                      // (tests) the tally and the window, the file read again next time
+bool texturePoolEnabled();                                      // the texture cache has room at all (HAKIOS_METAL_TEXPOOL_MB is not 0)
 
 // One GEM object. It is the GPU's for as long as it lives; the destructor gives it back.
 class Bo {
@@ -158,6 +195,7 @@ private:
     void* cpu_;
     uint32_t flags_ = 0;
     bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown)
+    bool madeHere_ = false;   // made by Gpu::newBo (kGemNew): the only Bos whose close may be queued (Gpu::setAsyncFree), never a surface's
     bool counted_ = false;   // in Gpu::allocatedBytes: memory this driver asked for (not an IOSurface's)
 };
 
@@ -173,7 +211,7 @@ class Gpu {
 public:
     explicit Gpu(std::unique_ptr<Transport> transport) : t_(std::move(transport)) {}
     // (after every CommandQueue over it is gone: QueueHold)
-    ~Gpu();
+    ~Gpu();   // (finishes the queued closes first)
 
     // A CommandQueue's hold on its Gpu, its first member and so the last of it let go: the destructor waits for every
     // one. A queue lives as long as its last command buffer, and the last one may go on a thread of the driver's own
@@ -206,6 +244,27 @@ public:
     // HAKIOS_METAL_TEXPOOL_SECONDS (4) -- CoreAnimation makes a texture for a blur or a backdrop each frame and lets it go
     // a few frames later, each made fresh 0.4 to 1.5 ms in the kernel (the 5 s line of HakiosGPU) in the window server's frame
     void recycleBo(std::unique_ptr<Bo> bo);
+    // BYTES of memory (SIZE, FLAGS as newBo) made and touched now and parked in the cache for the next newBoRecycled of that
+    // size, kept past the cache's seconds (until used, trimmed for memory pressure or a full cache), at most half the cache's
+    // bytes in all. For a thread of its own (metal_prewarm=N). The bytes made, 0 when refused (memory short, no room).
+    uint64_t prewarmBo(uint64_t size, uint32_t flags);
+    // the same for a Bo another path made (a Texture's memory dropped under this scope is parked as a prewarmed one)
+    struct PrewarmScope { PrewarmScope(); ~PrewarmScope(); };
+    static bool prewarming();   // inside a PrewarmScope on this thread (its allocations are not counted as the frame's)
+    // a thread of its own (metal_prewarm's) is keeping house: the made-ahead memory that memory pressure gives back is released by its
+    // releasePrewarmedIfLow (a few times a second), not inside the frame that noticed the pressure. Off again as that thread ends
+    void setHouseThread(bool on) { houseThread_.store(on); }
+    // metal_async_free: ON starts a thread (utility QoS, raised while memory is short) that unmaps and closes the Bos given up by ~Bo, which are queued, at most
+    // CAP_BYTES of them waiting (more, or memory short: done inline as before). OFF (and ~Gpu) finishes the queue first and ends
+    // the thread. A Bo is let go only after its last user -- command buffers keep what they use until the fence has passed -- and
+    // the close comes later still, so the kernel never sees it before the last use. allocatedBytes falls at ~Bo, as before.
+    void setAsyncFree(bool on, uint64_t capBytes = 32ull << 20);
+    // until every queued close is done (the caller's thread waits)
+    void flushFrees();
+    uint64_t freesQueuedBytes();   // bytes of Bos queued or being closed now
+    void releasePrewarmedIfLow();   // what was made ahead and not used goes back to the system when memory is short or a frame asked
+    uint64_t prewarmDrops() const { return prewarmDrops_.load(std::memory_order_relaxed); }   // (times what was made ahead was given back)
+    uint64_t prewarmedBytes() const { return prewarmedBytes_.load(std::memory_order_relaxed); }
     struct RecycleStats { uint64_t hits, misses, trimmed, cachedBytes; };
     RecycleStats recycleStats(bool reset);
     // the bytes of every Bo newBo made and that is still the GPU's: MTLDevice's currentAllocatedSize, which a game
@@ -255,13 +314,29 @@ private:
     std::condition_variable queuesGone_;
     uint32_t queues_ = 0;   // (under queuesLock_) QueueHolds alive
     std::atomic<uint64_t> allocated_{0};
-    struct Cached { std::unique_ptr<Bo> bo; std::chrono::steady_clock::time_point since; };
+    struct Cached { std::unique_ptr<Bo> bo; std::chrono::steady_clock::time_point since; bool prewarmed = false; };
+    std::atomic<bool> houseThread_{false}, dropAsked_{false};
+    std::atomic<uint64_t> prewarmDrops_{0};
+    std::atomic<uint64_t> prewarmedBytes_{0};   // (cachedBytes_ of the prewarmed ones)
     std::mutex cacheLock_;
     std::map<std::pair<uint64_t, uint32_t>, std::vector<Cached>> cache_;   // by size and flags
     uint64_t cachedBytes_ = 0;
     uint64_t cacheHits_ = 0, cacheMisses_ = 0, cacheTrimmed_ = 0;
-    void trimLocked(std::chrono::steady_clock::time_point now, uint64_t room);
+    void trimLocked(std::chrono::steady_clock::time_point now, uint64_t room, std::vector<std::unique_ptr<Bo>>& gone);
+    void eraseCached(std::vector<Cached>& v, size_t i, std::vector<std::unique_ptr<Bo>>& gone);   // (under cacheLock_)
+    void dropPrewarmedLocked(std::vector<std::unique_ptr<Bo>>& gone);   // (under cacheLock_) the made-ahead ones only
     void release(Bo& bo);
+    struct PendingFree { uint32_t handle; void* cpu; uint64_t size; };
+    void freeLoop();
+    bool queueFree(Bo& bo);   // true when taken by the thread
+    std::mutex freeLock_;
+    std::condition_variable freeMore_, freeIdle_;
+    std::vector<PendingFree> freeQ_;
+    uint64_t freeBytes_ = 0, freeCap_ = 0, freeInFlight_ = 0;   // (under freeLock_) bytes queued and being closed, the cap, Bos being closed
+    bool freeOn_ = false, freeQuit_ = false;
+    std::atomic<bool> freeOnA_{false};   // freeOn_ for the fast path of release: no lock when off
+    std::thread freeThread_;
+    static thread_local bool freeWorker_;
     std::unique_ptr<Transport> t_;
 };
 

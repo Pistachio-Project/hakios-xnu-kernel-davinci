@@ -173,6 +173,8 @@ public:
         uint32_t tileLoads = 0, tileStores = 0;   // event blits, carried out between memory and the model's GMEM
         uint32_t tileClears = 0;    // ...and clears in GMEM
         uint32_t binningPasses = 0, binnedDraws = 0, binData = 0;   // binning passes, the draws in them, tiles told their streams
+        uint32_t regTests = 0, condSkipped = 0;   // CP_REG_TEST packets, and CP_COND_REG_EXECs that skipped their words (the predicate clear)
+        uint32_t waitsForIdle = 0;  // CP_WAIT_FOR_IDLE packets executed
         uint64_t storedPixels = 0;  // pixels the stores wrote: the whole target once, granule padding included, when the tiles tile it
     };
 
@@ -340,6 +342,9 @@ private:
     // a tile handed the streams of DRAW_OFFSET's pipe, its place W0's N: they must be those of the bin under the tile's own window scissor
     void checkTileStreams(uint32_t w0, uint64_t drawOffset);
     uint32_t binQueued_ = 0;   // tiles' streams handed over (CP_SET_BIN_DATA5*) and not yet let go by RM6_BIN_END_OF_DRAWS
+    bool pred_ = true;       // CP_REG_TEST's predicate
+    uint32_t condSkip_ = 0;  // words CP_COND_REG_EXEC is still skipping
+    void binDraw();          // a draw of the binning pass: VSC_STATE's bits for the bins its scissors reach
     bool binning_ = false;   // between RM6_BIN_VISIBILITY and the first tile: the draws only bin
     std::vector<uint8_t> gmem_ = std::vector<uint8_t>(a6xx::kGmemBytes);
     bool tileState(uint32_t* binW, uint32_t* binH, uint32_t win[4]);

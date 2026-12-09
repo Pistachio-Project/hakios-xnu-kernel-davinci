@@ -4633,6 +4633,49 @@ TEST(a_draw_that_reads_its_target_gets_the_target_as_a_texture_and_a_barrier_bef
     for (size_t i = 0; gt != nullptr && i + 2 < gb.words().size(); i++) gmemFlush |= gb.words()[i + 2] == uint32_t(gt->gpuAddress() + render::kTableFbReadFlushAt);
     CHECK(!gmemFlush);
     CHECK_EQ(r.fake->stats().faults, 0u);
+    // metal_fetch_barrier=1 (fbReadBarrierLean): turnip's sequence, the same pixels, fewer WFIs and no wait on the flush word
+    {
+        auto count = [&](const pm4::Stream& st, uint32_t opcode) {
+            uint32_t n = 0;
+            for (size_t i = 0; i < st.words().size();) {
+                const pm4::Header h = pm4::decode(st.words()[i]);
+                n += h.kind == pm4::Header::kCommand && h.opcode == opcode;
+                i += 1 + h.count;
+            }
+            return n;
+        };
+        render::Options lean = barrier;
+        lean.gmem = false;
+        render::Options old = barrier;
+        old.gmem = false;
+        lean.fbReadBarrierLean = true;
+        Encoded eo(r, fb, pass, wholeDraw(6), old);
+        Encoded el(r, fb, pass, wholeDraw(6), lean);
+        CHECK(eo.ok && el.ok);
+        CHECK(count(el.stream, CP_WAIT_FOR_IDLE) + 1 == count(eo.stream, CP_WAIT_FOR_IDLE));
+        CHECK(count(el.stream, CP_WAIT_REG_MEM) + 1 == count(eo.stream, CP_WAIT_REG_MEM));
+        CHECK(count(el.stream, CP_EVENT_WRITE) == count(eo.stream, CP_EVENT_WRITE));
+        // a pass of several fetching draws, each reading what the one before wrote, in both modes
+        std::vector<uint8_t> px[2];
+        uint32_t waitsSeen[2] = {0, 0};
+        for (int m = 0; m < 2; m++) {
+            seed(*t);
+            auto c = r.queue->commandBuffer();
+            c->setFetchBarrierLean(m == 1);
+            render::Options so = old;
+            for (int k = 0; k < 4; k++) CHECK(c->draw(fb, pass, wholeDraw(6), Bindings{}, Bindings{}, so));
+            c->commit();
+            c->waitUntilCompleted();
+            CHECK(c->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(c->counts().gmemPasses, 0u);
+            const uint8_t* b = static_cast<const uint8_t*>(t->contents());
+            px[m].assign(b, b + t->buffer()->length());
+            waitsSeen[m] = r.fake->stats().faults;
+        }
+        CHECK(px[0].size() != 0 && px[0] == px[1]);
+        CHECK_EQ(waitsSeen[0] + waitsSeen[1], 0u);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
 }
 
 // Mip levels drawn into and made: tri_flat into level 2 of a 64 x 64 texture of seven (RB_MRT[0] at the level's address,
@@ -6237,6 +6280,38 @@ TEST(a_binned_gmem_pass_bins_its_draws_then_tells_each_tile_its_streams) {
     }
 }
 
+// metal_gmem_tile_wfi=0 (CommandBuffer::setGmemTileWfi(false)): no CP_WAIT_FOR_IDLE after each tile's stores; the pixels are the same
+// and each tile's wait is gone; the default (on) is the options' own default, word for word
+TEST(a_gmem_pass_without_the_tile_wait_for_idle_renders_the_same_with_one_wait_fewer_a_tile) {
+    uint32_t idles[3] = {0, 0, 0}, tiles = 0;
+    std::vector<uint8_t> pix[3];
+    for (int mode = 0; mode < 3; mode++) {   // 0 the options' default, 1 the setter on, 2 the setter off
+        Rig r;
+        auto t = target(r, 1125, 300, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        fillCoords(*t);
+        RenderPass a;
+        a.color0 = t.get();
+        auto cb = r.queue->commandBuffer();
+        if (mode == 1) cb->setGmemTileWfi(true);
+        if (mode == 2) cb->setGmemTileWfi(false);
+        for (int i = 0; i < 3; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 1125, 300), Bindings{}, Bindings{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto s = r.fake->stats();
+        CHECK_EQ(s.faults, 0u);
+        if (s.faults) std::printf("       %s\n", s.lastFault.c_str());
+        CHECK(s.tiles > 1);
+        tiles = s.tiles;
+        idles[mode] = s.waitsForIdle;
+        const uint8_t* p = static_cast<const uint8_t*>(t->contents());
+        pix[mode].assign(p, p + size_t(1125) * 300 * 4);
+    }
+    CHECK_EQ(idles[0], idles[1]);
+    CHECK_EQ(idles[2] + tiles, idles[0]);
+    CHECK(pix[0] == pix[1] && pix[0] == pix[2]);
+}
+
 // A pass tiled over its render area alone has its grid's corner at the area's (aligned down), but the hardware bins the
 // binning pass's primitives on a grid from the window's corner: tile (x, y) would be given the visibility of the bin at
 // (x, y) from the window's corner -- another place on the screen -- and miss draws (the phone: a low-battery alert left
@@ -6327,6 +6402,101 @@ TEST(a_corner_pass_is_binned_on_the_window_grid_when_asked) {
         c2->waitUntilCompleted();
         CHECK_EQ(c2->counts().binnedPasses, 0u);
     }
+}
+
+// gmemSkipEmpty (metal_gmem_skip_empty=1): a binned pass whose draws reach only some bins loads and stores only those bins' attachments
+// (CP_REG_TEST of VSC_STATE_REG(pipe) bit n, CP_COND_REG_EXEC PRED_TEST over the blits); the target comes back the same
+namespace {
+struct SkipRun {
+    FakeGpu::Stats s;
+    uint32_t wrong = 0, wrongB = 0;
+    uint32_t tiles = 0;
+    std::vector<uint8_t> pixels;
+};
+// two small draws at opposite corners of a 1125x300 target: the tiles between them have no primitive
+SkipRun skipRun(bool skip, bool clearSecond, bool binned = true) {
+    SkipRun out;
+    Rig r;
+    auto t = target(r, 1125, 300, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    auto u = target(r, 1125, 300, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    fillCoords(*t);
+    fillCoords(*u, 0x5a5a);
+    RenderPass a;
+    a.color0 = t.get();
+    a.more[0].texture = u.get();
+    if (clearSecond) {
+        a.more[0].load = LoadAction::kClear;
+        a.more[0].clearColor[0] = 1;
+        a.more[0].clearColor[3] = 1;
+    }
+    const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "tri_mrt"};
+    render::Options o;
+    o.gmemBinning = binned;
+    o.gmemSkipEmpty = skip;
+    auto cb = r.queue->commandBuffer();
+    Draw d0 = wholeDraw(3, 50, 50);
+    Draw d1 = wholeDraw(3, 50, 50);
+    d1.viewport = Viewport{1075, 250, 50, 50, 0, 1};
+    for (const Draw* d : {&d0, &d1}) {
+        CHECK(cb->draw(mrt, a, *d, Bindings{}, Bindings{}, o));
+    }
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    out.s = r.fake->stats();
+    out.tiles = out.s.tiles;
+    CHECK_EQ(out.s.faults, 0u);
+    if (out.s.faults) std::printf("       %s\n", out.s.lastFault.c_str());
+    out.wrong = coordsWrong(*t);
+    const uint8_t* q = static_cast<const uint8_t*>(u->contents());
+    for (uint32_t y = 0; y < 300; y++) out.pixels.insert(out.pixels.end(), q + y * u->bytesPerRow(), q + y * u->bytesPerRow() + 1125 * 4);
+    out.pixels.insert(out.pixels.end(), static_cast<const uint8_t*>(t->contents()), static_cast<const uint8_t*>(t->contents()) + 4 * 1125);
+    return out;
+}
+}  // namespace
+
+TEST(skip_empty_bins_loads_and_stores_only_the_bins_a_primitive_reaches) {
+    const SkipRun off = skipRun(false, false), on = skipRun(true, false);
+    CHECK(off.tiles >= 6);
+    CHECK_EQ(off.s.binningPasses, 1u);
+    CHECK_EQ(on.s.binningPasses, 1u);
+    CHECK_EQ(off.s.regTests, 0u);
+    CHECK_EQ(off.s.condSkipped, 0u);
+    // off: every tile loads and stores both attachments
+    CHECK_EQ(off.s.tileLoads, 2 * off.tiles);
+    CHECK_EQ(off.s.tileStores, 2 * off.tiles);
+    // on: the two corner bins only (a draw may straddle a bin line: at most 4 bins), the rest skipped
+    CHECK(on.s.regTests >= 2 * on.tiles);
+    CHECK(on.s.condSkipped > 0 && on.s.condSkipped < on.s.regTests);
+    CHECK(on.s.tileLoads < off.s.tileLoads && on.s.tileStores < off.s.tileStores);
+    CHECK(on.s.tileLoads >= 4 && on.s.tileLoads == on.s.tileStores);
+    CHECK(on.s.tileLoads <= 8);
+    CHECK(on.s.packets < off.s.packets + 4 * on.tiles);
+    // the same pixels
+    CHECK_EQ(off.wrong, 0u);
+    CHECK_EQ(on.wrong, 0u);
+    CHECK(off.pixels == on.pixels);
+}
+
+TEST(skip_empty_bins_stores_a_cleared_attachment_everywhere) {
+    const SkipRun off = skipRun(false, true), on = skipRun(true, true);
+    // the first attachment is loaded and stored where a primitive is; the cleared one is stored in every tile
+    CHECK_EQ(off.s.tileStores, 2 * off.tiles);
+    CHECK_EQ(on.s.tileStores, on.tiles + on.s.tileLoads);
+    CHECK(on.s.tileStores < off.s.tileStores);
+    CHECK(on.s.tileLoads < off.s.tileLoads);
+    CHECK_EQ(on.s.tileClears, on.tiles);
+    CHECK(off.pixels == on.pixels);
+}
+
+TEST(skip_empty_bins_leaves_an_unbinned_pass_alone) {
+    const SkipRun off = skipRun(false, false, false), on = skipRun(true, false, false);
+    CHECK_EQ(on.s.binningPasses, 0u);
+    CHECK_EQ(on.s.regTests, 0u);
+    CHECK_EQ(on.s.packets, off.s.packets);
+    CHECK_EQ(on.s.tileLoads, off.s.tileLoads);
+    CHECK_EQ(on.s.tileStores, off.s.tileStores);
+    CHECK(off.pixels == on.pixels);
 }
 
 // A pass whose streams overran their pitch turns the binning off for the queue: the command processor's compare marks
@@ -6773,4 +6943,114 @@ TEST(glass_lod_never_reads_mips_that_do_not_exist_or_were_never_filled) {
     render::setGlass(20, false);   // five levels: held to the three that exist
     CHECK_EQ(minLodOf(*chain), base + 3 * 256);
     render::setGlass(0, false);
+}
+
+// metal_gmem_clear2d's deferred fills. A Clear of an attachment the pass's like never touched, with a DontCare store, is left undone;
+// the pass that goes on from it fills it if it Loads it. A copy in the middle of the encoder (freshen's, here a blit) closes the
+// pass before the draw that goes on: the fill must survive it, and come out as without the deferral (kGmemFillUnkept).
+TEST(a_deferred_clear_survives_a_pass_closed_in_the_middle_of_the_encoder) {
+    uint32_t got[3][2] = {};
+    for (int variant = 0; variant < 3; variant++) {   // 0 no clear2d, 1 clear2d, 2 clear2d with kGmemFillUnkept
+        Rig r;
+        const uint32_t W = 128, H = 256;
+        const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "tri_mrt"};
+        const Program flat = flatProgram();
+        auto t = target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        auto u = target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+        auto src = target(r, 16, 16), dst = target(r, 16, 16);
+        for (int frame = 0; frame < 20; frame++) {
+            const bool test = frame >= 18;   // (the frames before teach the pass's like that attachment 1 is never touched)
+            fillCoords(*u, 0x80000000u);
+            RenderPass a;
+            a.color0 = t.get();
+            a.load = LoadAction::kClear;
+            a.more[0].texture = u.get();
+            a.more[0].load = LoadAction::kClear;
+            a.more[0].store = StoreAction::kDontCare;
+            a.more[0].clearColor[0] = 0.5;
+            a.more[0].clearColor[3] = 1;
+            auto cb = r.queue->commandBuffer();
+            cb->setGmemMinDraws(1);
+            cb->setGmemClear2d(variant != 0);
+            if (variant == 2) cb->setGmemOff(CommandBuffer::kGmemFillUnkept);
+            CHECK(cb->draw(flat, a, wholeDraw(3, W, H), Bindings{}, Bindings{}));
+            a.load = LoadAction::kLoad;   // (hm_spend_clears)
+            a.more[0].load = LoadAction::kLoad;
+            if (test) {
+                const render::BlitRect all{0, 0, 16, 16};
+                CHECK(cb->blit(*src, 0, all, *dst, 0, all, false));   // closes the pass
+                CHECK(cb->draw(mrt, a, wholeDraw(3, W, H), Bindings{}, Bindings{}));   // attachment 1 drawn: Loaded, so filled first
+                Bindings over;
+                over.textures.push_back(t.get());
+                CHECK(cb->draw(flat, a, wholeDraw(3, W, H), Bindings{}, over));   // a draw tiles cannot replay: attachment 1 stored
+            }
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(r.fake->stats().faults, 0u);
+            if (frame == 19) {
+                const auto* p = static_cast<const uint32_t*>(u->contents());
+                got[variant][0] = p[0];
+                got[variant][1] = p[1];
+            }
+        }
+    }
+    CHECK(got[1][0] != 0x80000000u);   // (the coordinates fillCoords wrote: never filled)
+    CHECK_EQ(got[1][0], got[2][0]);
+    CHECK_EQ(got[1][1], got[2][1]);
+    (void)got[0];   // (without clear2d this sequence is no measure: an explicit copy ends a Metal encoder, so nothing Loads a
+                    // DontCare attachment after it; only the plug-in's own copy, freshen, closes a pass in the middle of one)
+}
+
+// ...and a dual pass that turns sysmem did every Clear in its head: what its sysmem draws then write into the attachment is not
+// filled over by the pass after it (one fill more than with kGmemFillUnkept, before)
+TEST(a_dual_pass_turned_sysmem_leaves_no_deferred_clear_behind) {
+    uint32_t fills[2] = {};
+    for (int unkept = 0; unkept < 2; unkept++) {
+        Rig r;
+        const uint32_t W = 128, H = 256;
+        const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "tri_mrt"};
+        const Program flat = flatProgram();
+        auto t = target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        auto u = target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+        uint32_t before = 0;
+        for (int frame = 0; frame < 20; frame++) {
+            const bool test = frame == 19;
+            RenderPass a;
+            a.color0 = t.get();
+            a.load = LoadAction::kClear;
+            a.more[0].texture = u.get();
+            a.more[0].load = LoadAction::kClear;
+            a.more[0].store = StoreAction::kDontCare;
+            a.more[0].clearColor[0] = 0.5;
+            a.more[0].clearColor[3] = 1;
+            auto cb = r.queue->commandBuffer();
+            cb->setGmemMinDraws(56);
+            cb->setGmemClear2d(true);
+            if (unkept) cb->setGmemOff(CommandBuffer::kGmemFillUnkept);
+            const int n = test ? 3 : 30;
+            for (int i = 0; i < n; i++) {
+                CHECK(cb->draw(flat, a, wholeDraw(3, W, H), Bindings{}, Bindings{}));
+                a.load = LoadAction::kLoad;
+                a.more[0].load = LoadAction::kLoad;
+            }
+            if (test) {
+                Bindings over;
+                over.textures.push_back(t.get());
+                CHECK(cb->draw(flat, a, wholeDraw(3, W, H), Bindings{}, over));   // not tileable: the dual pass turns sysmem
+                CHECK(cb->draw(mrt, a, wholeDraw(3, W, H), Bindings{}, Bindings{}));   // a sysmem draw writes attachment 1
+                render::Options o2;
+                o2.gmem = !o2.gmem;   // (any option that differs; tailSync=1 leaves the fake's colour unflushed)
+                CHECK(cb->draw(mrt, a, wholeDraw(3, W, H), Bindings{}, Bindings{}, o2));   // other options: a pass of its own, Loading it
+            }
+            cb->commit();
+            cb->waitUntilCompleted();
+            if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            const auto st = r.fake->stats();
+            if (test) fills[unkept] = st.fills - before;
+            before = st.fills;
+        }
+    }
+    CHECK(fills[0] <= fills[1]);
 }

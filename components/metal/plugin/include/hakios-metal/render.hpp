@@ -513,6 +513,8 @@ struct Options {
                                        // the wait for idle (off: a wait for idle before it as well, as before)
     bool fbReadBarrierNoWait = false;  // ...in GMEM the barrier as fd6_draw.cc's has it: the CACHE_INVALIDATE event alone, no wait for idle
                                        // before or after it (it goes down the pipeline behind the draws before it); overrides fbReadBarrierLight=false
+    bool fbReadBarrierLean = false;    // ...in sysmem the barrier as turnip's tu6_emit_flushes has it (CCU_FLUSH_COLOR_TS event, CACHE_INVALIDATE, one WFI):
+                                       // no WFI ahead and no wait on the flush word (metal_fetch_barrier=1); off: WFI, flush, wait, invalidate, WFI
     bool tailDepthFlush = true;  // with a depth attachment: PC_CCU_FLUSH_DEPTH_TS writing a value + the wait for it
     bool tailLrzFlush = true;    // LRZ_FLUSH, 1 word
     bool tailCacheFlush = true;  // CACHE_FLUSH_TS + CP_WAIT_MEM_GTE, as compute's tail
@@ -532,6 +534,8 @@ struct Options {
                                  // it, rather than every draw in every tile (SpringBoard's 141-161-draw passes: 17-20 ms to 14-17).
                                  // Each tile's streams are let go by RM6_BIN_END_OF_DRAWS after its draws: the command processor
                                  // holds two, and the third tile without it hung (probe --bin-trace)
+    bool gmemSkipEmpty = false;  // (metal_gmem_skip_empty=1) in a binned pass the tiles' loads and stores of what is not cleared in them run only for a bin
+                                 // the binning pass found a primitive in (CP_REG_TEST of VSC_STATE_REG, CP_COND_REG_EXEC: fd6_gmem.c's emit_conditional_ib)
     bool gmemBinCorners = false; // a GMEM pass tiled over a corner of the screen is binned too, its grid laid on the window's bin grid
                                  // (gmemAlignToBins), instead of drawing every draw in each tile
     uint8_t gmemBinningStage = 0;   // (the bisect of that on the phone: 1 the binning pass without its draws, 2 with them but the tiles
@@ -541,7 +545,7 @@ struct Options {
                                     // RM6_BIN_END_OF_DRAWS (which hangs at the third tile), 0 all of it)
     bool gmemBinningTrace = false;  // (the same bisect inside one run: the command processor writes where it has got to into the VSC
                                     // buffer's sizes page at kVscTraceAt, so that a hang still says which packet it stopped at)
-    bool gmemTileWfi = true;     // a CP_WAIT_FOR_IDLE after each tile's stores (turnip's tu6_render_tile): off only to measure it
+    bool gmemTileWfi = true;     // a CP_WAIT_FOR_IDLE after each tile's stores (our own: turnip's tile store IB and fd6_emit_tile_gmem2mem have none); off by metal_gmem_tile_wfi=0
     bool gmemLoad = true;        // each tile's load from memory (off: the fake's twin, whose stores then show GMEM's own contents)
     uint8_t rotate2d = 0;        // encodeBlit's RB_2D_BLIT_CNTL.ROTATE (a6xx_rotation: 0, 90, 180, 270, hflip, vflip as 0..5);
                                  // a quarter turn takes a destination rectangle of the source's sides swapped
@@ -734,9 +738,11 @@ private:
 // attachments): encodeBegin the batch start, the pass begin and the clears; encodeInPass one draw's state and the draw,
 // TABLE then the draw's own (its descriptors), the border colours and the timestamps being the pass's; encodeEnd the
 // tail into the pass's TABLE. encode is the three over one table.
-// (SKIP_CLEARS: colour attachments whose Clear a GMEM pass does in its tiles instead)
+// (SKIP_CLEARS: colour attachments whose Clear a GMEM pass does in its tiles instead, or leaves undone (CommandBuffer's
+// deferred fills); FILL_PASS and FILL: the Clears of FILL_PASS's attachments in the mask FILL done here as well, a pass
+// before this one, of the same Metal pass, having left them for later)
 bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why,
-                 const Options& options = Options{}, uint32_t skipClears = 0);
+                 const Options& options = Options{}, uint32_t skipClears = 0, const RenderPass* fillPass = nullptr, uint32_t fill = 0);
 // (GMEM: the pass's plan when it is drawn in tiles -- the attachments' bins in RB_MRT's BASE_GMEM, a framebuffer fetch
 // reading its bin in GMEM; nullptr in sysmem. AFTER_FETCH: the draw before it in the pass read its attachments too, so
 // in raster order a fetch needs no barrier)

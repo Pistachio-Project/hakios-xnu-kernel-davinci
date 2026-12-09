@@ -1753,7 +1753,12 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         event(stream, CACHE_INVALIDATE);
         if (!o.fbReadBarrierNoWait) stream.waitForIdle();
     }
-    if (barrier && gmem == nullptr) {
+    if (barrier && gmem == nullptr && o.fbReadBarrierLean) {
+        // turnip (tu6_emit_flushes): the events go down the pipeline behind the draws before them, the one WFI after is the wait for all
+        eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableFbReadFlushAt, kFbReadFlushValue, false);
+        event(stream, CACHE_INVALIDATE);
+        stream.waitForIdle();
+    } else if (barrier && gmem == nullptr) {
         stream.waitForIdle();
         eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableFbReadFlushAt, kFbReadFlushValue, false);
         waitForWord(stream, table + kTableFbReadFlushAt, kFbReadFlushValue);
@@ -2503,17 +2508,21 @@ bool encodeInPass(pm4::Stream& stream, const Program& program, const RenderPass&
     return encodeDraw(stream, program, pass, draw, vsBindings, fsBindings, vsProgram, fsProgram, table, tableCpu, why, o, false, gmem, afterFetch, groups);
 }
 
-bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, uint32_t skipClears) {
+bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, uint32_t skipClears,
+                 const RenderPass* fillPass, uint32_t fill) {
     if (!checkTarget(pass, why)) {
         return false;
     }
-    ClearWords clears[kMaxColorOutputs];
-    if (!clearsOf(pass, clears, why)) {
+    ClearWords clears[kMaxColorOutputs], fills[kMaxColorOutputs];
+    if (!clearsOf(pass, clears, why) || (fill != 0 && !clearsOf(*fillPass, fills, why))) {
         return false;
     }
     tableStart(tableCpu);
     passStart(stream, windowOf(pass).first, windowOf(pass).second, table, o);
     clearAll(stream, pass, clears, table, skipClears);
+    // (a Clear left for later by the pass before, which this one goes on from: its attachment loaded here, so filled first;
+    // this pass clears nothing of its own there -- it loads -- so the attachment's flush word in the table is free)
+    if (fill != 0) clearAll(stream, *fillPass, fills, table, ~fill);
     zsClears(stream, pass, table);
     return true;
 }
@@ -2763,7 +2772,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     reg(stream, REG_A6XX_RB_UNKNOWN_88D0, 0);
     // one attachment's load or store (event_blit_run): its memory as the destination, its bin where RB_MRT's BASE_GMEM
     // puts it (plan.base, which the draws were given)
-    auto blit = [&](uint32_t i, a6xx_blit_event_type type) {
+    auto blitTo = [&](pm4::Stream& stream, uint32_t i, a6xx_blit_event_type type) {
         const Attachment a = attachmentOf(pass, i);
         const Texture& t = *a.texture;
         const FormatInfo& f = t.info();
@@ -2786,6 +2795,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         reg(stream, REG_A6XX_RB_BLIT_INFO, rbBlitInfo(type, false));
         event(stream, BLIT);
     };
+    auto blit = [&](uint32_t i, a6xx_blit_event_type type) { blitTo(stream, i, type); };
     const uint32_t bin = binControlGmem(o.binControlLrzFeedback, plan.binW, plan.binH);
     // The pipes: as fd's gmem layout groups bins (freedreno_gmem.c: tpp_y up by 2 until the rows fit the pipes, then
     // tpp_x up by 1), and each tile's place in its pipe the order the tiles are drawn in
@@ -2889,6 +2899,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             reg(stream, REG_A6XX_SP_WINDOW_OFFSET, regXY(x1, y1));
             reg(stream, REG_A6XX_SP_TP_WINDOW_OFFSET, regXY(x1, y1));
             const bool streams = vsc != 0 && (o.gmemBinningStage == 0 || o.gmemBinningStage >= 3);
+            uint32_t vscPipe = 0, vscBit = 0;   // (this tile's place in the VSC_STATE bitmaps, for gmemSkipEmpty)
             if (streams) {
                 // this tile's streams: its pipe's, and its place in the pipe (fd6_emit_tile_prep)
                 const uint32_t gx = bx0 + tx, gy = by0 + ty;
@@ -2896,6 +2907,8 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                 const uint32_t px = (gx / tppX) * tppX, py = (gy / tppY) * tppY;
                 const uint32_t pw = std::min(tppX, gcols - px), ph = std::min(tppY, grows - py);
                 const uint32_t n = (gy - py) * pw + (gx - px);
+                vscPipe = pipe;
+                vscBit = n;
                 crumb(0x100 + ty * plan.cols + tx);
                 stream.waitForMe();
                 command1(stream, CP_SET_MODE, 0);
@@ -2916,8 +2929,31 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                 command1(stream, CP_SET_VISIBILITY_OVERRIDE, 1);
                 command1(stream, CP_SET_MODE, 0);
             }
-            for (uint32_t i = 0; o.gmemLoad && i < kMaxColorOutputs; i++) {
-                if ((load >> i) & 1) blit(i, BLIT_EVENT_LOAD);
+            // gmemSkipEmpty (fd6_gmem.c's emit_conditional_ib): the loads of what the tile does not clear, and the stores of the same, run only
+            // where the binning pass found a primitive in this bin: VSC_STATE_REG(pipe) bit n, tested by CP_REG_TEST and CP_COND_REG_EXEC
+            // PRED_TEST over the blits' words. A bin without one is drawn into by nothing (every draw is USE_VISIBILITY), so what the load and
+            // the store would carry is memory's own; a cleared attachment is stored in every bin, and an unbinned pass or one on a corner's
+            // grid (gmemBinning=2) keeps all its blits
+            const bool skipEmpty = o.gmemSkipEmpty && streams && o.gmemBinningStage == 0 && plan.x0 == 0 && plan.y0 == 0;
+            // (the predicate, then its group's words behind a count)
+            auto conditional = [&](const pm4::Stream& group) {
+                if (group.size() == 0) return;
+                const uint32_t t[1] = {(REG_A6XX_VSC_STATE_REG + vscPipe) | vscBit << CP_REG_TEST_0_BIT__SHIFT | CP_REG_TEST_0_WAIT_FOR_ME};
+                stream.packet(CP_REG_TEST, t, 1);
+                const uint32_t c[2] = {uint32_t(CP_COND_REG_EXEC_PRED_TEST) << CP_COND_REG_EXEC_0_MODE__SHIFT, uint32_t(group.size())};
+                stream.packet(CP_COND_REG_EXEC, c, 2);
+                stream.append(group.words().data(), group.size());
+            };
+            if (skipEmpty) {
+                pm4::Stream group;
+                for (uint32_t i = 0; o.gmemLoad && i < kMaxColorOutputs; i++) {
+                    if ((load >> i) & 1) blitTo(group, i, BLIT_EVENT_LOAD);
+                }
+                conditional(group);
+            } else {
+                for (uint32_t i = 0; o.gmemLoad && i < kMaxColorOutputs; i++) {
+                    if ((load >> i) & 1) blit(i, BLIT_EVENT_LOAD);
+                }
             }
             // a Clear in the tile (clear_gmem_attachment): the base format, the colour, all four components
             for (uint32_t i = 0; clearWords != nullptr && i < kMaxColorOutputs; i++) {
@@ -2961,9 +2997,21 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             if (streams && o.gmemBinningStage != 9) command1(stream, CP_SET_MARKER, setMarker0(RM6_BIN_END_OF_DRAWS) | A6XX_CP_SET_MARKER_0_USES_GMEM);
             command1(stream, CP_SKIP_IB2_ENABLE_GLOBAL, 0);
             command1(stream, CP_SET_MARKER, setMarker0(RM6_BIN_RESOLVE) | A6XX_CP_SET_MARKER_0_USES_GMEM);
-            for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
-                if ((store >> i) & 1) blit(i, BLIT_EVENT_STORE);
+            if (skipEmpty) {
+                pm4::Stream group;
+                for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+                    if (!((store >> i) & 1)) continue;
+                    if ((clear >> i) & 1) blit(i, BLIT_EVENT_STORE);   // (stored everywhere)
+                    else blitTo(group, i, BLIT_EVENT_STORE);
+                }
+                conditional(group);
+            } else {
+                for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+                    if ((store >> i) & 1) blit(i, BLIT_EVENT_STORE);
+                }
             }
+            // (neither turnip's tile store IB nor fd6_emit_tile_gmem2mem waits for idle after the stores: the next tile's loads and the
+            // end's CCU flush are ordered behind them in the pipeline; kept by default as the stores' last word, metal_gmem_tile_wfi=0)
             if (o.gmemTileWfi) stream.waitForIdle();
             command1(stream, CP_SET_MARKER, setMarker0(RM6_BIN_RENDER_END));
             crumb(0x400 + ty * plan.cols + tx);
@@ -3245,10 +3293,12 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
 
 bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vsBindings, const Bindings& fsBindings,
                          const render::Options& options) {
-    if (passSync_ == 0) return drawWith(program, pass, d, vsBindings, fsBindings, options);
+    if (passSync_ == 0 && gmemTileWfi_) return drawWith(program, pass, d, vsBindings, fsBindings, options);
     // (the pass's tail by what its draws did: a program that stores to buffers keeps the cache flush, which is then a difference
     // between draws and so between passes of the same target)
     render::Options o = options;
+    if (!gmemTileWfi_) o.gmemTileWfi = false;   // (metal_gmem_tile_wfi=0)
+    if (passSync_ == 0) return drawWith(program, pass, d, vsBindings, fsBindings, o);
     o.tailSync = passSync_;
     o.tailKeepCacheFlush = (program.vs.k.numSsbos != 0 && (program.ssboWrites & 1)) || (program.fs.k.numSsbos != 0 && (program.ssboWrites & 2));
     for (const Kernel* k : {&program.vs.k, &program.fs.k}) {
@@ -3367,6 +3417,7 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         open_->bodies.clear();
         open_->marks.clear();
         open_->dual = open_->gmem = false;
+        pendingFill_ = 0;   // (the sysmem head did every Clear: a later fill would land on what the sysmem draws wrote)
     }
     if (joins && open_->gmem && (!tileable || missed)) {
         gmemWhy_ = gmemWhy;
@@ -3375,6 +3426,17 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
     }
     if (!joins) {
         closePass();
+    }
+    // (attachments the pass just closed left uncleared -- deferred fills, below -- that the next one loads: the same textures, a Load; it
+    // fills them in its head. After closePass: a dual pass it turned sysmem did them all and dropped them. A draw that joins never needs one: a draw into an attachment the plan has no bin for ends the pass)
+    uint32_t fill = 0, deferred = 0;
+    if (!joins && pendingFill_ != 0) {
+        for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+            if (((pendingFill_ >> i) & 1) == 0) continue;
+            const render::Attachment was = render::attachmentOf(pendingFillPass_, i), now = render::attachmentOf(pass, i);
+            if (now.texture == was.texture && now.level == was.level && now.slice == was.slice && now.load == LoadAction::kLoad) fill |= 1u << i;
+        }
+        pendingFill_ = 0;
     }
     render::GmemPlan plan;
     bool gmem = false, dual = false;
@@ -3451,15 +3513,22 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
             for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
                 const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
                 const LoadAction la = i == 0 ? pass.load : pass.more[i - 1].load;
+                const StoreAction sa = i == 0 ? pass.store : pass.more[i - 1].store;
                 const double* cc = i == 0 ? pass.clearColor : pass.more[i - 1].clearColor;
                 // (gmemClear2d_: an attachment no draw of the pass's like writes or reads has no bin, and its clear is the 2D engine's fill
                 // in the pass's head -- encodeBegin's clearAll, for every attachment not named here -- and not a tile's)
-                if (gmemClear2d_ && ((plan.unplanned >> i) & 1) != 0) continue;
+                // (...and not even that when nothing keeps it, a DontCare store -- CoreAnimation's RGBA16Float screen and path mask, memoryless,
+                // 12 bytes a pixel, 18 MB of fill a pass that nothing reads: left undone. A draw that wants it ends the pass (unplanned:
+                // no bin), and the pass that goes on loads it, so fills it first: FILL above. metal_gmem_off 1048576: filled as before)
+                if (gmemClear2d_ && ((plan.unplanned >> i) & 1) != 0) {
+                    if (t != nullptr && la == LoadAction::kClear && sa == StoreAction::kDontCare && !(gmemOff_ & kGmemFillUnkept)) deferred |= 1u << i;
+                    continue;
+                }
                 if (t != nullptr && la == LoadAction::kClear && render::gmemClearWords(t->info(), cc, gmemClearWords_[i])) gmemClears_ |= 1u << i;
             }
         }
-        if (!render::encodeBegin(head, pass, passTable.gpuAddress(), passTable.contents(), &why, options, gmemClears_) ||
-            (dual && !render::encodeBegin(headSys, pass, passTable.gpuAddress(), passTable.contents(), &why, options))) {
+        if (!render::encodeBegin(head, pass, passTable.gpuAddress(), passTable.contents(), &why, options, gmemClears_ | deferred, &pendingFillPass_, fill) ||
+            (dual && !render::encodeBegin(headSys, pass, passTable.gpuAddress(), passTable.contents(), &why, options, 0, &pendingFillPass_, fill))) {
             gmemClears_ = 0;
             return refuseWork(why);
         }
@@ -3509,6 +3578,7 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         }
     }
     clk.mark(render::phase::kGroups);
+    if (fetchBarrierLean_) encodeOptions.fbReadBarrierLean = true;
     if (gmemOff_ & kGmemFetchBarrier) encodeOptions.fbReadOrdered = false;
     if (gmemOff_ & kGmemSysmemUnordered) encodeOptions.fbReadOrderedSysmem = false;
     if (gmem && (gmemOff_ & (kGmemFetchNoBarrier | kGmemOrderAll))) encodeOptions.fbReadBarrier = false;
@@ -3539,6 +3609,7 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         sysOptions.fbReadOrderAll = false;
         sysOptions.fbReadBarrierLight = options.fbReadBarrierLight;
         sysOptions.fbReadBarrierNoWait = options.fbReadBarrierNoWait;
+        sysOptions.fbReadBarrierLean = encodeOptions.fbReadBarrierLean;
         if (!render::encodeInPass(bodySys, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, sysTable.gpuAddress(), sysTable.contents(), &why,
                                   sysOptions, nullptr, joins && open_->lastFetched, groupsSys)) {
             gmemClears_ = 0;
@@ -3606,6 +3677,9 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         }
         open_->plan = plan;
         open_->clears = gmemClears_;
+        // (pendingFillPass_ is read by this pass's head above before it is written here)
+        if (deferred != 0) pendingFillPass_ = pass;
+        pendingFill_ = deferred;
         memcpy(open_->clearWords, gmemClearWords_, sizeof open_->clearWords);
         gmemClears_ = 0;
         open_->kind = kind;
@@ -3749,6 +3823,9 @@ bool CommandBuffer::freshen(const Bindings& b, const render::Options& options) {
     for (const Texture* t : b.textures) {
         if (t == nullptr || t->staging() == nullptr || !t->takeStale()) continue;
         const render::BlitRect all{0, 0, t->width(), t->height()};
+        // (the copy closes the open pass in the middle of its encoder: what it drew into a DontCare or memoryless attachment is
+        // stored, as for a split, since the pass that goes on draws over it -- it was dropped, and the next pass Loaded stale memory)
+        if (open_ != nullptr) open_->goesOn = true;
         if (!blitInto(*t->staging(), 0, all, *t, 0, all, false, options)) {
             t->markStale();
             return false;
@@ -3898,6 +3975,7 @@ void CommandBuffer::closePass() {
         } else {
             appendStream(stream_, open_->sysStream);
             open_->gmem = false;
+            pendingFill_ = 0;   // (its head did every Clear)
             if ((profile_ || tuning_) && !profiled_.empty()) {
                 profiled_.back().sysmemWhy = std::to_string(open_->draws) + " draws" +
                                              (open_->fetches ? " (" + std::to_string(open_->fetches) + " fetching, weighing " + std::to_string(weight) + ")" : "") +
@@ -4001,7 +4079,9 @@ void CommandBuffer::closePass() {
                 binDraws_[k] = ~size_t(0);
             }
         }
-        render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, open_->options, load, store, open_->read != 0,
+        render::Options gmemOptions = open_->options;
+        gmemOptions.gmemSkipEmpty = gmemOptions.gmemSkipEmpty || gmemSkipEmpty_;
+        render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, gmemOptions, load, store, open_->read != 0,
                            open_->clears, open_->clearWords, vsc, timing.tile != ~0u ? &timing : nullptr);
         {
             // what the tiles load and store, in bytes (a whole tile grid's area: the bins' granules), and what a split pass stores

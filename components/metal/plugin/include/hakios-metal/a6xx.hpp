@@ -337,12 +337,21 @@ enum poll_memory_type : uint32_t {
     POLL_ON_CHIP = 3,              // adreno_pm4.xml.h:477
 };
 
+// CP_REG_TEST's word: the register in bits 0-17, the bit tested in 20-24, a wait for the micro engine at 25; CP_COND_REG_EXEC's: the mode in 28-31
+constexpr uint32_t CP_REG_TEST_0_BIT__SHIFT = 20;
+constexpr uint32_t CP_REG_TEST_0_WAIT_FOR_ME = 1u << 25;
+constexpr uint32_t CP_COND_REG_EXEC_0_MODE__SHIFT = 28;
+constexpr uint32_t CP_COND_REG_EXEC_PRED_TEST = 1;
+constexpr uint32_t REG_A6XX_VSC_STATE_REG = 0x0c38;   // 32 pipes, 1 register each: a bit a bin of the pipe that has geometry
+
 // The type-7 opcodes a dispatch and a draw use (pm4.hpp has the ones every stream uses, under its own names).
 enum Opcode : uint32_t {
     CP_WAIT_MEM_WRITES = 0x12,     // adreno_pm4.xml.h:283  in turnip's flush order, after CACHE_INVALIDATE (tu_cmd_buffer.cc:194-250)
     CP_WAIT_FOR_ME = 0x13,         // adreno_pm4.xml.h:270
     CP_SET_BIN_DATA5 = 0x2f,       // adreno_pm4.xml.h:227  a tile's visibility streams by address, 7 words (fd6_emit_tile_prep)
     CP_SET_BIN_DATA5_OFFSET = 0x2e,   // adreno_pm4.xml.h:329  ...by offsets from the VSC_*_ADDRESS registers, 4 words (tu6_emit_tile_select)
+    CP_REG_TEST = 0x39,            // adreno_pm4.xml:1570  a register's bit into the predicate, 1 word (emit_conditional_ib)
+    CP_COND_REG_EXEC = 0x47,       // adreno_pm4.xml:1596  the next DWORDS words run only where the predicate is set, 2 words
     CP_COND_WRITE5 = 0x45,         // adreno_pm4.xml:308  a word written where a register or word compares true (emit_vsc_overflow_test)
     CP_WAIT_MEM_GTE = 0x14,        // adreno_pm4.xml.h:326  wait until a memory word >= REF (signed)
     CP_SKIP_IB2_ENABLE_GLOBAL = 0x1d,  // adreno_pm4.xml.h:294  1 word, 0 at pass begin and end (tu_cmd_buffer.cc:2134-2135, 2161-2162); undocumented

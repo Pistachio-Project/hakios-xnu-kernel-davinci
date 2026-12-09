@@ -89,6 +89,13 @@ public:
     void enqueue();
     void commit();
     void waitUntilCompleted();
+    // The scheduled stage: the submission is in the kernel (fence known, the kernel knows what it draws), or the buffer ended without one.
+    // Reached inside commit() when the queue submits synchronously; later, on the submitter's thread, with metal_async_submit.
+    // onScheduled: HANDLER runs once, on whichever thread reaches the stage (before the completion handlers); false when it already has
+    // (the caller does what the handler would). waitUntilScheduled: false when the time ran out first.
+    bool onScheduled(std::function<void(CommandBuffer&)> handler);
+    bool waitUntilScheduled(int64_t timeoutNs);
+    bool scheduled() { std::lock_guard<std::mutex> g(lock_); return scheduled_; }
     // how long the GPU had it: from commit to the fence, in nanoseconds (Metal's GPUStartTime..GPUEndTime, roughly)
     int64_t gpuNanoseconds() const { return completedAt_ - committedAt_; }
 
@@ -213,7 +220,8 @@ public:
     enum : uint32_t { kGmemWholeArea = 1, kGmemEveryAttachment = 2, kGmemFetchBarrier = 4, kGmemFetchNoBarrier = 64, kGmemOrderAll = 128,
                       kGmemFetchWeight = 512, kGmemHeavyBarrier = 1024, kGmemNoShare = 8192, kGmemSysmemUnordered = 16384,
                       kGmemAlwaysDual = 32768, kGmemNoLikely = 65536,
-                      kGmemFetchNoWait = 131072, kGmemFetchWait = 262144 };
+                      kGmemFetchNoWait = 131072, kGmemFetchWait = 262144,
+                      kGmemFillUnkept = 1048576 };   // (with gmem_clear2d: the Clears of unkept, untouched attachments done as before, not left)
     void setGmemOff(uint32_t bits) { gmemOff_ = bits; }
     // GMEM or sysmem for each pass by CommandQueue::preferGmem (each pass stamped for it) rather than GMEM whenever a
     // pass can have it: what the plug-in asks; off by default, so that a test gets the mode it asks for
@@ -240,8 +248,14 @@ public:
     // an attachment a pass only clears (no draw of its like writes or reads it) is left out of GMEM and cleared by the 2D engine's fill (metal_gmem_clear2d=1):
     // CoreAnimation's main pass clears two colour attachments it never draws into, which cost it 56 bins and 17 MB of stores where one attachment is 14 bins
     void setGmemClear2d(bool on) { gmemClear2d_ = on; }
+    // metal_gmem_skip_empty (render::Options::gmemSkipEmpty): binned passes skip the load and store blits of bins no primitive reaches
+    void setGmemSkipEmpty(bool on) { gmemSkipEmpty_ = on; }
     // metal_pass_sync (render::Options::tailSync): 0 the full flush and wait for idle after each pass, 1 and 2 less
     void setPassSync(uint8_t level) { passSync_ = level; }
+    // metal_fetch_barrier=1 (render::Options::fbReadBarrierLean): the sysmem framebuffer-fetch barrier without its leading WFI and wait on the flush word
+    void setFetchBarrierLean(bool on) { fetchBarrierLean_ = on; }
+    // metal_gmem_tile_wfi (render::Options::gmemTileWfi): 0 leaves out the wait for idle after each GMEM tile's stores (default on)
+    void setGmemTileWfi(bool on) { gmemTileWfi_ = on; }
     // metal_overlap=N: a closed pass is given to the GPU as the buffer is still being encoded, once N draws have closed since the last
     // slice, so the core runs this frame's early passes while the CPU encodes its later ones (0: all at commit, as before). Off for a
     // buffer another buffer of the queue was committed in front of while this one was encoded, or one that waits for an event.
@@ -292,15 +306,23 @@ private:
     void drawStamp(uint32_t slot);
     bool gmem_ = true;
     uint32_t gmemOff_ = 0;
+    bool gmemSkipEmpty_ = false;
     uint32_t gmemMinDraws_ = 0;
     bool gmemBinning_ = false;
+    bool fetchBarrierLean_ = false;
     bool gmemBinCorners_ = false;   // (setGmemBinning(2): corner passes binned too)
     uint8_t passSync_ = 0;
+    bool gmemTileWfi_ = true;
     bool gmemClear2d_ = false;
     bool nullFsTextures_ = false;
     bool fullState_ = envFullState();
     uint32_t dirtyGroups_ = envDirtyGroups();
     uint32_t gmemClears_ = 0, gmemClearWords_[kMaxColorOutputs][4] = {};   // (draw's, for the pass it opens)
+    // The Clears the pass opened last left undone (gmem_clear2d: a DontCare store, no bin) and that pass, kept here rather than on the
+    // open pass: a pass closed in the middle of an encoder (freshen's copy, a dispatch) is gone before the draw that goes on would see
+    // them. The next pass opened takes them -- does them in its head if it Loads those attachments -- and they are dropped then.
+    RenderPass pendingFillPass_;
+    uint32_t pendingFill_ = 0;
     std::string gmemWhy_;
     std::unordered_map<uint64_t, uint32_t> ordinals_;   // passes opened so far into each kind of target
     mutable std::vector<PassTime> timedCache_;
@@ -492,6 +514,12 @@ private:
     std::vector<std::function<void(CommandBuffer&)>> handlers_;
     std::mutex lock_;
     std::condition_variable done_;
+    bool scheduled_ = false;                            // (under lock_) markScheduled has run
+    std::function<void(CommandBuffer&)> scheduledHandler_;   // (under lock_)
+    void markScheduled();
+    void waitScheduledHandler();
+    bool schedRunning_ = false;                         // (under lock_) the scheduled handler is being run, by schedThread_
+    std::thread::id schedThread_;
     bool finished_ = false;                             // (under lock_) the handlers have run: waitUntilCompleted returns
     uint32_t fence_ = 0;
     uint64_t faultsAtCommit_ = 0;                       // the GPU's reset count then: one more by completion = given up, not run
@@ -520,6 +548,9 @@ public:
 private:
 };
 
+// (metal_async_submit: a wait for a fence that was not yet there, counted for the 5 s line)
+void noteAsyncFenceWait();
+
 class CommandQueue : public std::enable_shared_from_this<CommandQueue> {
 public:
     // a queue of its own with the driver; nullptr with *why when the driver has none to give. Shared: each of its
@@ -528,6 +559,11 @@ public:
     ~CommandQueue();
 
     std::shared_ptr<CommandBuffer> commandBuffer();
+    // boot-arg metal_prewarm (HAKIOS_METAL_PREWARM_MB, window server only): asked by the plug-in when a command buffer of this queue
+    // commits a pass into an IOSurface-backed texture -- the queue CoreAnimation renders on, which no label names (its drawables are never
+    // presented through -presentDrawable:) -- for the first two queues that do: the pool's
+    // thread makes MB / 4 of buffers ahead. Once a queue; a cheap call
+    void requestPrewarm();
     // the number of command buffers held in quarantine: ones whose wait timed out with the GPU neither finishing nor
     // reset, their memory never reused (for tests and diagnostics)
     size_t quarantinedCount();
@@ -602,10 +638,36 @@ private:
     // call was a kernel allocation and first-touch faults of write-combined memory inside the window server's frame; made here
     // they are touched before anyone needs them. Asked to add WANT more when the pool runs low.
     void warmer();
+    void prewarm(uint64_t bytes);       // (the warmer's: runs prewarmWork on a thread of its own at background QoS and joins it)
+    void prewarmWork(uint64_t bytes);
+    void releaseWarmedIfLow();   // (the warmer's, every few seconds while it holds buffers made ahead)
+    void dropWarmedLocked(std::vector<std::shared_ptr<Buffer>>& gone);   // (under poolLock_) made-ahead buffers moved to GONE, to be freed after the unlock
     void wantSlabs(unsigned n);
     void submit(std::shared_ptr<CommandBuffer> cb);
     void waitEarly(CommandBuffer& cb);   // a buffer that fails after early slices: the GPU is done with them before anything is freed
     void waiter(const std::shared_ptr<bool>& orphaned);
+    // metal_async_submit (HAKIOS_METAL_ASYNC_SUBMIT, default off): commit hands the buffer to the queue's submitter thread, which makes the
+    // driver calls in commit order; issue is what a commit does from the driver call on, on the committing thread or the submitter's
+    struct Pending { std::shared_ptr<CommandBuffer> cb; std::vector<std::pair<uint32_t, uint32_t>> runs; std::vector<std::vector<std::pair<uint32_t, uint32_t>>> sliceRuns; int64_t pushedAt = 0; };
+    void submitter(const std::shared_ptr<bool>& orphaned);
+    void issue(std::shared_ptr<CommandBuffer> cb, std::unique_lock<std::mutex>& g, const std::vector<std::pair<uint32_t, uint32_t>>& runs,
+               const std::vector<std::vector<std::pair<uint32_t, uint32_t>>>& sliceRuns, bool async);
+    bool asyncSubmit_ = false;
+    std::deque<Pending> pending_;        // (under lock_) committed, not yet in the driver
+    size_t pendingSubmits_ = 0;          // (under lock_) those and the one being submitted
+    std::condition_variable submitCv_;
+    std::shared_ptr<bool> orphanedSubmit_ = std::make_shared<bool>(false);
+    std::thread submitThread_;
+public:
+    // Off again: returns when everything pending has gone to the driver, and a synchronous commit waits for those too, so the order of the
+    // commits is kept across the switch. Not from the submitter's own thread (a handler of the core: it would wait for itself).
+    void setAsyncSubmit(bool on) {
+        std::unique_lock<std::mutex> g(lock_);
+        asyncSubmit_ = on;
+        if (!on && submitThread_.get_id() != std::this_thread::get_id()) changed_.wait(g, [this] { return quit_ || pendingSubmits_ == 0; });
+    }
+    bool asyncSubmit() { std::lock_guard<std::mutex> g(lock_); return asyncSubmit_; }
+private:
     std::unique_ptr<Bo> takeCommandBo(size_t bytes, int* error);
 
     Gpu::QueueHold hold_;   // first: let go after every other member, the last of them to touch the Gpu
@@ -619,7 +681,10 @@ private:
     std::mutex warmLock_;
     std::condition_variable warmCv_;
     unsigned warmWant_ = 0;
+    uint64_t prewarmBytes_ = 0;   // (under warmLock_) metal_prewarm: bytes of slabs and bigger buffers the warmer is to make ahead, once
+    std::unordered_map<uint64_t, unsigned> warmed_;   // (under poolLock_) by size: how many of the first entries of freeBuffers_[size] were made ahead (not yet used)
     bool warmQuit_ = false;
+    std::atomic<bool> prewarmAsked_{false}, warmedAny_{false}, releaseAsked_{false};   // (warmedAny_: warmed_ is not empty, set under poolLock_)
     std::unordered_map<uint64_t, std::vector<std::shared_ptr<Buffer>>> freeBuffers_;   // by size: giveSlabs', giveBuffer's
     uint64_t freeBytes_ = 0;
     unsigned inflightLimit_ = 0;

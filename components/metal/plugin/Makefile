@@ -70,7 +70,7 @@ TESTS     = $(wildcard tests/*_test.cpp) tests/main.cpp
 .PHONY: test tsan asan check ios darwin clean sweep bench
 
 # (and the front end's archive: a test binary linked before the front end changed passed or failed for the old one)
-$(HOSTOUT)/tests: $(HOST) $(TESTS) $(wildcard include/hakios-metal/*.hpp) $(wildcard tests/fixtures/*.hpp) tests/test.hpp plugin/ca_paths.c plugin/ca_paths.h \
+$(HOSTOUT)/tests: $(HOST) $(TESTS) $(wildcard include/hakios-metal/*.hpp) $(wildcard tests/fixtures/*.hpp) tests/test.hpp plugin/ca_paths.c plugin/ca_paths.h plugin/frame_score.h \
 		$(if $(strip $(MESA)),$(MESA_BUILD)/src/compiler/air/libair.a)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -pthread -o $@ $(HOST) $(TESTS) $(HOSTLIBS)
@@ -133,7 +133,12 @@ IOS_CXXFLAGS += -DHAKIOS_METAL_CACHE_BUILD='"$(IOS_CACHE_BUILD)"'
 endif
 endif
 
-out/ios/libhakios-metal.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp $(wildcard include/hakios-metal/*.hpp)
+# the chip the objects were built for: a build for another CHIP rebuilds them (a stale A635 build refuses the A618)
+# (a file that names it, rewritten only when it changes: a missing stamp would not do, tools/kernels.mk's .SECONDARY)
+IOS_CHIP_STAMP := out/ios/chip
+$(shell mkdir -p out/ios && echo '$(strip $(CHIP))' | cmp -s - $(IOS_CHIP_STAMP) || echo '$(strip $(CHIP))' > $(IOS_CHIP_STAMP))
+
+out/ios/libhakios-metal.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp $(wildcard include/hakios-metal/*.hpp) $(IOS_CHIP_STAMP)
 	@mkdir -p out/ios/obj
 	cd out/ios/obj && for f in $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp; do \
 		$(IOS_CXX) $(IOS_CXXFLAGS) -I../../../include -c ../../../$$f || exit 1; done

@@ -288,6 +288,33 @@ void FakeGpu::checkTileStreams(uint32_t w0, uint64_t drawOffset) {
     }
 }
 
+// The VSC's visibility, as far as a model with no rasterizer can have it: a draw of the binning pass is taken to cover the
+// rectangle of its screen and viewport scissors (the whole draw's pixels at most), and VSC_STATE_REG(pipe) gets the bit of each
+// bin of the pipe that rectangle touches (VSC_PIPE_CONFIG: the pipe's bins X, Y, W, H; VSC_BIN_SIZE: a bin's size).
+void FakeGpu::binDraw() {
+    using namespace a6xx;
+    uint32_t r[4] = {0, 0, ~0u, ~0u};
+    for (uint32_t tlReg : {regGrasScScreenScissor(REG_A6XX_GRAS_SC_SCREEN_SCISSOR_TL, 0), regGrasScViewportScissor(REG_A6XX_GRAS_SC_VIEWPORT_SCISSOR_TL, 0)}) {
+        const uint32_t tl = reg(tlReg), br = reg(tlReg + 1);
+        r[0] = std::max(r[0], tl & 0x7fffu);
+        r[1] = std::max(r[1], (tl >> 16) & 0x7fffu);
+        r[2] = std::min(r[2], br & 0x7fffu);
+        r[3] = std::min(r[3], (br >> 16) & 0x7fffu);
+    }
+    const uint32_t bs = reg(REG_A6XX_VSC_BIN_SIZE), bw = (bs & 0xff) << 5, bh = ((bs >> 8) & 0x1ff) << 4;
+    if (bw == 0 || bh == 0 || r[0] > r[2] || r[1] > r[3]) return;
+    for (uint32_t pipe = 0; pipe < kNumVscPipes; pipe++) {
+        const uint32_t cfg = reg(REG_A6XX_VSC_PIPE_CONFIG_REG + pipe);
+        const uint32_t X = cfg & 0x3ff, Y = (cfg >> 10) & 0x3ff, W = (cfg >> 20) & 0x3f, H = (cfg >> 26) & 0x3f;
+        uint32_t bits = 0;
+        for (uint32_t k = 0; k < W * H; k++) {
+            const uint32_t bx = X + k % W, by = Y + k / W;
+            if (bx * bw <= r[2] && (bx + 1) * bw > r[0] && by * bh <= r[3] && (by + 1) * bh > r[1]) bits |= 1u << k;
+        }
+        if (bits != 0) regs_[REG_A6XX_VSC_STATE_REG + pipe] = reg(REG_A6XX_VSC_STATE_REG + pipe) | bits;
+    }
+}
+
 void FakeGpu::fault(const std::string& why) {
     stats_.faults++;
     stats_.lastFault = why;
@@ -1472,6 +1499,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             return false;
         }
         stats_.binnedDraws++;
+        binDraw();
         return true;
     }
     uint32_t binW = 0, binH = 0, tileWin[4] = {};
@@ -2140,6 +2168,16 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
             return false;
         }
         const uint32_t* p = w + i + 1;
+        if (condSkip_ != 0) {
+            // CP_COND_REG_EXEC's words, passed over unexecuted: whole packets, or the stream is bad
+            if (1 + h.count > condSkip_) {
+                fault("a CP_COND_REG_EXEC's word count ends inside a packet");
+                return false;
+            }
+            condSkip_ -= 1 + h.count;
+            i += 1 + h.count;
+            continue;
+        }
         stats_.packets++;
         if (h.kind == pm4::Header::kRegisters) {
             for (uint32_t j = 0; j < h.count; j++) {
@@ -2153,8 +2191,10 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
             }
         } else {
             switch (h.opcode) {
-            case pm4::kNop:
             case pm4::kWaitForIdle:
+                stats_.waitsForIdle++;
+                break;
+            case pm4::kNop:
             case pm4::kWaitMemWrites:
             case pm4::kWaitForMe:
                 break;
@@ -2235,6 +2275,7 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                     }
                     binning_ = true;
                     stats_.binningPasses++;
+                    for (uint32_t pipe = 0; pipe < kNumVscPipes; pipe++) regs_[REG_A6XX_VSC_STATE_REG + pipe] = 0;   // (the VSC begins each binning pass with none)
                 }
                 // a GMEM tile: within a pass begun (the head's marker), ended by RM6_BIN_RENDER_END before the next
                 if (fieldOf(p[0], A6XX_CP_SET_MARKER_0_MODE__MASK, A6XX_CP_SET_MARKER_0_MODE__SHIFT) == RM6_BIN_RENDER_START) {
@@ -2289,6 +2330,27 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                 }
                 binQueued_++;
                 stats_.binData++;
+                break;
+            }
+            case CP_REG_TEST: {
+                if (h.count != 1) {
+                    fault("CP_REG_TEST of other than 1 word");
+                    return false;
+                }
+                const uint32_t r = p[0] & 0x3ffffu, bit = (p[0] >> CP_REG_TEST_0_BIT__SHIFT) & 31u;
+                pred_ = ((reg(r) >> bit) & 1u) != 0;
+                stats_.regTests++;
+                break;
+            }
+            case CP_COND_REG_EXEC: {
+                if (h.count != 2 || (p[0] >> CP_COND_REG_EXEC_0_MODE__SHIFT) != CP_COND_REG_EXEC_PRED_TEST) {
+                    fault("CP_COND_REG_EXEC not of 2 words or not PRED_TEST (the one mode modelled)");
+                    return false;
+                }
+                if (!pred_) {
+                    condSkip_ = p[1];
+                    stats_.condSkipped++;
+                }
                 break;
             }
             case CP_COND_WRITE5: {

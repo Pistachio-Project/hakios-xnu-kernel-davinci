@@ -4,6 +4,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <cstring>
@@ -67,11 +70,13 @@ std::atomic<uint32_t> gPrefilled{0}, gRefilled{0};
 std::atomic<uint32_t> gPoolGiven{0}, gPoolShared{0}, gPoolFull{0}, gBigMade{0};
 
 std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, bool recycle) {
-    gBuffersMade++;
-    gBytesMade += length;
-    gBuffersMadeTotal++;
-    gBytesMadeTotal += length;
-    if (length >= (1u << 20)) gBigMade++;
+    if (!Gpu::prewarming()) {   // (memory made ahead, metal_prewarm, is not made inside a frame)
+        gBuffersMade++;
+        gBytesMade += length;
+        gBuffersMadeTotal++;
+        gBytesMadeTotal += length;
+        if (length >= (1u << 20)) gBigMade++;
+    }
     int error = 0;
     std::unique_ptr<Bo> bo = recycle ? gpu.newBoRecycled(length, kBoWriteCombined, &error) : gpu.newBo(length, kBoWriteCombined, &error);
     if (bo == nullptr) {
@@ -184,6 +189,14 @@ std::shared_ptr<Buffer> CommandQueue::takeBuffer(uint64_t bytes, std::string* wh
             it->second.pop_back();
             freeBytes_ -= size;
             low = size == kSlabBytes && it->second.size() < 64;
+            // (made ahead lie first: this one was, when no more than that many were in the pool before it was taken)
+            auto w = warmed_.find(size);
+            if (w != warmed_.end() && w->second != 0 && it->second.size() + 1 <= w->second) {
+                if (--w->second == 0) warmed_.erase(w);
+                if (warmed_.empty()) warmedAny_ = false;
+                gPrewarmPoolServed++;
+                gPrewarmPoolServedBytes += size;
+            }
         }
     }
     if (low) {
@@ -197,6 +210,36 @@ std::shared_ptr<Buffer> CommandQueue::takeBuffer(uint64_t bytes, std::string* wh
     return b;
 }
 
+// the pool's size, HAKIOS_METAL_POOL_MB, 128 when not given: a heavy scene made 191 buffers, 116 MB, in 2 s against
+// the 32 MB this was, each fresh one a kernel call and first-touch page faults inside a draw call
+static uint64_t poolCapBytes() {
+    static const uint64_t cap = [] {
+        const char* e = getenv("HAKIOS_METAL_POOL_MB");
+        const long mb = e != nullptr && e[0] != 0 ? strtol(e, nullptr, 0) : (windowServerProcess() ? 128 : 32);   // (a quarter for the processes that are not the window server)
+        return uint64_t(mb < 0 ? 0 : mb) << 20;
+    }();
+    return cap;
+}
+
+void CommandQueue::dropWarmedLocked(std::vector<std::shared_ptr<Buffer>>& gone) {
+    for (auto& w : warmed_) {
+        auto it = freeBuffers_.find(w.first);
+        if (it == freeBuffers_.end()) continue;
+        const size_t n = std::min<size_t>(w.second, it->second.size());
+        for (size_t i = 0; i < n; i++) gone.push_back(std::move(it->second[i]));
+        it->second.erase(it->second.begin(), it->second.begin() + n);
+        freeBytes_ -= n * w.first;
+    }
+    warmed_.clear();
+    warmedAny_ = false;
+}
+
+void CommandQueue::releaseWarmedIfLow() {
+    std::vector<std::shared_ptr<Buffer>> gone;
+    std::lock_guard<std::mutex> g(poolLock_);
+    if (!warmed_.empty() && memoryLowFor(kPrewarmKeepSeconds)) dropWarmedLocked(gone);
+}   // (GONE is freed here, after the lock)
+
 void CommandQueue::giveBuffer(std::shared_ptr<Buffer> b) {
     // (only one no one else holds, of a size takeBuffer makes: a piece's buffer kept elsewhere is still someone's)
     if (b == nullptr || b->contents() == nullptr || b->length() != sizeClass(b->length())) return;
@@ -204,15 +247,12 @@ void CommandQueue::giveBuffer(std::shared_ptr<Buffer> b) {
         gPoolShared++;
         return;
     }
-    // (the pool's size, HAKIOS_METAL_POOL_MB, 128 when not given: a heavy scene made 191 buffers, 116 MB, in 2 s against
-    // the 32 MB this was, each fresh one a kernel call and first-touch page faults inside a draw call)
-    static const uint64_t cap = [] {
-        const char* e = getenv("HAKIOS_METAL_POOL_MB");
-        const long mb = e != nullptr && e[0] != 0 ? strtol(e, nullptr, 0) : (windowServerProcess() ? 128 : 32);   // (a quarter for the processes that are not the window server)
-        return uint64_t(mb < 0 ? 0 : mb) << 20;
-    }();
     std::lock_guard<std::mutex> g(poolLock_);
-    if (memoryLow() || freeBytes_ + b->length() > cap) {
+    if (!warmed_.empty() && memoryLowFor(kPrewarmKeepSeconds)) {   // (memory is short: what was made ahead and not used goes back to the system, by the pool's thread: each is a kernel call)
+        releaseAsked_ = true;
+        warmCv_.notify_one();
+    }
+    if (memoryLow() || freeBytes_ + b->length() > poolCapBytes()) {
         gPoolFull++;
         return;
     }
@@ -597,6 +637,48 @@ void CommandBuffer::commit() {
     queue_.submit(shared_from_this());
 }
 
+bool CommandBuffer::onScheduled(std::function<void(CommandBuffer&)> handler) {
+    std::lock_guard<std::mutex> g(lock_);
+    if (scheduled_) return false;
+    scheduledHandler_ = std::move(handler);
+    return true;
+}
+
+void CommandBuffer::markScheduled() {
+    std::function<void(CommandBuffer&)> h;
+    {
+        std::lock_guard<std::mutex> g(lock_);
+        if (scheduled_) return;
+        scheduled_ = true;
+        h = std::move(scheduledHandler_);
+        scheduledHandler_ = nullptr;
+        if (h) { schedRunning_ = true; schedThread_ = std::this_thread::get_id(); }
+    }
+    done_.notify_all();
+    if (h) {
+        h(*this);
+        {
+            std::lock_guard<std::mutex> g(lock_);
+            schedRunning_ = false;
+        }
+        done_.notify_all();
+    }
+}
+
+// finish(): the scheduled handler is over before any completion handler starts, even when it is still running on the submitter's thread
+// (the stage is marked before the buffer is visible to the waiter in async mode; this covers the synchronous path and the error paths)
+void CommandBuffer::waitScheduledHandler() {
+    std::unique_lock<std::mutex> g(lock_);
+    if (schedRunning_ && schedThread_ != std::this_thread::get_id()) done_.wait(g, [this] { return !schedRunning_; });
+}
+
+bool CommandBuffer::waitUntilScheduled(int64_t timeoutNs) {
+    std::unique_lock<std::mutex> g(lock_);
+    if (scheduled_ || status_ <= kEnqueued) return true;
+    noteAsyncFenceWait();
+    return done_.wait_for(g, std::chrono::nanoseconds(timeoutNs), [this] { return scheduled_ || status_ <= kEnqueued; });
+}
+
 void CommandBuffer::waitUntilCompleted() {
     std::unique_lock<std::mutex> g(lock_);
     // (a buffer never committed is not waited for: Metal would wait forever, which helps nobody)
@@ -620,6 +702,11 @@ void CommandQueue::submitEarly(CommandBuffer& cb) {
     if (cb.passEnds_.empty() || cb.passEnds_.back().words != w.size() || w.size() <= cb.sentWords_) return;
     if (cb.passEnds_.back().draws - cb.earlyDraws_ < cb.overlapDraws_) return;
     if (commitSeq_.load() != cb.overlapSeq_) { cb.overlapDraws_ = 0; return; }   // (another buffer was committed meanwhile: its order is kept)
+    {
+        // (metal_async_submit: a buffer committed before this one began may still be waiting for the submitter: a slice given now would pass it)
+        std::lock_guard<std::mutex> g(lock_);
+        if (pendingSubmits_ != 0) { cb.overlapDraws_ = 0; return; }
+    }
     std::vector<uint32_t> sub(w.begin() + cb.sentWords_, w.end());
     std::vector<std::pair<uint32_t, uint32_t>> runs = pm4::ibRuns(sub);
     if (runs.empty() || runs.size() > Gpu::kMaxSubmitCmds) { cb.overlapDraws_ = 0; return; }
@@ -629,6 +716,13 @@ void CommandQueue::submitEarly(CommandBuffer& cb) {
     if (bo == nullptr) { cb.overlapDraws_ = 0; return; }
     memcpy(bo->cpu(), sub.data(), 4 * sub.size());
     std::lock_guard<std::mutex> g(lock_);
+    if (pendingSubmits_ != 0) {
+        // (metal_async_submit, checked again: lock_ was let go of since the test above, and a buffer committed in between is pending, or in the
+        // submitter's driver call with lock_ let go of -- pendingSubmits_ counts that one too. A slice given now would pass it.)
+        idle_.push_back(std::move(bo));
+        cb.overlapDraws_ = 0;
+        return;
+    }
     uint32_t fence = cb.fence_;
     // (the buffers it uses so far: the later passes' are given with the later slices)
     const int e = gpu_.submit(id_, *bo, runs, cb.uses_, &fence);
@@ -660,6 +754,8 @@ void CommandBuffer::finish(Status s, bool recycle) {
     // (the queue kept alive to the end of this, whatever the handlers let go of: on the waiter's thread the waiter
     // holds it too, but a refused commit finishes on the committing thread, a deferred one on the Deferrer's)
     const std::shared_ptr<CommandQueue> queue = owner_;
+    markScheduled();   // (a buffer that failed or finished without the mark, an error before the driver call: the scheduled stage is over too, first)
+    waitScheduledHandler();   // (and its handler, if another thread is still in it: scheduled handlers before completed ones)
     status_ = s;
     if (s == kCompleted && counts_.binnedPasses != 0) queue_.checkVsc();
     if (s == kCompleted && tuning_) {
@@ -767,6 +863,97 @@ bool CommandBuffer::fill(const Buffer& b, uint64_t offset, uint64_t length, uint
     return true;
 }
 
+
+
+#if defined(__APPLE__)
+// The priority of a thread of the queue that CoreAnimation waits for: at the window server's own (HAKIOS_METAL_WAITER_QOS=0 leaves it as it
+// was). Woken by the core's interrupt the waiter waited 7 to 40 ms for a core behind the window server's own busy threads; the submitter
+// (metal_async_submit) is on the render thread's critical path in the same way. Always USER_INTERACTIVE explicitly, never the class of the
+// first thread that happened to commit (which may be a deferrer's or a GCD queue's), and metal_wprio=N (the same fixed priority) applies to both.
+static void setThreadPriority(const char* what) {
+    const char* q = getenv("HAKIOS_METAL_WAITER_QOS");
+    const char* wp = getenv("HAKIOS_METAL_WAITER_PRIO");
+    const int prio = wp != nullptr && wp[0] != 0 ? atoi(wp) : 0;
+    bool fixed = false;
+    if (prio > 0) {
+        // (metal_wprio=N) A fixed priority N, as CoreAnimation's render threads have theirs (54, 55). The class below
+        // does not give it to a daemon: the kernel lowers USER_INTERACTIVE to USER_INITIATED there, priority 37, which
+        // the cores' busy stretches leave without a core for 40 ms to seconds. thread_policy (the kernel's
+        // thread_set_mode_and_absolute_pri) drops the thread's QoS, sets the mode to fixed (no decay) and the
+        // importance that makes N of the task's base priority; the QoS call is made only if that failed.
+        mach_port_t self = mach_thread_self();
+        policy_rr_base_data_t base;
+        base.base_priority = prio;
+        fixed = thread_policy(self, POLICY_RR, reinterpret_cast<policy_base_t>(&base), POLICY_RR_BASE_COUNT, FALSE) == KERN_SUCCESS;
+        policy_rr_info_data_t info;
+        mach_msg_type_number_t n = POLICY_RR_INFO_COUNT;
+        const bool got = fixed && thread_info(self, THREAD_SCHED_RR_INFO, reinterpret_cast<thread_info_t>(&info), &n) == KERN_SUCCESS;
+        fprintf(stderr, "HakiosMetal: %s asked for fixed priority %d: %s; its base priority is %d\n", what, prio,
+                fixed ? "set" : "refused, it keeps its class", got ? int(info.base_priority) : -1);
+        mach_port_deallocate(mach_task_self(), self);
+    }
+    if (!fixed && (q == nullptr || q[0] != '0')) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+}
+#else
+static void setThreadPriority(const char*) {}
+#endif
+
+// metal_async_submit's account, one for the process: a line every 5 s it was used
+struct AsyncStats {
+    std::mutex m;
+    // (the window starts at the first event after a report, so an idle stretch is not averaged into the next line)
+    int64_t since = 0, n = 0, handoffTotal = 0, handoffMax = 0, pickups = 0, pickupTotal = 0, pickupMax = 0, busyNs = 0, fenceWaits = 0;
+    int submitterThreads = 0;
+    static AsyncStats& get() { static AsyncStats s; return s; }
+    static int64_t clock() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    void submitters(int d) { std::lock_guard<std::mutex> g(m); submitterThreads += d; }
+    void handoff(int64_t ns) {   // the push and the wake on the committing thread
+        std::lock_guard<std::mutex> g(m);
+        start();
+        n++;
+        handoffTotal += ns;
+        handoffMax = std::max(handoffMax, ns);
+    }
+    void pickup(int64_t ns) {   // from the push to the submitter's turn: the FIFO and the wake
+        std::lock_guard<std::mutex> g(m);
+        start();
+        pickups++;
+        pickupTotal += ns;
+        pickupMax = std::max(pickupMax, ns);
+    }
+    void busy(int64_t ns) {
+        std::lock_guard<std::mutex> g(m);
+        start();
+        busyNs += ns;
+        report(false);
+    }
+    void wait() {
+        std::lock_guard<std::mutex> g(m);
+        start();
+        fenceWaits++;
+    }
+    void start() { if (since == 0) since = clock(); }   // (under m)
+    void report(bool force) {   // (under m)
+        const int64_t now = clock();
+        if (now - since < 5000000000ll && !force) return;
+        if (n != 0) {
+            // (busy: the submitters' time in the driver call and what follows, of the window, a thread's average: 100 % is every submitter
+            // of the process busy all the time. The waits are those the plug-in and the core made for a stage not yet reached.)
+            fprintf(stderr, "HakiosMetal: async submit: %lld submissions, handoff (push+wake, committing thread) avg/max %.1f/%.1f us, pickup (to the submitter's turn) avg/max %.1f/%.1f us, submitter busy %.1f %% of %d thread(s), waits for a fence %lld\n",
+                    (long long)n, double(handoffTotal) / double(n) / 1e3, double(handoffMax) / 1e3,
+                    pickups != 0 ? double(pickupTotal) / double(pickups) / 1e3 : 0.0, double(pickupMax) / 1e3,
+                    100.0 * double(busyNs) / double(std::max<int64_t>(now - since, 1)) / double(std::max(submitterThreads, 1)),
+                    std::max(submitterThreads, 1), (long long)fenceWaits);
+        }
+        since = 0;
+        n = handoffTotal = handoffMax = pickups = pickupTotal = pickupMax = busyNs = fenceWaits = 0;
+    }
+};
+
+void noteAsyncFenceWait() { AsyncStats::get().wait(); }
+
 // --- CommandQueue -----------------------------------------------------------------------------------------------
 
 std::shared_ptr<CommandQueue> CommandQueue::make(Gpu& gpu, std::string* why) {
@@ -784,6 +971,10 @@ std::shared_ptr<CommandQueue> CommandQueue::make(Gpu& gpu, std::string* why) {
     {
         const char* sp = getenv("HAKIOS_METAL_SPLIT_DRAWS");
         q->splitDraws_ = sp != nullptr && sp[0] != 0 ? unsigned(strtoul(sp, nullptr, 0)) : 0;
+    }
+    {
+        const char* as = getenv("HAKIOS_METAL_ASYNC_SUBMIT");   // (the plug-in's boot-arg metal_async_submit=1)
+        q->asyncSubmit_ = as != nullptr && as[0] != 0 && as[0] != '0';
     }
     q->thread_ = std::thread([p = q.get(), orphaned = q->orphaned_] { p->waiter(orphaned); });
     const char* pre = getenv("HAKIOS_METAL_PREFILL");
@@ -807,15 +998,43 @@ void CommandQueue::wantSlabs(unsigned n) {
     warmCv_.notify_one();
 }
 
+void CommandQueue::requestPrewarm() {
+    if (!warm_.joinable() || prewarmAsked_.load(std::memory_order_relaxed) || prewarmAsked_.exchange(true)) return;
+    const char* pw = getenv("HAKIOS_METAL_PREWARM_MB");
+    const long mbw = pw != nullptr && pw[0] != 0 && windowServerProcess() ? strtol(pw, nullptr, 0) : 0;
+    static std::atomic<int> asked{0};
+    if (mbw <= 0 || asked++ >= 2) return;
+    {
+        std::lock_guard<std::mutex> g(warmLock_);
+        prewarmBytes_ = uint64_t(mbw) * (1u << 20) / 4;
+    }
+    warmCv_.notify_one();   // (also when HAKIOS_METAL_PREFILL_MB=0 asked for no slabs: wantSlabs does not wake it then)
+}
+
 void CommandQueue::warmer() {
     for (;;) {
         unsigned n;
+        uint64_t ahead;
         {
             std::unique_lock<std::mutex> g(warmLock_);
-            warmCv_.wait(g, [this] { return warmQuit_ || warmWant_ != 0; });
+            auto ready = [this] { return warmQuit_ || warmWant_ != 0 || prewarmBytes_ != 0 || releaseAsked_.load(); };
+            if (warmedAny_) {
+                // (holding buffers made ahead: wakes every few seconds to give them back when memory runs short, and at once when
+                // giveBuffer saw it run short)
+                warmCv_.wait_for(g, std::chrono::seconds(5), ready);
+            } else {
+                warmCv_.wait(g, ready);
+            }
             if (warmQuit_) return;
+            if (releaseAsked_.exchange(false) || (warmWant_ == 0 && prewarmBytes_ == 0)) {
+                g.unlock();
+                releaseWarmedIfLow();
+                continue;
+            }
             n = warmWant_;
             warmWant_ = 0;
+            ahead = n == 0 ? prewarmBytes_ : 0;   // (the prefill first: this goes round again for the rest)
+            if (ahead != 0) prewarmBytes_ = 0;
         }
         for (unsigned i = 0; i < n; i++) {
             {
@@ -836,7 +1055,68 @@ void CommandQueue::warmer() {
             freeBytes_ += kSlabBytes;
             gPrefilled++;
         }
+        if (ahead != 0) prewarm(ahead);
     }
+}
+
+// metal_prewarm: AHEAD bytes of buffers the pool is likely to be asked for in a frame, made at low priority and parked at the
+// front of their size's list (the ones given back by use are taken first): 256 KB slabs for three quarters, the rest bigger
+// buffers (1 MB, 512 KB, 2 MB: a GMEM pass's bodies and the binning streams). The pool's cap and memory pressure still rule.
+void CommandQueue::prewarm(uint64_t ahead) {
+    // (on a thread of its own, joined here, at background QoS: the warmer goes on refilling the pool afterwards at its own class, which is never touched)
+    std::thread worker([this, ahead] {
+#if defined(__APPLE__)
+        pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+#endif
+        prewarmWork(ahead);
+    });
+    worker.join();
+}
+
+void CommandQueue::prewarmWork(uint64_t ahead) {
+    const auto t0 = std::chrono::steady_clock::now();
+    struct Step { uint64_t size; uint64_t bytes; };
+    const uint64_t slabs = ahead / 4 * 3;
+    const Step steps[] = {{kSlabBytes, slabs}, {1u << 20, std::min<uint64_t>(4u << 20, (ahead - slabs) * 1 / 2)},
+                          {512u << 10, std::min<uint64_t>(2u << 20, (ahead - slabs) / 4)}, {2u << 20, (ahead - slabs) / 4}};
+    uint64_t total = 0;
+    unsigned made = 0;
+    for (const Step& st : steps) {
+        for (uint64_t done = 0; done + st.size <= st.bytes; done += st.size) {
+            {
+                std::lock_guard<std::mutex> g(warmLock_);
+                if (warmQuit_) return;
+            }
+            if (memoryLow()) goto finished;
+            {
+                std::lock_guard<std::mutex> g(poolLock_);
+                if (freeBytes_ + st.size > poolCapBytes()) goto finished;
+            }
+            int error = 0;
+            std::unique_ptr<Bo> bo = gpu_.newBo(st.size, kBoWriteCombined, &error);
+            if (bo == nullptr) goto finished;
+            std::memset(bo->cpu(), 0, st.size);
+            std::shared_ptr<Buffer> b = addressed(new Buffer(std::move(bo), st.size));
+            bool kept = false;
+            {
+                std::lock_guard<std::mutex> g(poolLock_);
+                if (freeBytes_ + st.size <= poolCapBytes()) {   // (checked again: the pool may have filled meanwhile, and this is not to cost what is in it)
+                    auto& v = freeBuffers_[st.size];
+                    v.insert(v.begin(), std::move(b));
+                    warmed_[st.size]++;
+                    warmedAny_ = true;
+                    freeBytes_ += st.size;
+                    kept = true;
+                }
+            }
+            if (!kept) goto finished;   // (b, still held, is freed as this leaves, after the unlock)
+            total += st.size;
+            made++;
+        }
+    }
+finished:
+    const long ms = long(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    prewarmLog("prewarm: queue pool: %llu MB in %u buffers in %ld ms", (unsigned long long)(total >> 20), made, ms);
 }
 
 CommandQueue::~CommandQueue() {
@@ -851,6 +1131,14 @@ CommandQueue::~CommandQueue() {
         quit_ = true;
     }
     changed_.notify_all();
+    submitCv_.notify_all();
+    if (submitThread_.get_id() == std::this_thread::get_id()) {
+        // (the same on the submitter's thread: nothing is pending, each buffer pending holds the queue)
+        *orphanedSubmit_ = true;
+        submitThread_.detach();
+    } else if (submitThread_.joinable()) {
+        submitThread_.join();
+    }
     if (thread_.get_id() == std::this_thread::get_id()) {
         // the last reference went on the waiter's own thread, after a completed handler let go of the caller's: the
         // thread cannot join itself (std::terminate). Nothing is in flight (each one in flight holds the queue), and the
@@ -1008,17 +1296,46 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     // the stream is written in order, as write-combined memory wants it, and read back by nobody
     memcpy(cb->commands_->cpu(), w.data() + from, 4 * (w.size() - from));
     std::unique_lock<std::mutex> g(lock_);  // the fences of one queue are handed out in commit order
-    if (inflightLimit_ != 0 && thread_.get_id() != std::this_thread::get_id()) {   // (not on the waiter's own thread: a handler's commit)
+    const bool async = asyncSubmit_;
+    const bool onOwnThreads = thread_.get_id() == std::this_thread::get_id() || submitThread_.get_id() == std::this_thread::get_id();
+    if (inflightLimit_ != 0 && !onOwnThreads) {   // (not on the waiter's or the submitter's own thread: a handler's commit)
         // (back-pressure: the waiter notifies as each buffer completes. A buffer waited for 2 s is given anyway.)
-        changed_.wait_for(g, std::chrono::seconds(2), [this] { return quit_ || inFlight_.size() < inflightLimit_; });
+        changed_.wait_for(g, std::chrono::seconds(2), [this] { return quit_ || inFlight_.size() + pendingSubmits_ < inflightLimit_; });
+    }
+    if (!async && pendingSubmits_ != 0 && !onOwnThreads) {
+        // (metal_async_submit switched off with submissions still pending: they go first, the order of the commits kept)
+        changed_.wait(g, [this] { return quit_ || pendingSubmits_ == 0; });
     }
     // (its words are in the GPU's buffer now: the memory goes to the next command buffer, a few kept at most)
     if (spareStreams_.size() < kSpareStreams) spareStreams_.push_back(cb->stream_.release());
     commitSeq_++;
     cb->status_ = CommandBuffer::kCommitted;
+    if (async) {   // (also from a handler on the submitter's own thread: pushed behind what is pending, the order kept)
+        // metal_async_submit: the driver call is made by the queue's submitter thread, in commit order (one FIFO a queue), and this thread is
+        // done. Everything that needs the fence waits for the submission: the waiter takes a buffer only once it is in inFlight_, and the
+        // scheduled stage (waitUntilScheduled, the scheduled handlers) is marked after the call (markScheduled).
+        if (!submitThread_.joinable()) {
+            submitThread_ = std::thread([p = this, orphaned = orphanedSubmit_] { p->submitter(orphaned); });
+        }
+        const int64_t t0 = gpu_.transport().nowNs();
+        pendingSubmits_++;
+        pending_.push_back(Pending{std::move(cb), std::move(runs), std::move(sliceRuns), t0});
+        submitCv_.notify_one();
+        // (the handoff: the push and the wake, not the encoding, the copy or the back-pressure wait above; the wait for the submitter is "pickup")
+        AsyncStats::get().handoff(gpu_.transport().nowNs() - t0);
+        return;
+    }
+    issue(std::move(cb), g, runs, sliceRuns, false);
+}
+
+void CommandQueue::issue(std::shared_ptr<CommandBuffer> cb, std::unique_lock<std::mutex>& g, const std::vector<std::pair<uint32_t, uint32_t>>& runs,
+                         const std::vector<std::vector<std::pair<uint32_t, uint32_t>>>& sliceRuns, bool async) {
     cb->faultsAtCommit_ = gpu_.faults();
     cb->submitCallAt_ = gpu_.transport().nowNs();
     int e = 0;
+    // (async: the queue's lock is not held across the driver call, which is what the committing threads' other calls into the queue
+    // would wait for; the order of the calls is the submitter's own, and submitEarly keeps out while anything is pending)
+    if (async) g.unlock();
     if (sliceRuns.empty()) {
         e = gpu_.submit(id_, *cb->commands_, runs, cb->uses_, &cb->fence_);
     } else {
@@ -1030,48 +1347,63 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
         }
     }
     cb->submitReturnAt_ = gpu_.transport().nowNs();
+    if (async) g.lock();
     if (e != 0) {
         cb->error_ = std::string("the driver refused the submission: ") + strerror(e);
         idle_.push_back(std::move(cb->commands_));
+        if (async) { pendingSubmits_--; changed_.notify_all(); }
         g.unlock();                         // (the handlers may commit more: not under the queue's lock)
         waitEarly(*cb);
-        cb->finish(CommandBuffer::kError);
+        cb->finish(CommandBuffer::kError);  // (marks the scheduled stage first)
         return;
     }
     cb->status_ = CommandBuffer::kScheduled;
+    if (async) {
+        // The scheduled stage is marked BEFORE the buffer is in inFlight_, where the waiter can find it: the scheduled handler has returned by
+        // the time any completion handler can run (the order the header promises). Only this thread takes buffers off pending_, and commits
+        // pushed meanwhile queue behind, so the order in inFlight_ is that of the fences. pendingSubmits_ still counts this buffer, so
+        // submitEarly and a synchronous commit keep out.
+        const std::shared_ptr<CommandBuffer> keep = cb;
+        g.unlock();
+        keep->markScheduled();
+        g.lock();
+        inFlight_.push_back(std::move(cb));
+        pendingSubmits_--;
+        changed_.notify_all();
+        g.unlock();
+        return;
+    }
+    const std::shared_ptr<CommandBuffer> keep = cb;   // (the waiter may finish and drop the buffer before the mark below)
     inFlight_.push_back(std::move(cb));
     changed_.notify_all();
+    g.unlock();
+    keep->markScheduled();   // (a sync queue: held across the call, so the order of inFlight_ is the fences'; finish() waits for a handler running here)
+}
+
+void CommandQueue::submitter(const std::shared_ptr<bool>& orphaned) {
+    setThreadPriority("the submitter");
+    AsyncStats::get().submitters(1);
+    std::unique_lock<std::mutex> g(lock_);
+    for (;;) {
+        submitCv_.wait(g, [this] { return quit_ || !pending_.empty(); });
+        if (pending_.empty()) { AsyncStats::get().submitters(-1); return; }   // quitting, nothing left to give
+        Pending p = std::move(pending_.front());
+        pending_.pop_front();
+        std::shared_ptr<CommandQueue> self = p.cb->owner_;   // (as the waiter: the queue is held to the end of this turn)
+        const int64_t began = gpu_.transport().nowNs();
+        AsyncStats::get().pickup(began - p.pushedAt);
+        issue(std::move(p.cb), g, p.runs, p.sliceRuns, true);   // (returns with the lock released)
+        AsyncStats::get().busy(gpu_.transport().nowNs() - began);
+        p = Pending{};
+        // (the last reference may go here, and the queue's destructor then runs on this thread and says so through ORPHANED)
+        self.reset();
+        if (*orphaned) { AsyncStats::get().submitters(-1); return; }
+        g.lock();
+    }
 }
 
 void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
-#if defined(__APPLE__)
-    // The thread that finds a buffer done and runs its handlers: at the window server's own priority (HAKIOS_METAL_WAITER_QOS=0 leaves
-    // it as it was). Woken by the core's interrupt it waited 7 to 40 ms for a core behind the window server's own busy threads.
-    {
-        const char* q = getenv("HAKIOS_METAL_WAITER_QOS");
-        const char* wp = getenv("HAKIOS_METAL_WAITER_PRIO");
-        const int prio = wp != nullptr && wp[0] != 0 ? atoi(wp) : 0;
-        bool fixed = false;
-        if (prio > 0) {
-            // (metal_wprio=N) A fixed priority N, as CoreAnimation's render threads have theirs (54, 55). The class below
-            // does not give it to a daemon: the kernel lowers USER_INTERACTIVE to USER_INITIATED there, priority 37, which
-            // the cores' busy stretches leave without a core for 40 ms to seconds. thread_policy (the kernel's
-            // thread_set_mode_and_absolute_pri) drops the thread's QoS, sets the mode to fixed (no decay) and the
-            // importance that makes N of the task's base priority; the QoS call is made only if that failed.
-            mach_port_t self = mach_thread_self();
-            policy_rr_base_data_t base;
-            base.base_priority = prio;
-            fixed = thread_policy(self, POLICY_RR, reinterpret_cast<policy_base_t>(&base), POLICY_RR_BASE_COUNT, FALSE) == KERN_SUCCESS;
-            policy_rr_info_data_t info;
-            mach_msg_type_number_t n = POLICY_RR_INFO_COUNT;
-            const bool got = fixed && thread_info(self, THREAD_SCHED_RR_INFO, reinterpret_cast<thread_info_t>(&info), &n) == KERN_SUCCESS;
-            fprintf(stderr, "HakiosMetal: the completion waiter asked for fixed priority %d: %s; its base priority is %d\n", prio,
-                    fixed ? "set" : "refused, it keeps its class", got ? int(info.base_priority) : -1);
-            mach_port_deallocate(mach_task_self(), self);
-        }
-        if (!fixed && (q == nullptr || q[0] != '0')) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-    }
-#endif
+    setThreadPriority("the completion waiter");
     std::unique_lock<std::mutex> g(lock_);
     for (;;) {
         changed_.wait(g, [this] { return quit_ || !inFlight_.empty(); });

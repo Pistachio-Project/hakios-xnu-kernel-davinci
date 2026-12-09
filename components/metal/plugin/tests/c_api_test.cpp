@@ -5,11 +5,17 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
+#include "hakios-metal/gpu.hpp"
 #include "hakios-metal/hakios_metal.h"
 #include "test.hpp"
+
+using namespace hakios::metal;
 
 namespace {
 void counted(hakios_metal_cb* cb, void* context) {
@@ -1086,4 +1092,186 @@ TEST(c_api_the_device_counts_what_it_has_allocated) {
     hakios_metal_buffer_free(b);
     CHECK_EQ(hakios_metal_device_allocated_bytes(d), before);
     hakios_metal_close(d);
+}
+
+// metal_pipe_warm=1: a build that fails leaves no entry behind (the next asks again, nobody waits for it), a file that does not
+// hold together is begun again, and the stats can be read. (Without Mesa every kernel compile refuses, which is all this needs.)
+TEST(c_api_pipe_warm_a_failed_build_is_not_remembered) {
+    char dir[] = "/tmp/hakios-warm-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    const std::string file = std::string(dir) + "/pipewarm-test.bin";
+    if (FILE* f = fopen(file.c_str(), "wb")) {
+        const char torn[] = "\x40\x00\x00\x00torn";
+        fwrite(torn, 1, sizeof torn - 1, f);
+        fclose(f);
+    }
+    hakios_metal_pipe_warm_start(dir, "test");
+    CHECK(access(file.c_str(), F_OK) != 0);   // the torn file is gone
+    const unsigned char garbage[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    CHECK(hakios_metal_kernel_compile_bitcode(garbage, sizeof garbage) == nullptr);
+    CHECK(hakios_metal_kernel_compile_bitcode(garbage, sizeof garbage) == nullptr);
+    unsigned long long prebuilt, ms, avoided, waited, inFrame;
+    hakios_metal_pipe_warm_stats(&prebuilt, &ms, &avoided, &waited, &inFrame);
+    CHECK_EQ(prebuilt, 0ull);
+    CHECK_EQ(avoided, 0ull);
+    CHECK_EQ(waited, 0ull);
+    rmdir(dir);
+}
+
+// metal_prewarm's miss (device runs 184131, 185044): (1) many small learned sizes used the whole budget before the seeds, so the
+// sizes of the first big draws were made by the frame; (2) a dip in free memory gave all of what was made ahead back, and nothing
+// made it again
+static std::atomic<int> gMissLines{0};
+static void countMissLine(const char*) { gMissLines++; }
+static unsigned long long prewarmHeldKb() {
+    unsigned long long a, b, c, held;
+    hakios_metal_prewarm_report(&a, &b, &c, &held);
+    return held;
+}
+
+TEST(c_api_prewarm_seeds_not_starved_by_learned_sizes_and_memory_dip_keeps_it) {
+    char dir[] = "/tmp/hm_miss_XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    forgetSizeLearning();
+    {   // 100 learned classes of 128 KB: 12.5 MB, more than the 8 MB budget of metal_prewarm=16
+        FILE* f = fopen((std::string(dir) + "/prewarm-sizes.txt").c_str(), "w");
+        CHECK(f != nullptr);
+        if (f != nullptr) {
+            fprintf(f, "hakios-prewarm-sizes %s\n", sizesBuildId().c_str());
+            for (int i = 0; i < 100; i++) fprintf(f, "%llu %u 1 0\n", (unsigned long long)(128u << 10) + 16384ull * i, unsigned(kBoWriteCombined));
+            fclose(f);
+        }
+    }
+    setenv("HAKIOS_METAL_PREWARM_TICK_MS", "10", 1);
+    gMissLines = 0;
+    setMemoryLowForTest(0);
+    hakios_metal_device* d = hakios_metal_open_fake();
+    CHECK(d != nullptr);
+    hakios_metal_prewarm_start(d, 16, dir, countMissLine);
+    for (int i = 0; i < 400 && gMissLines.load() == 0; i++) usleep(25000);
+    CHECK(gMissLines.load() >= 1);
+    // (1) a BGRA8 414x896 texture is a seed: it is served from memory made ahead
+    unsigned long long texServed, poolServed, servedKb, held;
+    hakios_metal_prewarm_report(&texServed, &poolServed, &servedKb, &held);   // (resets the counters)
+    CHECK(held > 0);
+    hakios_metal_texture* t = hakios_metal_texture_new(d, 2, 80, 414, 896, HAKIOS_METAL_TEXTURE_USAGE_RENDER_TARGET | 1);
+    CHECK(t != nullptr);
+    hakios_metal_prewarm_report(&texServed, &poolServed, &servedKb, &held);
+    CHECK(texServed >= 1);
+    if (t != nullptr) hakios_metal_texture_free(t);
+    // (2) a dip of a second does not give it back; a lasting shortage does; once it is over it is made again
+    setMemoryLowForTest(1);
+    usleep(300000);   // (30 ticks)
+    CHECK(prewarmHeldKb() > 0);
+    setMemoryLowForTest(5);
+    bool gone = false;
+    for (int i = 0; i < 400 && !gone; i++) {
+        usleep(25000);
+        gone = prewarmHeldKb() == 0;
+    }
+    CHECK(gone);
+    setMemoryLowForTest(0);
+    bool again = false;
+    for (int i = 0; i < 400 && !again; i++) {
+        usleep(25000);
+        again = prewarmHeldKb() > 0;
+    }
+    CHECK(again);
+    hakios_metal_close(d);
+    setMemoryLowForTest(0);
+    unsetenv("HAKIOS_METAL_PREWARM_TICK_MS");
+    forgetSizeLearning();
+    const std::string rm = "rm -rf " + std::string(dir);
+    (void)system(rm.c_str());
+}
+
+// (1b) the re-warm is capped: at most twice in a process, the calm before the second twice as long as before the first, and each
+// give-back is logged with how long the shortage had lasted
+static std::mutex gLineLock;
+static std::vector<std::string> gLines;
+static void keepLine(const char* line) {
+    std::lock_guard<std::mutex> g(gLineLock);
+    gLines.push_back(line);
+}
+static int linesWith(const char* what) {
+    std::lock_guard<std::mutex> g(gLineLock);
+    int n = 0;
+    for (const std::string& l : gLines) n += l.find(what) != std::string::npos;
+    return n;
+}
+
+TEST(c_api_prewarm_is_made_again_at_most_twice_and_each_give_back_is_logged) {
+    char dir[] = "/tmp/hm_cap_XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    forgetSizeLearning();
+    setenv("HAKIOS_METAL_PREWARM_TICK_MS", "10", 1);
+    gLines.clear();
+    setMemoryLowForTest(0);
+    hakios_metal_device* d = hakios_metal_open_fake();
+    CHECK(d != nullptr);
+    hakios_metal_prewarm_start(d, 16, dir, keepLine);
+    for (int i = 0; i < 400 && linesWith("prewarm: ") == 0; i++) usleep(25000);
+    CHECK(prewarmHeldKb() > 0);
+    for (int round = 1; round <= 3; round++) {
+        setMemoryLowForTest(5);
+        bool gone = false;
+        for (int i = 0; i < 400 && !gone; i++) {
+            usleep(25000);
+            gone = prewarmHeldKb() == 0;
+        }
+        CHECK(gone);
+        setMemoryLowForTest(0);
+        bool again = false;
+        for (int i = 0; i < 80 && !again; i++) {   // (2 s: the calm is 100 ms, then 200 ms; a third never comes)
+            usleep(25000);
+            again = prewarmHeldKb() > 0;
+        }
+        CHECK(again == (round <= 2));
+        CHECK_EQ(linesWith("prewarm: given back after 5 s short"), round);
+    }
+    CHECK_EQ(linesWith("prewarm: made ahead again after memory ran short"), 2);
+    hakios_metal_close(d);
+    setMemoryLowForTest(0);
+    unsetenv("HAKIOS_METAL_PREWARM_TICK_MS");
+    forgetSizeLearning();
+    const std::string rm = "rm -rf " + std::string(dir);
+    (void)system(rm.c_str());
+}
+
+// metal_prewarm's thread starts, keeps house (the sizes a frame made afresh reach the file at the window's close), and ends promptly
+// with its device: its sleep is a condition variable the close wakes, not a wait for the tick
+static std::atomic<int> gPrewarmLines{0};
+static void countPrewarmLine(const char*) { gPrewarmLines++; }
+
+TEST(c_api_prewarm_thread_ends_with_its_device) {
+    char dir[] = "/tmp/hm_house_XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    setenv("HAKIOS_METAL_PREWARM_TICK_MS", "10", 1);   // (a window of 50 ms: read once, by the first thread of the process)
+    gPrewarmLines = 0;
+    hakios_metal_device* d = hakios_metal_open_fake();
+    CHECK(d != nullptr);
+    hakios_metal_prewarm_start(d, 8, dir, countPrewarmLine);
+    for (int i = 0; i < 400 && gPrewarmLines.load() == 0; i++) usleep(25000);
+    CHECK(gPrewarmLines.load() >= 1);   // (the prewarm work is done: the loop is what runs now)
+    // a texture the cache has none of is made afresh: noted by the frame path, folded in and written by the loop
+    hakios_metal_texture* t = hakios_metal_texture_new(d, 2, 70, 256, 256, HAKIOS_METAL_TEXTURE_USAGE_RENDER_TARGET | 1);
+    CHECK(t != nullptr);
+    const std::string file = std::string(dir) + "/prewarm-sizes.txt";
+    bool written = false;
+    for (int i = 0; i < 400 && !written; i++) {
+        written = access(file.c_str(), R_OK) == 0;
+        if (!written) usleep(25000);
+    }
+    CHECK(written);
+    if (t != nullptr) hakios_metal_texture_free(t);
+    // a long tick would hold the close for its length: the close wakes the loop, so it is prompt
+    const auto t0 = std::chrono::steady_clock::now();
+    hakios_metal_close(d);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+    unsigned long long a, b, c, e;
+    hakios_metal_prewarm_report(&a, &b, &c, &e);   // (counters: no device needed)
+    hakios_metal_queue_prewarm(nullptr);
+    unsetenv("HAKIOS_METAL_PREWARM_TICK_MS");
+    const std::string rm = "rm -rf " + std::string(dir);
+    (void)system(rm.c_str());
 }

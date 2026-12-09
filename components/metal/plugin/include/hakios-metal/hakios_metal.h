@@ -79,9 +79,29 @@ int hakios_metal_has_compiler(void);
 /* monotonic totals since the process began (the frame hitch lines' before and after): buffers made, KB of them, textures given memory afresh, stages compiled */
 void hakios_metal_activity(unsigned long long *buffers, unsigned long long *kb, unsigned long long *texture_misses, unsigned long long *stage_misses);
 /* the texture memory cache's tally since the last call (Gpu::recycleBo): found again, made afresh, let go, and KB held now */
+/* the 5 s line's account of memory, read and reset: milliseconds memory was short, episodes of it, fewest free MB seen (all ones: no sample),
+ * KB the memory-short trim of the texture cache threw away; and the three sizes the cache made afresh most (SIZES[i] 0: none) with counts */
+void hakios_metal_memory_report(unsigned long long *low_ms, unsigned long long *episodes, unsigned long long *min_free_mb, unsigned long long *trimmed_kb);
+void hakios_metal_fresh_top(unsigned long long *sizes /* [3] */, unsigned long long *counts /* [3] */);
 void hakios_metal_texture_pool_counts(unsigned long long *hits, unsigned long long *misses, unsigned long long *trimmed, unsigned long long *cached_kb);
 /* the buffer pool's tally since the last call: given back, refused as still held, refused as the pool was full, and the 1 MB+ made */
 /* ...and the slabs the pool's own thread made ahead (HAKIOS_METAL_PREFILL, MB in HAKIOS_METAL_PREFILL_MB, 16) and the ones it was asked for */
+/* boot-arg metal_prewarm=MB (the plug-in, window server only): a thread of its own, at low priority, makes texture memory ahead
+ * for the cache (MB / 2; sizes learned in DIR/prewarm-sizes.txt, then guesses) and then keeps house every 5 s (the learned sizes
+ * to the file, the cache's trim); the first two queues that commit a pass rendering into an IOSurface-backed texture (CoreAnimation's) make buffers ahead for their
+ * pools (MB / 4 each, hakios_metal_queue_prewarm, called at such a commit); LOG gets "prewarm: ..." lines. REPORT: allocations served
+ * by memory made ahead (cache, pools) since the last call, their KB, the KB the caches still hold; counters only, any thread */
+void hakios_metal_prewarm_start(hakios_metal_device *d, unsigned mb, const char *dir, void (*log)(const char *line));
+void hakios_metal_prewarm_report(unsigned long long *tex_served, unsigned long long *pool_served, unsigned long long *served_kb,
+				 unsigned long long *held_kb);
+void hakios_metal_queue_prewarm(hakios_metal_queue *queue);
+/* boot-arg metal_async_free=1 (metal_async_free_mb=N, 32: the bytes that may wait): the unmap and close of a buffer that cannot be recycled
+ * is done by a low-priority thread of the device (after the buffer's last use, as before), not by the thread that let it go; inline when
+ * the queue is full or memory is short. REPORT: the tally since the last call (closes done there, their bytes, most waiting at once,
+ * the ones done inline); counters only, any thread */
+void hakios_metal_async_free_start(hakios_metal_device *d, unsigned mb);
+void hakios_metal_async_free_report(unsigned long long *closes, unsigned long long *bytes, unsigned long long *queue_max,
+				    unsigned long long *inline_frees);
 void hakios_metal_pool_counts(unsigned *given, unsigned *shared, unsigned *full, unsigned *big, unsigned *prefilled, unsigned *refills);
 /* the oldest stage-cache miss not yet told, into BUF (1 when there was one, 0 when none) */
 int hakios_metal_cache_note(char *buf, size_t size);
@@ -121,6 +141,11 @@ typedef struct hakios_metal_constant {
 hakios_metal_kernel *hakios_metal_kernel_compile_bitcode_constants(const void *bitcode, size_t size,
     const hakios_metal_constant *constants, unsigned count);
 void hakios_metal_kernel_free(hakios_metal_kernel *kernel);
+/* Pipe warm (boot-arg metal_pipe_warm=1): kernels kept in memory by a hash of their bitcode and constants, recorded in DIR
+ * (pipewarm-PROG.bin) and rebuilt at the next start on a background thread. Call once, before the first kernel is compiled. */
+void hakios_metal_pipe_warm_start(const char *dir, const char *prog);
+void hakios_metal_pipe_warm_stats(unsigned long long *prebuilt, unsigned long long *prebuilt_ms, unsigned long long *avoided,
+				  unsigned long long *waited, unsigned long long *in_frame);
 const char *hakios_metal_kernel_name(hakios_metal_kernel *kernel);
 /* the argument buffer at [[buffer(SET)]] of the function in BITCODE, as MTLFunction's -newArgumentEncoderWithBufferIndex:
  * lays it out: every member the set declares, in id order, its [[id(n)]] into IDS and its byte offset into OFFSETS (at
@@ -547,9 +572,15 @@ void hakios_metal_cb_set_gmem_tuned(hakios_metal_cb *cb, int on);
 void hakios_metal_cb_set_gmem_min_draws(hakios_metal_cb *cb, unsigned draws);
 /* CB's GMEM passes binned by the hardware first, each tile drawing only the draws that reach it (CommandBuffer::setGmemBinning); ON 1 binning, 2 binning with corner passes too */
 void hakios_metal_cb_set_gmem_binning(hakios_metal_cb *cb, int on);
+/* binned GMEM passes skip the tile loads and stores of bins no primitive reaches (CommandBuffer::setGmemSkipEmpty; boot-arg metal_gmem_skip_empty=1) */
+void hakios_metal_cb_set_gmem_skip_empty(hakios_metal_cb *cb, int on);
 /* the tail of each pass: 0 the full flush and wait for idle (default), 1 the cache flush only for stages that store to buffers,
  * 2 also no wait for idle ahead of the flush events (boot-arg metal_pass_sync) */
 void hakios_metal_cb_set_pass_sync(hakios_metal_cb *cb, int level);
+/* sysmem framebuffer-fetch barrier: 0 WFI, CCU flush, wait on its word, invalidate, WFI (default); 1 turnip's: flush event, invalidate, one WFI (boot-arg metal_fetch_barrier) */
+void hakios_metal_cb_set_fetch_barrier(hakios_metal_cb *cb, int mode);
+/* 0: no wait for idle after each GMEM tile's stores (boot-arg metal_gmem_tile_wfi, default 1) */
+void hakios_metal_cb_set_gmem_tile_wfi(hakios_metal_cb *cb, int on);
 /* metal_overlap=N: closed passes given to the GPU as the buffer is encoded, N draws a slice (0: all at commit) */
 /* metal_glass_lod / metal_glass_nearmip: the blur and glass programs' samplers read LOD_QUARTERS/4 mip levels coarser, with a nearest mip filter */
 void hakios_metal_set_glass(int lod_quarters, int near_mip);
@@ -643,6 +674,14 @@ void hakios_metal_cb_set_threadgroup_length(hakios_metal_cb *cb, unsigned length
 void hakios_metal_cb_fail(hakios_metal_cb *cb, const char *why);
 /* CALLBACK(CB, CONTEXT) runs once, after completion or error, on the queue's thread; may be NULL */
 void hakios_metal_cb_commit(hakios_metal_cb *cb, void (*callback)(hakios_metal_cb *cb, void *context), void *context);
+/* metal_async_submit (HAKIOS_METAL_ASYNC_SUBMIT=1): hakios_metal_cb_commit hands CB to the queue's submitter thread and returns before the driver has
+ * it. hakios_metal_queue_async_submit: whether QUEUE does. hakios_metal_cb_on_scheduled, called BEFORE the commit: CALLBACK(CB, CONTEXT) runs once,
+ * when the submission is in the kernel or CB ended without one (an error), on the submitter's thread, before the completion callback; 1 when it
+ * will, 0 when CB is scheduled already (the caller does what the callback would). hakios_metal_async_note_wait: a thread is about to wait
+ * for a scheduled stage that has not come (counted in the 5 s line). */
+int hakios_metal_queue_async_submit(hakios_metal_queue *queue);
+int hakios_metal_cb_on_scheduled(hakios_metal_cb *cb, void (*callback)(hakios_metal_cb *cb, void *context), void *context);
+void hakios_metal_async_note_wait(void);
 void hakios_metal_cb_wait(hakios_metal_cb *cb);
 enum hakios_metal_status hakios_metal_cb_status(hakios_metal_cb *cb);
 /* why it ended in HAKIOS_METAL_ERROR, or "" */

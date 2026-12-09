@@ -4,6 +4,8 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -1352,4 +1354,248 @@ TEST(a_texture_given_back_is_made_again_from_the_cache) {
     CHECK(s.hits == 1);
     CHECK(s.cachedBytes == 0);
     CHECK(again != nullptr);
+}
+
+// memory made ahead (metal_prewarm) is parked for the first texture of its size, counted as served by it, kept past the cache's seconds,
+// and a size not made ahead is made afresh as before
+TEST(memory_made_ahead_is_taken_by_the_first_texture_of_its_size) {
+    Rig r;
+    const uint64_t servedBefore = gPrewarmServed.load();
+    const uint64_t bytes = r.gpu.prewarmBo(64u << 10, kBoWriteCombined);
+    CHECK(bytes >= (64u << 10));
+    CHECK(r.gpu.prewarmedBytes() == bytes);
+    CHECK(r.gpu.recycleStats(false).cachedBytes == bytes);
+    auto first = make(r, PixelFormat::kRGBA8Unorm, 128, 128);   // 64 KB: the same size
+    CHECK(first != nullptr);
+    CHECK(gPrewarmServed.load() == servedBefore + 1);
+    CHECK(r.gpu.prewarmedBytes() == 0);
+    CHECK(r.gpu.recycleStats(false).cachedBytes == 0);
+    first.reset();   // given back by use: an ordinary entry now
+    CHECK(r.gpu.prewarmedBytes() == 0);
+    CHECK(r.gpu.recycleStats(false).cachedBytes >= (64u << 10));
+    auto second = make(r, PixelFormat::kRGBA8Unorm, 128, 128);
+    CHECK(gPrewarmServed.load() == servedBefore + 1);   // (not counted twice)
+}
+
+// A short dip (under kPrewarmKeepSeconds) with memory made ahead held: the report's trim still empties the rest of the cache (the
+// reviewer's problem 1a: run 224603's panic), and keeps exactly the memory made ahead. A lasting shortage then takes that too, and counts
+// it as a give-back (1c), so that the house thread makes it again. What the wipe threw away is told by takeMemoryAccount.
+TEST(a_short_dip_empties_the_cache_but_keeps_the_memory_made_ahead_and_a_lasting_one_counts_the_give_back) {
+    setMemoryLowForTest(0);
+    unsetenv("HAKIOS_METAL_MEMLOW_HOLD");
+    Rig r;
+    const uint64_t ahead = r.gpu.prewarmBo(64u << 10, kBoWriteCombined);
+    CHECK(ahead >= (64u << 10));
+    {
+        auto t = make(r, PixelFormat::kRGBA8Unorm, 128, 256);   // 128 KB, a different size: an ordinary entry once let go
+        (void)t;
+    }
+    const uint64_t held = r.gpu.recycleStats(false).cachedBytes;
+    CHECK(held > ahead);
+    (void)takeMemoryAccount();
+    const uint64_t drops = r.gpu.prewarmDrops();
+    setMemoryLowForTest(1);
+    CHECK(r.gpu.recycleStats(false).cachedBytes == ahead);   // (the rest went)
+    CHECK(r.gpu.prewarmedBytes() == ahead);
+    CHECK(r.gpu.prewarmDrops() == drops);
+    CHECK_EQ(takeMemoryAccount().trimmedKb, (held - ahead) >> 10);
+    setMemoryLowForTest(kPrewarmKeepSeconds);
+    CHECK(r.gpu.recycleStats(false).cachedBytes == 0);   // (a lasting shortage: that too, in the same call)
+    CHECK(r.gpu.prewarmedBytes() == 0);
+    CHECK(r.gpu.prewarmDrops() == drops + 1);
+    setMemoryLowForTest(0);
+}
+
+// boot-arg metal_memlow_hold=N: the wipe of the cache waits for a shortage of N seconds (default 0: at once, as above)
+TEST(memlow_hold_makes_the_wipe_wait_for_a_shortage_that_lasts) {
+    setMemoryLowForTest(0);
+    setenv("HAKIOS_METAL_MEMLOW_HOLD", "4", 1);
+    Rig r;
+    const uint64_t ahead = r.gpu.prewarmBo(64u << 10, kBoWriteCombined);
+    {
+        auto t = make(r, PixelFormat::kRGBA8Unorm, 128, 256);
+        (void)t;
+    }
+    const uint64_t held = r.gpu.recycleStats(false).cachedBytes;
+    CHECK(held > ahead && ahead >= (64u << 10));
+    (void)takeMemoryAccount();
+    setMemoryLowForTest(1);
+    CHECK(r.gpu.recycleStats(false).cachedBytes == held);
+    setMemoryLowForTest(3);
+    CHECK(r.gpu.recycleStats(false).cachedBytes == held);
+    CHECK_EQ(takeMemoryAccount().trimmedKb, 0ull);
+    setMemoryLowForTest(4);
+    CHECK(r.gpu.recycleStats(false).cachedBytes == 0);
+    CHECK_EQ(takeMemoryAccount().trimmedKb, held >> 10);
+    // 0 (and unset) is today's: the first second wipes
+    setenv("HAKIOS_METAL_MEMLOW_HOLD", "0", 1);
+    setMemoryLowForTest(0);
+    {
+        auto t = make(r, PixelFormat::kRGBA8Unorm, 128, 256);
+        (void)t;
+    }
+    CHECK(r.gpu.recycleStats(false).cachedBytes >= (128u << 10));
+    setMemoryLowForTest(1);
+    CHECK(r.gpu.recycleStats(false).cachedBytes == 0);
+    setMemoryLowForTest(0);
+    unsetenv("HAKIOS_METAL_MEMLOW_HOLD");
+}
+
+// the 5 s line's top sizes made afresh: counted with no pre-warm on, and the window is taken once
+TEST(the_sizes_made_afresh_most_are_told_without_prewarm) {
+    setMemoryLowForTest(0);
+    forgetSizeLearning();
+    Rig r;
+    (void)takeFreshTop();
+    auto a = make(r, PixelFormat::kRGBA8Unorm, 128, 128);
+    auto b = make(r, PixelFormat::kRGBA8Unorm, 128, 128);
+    auto c = make(r, PixelFormat::kRGBA8Unorm, 128, 256);
+    const FreshTop top = takeFreshTop();
+    CHECK_EQ(top.count[0], 2u);
+    CHECK_EQ(top.count[1], 1u);
+    CHECK_EQ(top.count[2], 0u);
+    CHECK(top.bytes[0] >= (64u << 10) && top.bytes[1] > top.bytes[0] && top.bytes[2] == 0);
+    CHECK_EQ(takeFreshTop().count[0], 0u);   // (taken: the next window starts empty)
+}
+
+// the memory the pre-warm thread makes is not taken back by the pre-warm thread (the ahead ones are for the frame), and its
+// own allocations are no hit of a frame's
+TEST(the_prewarm_thread_takes_nothing_from_the_cache) {
+    Rig r;
+    CHECK(r.gpu.prewarmBo(64u << 10, kBoWriteCombined) >= (64u << 10));
+    const uint64_t held = r.gpu.prewarmedBytes();
+    const uint64_t servedBefore = gPrewarmServed.load();
+    const uint64_t hitsBefore = r.gpu.recycleStats(false).hits;
+    {
+        Gpu::PrewarmScope scope;
+        int error = 0;
+        std::unique_ptr<Bo> bo = r.gpu.newBoRecycled(64u << 10, kBoWriteCombined, &error);
+        CHECK(bo != nullptr);
+    }
+    CHECK(r.gpu.prewarmedBytes() == held);
+    CHECK(gPrewarmServed.load() == servedBefore);
+    CHECK(r.gpu.recycleStats(false).hits == hitsBefore);
+    CHECK(gPrewarmHeld.load() >= held);
+}
+
+// the learned sizes: written under this build's id, aged and decayed on each read, ignored when the id is another build's
+TEST(learned_sizes_are_tied_to_the_build_and_decay) {
+    char dir[] = "/tmp/hm_prewarm_XXXXXX";
+    if (mkdtemp(dir) == nullptr) return;
+    const std::string file = std::string(dir) + "/prewarm-sizes.txt";
+    auto put = [&](const std::string& text) {
+        FILE* f = fopen(file.c_str(), "w");
+        fputs(text.c_str(), f);
+        fclose(f);
+    };
+    const std::string head = "hakios-prewarm-sizes " + sizesBuildId() + "\n";
+    // another build's file: nothing
+    forgetSizeLearning();
+    put("hakios-prewarm-sizes some other build\n65536 " + std::to_string(unsigned(kBoWriteCombined)) + " 4 0\n");
+    CHECK(learnedSizeClasses(dir).empty());
+    // this build's: age 0 -> 1 (count kept), age 1 -> 2 (count down by one), age 7 -> dropped
+    forgetSizeLearning();
+    const std::string wc = std::to_string(unsigned(kBoWriteCombined));
+    put(head + "65536 " + wc + " 4 0\n131072 " + wc + " 4 1\n262144 " + wc + " 4 7\n");
+    std::vector<SizeClass> got = learnedSizeClasses(dir);
+    CHECK(got.size() == 2);
+    for (const SizeClass& c : got) {
+        if (c.size == 65536) CHECK(c.count == 4);
+        if (c.size == 131072) CHECK(c.count == 3);
+    }
+    // the window's counts (the frame path's atomic table) are folded in and written back, the ages of the seen reset
+    {
+        Rig r;
+        int error = 0;
+        std::unique_ptr<Bo> a = r.gpu.newBoRecycled(1u << 20, kBoWriteCombined, &error);   // (a miss: made afresh, so noted)
+        CHECK(a != nullptr);
+    }
+    closeSizeWindow(dir);
+    forgetSizeLearning();
+    got = learnedSizeClasses(dir);
+    bool sawBig = false;
+    for (const SizeClass& c : got)
+        if (c.size == (1u << 20)) sawBig = true;
+    CHECK(sawBig);
+    forgetSizeLearning();
+    std::string cmd = "rm -rf " + std::string(dir);
+    if (system(cmd.c_str()) != 0) return;
+}
+
+// metal_async_free: a Bo that is let go has its close done by the Gpu's thread, after the queue is waited for; the bytes bound the queue
+// (more: inline, counted), allocatedBytes falls at once, and the Gpu's end finishes what is queued
+TEST(async_free_closes_on_the_thread_bounded_by_bytes) {
+    auto fake = std::make_unique<FakeGpu>();
+    FakeGpu* f = fake.get();
+    uint64_t closes0, bytes0, qmax0, inl0;
+    {
+        Gpu gpu(std::move(fake));
+        gpu.setAsyncFree(true, 192u << 10);
+        int err = 0;
+        std::vector<std::unique_ptr<Bo>> bos;
+        for (int i = 0; i < 4; i++) bos.push_back(gpu.newBo(64u << 10, kBoWriteCombined, &err));
+        CHECK(f->liveBuffers() == 4);
+        const uint64_t held = gpu.allocatedBytes();
+        CHECK(held == (256u << 10));
+        gAsyncFreeCloses = gAsyncFreeBytes = gAsyncFreeQueueMax = gAsyncFreeInline = 0;
+        bos.clear();   // (three fit under the 192 KB bound or fewer, if the thread is slow; the rest are inline)
+        CHECK(gpu.allocatedBytes() == 0);
+        gpu.flushFrees();
+        CHECK(f->liveBuffers() == 0);
+        CHECK(gpu.freesQueuedBytes() == 0);
+        closes0 = gAsyncFreeCloses.load();
+        bytes0 = gAsyncFreeBytes.load();
+        qmax0 = gAsyncFreeQueueMax.load();
+        inl0 = gAsyncFreeInline.load();
+        CHECK(closes0 + inl0 == 4);
+        CHECK(closes0 >= 1);   // (the first fits the bound whatever the thread's speed)
+        // (no CHECK on inl0: whether the fourth goes inline depends on how far the thread got, which a busy host changes)
+        CHECK(bytes0 == closes0 * (64u << 10));
+        CHECK(qmax0 >= 1 && qmax0 <= 3);
+        // the Gpu's end finishes the queue
+        gpu.newBo(64u << 10, kBoWriteCombined, &err).reset();
+        auto last = gpu.newBo(64u << 10, kBoWriteCombined, &err);
+        last.reset();
+    }
+    // off again: inline as today
+    auto fake2 = std::make_unique<FakeGpu>();
+    FakeGpu* f2 = fake2.get();
+    Gpu gpu2(std::move(fake2));
+    int err = 0;
+    gAsyncFreeCloses = 0;
+    gpu2.newBo(64u << 10, kBoWriteCombined, &err).reset();
+    CHECK(f2->liveBuffers() == 0);
+    CHECK(gAsyncFreeCloses.load() == 0);
+}
+
+// the Bo of a surface (surfaceBo) is never closed by the thread: the kernel gives its handle again to the next ask while the client holds it,
+// so a queued close would take the handle from under the new Bo. Closed inline, at once, with async on; a made Bo beside it still queues
+TEST(async_free_never_queues_a_surface_bo) {
+    auto fake = std::make_unique<FakeGpu>();
+    FakeGpu* f = fake.get();
+    f->addSurface(7, 64, 64, 256, 0x42475241u);
+    Gpu gpu(std::move(fake));
+    gpu.setAsyncFree(true, 64u << 20);
+    gAsyncFreeCloses = gAsyncFreeBytes = gAsyncFreeQueueMax = gAsyncFreeInline = 0;
+    for (int round = 0; round < 3; round++) {
+        int err = 0;
+        SurfaceInfo si{};
+        auto a = gpu.surfaceBo(7, &si, &err);
+        CHECK(a != nullptr);
+        if (a == nullptr) return;
+        CHECK(f->liveBuffers() == 1);
+        a.reset();
+        CHECK(f->liveBuffers() == 0);   // (closed inline, before reset returns: nothing for the thread to do later)
+        auto b = gpu.surfaceBo(7, &si, &err);   // (asked for again at once: with a queued close the kernel would hand out the same, closing, handle)
+        CHECK(b != nullptr);
+        gpu.flushFrees();
+        CHECK(f->liveBuffers() == 1);   // (b's buffer is still open)
+    }
+    CHECK(gAsyncFreeCloses.load() == 0);
+    CHECK(gAsyncFreeInline.load() == 0);
+    // a made Bo does queue
+    int err = 0;
+    gpu.newBo(64u << 10, kBoWriteCombined, &err).reset();
+    gpu.flushFrees();
+    CHECK(gAsyncFreeCloses.load() == 1);
 }

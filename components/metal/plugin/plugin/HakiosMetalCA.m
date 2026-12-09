@@ -111,6 +111,7 @@
 
 #include "hakios-metal/hakios_metal.h"
 #include "ca_paths.h"
+#include "frame_score.h"
 
 /* --- printing ----------------------------------------------------------------------------------------------- */
 
@@ -625,7 +626,10 @@ static BOOL hm_gmem_on(void);                         /* metal_gmem=1: tiled ren
 static unsigned hm_dirty_groups(void);                /* metal_dirty_groups=MASK: the tracked register groups, a bit each */
 static BOOL hm_full_state(void);                      /* metal_full_state=1: every draw encodes all its register state (no dirty tracking) */
 static unsigned hm_binning_level(void);
+static unsigned hm_gmem_tile_wfi(void);                  /* metal_gmem_tile_wfi=0: no wait for idle after each GMEM tile's stores */
+static int hm_gmem_skip_empty(void);                     /* metal_gmem_skip_empty=1: no load/store blits of bins no primitive reaches */
 static unsigned hm_overlap(void);                        /* metal_overlap=N: passes given to the GPU while the buffer is still encoded */
+static unsigned hm_fetch_barrier(void);                  /* metal_fetch_barrier=1: lean sysmem fetch barrier */
 static unsigned hm_pass_sync(void);                      /* metal_gmem_binning=1: the hardware's binning in GMEM passes */
 static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM's refinements off, by bit */
 - (void)hakiosShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format;
@@ -1344,7 +1348,11 @@ HM_REFUSES_OUT_LOUD
 	NSMutableArray *_scheduled, *_completed; /* handler blocks, copied to the heap */
 	NSError *_error;
 	BOOL _committed;
+	BOOL _ioTarget;                     /* a pass of it renders into an IOSurface-backed texture (metal_prewarm: the window server's queues) */
 	BOOL _completedTaken;                    /* (under @synchronized) hakiosCompletedNow has taken _completed: a handler now is run at once */
+	BOOL _schedLater, _schedDone;            /* (under @synchronized) metal_async_submit: the scheduled stage comes from the submitter; it has */
+	BOOL _schedDelivered, _completeWaiting;  /* (under @synchronized) ...its handlers have all run; the completion came first and waits for that */
+	dispatch_semaphore_t _schedSem;          /* signalled (and passed on) when the scheduled handlers have run: -waitUntilScheduled */
 	BOOL _owesSlot;                          /* holds one of the queue's maxCommandBufferCount slots */
 	double _committedAt;                     /* host seconds, for the GPU times Metal reports */
 	double _createdAt;                       /* ...and when it was made: metal_fps's encoding time */
@@ -1360,6 +1368,10 @@ HM_REFUSES_OUT_LOUD
 - (void)hakiosTurnAtCommit:(id)texture;
 - (hakios_metal_cb *)hakiosCommandBuffer;
 - (double)hakiosCreatedAt;
+- (void)hakiosScheduledNow;
+- (void)hakiosScheduledSubmitted;
+- (BOOL)hakiosDeferCompleted;
+- (BOOL)hakiosCommitToCore;
 @end
 
 /* A parallel render encoder: one pass whose draws come from several sub-encoders, filled on any thread in any order and
@@ -2322,6 +2334,61 @@ hm_boot_arg_set(const char *what)
 	return sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, what) != NULL;
 }
 
+/* boot-arg metal_pipe_warm (default 1 since 2026-12-09; metal_pipe_warm=0: as before). A compute pipeline is compiled from its AIR at every request (no stage cache
+ * behind it: iconservicesagent asked for the same three CoreImage kernels again and again, 5 to 150 ms each inside frames, the
+ * "COMPILE" hitches); with this on the core keeps each compiled kernel by a hash of its bitcode and constants, makes a request
+ * wait for a build in flight instead of building twice, records every kernel built in pipewarm-PROCESS.bin of the cache directory
+ * and rebuilds those on a background thread at the next start (hakios_metal_pipe_warm_start). The line of the counts, at most
+ * once in 5 s, when they changed. */
+static int hm_pipe_warm_on;
+
+static void
+hm_pipe_warm_report(void)
+{
+	static struct timespec last;
+	static unsigned long long lastPre, lastAvoided, lastInFrame;
+	struct timespec now;
+	unsigned long long pre, ms, avoided, waited, inFrame;
+
+	if (!hm_pipe_warm_on) return;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if (last.tv_sec != 0 && (now.tv_sec - last.tv_sec) * 1000 + (now.tv_nsec - last.tv_nsec) / 1000000 < 5000) return;
+	hakios_metal_pipe_warm_stats(&pre, &ms, &avoided, &waited, &inFrame);
+	if (last.tv_sec != 0 && pre == lastPre && avoided == lastAvoided && inFrame == lastInFrame) return;
+	last = now;
+	lastPre = pre;
+	lastAvoided = avoided;
+	lastInFrame = inFrame;
+	hm_print("pipe warm: %llu pipelines prebuilt in %llu ms; %llu in-frame builds avoided (%llu waited for a build in flight, %llu built in frames)\n",
+		 pre, ms, avoided, waited, inFrame);
+}
+
+/* boot-arg metal_prewarm=N (default 0: off, today's behaviour): the window server makes N MB of GPU memory ahead, on threads of its own at
+ * low priority, in the pools the first Control Center open and the first swipe home would otherwise make it in a frame (hakios-metal:
+ * hakios_metal_prewarm_start). N / 2 MB goes to the texture cache, N / 4 to the buffer pools of the first two queues that present; 64 is the suggestion */
+static unsigned hm_prewarm_mb;
+static hakios_metal_device *hm_prewarm_gpu;   /* (the device whose thread runs: only compared, never used) */
+
+static void
+hm_prewarm_log(const char *line)
+{
+	hm_print("%s\n", line);
+}
+
+static unsigned hm_memlow_hold;   /* boot-arg metal_memlow_hold=N, read in init: shown on the texture cache's line */
+static BOOL hm_async_free;   /* boot-arg metal_async_free=1: the fps line tells what the thread did */
+
+static unsigned
+hm_boot_arg_uint(const char *name)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	const char *at;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 || (at = strstr(args, name)) == NULL) return 0;
+	return (unsigned)strtoul(at + strlen(name), NULL, 0);
+}
+
 /*
  * Whether DIR may hold this process's compiled stages: made 0700 when missing, and taken only when it is a directory
  * (not a link) of this process's user. The stages in it are machine code the GPU runs in the window server and loaded
@@ -2549,6 +2616,13 @@ hm_own_cache_dir(const char *dir)
 		if (dir != NULL) {
 			setenv("HAKIOS_METAL_CACHE", dir, 0);
 		}
+		if (!hm_boot_arg_set("metal_pipe_warm=0")) {   /* default on since 2026-12-09: icons and titles much faster (user, run 204940) */
+			const char *prog = getprogname();
+
+			hm_pipe_warm_on = 1;
+			hakios_metal_pipe_warm_start(getenv("HAKIOS_METAL_CACHE"), prog);
+			hm_print("pipe warm: on (default; metal_pipe_warm=0 turns it off), kernels recorded in %s\n", dir != NULL ? dir : "no directory: memory only");
+		}
 	}
 	{
 		struct stat st;
@@ -2567,9 +2641,17 @@ hm_own_cache_dir(const char *dir)
 			setenv("HAKIOS_METAL_INFLIGHT", at + strlen("metal_inflight=") , 1);   /* (to the next space, atoi-style: strtoul stops there) */
 		}
 		if (hm_boot_arg_set("metal_waiter_qos=0")) setenv("HAKIOS_METAL_WAITER_QOS", "0", 1);
+		/* boot-arg metal_async_submit=1: the submit ioctl is made by a submitter thread of the core's queue (default 0: on the committing thread) */
+		if (hm_boot_arg_set("metal_async_submit=1")) setenv("HAKIOS_METAL_ASYNC_SUBMIT", "1", 1);
 		/* boot-arg metal_wprio=N: the completion waiter thread at fixed priority N (CoreAnimation's own threads have 54 and 55) instead of
 		 * the class USER_INTERACTIVE, which a daemon gets as USER_INITIATED, 37 (default: the class) */
 		if ((at = strstr(args, "metal_wprio=")) != NULL) setenv("HAKIOS_METAL_WAITER_PRIO", at + strlen("metal_wprio="), 1);
+		/* boot-arg metal_memlow_hold=N (default 0: as before): the texture cache's wipe when memory is short waits until the shortage has lasted N
+		 * seconds (see Gpu::recycleStats for what that risks; run 224603 panicked with the caches held) */
+		if ((at = strstr(args, "metal_memlow_hold=")) != NULL) {
+			hm_memlow_hold = (unsigned)strtoul(at + strlen("metal_memlow_hold="), NULL, 0);
+			if (hm_memlow_hold != 0) setenv("HAKIOS_METAL_MEMLOW_HOLD", at + strlen("metal_memlow_hold="), 1);   /* (to the next space, strtol-style) */
+		}
 		if (hm_boot_arg_set("metal_cache_read=0")) setenv("HAKIOS_METAL_CACHE_READ", "0", 1);
 		/* boot-arg metal_split_draws=N: a program but the window server gives the GPU its buffers in slices of about N draws (default 0: whole) */
 		if ((at = strstr(args, "metal_split_draws=")) != NULL && !hm_window_server()) setenv("HAKIOS_METAL_SPLIT_DRAWS", at + strlen("metal_split_draws="), 1);
@@ -2606,6 +2688,20 @@ hm_own_cache_dir(const char *dir)
 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
 	 * The chip id is asked of the kernel (hakios-metal reads it off the GPU's parameters), not written down. */
 	_name = [[NSString alloc] initWithFormat:@"Adreno (hakios-metal, chip %#llx)", (unsigned long long)hakios_metal_gpu_id(_gpu)];
+	if (hm_window_server() && hm_prewarm_gpu == NULL && (hm_prewarm_mb = hm_boot_arg_uint("metal_prewarm=")) != 0) {
+		char mb[16];
+
+		snprintf(mb, sizeof(mb), "%u", hm_prewarm_mb);
+		setenv("HAKIOS_METAL_PREWARM_MB", mb, 1);   /* (before any queue: each reads it as it is made) */
+		hm_prewarm_gpu = _gpu;
+		hakios_metal_prewarm_start(_gpu, hm_prewarm_mb, getenv("HAKIOS_METAL_CACHE"), hm_prewarm_log);
+	}
+	/* boot-arg metal_async_free=1 (default 0: off, today's behaviour; metal_async_free_mb=N bounds the bytes waiting, 32): the unmap and
+	 * close of a buffer let go on a CoreAnimation thread is done by a low-priority thread of the device (hakios_metal_async_free_start) */
+	if (hm_window_server() && hm_boot_arg_uint("metal_async_free=") != 0) {
+		hm_async_free = YES;
+		hakios_metal_async_free_start(_gpu, hm_boot_arg_uint("metal_async_free_mb="));
+	}
 	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
 	 * with its spaces removed is Apple's own rule for a device that does not answer, and the bytes are copied into
 	 * the object because the pointer is handed out for as long as the device lives. */
@@ -2625,6 +2721,7 @@ hm_own_cache_dir(const char *dir)
 - (void)dealloc
 {
 	if (_gpu != NULL) {
+		if (_gpu == hm_prewarm_gpu) hm_prewarm_gpu = NULL;
 		hakios_metal_close(_gpu);
 	}
 	if (_acceleratorService != IO_OBJECT_NULL) {
@@ -3187,6 +3284,7 @@ hm_function_constants_declared(id function, hakios_metal_constant *out, unsigned
 	id made = [self hakiosPipelineForFunctionTimed:function descriptor:descriptor error:error];
 
 	hm_pipe_account((hm_now() - began) * 1e3, YES);
+	hm_pipe_warm_report();
 	return made;
 }
 
@@ -3585,6 +3683,23 @@ hm_frame_pacing(const char *what, const unsigned *bins, unsigned frames, double 
 	(void)seen;
 }
 
+/* the same figures with the idle tails left out (plugin/frame_score.h): a frame over 50 ms counts only if the next follows within
+ * 34 ms, a lone one with quiet around it (the end of an animation) is an idle tail, counted apart. Printed beside the line above,
+ * which stays as it is. */
+static void
+hm_frame_pacing_tails(const char *what, const struct fs_figure *f)
+{
+	double avg, low1, low01;
+
+	if (f->frames == 0 && f->tails == 0) {
+		return;
+	}
+	fs_stats(f, &avg, &low1, &low01);
+	hm_print("fps: ... frame pacing, idle tails out (%s): %u frames while something moved, %.1f fps on average, 1%% low %.1f fps, "
+		 "0.1%% low %.1f, worst %.1f ms; idle tails %u (%.0f ms)\n", what, f->frames, avg, low1, low01, f->worst * 1e3, f->tails,
+		 f->tailSum * 1e3);
+}
+
 /* (hakios) boot-arg ui_bench=N: the window of the scripted run (rwtouch bench) posts "com.hakios.ui_bench.start" and
  * ".end"; the frames counted between them (the same ones as the run's pacing: while the screen moves) get a summary of their
  * own at the end. Guarded by a mutex: the notifications arrive on a queue of theirs, the frames on the commit thread. */
@@ -3605,6 +3720,8 @@ static struct {
 	unsigned frames, slow20, slow50, ticks, longs;   /* frames counted; of them 20-50 ms, 50-250 ms (ticks not among them), ticks; gaps of 250 ms or more */
 	double sum, tickSum, longSum, worst;   /* seconds: of the frames counted, of the ticks among them, of the gaps of 250 ms or more; the longest frame (ticks too) */
 } hm_bench_steps[HM_BENCH_STEPS];
+static struct fs_figure hm_bench_fs;   /* the window's frames with the idle tails left out (frame_score.h); fed under hm_bench_lock */
+static double hm_bench_fsHeld;         /* the frame held for the next one at the last feed, 0 if none: counted as an idle tail at the window's end */
 static unsigned hm_bench_tickBins[500];   /* the frames of the window but the ticks, for the summary line without them */
 static unsigned hm_bench_tickFrames;
 static double hm_bench_tickWorst;
@@ -3742,6 +3859,8 @@ hm_bench_window(BOOL start)
 		memset(hm_bench_tickBins, 0, sizeof(hm_bench_tickBins));
 		hm_bench_tickFrames = hm_bench_dumped = hm_bench_dumpLost = 0;
 		hm_bench_tickWorst = 0;
+		memset(&hm_bench_fs, 0, sizeof(hm_bench_fs));
+		hm_bench_fsHeld = 0;
 		{
 			uint64_t state = 0;
 
@@ -3755,6 +3874,15 @@ hm_bench_window(BOOL start)
 		hm_bench_active = 0;
 		hm_print("fps: ... ui_bench window ends at uptime %.3f s (%.1f s)\n", up.tv_sec + up.tv_nsec / 1e9,
 			 up.tv_sec + up.tv_nsec / 1e9 - hm_bench.began);
+		{
+			struct fs_figure v = hm_bench_fs;
+
+			if (hm_bench_fsHeld > 0) {
+				v.tails++;
+				v.tailSum += hm_bench_fsHeld;
+			}
+			hm_frame_pacing_tails("ui_bench window", &v);
+		}
 		if (hm_bench.frames == 0) {
 			hm_print("fps: ... frame pacing (ui_bench window): no frames while something moved\n");
 		} else {
@@ -3848,6 +3976,7 @@ hm_pipeline_note(double ms)
 	double at;
 
 	hm_cache_notes();
+	hm_pipe_warm_report();
 	hm_pipe_account(ms, NO);
 	pipelines++;
 	__atomic_fetch_add(&hm_pipelines_total, 1, __ATOMIC_RELAXED);
@@ -4980,6 +5109,41 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 		return hm_refuse_texture([NSString stringWithFormat:@"over IOSurface %u (%s), plane %lu, usage %#lx, %@, rotation %lu: %s",
 								    IOSurfaceGetID(surface), shape, (unsigned long)plane, (unsigned long)[descriptor usage], named,
 								    rotation, hakios_metal_error()]);
+	}
+	/*
+	 * A ten-bit view (RGB10A2Unorm, BGR10A2Unorm) of a surface asked for as 'w30r', which the kernel made BGRA and marked
+	 * (MiniIOSurface.cpp, HakiosAskedPixelFormat): the pixels are what the surface's maker wrote, ten bits a colour and
+	 * two bits of padding, and VideoToolbox reads them so -- the padding as alpha, zero, and its pictures came out
+	 * transparent. On Apple's GPU the surface keeps its FourCC and its driver reads no alpha in it; here the view reads
+	 * alpha as one (a swizzle, which reads alone see: what is drawn into the surface is drawn as it is).
+	 * Boot-arg surf_w30r=0: not done (as before).
+	 */
+	if (([descriptor pixelFormat] == MTLPixelFormatRGB10A2Unorm || [descriptor pixelFormat] == MTLPixelFormatBGR10A2Unorm) && plane == 0) {
+		static int w30r_opaque = -1;
+
+		if (w30r_opaque < 0) {
+			w30r_opaque = hm_boot_arg_set("surf_w30r=0") ? 0 : 1;
+		}
+		CFTypeRef asked = w30r_opaque ? IOSurfaceCopyValue(surface, CFSTR("HakiosAskedPixelFormat")) : NULL;
+		uint32_t four = 0;
+
+		if (asked != NULL && CFGetTypeID(asked) == CFNumberGetTypeID()) {
+			CFNumberGetValue((CFNumberRef)asked, kCFNumberSInt32Type, &four);
+		}
+		if (asked != NULL) {
+			CFRelease(asked);
+		}
+		if (four == 'w30r' || four == 'w30R') {
+			hakios_metal_texture *opaque = hakios_metal_texture_new_swizzled(texture, MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+											  MTLTextureSwizzleBlue, MTLTextureSwizzleOne);
+
+			if (opaque != NULL) {
+				HM_ONCE("a ten-bit view of a surface asked for as '%c%c%c%c' reads alpha as one: its two top bits are padding\n",
+					(char)(four >> 24), (char)(four >> 16), (char)(four >> 8), (char)four);
+				hakios_metal_texture_free(texture);
+				texture = opaque;
+			}
+		}
 	}
 	t = [[HakiosMetalTexture alloc] initWithHakiosDevice:self texture:texture descriptor:descriptor usage:usage];
 	[t hakiosSetIOSurface:surface plane:plane];
@@ -6396,8 +6560,11 @@ HM_REFUSES_OUT_LOUD
 			"they miss) %s (metal_gmem_binning=1 turns it on, 2 bins corner passes too)\n", (hm_gmem_on() || hm_gmem_draws() != 0) ? "on" : "off", hm_gmem_draws(),
 			hm_binning_level() >= 2 ? "on, corner passes too" : hm_binning_level() == 1 ? "on" : "off");
 		hakios_metal_cb_set_gmem_min_draws(_cb, hm_gmem_draws());
+		hakios_metal_cb_set_gmem_skip_empty(_cb, hm_gmem_skip_empty());
 		hakios_metal_cb_set_gmem_binning(_cb, (int)hm_binning_level());
 		hakios_metal_cb_set_pass_sync(_cb, hm_pass_sync());
+		hakios_metal_cb_set_fetch_barrier(_cb, (int)hm_fetch_barrier());
+		hakios_metal_cb_set_gmem_tile_wfi(_cb, (int)hm_gmem_tile_wfi());
 		{
 			static int glassTold;   /* boot-args metal_glass_lod=Q (quarters of a mip level coarser; 4 = one more downsample level) and metal_glass_nearmip=1 */
 
@@ -6415,10 +6582,14 @@ HM_REFUSES_OUT_LOUD
 		}
 		if (hm_overlap() != 0 && ![queue hakiosDeferring]) hakios_metal_cb_set_overlap(_cb, (int)hm_overlap());
 		{
-			static int clear2d = -1;   /* boot-arg metal_gmem_clear2d=1 (default off) */
+			/* boot-arg metal_gmem_clear2d=0|1 (default 1 since 2026-12-09): an attachment a pass only clears is left out of its
+			 * tiles' loads and cleared once by the 2D engine (less GPU work). Its black area at an application's launch and in the
+			 * app switcher was backboardd drawing into the surface still on the panel, which the kernel's gpu_scanout_wait=2 now
+			 * holds back (run 152109: no glitch by eye with clear2d on). metal_gmem_clear2d=0: cleared in the tiles, as before. */
+			static int clear2d = -1;
 
 			if (clear2d < 0) {
-				clear2d = hm_boot_arg_set("metal_gmem_clear2d=1") ? 1 : 0;
+				clear2d = hm_boot_arg_set("metal_gmem_clear2d=0") ? 0 : 1;
 				hm_print("gmem: metal_gmem_clear2d=%d (attachments a pass only clears are left out of its tiles and cleared by the 2D engine)\n", clear2d);
 			}
 			hakios_metal_cb_set_gmem_clear2d(_cb, clear2d);
@@ -6486,6 +6657,7 @@ HM_REFUSES_OUT_LOUD
 	if (_sent != NULL) {
 		dispatch_release(_sent);
 	}
+	if (_schedSem != NULL) dispatch_release(_schedSem);
 	[_error release];
 	[_queue release];
 	[super dealloc];
@@ -6866,6 +7038,7 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 													     colorTexture:texture] autorelease];
 
 		hm_shadow_targets(descriptor, (id<MTLCommandBuffer>)self);
+		if (texture != nil && [texture iosurface] != NULL) _ioTarget = YES;
 
 		[encoder hakiosTakeResolves:descriptor];   /* hm_read_render_pass judged them */
 		return encoder;
@@ -6885,6 +7058,7 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 		return nil;
 	}
 	hm_shadow_targets(descriptor, (id<MTLCommandBuffer>)self);
+	if (texture != nil && [texture iosurface] != NULL) _ioTarget = YES;
 	return [[[HakiosMetalParallelRenderCommandEncoder alloc] initWithHakiosCommandBuffer:self pass:&pass colorTexture:texture
 											descriptor:descriptor] autorelease];
 }
@@ -6974,6 +7148,8 @@ static struct {
 	double snapEncode, snapWaited, snapProcCpu, snapThreadCpu, snapLoadMs, snapCompileMs;   /* the breakdown's baselines at the last frame's start */
 	unsigned long long snapPipeNs;
 	unsigned snapComputePipes;
+	struct fs_state fs;             /* the second score (frame_score.h): its state, this window's figure and the run's */
+	struct fs_figure fsWin, fsAll;
 } hm_fps = { PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {{0, 0, 0, 0, 0, 0}}, 0, "", {{"", 0, 0}}, NO, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0, {0}, {{0, 0, 0, 0}} };
 
 /* boot-arg metal_gmem=1: tiled rendering (render::Options::gmem) for a pass that can have it, GMEM or sysmem chosen by
@@ -7003,6 +7179,41 @@ hm_gmem_on(void)
  * pruned) by not binning such passes. metal_gmem_binning=2 bins them too, on the window's own grid (gmemAlignToBins), opt-in
  * until a person has looked at the screen.
  */
+/* boot-arg metal_gmem_skip_empty (default 1 since 2026-12-09; =0 turns it off): a binned GMEM pass loads and stores a tile's attachments (the ones the tile does not clear)
+ * only where the binning pass found a primitive in its bin (CP_REG_TEST of VSC_STATE_REG, CP_COND_REG_EXEC: fd6_gmem.c's emit_conditional_ib).
+ * Needs metal_gmem_binning=1 to have any effect. */
+static int
+hm_gmem_skip_empty(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		on = hm_boot_arg_set("metal_gmem_skip_empty=0") ? 0 : 1;   /* default on since 2026-12-09 (davinci A/B +2 fps; user saw no glitches) */
+		hm_print("gmem: metal_gmem_skip_empty=%d\n", on);
+	}
+	return on;
+}
+
+/* boot-arg metal_fetch_barrier=0|1 (default 0): the sysmem framebuffer-fetch barrier. 0: WFI, colour CCU flush, wait for its word, cache invalidate, WFI.
+ * 1: as turnip's tu6_emit_flushes: flush event, cache invalidate, one WFI. */
+static unsigned
+hm_fetch_barrier(void)
+{
+	static int mode = -1;
+
+	if (mode < 0) {
+		char args[1024] = {0};
+		size_t size = sizeof(args) - 1;
+		const char *at;
+
+		mode = 0;
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_fetch_barrier=")) != NULL)
+			mode = atoi(at + strlen("metal_fetch_barrier=")) != 0;
+		hm_print("fetch barrier: metal_fetch_barrier=%d\n", mode);
+	}
+	return (unsigned)mode;
+}
+
 /* boot-arg metal_pass_sync=0|1|2 (default 1): what a pass's tail waits for. 0: the wait for idle, the colour (and depth) CCU flush
  * with its wait, the cache flush with its wait, after every pass. 1: the cache flush only after a pass whose stages store to
  * buffers (the next pass invalidates the texture cache as it begins). 2: and no wait for idle ahead of the CCU flush, whose word
@@ -7025,6 +7236,25 @@ hm_pass_sync(void)
 		hm_print("pass tails: metal_pass_sync=%d\n", level);
 	}
 	return (unsigned)level;
+}
+
+/* boot-arg metal_gmem_tile_wfi=0|1 (default 1): the wait for idle after each GMEM tile's stores. 0 leaves it out (turnip has none there). */
+static unsigned
+hm_gmem_tile_wfi(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		char args[1024] = {0};
+		size_t size = sizeof(args) - 1;
+		const char *at;
+
+		on = 1;
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_gmem_tile_wfi=")) != NULL)
+			on = atoi(at + strlen("metal_gmem_tile_wfi=")) != 0;
+		hm_print("gmem tiles: metal_gmem_tile_wfi=%d\n", on);
+	}
+	return (unsigned)on;
 }
 
 /* boot-arg metal_overlap=N (default 0 = off): CPU/GPU overlap. A command buffer's words went to the GPU only at -commit, so for
@@ -7603,7 +7833,17 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 			static unsigned windows;
 
 			hm_frame_pacing("this window", hm_fps.frameBins, hm_fps.frames, hm_fps.frameWorst);
-			if (++windows % 5 == 0) hm_frame_pacing("the run so far", hm_fps.frameBinsAll, hm_fps.framesAll, hm_fps.frameWorstAll);
+			{
+				const struct fs_figure vw = fs_view(&hm_fps.fsWin, &hm_fps.fs);
+
+				hm_frame_pacing_tails("this window", &vw);
+			}
+			if (++windows % 5 == 0) {
+				const struct fs_figure va = fs_view(&hm_fps.fsAll, &hm_fps.fs);
+
+				hm_frame_pacing("the run so far", hm_fps.frameBinsAll, hm_fps.framesAll, hm_fps.frameWorstAll);
+				hm_frame_pacing_tails("the run so far", &va);
+			}
 		}
 		if (hm_fps.gapsOnTime + hm_fps.gapsLate + hm_fps.gapsStall != 0) {
 			hm_print("fps: ... gaps between commits while something moves: %u on time (20 ms at most), %u a frame late (to 50 ms), "
@@ -7702,10 +7942,24 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 			{
 				unsigned long long hits, misses, trimmed, cachedKb;
 
+				unsigned long long lowMs, episodes, minFreeMb, trimKb, topSize[3], topCount[3];
+				char top[160] = "", minFree[32] = "? (no sample)";
+				size_t at = 0;
+
 				hakios_metal_texture_pool_counts(&hits, &misses, &trimmed, &cachedKb);
+				hakios_metal_memory_report(&lowMs, &episodes, &minFreeMb, &trimKb);
+				hakios_metal_fresh_top(topSize, topCount);
+				if (minFreeMb != ~0ULL) snprintf(minFree, sizeof(minFree), "%llu MB", minFreeMb);
+				for (unsigned t = 0; t < 3 && topSize[t] != 0 && at < sizeof(top); t++) {
+					int n = snprintf(top + at, sizeof(top) - at, "%s%llu KB x%llu", t ? ", " : "", topSize[t] >> 10, topCount[t]);
+
+					if (n < 0) break;
+					at += (size_t)n;
+				}
 				hm_print("fps: ... texture memory cache (metal_tex_pool=0 turns it off; HAKIOS_METAL_TEXPOOL_MB 256, kept %d s): %llu textures "
-					 "given memory that came back, %llu made afresh (a kernel call each), %llu let go, %llu KB held\n", 4, hits, misses,
-					 trimmed, cachedKb);
+					 "given memory that came back, %llu made afresh (a kernel call each), %llu let go, %llu KB held; memory short %.1f s of the "
+					 "window in %llu episodes, fewest free %s, %llu KB thrown away by the memory-short trim (metal_memlow_hold=%u); "
+					 "made afresh most: %s\n", 4, hits, misses, trimmed, cachedKb, lowMs / 1000.0, episodes, minFree, trimKb, hm_memlow_hold, top[0] ? top : "-");
 			}
 			{
 				unsigned idles, flushes, waits;
@@ -7727,6 +7981,20 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 					 "by the pool's thread, %u asked for; page faults of the process in this window: %ld\n", given, shared, full, big,
 					 prefilled, refills, now - faults);
 				faults = now;
+			}
+			if (hm_prewarm_mb != 0) {
+				unsigned long long texServed, poolServed, servedKb, heldKb;
+
+				hakios_metal_prewarm_report(&texServed, &poolServed, &servedKb, &heldKb);
+				hm_print("fps: ... prewarm (metal_prewarm=%u): %llu texture allocations and %llu buffers served by memory made ahead in this "
+					 "window, %llu KB; %llu KB of texture memory still held for the first user\n", hm_prewarm_mb, texServed, poolServed,
+					 servedKb, heldKb);
+			}
+			if (hm_async_free) {
+				unsigned long long closes, bytes, qmax, inl;
+
+				hakios_metal_async_free_report(&closes, &bytes, &qmax, &inl);
+				hm_print("fps: ... async free (made buffers only; surface buffers stay inline; closes lag the release by the queue wait, memory-short ones inline): %llu closes, %.1f MB, queue max %llu, inline fallbacks %llu\n", closes, bytes / 1048576.0, qmax, inl);
 			}
 			if (hm_paths_stat.cut + hm_paths_stat.left + hm_paths_stat.asIs + hm_paths_stat.fills != 0) {
 				hm_print("fps: ... paths: %u path_blit/path_clear cut to %u rectangles, %u left out, %u as they came; the whole mask marked "
@@ -7856,6 +8124,7 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 		memset(hm_fps.frameBins, 0, sizeof(hm_fps.frameBins));
 		hm_fps.frames = 0;
 		hm_fps.frameWorst = 0;
+		memset(&hm_fps.fsWin, 0, sizeof(hm_fps.fsWin));
 		hm_fps.encode = hm_fps.encodeMax = hm_fps.waited = 0;
 		hm_fps.waits = hm_fps.drawCalls = 0;
 		hm_fps.drawCpu = hm_fps.coreCpu = 0;
@@ -8061,6 +8330,8 @@ hm_fps_commit(double seconds)
 			 * first frame after a pause (a quarter of a second or more, or before three frames within 50 ms of each other) is the
 			 * pause's end, not a slow frame -- counted as one it made the 1% low a measure of how often the screen rests */
 			const double frame = now - hm_fps.lastFrame;
+			const BOOL hadFrame = hm_fps.lastFrame != 0;
+			unsigned hitchClass = 0;   /* for the second score: 1 IDLE, 2 COMPILE, 3 WAIT, 4 BLOCKED, 5 CPU of the breakdown below (0: not timed) */
 			BOOL hitch = NO;
 
 			if (hm_fps.lastFrame != 0) {
@@ -8137,6 +8408,10 @@ hm_fps_commit(double seconds)
 					const char *verdict = pipeMs > 0.5 * frame * 1e3 ? "COMPILE" : waitMs > 0.5 * frame * 1e3 ? "WAIT" :
 							      procMs < 0.4 * frame * 1e3 ? "BLOCKED" : "CPU";
 
+					/* (the second score's class: a gap that held no client work is IDLE, not BLOCKED) */
+					hitchClass = fs_idle_gap(buffers - hm_fps.snapBuffers, hm_fps.cbsSince, procMs, frame * 1e3) ? 1 :
+						     pipeMs > 0.5 * frame * 1e3 ? 2 : waitMs > 0.5 * frame * 1e3 ? 3 : procMs < 0.4 * frame * 1e3 ? 4 : 5;
+
 					snprintf(line2, sizeof(line2),
 						 "fps: ... HITCH breakdown: %s: frame %.0f ms = pipelines %.1f (%u render, %u compute; compile %.1f, cache loads %.1f), "
 						 "waitUntilCompleted %.1f, other %.1f; buffers made-to-commit %.1f; cpu: process %.1f, committing thread %.1f; longest commit-to-completion %.1f",
@@ -8172,6 +8447,38 @@ hm_fps_commit(double seconds)
 				hm_fps.cbsSince = 0;
 				hm_fps.sinceFrameLatencyMax = 0;
 				hm_fps.hitchSlowUs = 0;
+			}
+			if (hadFrame) {
+				/* the second score: this frame settles the one held before it (real if it follows within 34 ms, else an idle tail) */
+				struct fs_out o;
+				const unsigned step = hm_bench_active ? hm_bench_step + 1 : 0;   /* (0: no ui_bench step known) */
+
+				fs_feed(&hm_fps.fs, frame, (unsigned long long)hitchClass | ((unsigned long long)step << 8), &o);
+				fs_figure_add(&hm_fps.fsWin, &o);
+				fs_figure_add(&hm_fps.fsAll, &o);
+				if (hm_bench_active) {
+					pthread_mutex_lock(&hm_bench_lock);
+					if (hm_bench_active) {
+						fs_figure_add(&hm_bench_fs, &o);
+						hm_bench_fsHeld = hm_fps.fs.held ? hm_fps.fs.heldFrame : 0;
+					}
+					pthread_mutex_unlock(&hm_bench_lock);
+				}
+				if (o.resolved != 0 && o.resolvedFrame >= FS_HITCH) {
+					static const char *const names[] = { "not timed", "IDLE", "COMPILE", "WAIT", "BLOCKED", "CPU" };
+					const unsigned cls = (unsigned)(o.resolvedTag & 0xff) < 6 ? (unsigned)(o.resolvedTag & 0xff) : 0;
+					const unsigned st = (unsigned)(o.resolvedTag >> 8);
+					char line3[300], stepText[40];
+
+					if (st != 0) snprintf(stepText, sizeof(stepText), "ui_bench step %u", st - 1);
+					else snprintf(stepText, sizeof(stepText), "no ui_bench step");
+					snprintf(line3, sizeof(line3), "fps: ... HITCH %s: a frame of %.0f ms, class %s, %s%s", o.resolved == 1 ? "real" : "idle tail",
+						 o.resolvedFrame * 1e3, names[cls], stepText,
+						 o.resolved == 1 ? " (the next frame followed within 34 ms)" : " (nothing followed within 34 ms: not scored, the movement is over)");
+					pthread_mutex_unlock(&hm_fps.lock);
+					hm_print("%s\n", line3);
+					pthread_mutex_lock(&hm_fps.lock);
+				}
 			}
 			hm_fps.lastFrame = now;
 		}
@@ -8234,10 +8541,126 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	hm_fps_note(NO, (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e9, hm_now() - [self GPUStartTime], cb);
 	/* hakios-metal's queue thread has no autorelease pool of its own, and the NSError built here and whatever a
 	 * handler autoreleases would otherwise leak, silently, once per command buffer */
+	if ([self hakiosDeferCompleted]) return;   /* (async submit: after the scheduled handlers, which let go of the reference) */
 	@autoreleasepool {
 		[self hakiosCompletedNow];
 	}
 	[self release];
+}
+
+/* boot-arg metal_async_submit=1 (default 0: as before). -commit hands the buffer to the core queue's submitter thread (an in-order FIFO a
+ * queue) instead of making the submit ioctl on the committing thread, which is CoreAnimation's render thread: 0.5-1 ms a frame, more when
+ * the kernel's GPU lock is contended or its scanout wait (gpu_scanout_wait=2) holds the call. What needs the submission waits for it:
+ * -waitUntilScheduled and -waitUntilCompleted wait for the scheduled stage (the kernel knows by then what the buffer draws, so a swap after
+ * -waitUntilScheduled is held back for it as it is today), and the scheduled handlers run when it has made the call -- NOT on the
+ * submitter's thread (a handler that blocked there, e.g. in -waitUntilCompleted of a later buffer, would wait for the submission it is holding
+ * up): the submitter only signals and hands them to a serial queue, in commit order, and the completion handlers of the buffer follow once they
+ * have run (hm_completed defers to it). Consequences: -waitUntilScheduled waits for the handlers too (not from inside one, on that queue);
+ * -waitUntilCompleted waits for the submission and the GPU, and the completion handlers of a buffer whose scheduled handlers are slow may run just
+ * after it returns. The line "async submit: ..." comes from the core every 5 s. */
+static BOOL
+hm_async_submit(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		on = hm_boot_arg_set("metal_async_submit=1") ? 1 : 0;
+		if (on) hm_print("metal_async_submit=1 (-commit hands the submission to a submitter thread; -waitUntilScheduled waits for it)\n");   /* (nothing said when off: as before) */
+	}
+	return on != 0;
+}
+
+static dispatch_queue_t hm_sched_queue_;
+static const void *hm_sched_key = &hm_sched_queue_;
+
+static dispatch_queue_t
+hm_sched_queue(void)
+{
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+
+		hm_sched_queue_ = dispatch_queue_create("hakios.metal.scheduled", attr);
+		dispatch_queue_set_specific(hm_sched_queue_, hm_sched_key, (void *)hm_sched_key, NULL);
+	});
+	return hm_sched_queue_;
+}
+
+/* (on the submitter's thread: it only signals and hands over; the buffer, retained for this by hakiosCommitToCore, is released here) */
+static void
+hm_scheduled(hakios_metal_cb *cb, void *context)
+{
+	HakiosMetalCommandBuffer *self = (HakiosMetalCommandBuffer *)context;
+
+	(void)cb;
+	[self hakiosScheduledSubmitted];
+	[self release];
+}
+
+- (void)hakiosScheduledSubmitted
+{
+	if (_sent != NULL) dispatch_semaphore_signal(_sent);
+	[self retain];
+	dispatch_async(hm_sched_queue(), ^{
+		BOOL completeNow;
+
+		@autoreleasepool {
+			[self hakiosDeliverScheduled];
+		}
+		@synchronized (self) {
+			_schedDelivered = YES;
+			completeNow = _completeWaiting;
+			_completeWaiting = NO;
+		}
+		if (_schedSem != NULL) dispatch_semaphore_signal(_schedSem);
+		if (completeNow) {   /* the GPU was done first: hm_completed left the completion handlers to run after these */
+			@autoreleasepool {
+				[self hakiosCompletedNow];
+			}
+			[self release];   /* (the commit's reference, which hm_completed would have let go) */
+		}
+		[self release];
+	});
+}
+
+/* hm_completed: YES when the scheduled handlers have not all run yet (they are queued, or running): the completion handlers are left to
+ * run after them, from the scheduled delivery, which then lets go of the commit's reference */
+- (BOOL)hakiosDeferCompleted
+{
+	@synchronized (self) {
+		if (_schedLater && !_schedDelivered) {
+			_completeWaiting = YES;
+			return YES;
+		}
+	}
+	return NO;
+}
+
+- (void)hakiosScheduledNow
+{
+	if (_sent != NULL) dispatch_semaphore_signal(_sent);
+	[self hakiosDeliverScheduled];
+}
+
+/* The commit itself, on the committing thread or the queue's serial queue (a held one). With async submit the scheduled stage comes later, from
+ * hm_scheduled (which holds the buffer until then); otherwise it is over when hakios_metal_cb_commit returns. */
+- (BOOL)hakiosCommitToCore
+{
+	BOOL later = NO;
+
+	if (hm_async_submit() && hakios_metal_queue_async_submit([_queue hakiosQueue])) {
+		if (_sent == NULL) _sent = dispatch_semaphore_create(0);
+		_schedSem = dispatch_semaphore_create(0);
+		[self retain];
+		@synchronized (self) {
+			later = hakios_metal_cb_on_scheduled(_cb, hm_scheduled, self) != 0;
+			_schedLater = later;
+		}
+		if (!later) [self release];
+	}
+	hakios_metal_cb_commit(_cb, hm_completed, self);
+	return later;   /* NO: the caller makes the scheduled stage now, as it always did (-hakiosScheduledNow) */
 }
 
 - (void)hakiosTurnAtCommit:(id)texture
@@ -8256,6 +8679,8 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	}
 	_committed = YES;
 	_committedAt = hm_now();
+	/* (metal_prewarm: a queue that commits what renders into a window server surface is CoreAnimation's; a flag test per commit) */
+	if (_ioTarget && hm_prewarm_mb != 0) hakios_metal_queue_prewarm([_queue hakiosQueue]);
 	/* each turned framebuffer drawn into, laid into its surface by the 2D engine after everything that drew it */
 	for (HakiosMetalTexture *t in _turned) {
 		[t hakiosTurnInto:_cb];
@@ -8276,9 +8701,7 @@ hm_completed(hakios_metal_cb *cb, void *context)
 				[[w objectAtIndex:0] hakiosWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
 			}
 			[waits release];
-			hakios_metal_cb_commit(_cb, hm_completed, self);
-			dispatch_semaphore_signal(_sent);
-			[self hakiosDeliverScheduled];
+			if (![self hakiosCommitToCore]) [self hakiosScheduledNow];
 			[self release];
 		}];
 		return;
@@ -8286,10 +8709,11 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	{
 		const double began = hm_now();
 
-		hakios_metal_cb_commit(_cb, hm_completed, self);
+		const BOOL later = [self hakiosCommitToCore];
+
 		hm_fps_commit(hm_now() - began);
+		if (!later) [self hakiosScheduledNow];   /* (after the timing, as before) */
 	}
-	[self hakiosDeliverScheduled];
 }
 
 /* abstract in _MTLCommandBuffer (its body is doesNotRecognizeSelector:), so inheriting it aborts. The deadline is
@@ -8308,7 +8732,54 @@ hm_completed(hakios_metal_cb *cb, void *context)
 		HM_ONCE("a command buffer was waited on for scheduling before it was committed; Metal would wait for ever, "
 			"this plug-in returns\n");
 	}
-	/* committed: hakios_metal_cb_commit returned with it scheduled, so there is nothing left to wait for */
+	/*
+	 * Committed straight away: hakios_metal_cb_commit returned with it scheduled, nothing left to wait for. A held commit (an event
+	 * it waits for had not come, -commit above) is not in the kernel yet: CoreAnimation waits for scheduling before it swaps, and a
+	 * frame swapped before its work reached the GPU was put on the panel at once (the kernel waits only for what it knows) and then
+	 * drawn into while shown -- torn pictures and black bands in the app switcher and at an application's launch. Waited for here
+	 * (boot-arg metal_sched_wait=0: not, as before), at most 100 ms.
+	 */
+	static int wait = -1;
+
+	if (wait < 0) {
+		wait = hm_boot_arg_set("metal_sched_wait=0") ? 0 : 1;
+		hm_print("metal_sched_wait=%d (-waitUntilScheduled waits for a held commit to reach the GPU)\n", wait);
+	}
+	if ((wait || _schedLater) && _committed && _sent != NULL) {
+		static unsigned waits, late;
+		const double began = hm_now();
+
+		if (_schedLater) {
+			/* async submit: the submission (at most 100 ms), then the scheduled handlers having run (at most 100 ms more), the stage as
+			 * it is over today when -commit returns. Not the second from a scheduled handler itself: it would wait for itself. */
+			BOOL late_ = NO;
+
+			if (dispatch_semaphore_wait(_sent, DISPATCH_TIME_NOW) != 0) {
+				hakios_metal_async_note_wait();
+				late_ = dispatch_semaphore_wait(_sent, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) != 0;
+			}
+			if (!late_) {
+				dispatch_semaphore_signal(_sent);
+				if (dispatch_get_specific(hm_sched_key) == NULL) {
+					if (dispatch_semaphore_wait(_schedSem, DISPATCH_TIME_NOW) != 0) {
+						late_ = dispatch_semaphore_wait(_schedSem, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) != 0;
+					}
+					if (!late_) dispatch_semaphore_signal(_schedSem);
+				}
+			}
+			if (late_) late++;
+			return;
+		}
+
+		if (dispatch_semaphore_wait(_sent, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) == 0) {
+			dispatch_semaphore_signal(_sent);
+		} else {
+			late++;
+		}
+		if (waits++ < 8 || late == 1) {
+			hm_print("waitUntilScheduled: a held commit waited for %.2f ms (%u so far, %u past 100 ms)\n", (hm_now() - began) * 1000, waits, late);
+		}
+	}
 }
 
 - (void)waitUntilCompleted
@@ -8319,6 +8790,10 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	}
 	if (_sent != NULL) {
 		/* a held commit: first that it has reached the GPU (passed on to the next waiter) */
+		/* (async submit: the submission is certain to be made, so for ever is safe; only the submission is waited for here, not the
+		 * scheduled handlers, which a caller on their queue would wait for itself) */
+		if (_schedLater && dispatch_semaphore_wait(_sent, DISPATCH_TIME_NOW) == 0) dispatch_semaphore_signal(_sent);
+		else if (_schedLater) hakios_metal_async_note_wait();
 		dispatch_semaphore_wait(_sent, DISPATCH_TIME_FOREVER);
 		dispatch_semaphore_signal(_sent);
 	}
@@ -8351,6 +8826,7 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	@synchronized (self) {
 		scheduled = _scheduled;
 		_scheduled = nil;
+		_schedDone = YES;
 	}
 	for (id handler in scheduled) {
 		[self hakiosDeliver:(MTLCommandBufferHandler)handler];
@@ -8459,7 +8935,7 @@ hm_note_handler(const char *kind, id handler)
 	}
 	hm_note_handler("scheduled", handler);
 	@synchronized (self) {
-		if (!_committed) {
+		if (!_committed || (_schedLater && !_schedDone)) {   /* (async submit: not before the submission has been made) */
 			if (_scheduled == nil) {
 				_scheduled = [[NSMutableArray alloc] init];
 			}

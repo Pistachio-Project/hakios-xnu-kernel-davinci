@@ -2,6 +2,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <map>
+#include <set>
 #include <mutex>
 #include <thread>
 // hakios_metal.h over the C++ core.
@@ -132,6 +134,27 @@ thread_local bool Deferrer::worker_ = false;
 
 struct hakios_metal_device {
     std::unique_ptr<Gpu> gpu;
+    std::thread prewarm;                 // metal_prewarm's thread (hakios_metal_prewarm_start); joined before the Gpu goes
+    std::mutex quitLock;
+    std::condition_variable quitCv;
+    bool prewarmQuit = false;            // (under quitLock)
+    bool quitting() {
+        std::lock_guard<std::mutex> g(quitLock);
+        return prewarmQuit;
+    }
+    // sleeps up to MS, true when asked to quit meanwhile (the device's close wakes it)
+    bool sleepOrQuit(unsigned ms) {
+        std::unique_lock<std::mutex> g(quitLock);
+        return quitCv.wait_for(g, std::chrono::milliseconds(ms), [this] { return prewarmQuit; });
+    }
+    ~hakios_metal_device() {
+        {
+            std::lock_guard<std::mutex> g(quitLock);
+            prewarmQuit = true;
+        }
+        quitCv.notify_all();
+        if (prewarm.joinable()) prewarm.join();
+    }
 };
 struct hakios_metal_buffer {
     std::shared_ptr<Buffer> buffer;
@@ -253,6 +276,22 @@ void hakios_metal_texture_pool_counts(unsigned long long* hits, unsigned long lo
     *cachedKb = hakios::metal::gRecycleCached.load() >> 10;
 }
 
+void hakios_metal_memory_report(unsigned long long* low_ms, unsigned long long* episodes, unsigned long long* min_free_mb, unsigned long long* trimmed_kb) {
+    const hakios::metal::MemoryAccount a = hakios::metal::takeMemoryAccount();
+    *low_ms = a.lowMs;
+    *episodes = a.episodes;
+    *min_free_mb = a.minFreeMb;
+    *trimmed_kb = a.trimmedKb;
+}
+
+void hakios_metal_fresh_top(unsigned long long* sizes, unsigned long long* counts) {
+    const hakios::metal::FreshTop t = hakios::metal::takeFreshTop();
+    for (int i = 0; i < 3; i++) {
+        sizes[i] = t.bytes[i];
+        counts[i] = t.count[i];
+    }
+}
+
 void hakios_metal_pool_counts(unsigned* given, unsigned* shared, unsigned* full, unsigned* big, unsigned* prefilled, unsigned* refills) {
     *prefilled = hakios::metal::gPrefilled.exchange(0);
     *refills = hakios::metal::gRefilled.exchange(0);
@@ -303,6 +342,152 @@ hakios_metal_device* hakios_metal_open(void) {
 hakios_metal_device* hakios_metal_open_fake(void) { return deviceOn(std::make_unique<FakeGpu>(true)); }
 
 void hakios_metal_close(hakios_metal_device* d) { delete d; }
+
+// metal_prewarm=MB: at low priority and on a thread of its own (which then keeps house: every 5 s the sizes learned go to the file and the cache is trimmed, every second the made-ahead memory is given back if memory is short), memory for the texture cache made ahead, MB / 2 of it (the queues'
+// pools add MB / 4 each for the first two, command.cpp): the sizes the last runs made afresh (DIR/prewarm-sizes.txt, smallest
+// first: the most allocations for the bytes), then guesses of what a blur or backdrop of the home screen's size takes
+void hakios_metal_prewarm_start(hakios_metal_device* d, unsigned mb, const char* dir, void (*log)(const char* line)) {
+    if (d == nullptr || mb == 0 || !texturePoolEnabled() || d->prewarm.joinable()) return;   // (no texture pool: nothing to make ahead for)
+    gPrewarmLog = log;
+    const std::string where = dir != nullptr ? dir : "";
+    const uint64_t budget = uint64_t(mb) * (1u << 20) / 2;
+    d->prewarm = std::thread([d, budget, where] {
+#if defined(__APPLE__)
+        pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);   // (this thread is only ever this one's: no class to put back)
+#endif
+        const auto t0 = std::chrono::steady_clock::now();
+        Gpu& gpu = *d->gpu;
+        // (the fill: the seeds first, the sizes learned after, as the budget allows. Learned sizes ascending alone used the whole budget on
+        // small ones and left the large sizes of the first Control Center open out. Done at the start, and again after a lasting shortage
+        // gave the memory back)
+        struct Filled { uint64_t total; unsigned made; size_t learned; };
+        auto fill = [&]() -> Filled {
+            uint64_t total = 0;
+            unsigned made = 0;
+            struct Seed { PixelFormat format; uint32_t w, h, copies; bool ubwc; };
+            const Seed seeds[] = {
+                {PixelFormat::kBGRA8Unorm, 207, 448, 4, false},  {PixelFormat::kRGBA16Float, 160, 160, 2, false}, {PixelFormat::kRGBA16Float, 192, 192, 2, false},
+                {PixelFormat::kBGRA8Unorm, 320, 704, 2, false},  {PixelFormat::kBGRA8Unorm, 414, 896, 2, false}, {PixelFormat::kBGRA8Unorm, 207, 448, 1, true},
+                {PixelFormat::kBGRA8Unorm, 414, 896, 1, true},   {PixelFormat::kBGRA8Unorm, 828, 1792, 1, true},
+            };
+            for (const Seed& s : seeds) {
+                for (uint32_t i = 0; i < s.copies && !d->quitting(); i++) {
+                    if (memoryLow()) break;
+                    TextureDesc desc;
+                    desc.format = s.format;
+                    desc.width = s.w;
+                    desc.height = s.h;
+                    desc.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+                    desc.compressed = s.ubwc;
+                    std::string why;
+                    const FormatInfo* info = nullptr;
+                    uint64_t pitch = 0, bytes = 0;
+                    if (!Texture::plan(desc, &info, &pitch, &bytes, &why) || total + bytes > budget) continue;   // (the room is checked before the memory is made)
+                    const uint64_t before = gpu.prewarmedBytes();
+                    {
+                        Gpu::PrewarmScope scope;   // (made and let go as made ahead: not counted as a frame's)
+                        std::shared_ptr<Texture> t = Texture::make(gpu, desc, &why);
+                        if (t == nullptr) continue;
+                        if (t->buffer() != nullptr && t->buffer()->contents() != nullptr) memset(t->buffer()->contents(), 0, t->buffer()->length());   // (touched here; a compressed one's flags are zero as made)
+                    }   // (its memory goes to the cache)
+                    const uint64_t got = gpu.prewarmedBytes() - before;
+                    if (got != 0) {
+                        total += got;
+                        made++;
+                    }
+                }
+            }
+            std::vector<SizeClass> learned = learnedSizeClasses(where.empty() ? nullptr : where.c_str());
+            std::sort(learned.begin(), learned.end(), [](const SizeClass& a, const SizeClass& b) { return a.size < b.size; });
+            for (const SizeClass& c : learned) {
+                for (uint32_t i = 0; i < c.count && !d->quitting(); i++) {
+                    if (total + c.size > budget) break;
+                    const uint64_t bytes = gpu.prewarmBo(c.size, c.flags);
+                    if (bytes == 0) break;
+                    total += bytes;
+                    made++;
+                }
+            }
+            return Filled{total, made, learned.size()};
+        };
+        Filled f = fill();
+        const long ms = long(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+        prewarmLog("prewarm: %llu MB in %u textures in %ld ms (%zu sizes learned from earlier runs; kept until used or memory runs short)",
+                   (unsigned long long)(f.total >> 20), f.made, ms, f.learned);
+        // House: what the frames learned goes to the file and the cache's trim runs every 5 s; what was made ahead is given back when
+        // memory is short or a frame saw it so (checked every second: the Bos are closed here, not in the frame that noticed). Ends
+        // at once when the device is closed (its condition variable), not after its 5 s.
+        gpu.setHouseThread(true);
+        const char* dirName = where.empty() ? nullptr : where.c_str();
+        static const unsigned tickMs = [] {   // (HAKIOS_METAL_PREWARM_TICK_MS, 1000: shortened by the tests only)
+            const char* e = getenv("HAKIOS_METAL_PREWARM_TICK_MS");
+            const long v = e != nullptr && e[0] != 0 ? strtol(e, nullptr, 0) : 1000;
+            return unsigned(v < 1 ? 1000 : v);
+        }();
+        // Made ahead again at most twice in a process, and each time after a calm twice as long as the one before (10 ticks, then 20):
+        // free memory sits near the bar of memoryLow, and a refill of tens of MB (kernel allocations and first touches, on this thread)
+        // could bring the shortage back, round after round, for nothing
+        constexpr unsigned kMaxRewarms = 2;
+        uint64_t drops = gpu.prewarmDrops();   // (the give-backs the re-warm has answered)
+        uint64_t logged = drops;               // (and the ones logged)
+        unsigned calm = 0;                     // (ticks in a row with memory not short, since the memory made ahead was given back)
+        unsigned rewarms = 0;
+        const auto noteGiveBack = [&] {
+            const uint64_t now = gpu.prewarmDrops();
+            if (now == logged) return;
+            logged = now;
+            prewarmLog("prewarm: given back after %u s short", memoryLowSeconds());
+        };
+        for (unsigned tick = 1; !d->sleepOrQuit(tickMs); tick++) {
+            gpu.releasePrewarmedIfLow();
+            noteGiveBack();
+            if (gpu.prewarmDrops() != drops && gpu.prewarmedBytes() == 0 && rewarms < kMaxRewarms) {
+                calm = memoryLow() ? 0 : calm + 1;
+                if (calm >= (10u << rewarms)) {   // (memory has been fine a while: made ahead again)
+                    drops = gpu.prewarmDrops();
+                    calm = 0;
+                    rewarms++;
+                    const Filled again = fill();
+                    prewarmLog("prewarm: made ahead again after memory ran short: %llu MB in %u textures (%u of %u)", (unsigned long long)(again.total >> 20),
+                               again.made, rewarms, kMaxRewarms);
+                }
+            }
+            if (tick % 5 != 0) continue;
+            closeSizeWindow(dirName);
+            gpu.recycleStats(false);
+            noteGiveBack();
+        }
+        gpu.setHouseThread(false);
+    });
+}
+
+// the 5 s line's numbers: allocations served by memory made ahead since the last call (texture cache, queue pools), their KB,
+// and the KB of the caches still holding such memory. Counters only (no device, no lock, no file): the fps line may call it from
+// a completion handler, after the device is gone even
+void hakios_metal_prewarm_report(unsigned long long* tex_served, unsigned long long* pool_served, unsigned long long* served_kb,
+                                 unsigned long long* held_kb) {
+    *tex_served = gPrewarmServed.exchange(0);
+    *pool_served = gPrewarmPoolServed.exchange(0);
+    *served_kb = (gPrewarmServedBytes.exchange(0) + gPrewarmPoolServedBytes.exchange(0)) >> 10;
+    *held_kb = gPrewarmHeld.load() >> 10;
+}
+
+// metal_async_free=1: see Gpu::setAsyncFree. MB bounds the bytes waiting (0: 32)
+void hakios_metal_async_free_start(hakios_metal_device* d, unsigned mb) {
+    if (d != nullptr) d->gpu->setAsyncFree(true, uint64_t(mb == 0 ? 32 : mb) << 20);
+}
+
+void hakios_metal_async_free_report(unsigned long long* closes, unsigned long long* bytes, unsigned long long* queue_max,
+                                    unsigned long long* inline_frees) {
+    *closes = gAsyncFreeCloses.exchange(0);
+    *bytes = gAsyncFreeBytes.exchange(0);
+    *queue_max = gAsyncFreeQueueMax.exchange(0);
+    *inline_frees = gAsyncFreeInline.exchange(0);
+}
+
+void hakios_metal_queue_prewarm(hakios_metal_queue* q) {
+    if (q != nullptr) q->queue->requestPrewarm();
+}
 
 uint64_t hakios_metal_gpu_id(hakios_metal_device* d) { return d->gpu->chipId(); }
 
@@ -360,9 +545,225 @@ hakios_metal_kernel* hakios_metal_kernel_compile_bitcode(const void* bitcode, si
     return hakios_metal_kernel_compile_bitcode_constants(bitcode, size, nullptr, 0);
 }
 
+// --- pipe warm (boot-arg metal_pipe_warm=1) -------------------------------------------------------------------------------
+// A compute kernel is compiled from its AIR every time a pipeline is asked for (compileAir has no stage cache: iconservicesagent
+// asked for the same three CoreImage kernels again and again, 5 to 150 ms each, inside frames). With the warm on, the compiled
+// kernel is kept in memory under a hash of its bitcode and constants (a pipeline asked for while another thread builds it waits
+// for that build), and each kernel built is recorded -- bitcode and constants -- in a small file of the cache directory, which the
+// next process start rebuilds on a background thread, before the first frames ask.
+namespace {
+struct WarmEntry {
+    std::shared_ptr<CompiledKernel> kernel;   // null while building, and after a build that failed (then erased)
+    bool building = false;
+    bool prebuilt = false;                    // made by the background thread
+};
+struct Warm {
+    std::mutex lock;
+    std::condition_variable cv;
+    std::map<std::string, WarmEntry> memo;
+    bool on = false;
+    std::set<std::string> recorded;   // keys in the file
+    std::string file;
+    size_t fileBytes = 0;
+    std::atomic<uint64_t> prebuilt{0}, prebuiltUs{0}, avoided{0}, waited{0}, inFrame{0};
+};
+Warm& warm() {
+    static Warm* w = new Warm;   // (never destroyed: the thread may outlive main's exit)
+    return *w;
+}
+constexpr size_t kWarmMaxEntries = 256, kWarmMaxFile = 8u << 20;
+
+std::string warmKey(const void* bitcode, size_t size, const FunctionConstants& constants) {
+    uint64_t h[2] = {0xcbf29ce484222325ull, 0x84222325cbf29ce4ull};
+    auto mix = [&](const void* p, size_t n) {
+        for (size_t i = 0; i < n; i++) {
+            const uint8_t b = static_cast<const uint8_t*>(p)[i];
+            h[0] = (h[0] ^ b) * 0x100000001b3ull;
+            h[1] = (h[1] ^ b) * 0x1000193ull + (h[1] >> 29);
+        }
+    };
+    mix(bitcode, size);
+    for (const FunctionConstant& c : constants) {
+        mix(&c.index, sizeof(c.index));
+        mix(&c.bits, sizeof(c.bits));
+    }
+    char k[40];
+    snprintf(k, sizeof(k), "%016llx%016llx", (unsigned long long)h[0], (unsigned long long)h[1]);
+    return k;
+}
+
+// one record: u32 total length of what follows, u32 constant count, (u32 index, u64 bits)*, u32 AIR size, the AIR
+void warmRecord(Warm& w, const void* bitcode, size_t size, const FunctionConstants& constants) {
+    if (w.file.empty() || w.fileBytes + size > kWarmMaxFile) return;
+    std::string rec;
+    auto put = [&](const void* p, size_t n) { rec.append(static_cast<const char*>(p), n); };
+    const uint32_t n = uint32_t(constants.size()), sz = uint32_t(size);
+    put(&n, 4);
+    for (const FunctionConstant& c : constants) {
+        put(&c.index, 4);
+        put(&c.bits, 8);
+    }
+    put(&sz, 4);
+    put(bitcode, size);
+    const uint32_t len = uint32_t(rec.size());
+    FILE* f = fopen(w.file.c_str(), "ab");
+    if (f == nullptr) return;
+    const bool ok = fwrite(&len, 4, 1, f) == 1 && fwrite(rec.data(), 1, rec.size(), f) == rec.size();
+    fclose(f);
+    if (ok) w.fileBytes += rec.size() + 4;
+}
+
+std::shared_ptr<CompiledKernel> warmBuild(const void* bitcode, size_t size, const FunctionConstants& constants, std::string* why) {
+    return std::shared_ptr<CompiledKernel>(compileAir(bitcode, size, why, constants));
+}
+
+// the kernel for this key: memo hit, wait for a build in flight, or build it here. PREBUILD: the background thread's call.
+std::shared_ptr<CompiledKernel> warmKernel(const void* bitcode, size_t size, const FunctionConstants& constants, std::string* why, bool prebuild) {
+    Warm& w = warm();
+    const std::string key = warmKey(bitcode, size, constants);
+    {
+        std::unique_lock<std::mutex> g(w.lock);
+        for (;;) {
+            auto it = w.memo.find(key);
+            if (it == w.memo.end()) break;
+            if (it->second.kernel != nullptr) {
+                if (!prebuild) w.avoided++;   // a build in this frame that the memo or the background thread made unnecessary
+                return it->second.kernel;
+            }
+            if (prebuild) return nullptr;   // someone is on it
+            w.waited++;
+            w.cv.wait(g);
+            it = w.memo.find(key);
+            if (it != w.memo.end() && it->second.kernel != nullptr) {
+                w.avoided++;
+                return it->second.kernel;
+            }
+            if (it == w.memo.end()) break;   // the build failed: this one tries
+        }
+        if (w.memo.size() >= kWarmMaxEntries) return warmBuild(bitcode, size, constants, why);   // full: as without
+        w.memo[key].building = true;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    std::shared_ptr<CompiledKernel> k = warmBuild(bitcode, size, constants, why);
+    const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+    bool record = false;
+    {
+        std::lock_guard<std::mutex> g(w.lock);
+        if (k == nullptr) {
+            w.memo.erase(key);
+        } else {
+            WarmEntry& e = w.memo[key];
+            e.kernel = k;
+            e.building = false;
+            e.prebuilt = prebuild;
+            record = !prebuild && !w.recorded.count(key);
+            if (record) w.recorded.insert(key);
+            if (prebuild) {
+                w.prebuilt++;
+                w.prebuiltUs += us;
+            } else {
+                w.inFrame++;
+            }
+        }
+        w.cv.notify_all();
+    }
+    if (record) {
+        std::lock_guard<std::mutex> g(w.lock);   // (the file's appends one at a time)
+        warmRecord(w, bitcode, size, constants);
+    }
+    return k;
+}
+}  // namespace
+
+void hakios_metal_pipe_warm_start(const char* dir, const char* prog) {
+    Warm& w = warm();
+    {
+        std::lock_guard<std::mutex> g(w.lock);
+        if (w.on) return;
+        w.on = true;
+        if (dir != nullptr && dir[0] != 0) w.file = std::string(dir) + "/pipewarm-" + (prog != nullptr && prog[0] != 0 ? prog : "process") + ".bin";
+    }
+    if (w.file.empty()) return;
+    std::string text;
+    if (FILE* f = fopen(w.file.c_str(), "rb")) {
+        char buf[65536];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0 && text.size() < kWarmMaxFile + 65536) text.append(buf, n);
+        fclose(f);
+    }
+    struct Rec {
+        FunctionConstants constants;
+        std::string air;
+    };
+    std::vector<Rec> recs;
+    size_t at = 0;
+    bool torn = false;
+    while (at + 4 <= text.size() && recs.size() < kWarmMaxEntries) {
+        uint32_t len;
+        memcpy(&len, text.data() + at, 4);
+        if (len < 8 || at + 4 + len > text.size()) { torn = true; break; }
+        const char* p = text.data() + at + 4;
+        const char* end = p + len;
+        uint32_t n;
+        memcpy(&n, p, 4);
+        p += 4;
+        if (uint64_t(n) * 12 + 4 > uint64_t(end - p)) { torn = true; break; }
+        Rec r;
+        for (uint32_t i = 0; i < n; i++) {
+            FunctionConstant c;
+            memcpy(&c.index, p, 4);
+            memcpy(&c.bits, p + 4, 8);
+            p += 12;
+            r.constants.push_back(c);
+        }
+        uint32_t sz;
+        memcpy(&sz, p, 4);
+        p += 4;
+        if (sz != uint64_t(end - p)) { torn = true; break; }
+        r.air.assign(p, sz);
+        recs.push_back(std::move(r));
+        at += 4 + len;
+    }
+    if (torn) {   // a file that does not hold together (a write cut short, or not ours) is begun again
+        remove(w.file.c_str());
+        text.clear();
+        at = 0;
+    }
+    {
+        std::lock_guard<std::mutex> g(w.lock);
+        w.fileBytes = at;
+        for (const Rec& r : recs) w.recorded.insert(warmKey(r.air.data(), r.air.size(), r.constants));
+    }
+    if (recs.empty()) return;
+    std::thread([recs = std::move(recs)] {
+#if defined(__APPLE__)
+        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
+        for (const Rec& r : recs) {
+            std::string why;
+            warmKernel(r.air.data(), r.air.size(), r.constants, &why, true);
+        }
+    }).detach();
+}
+
+void hakios_metal_pipe_warm_stats(unsigned long long* prebuilt, unsigned long long* prebuilt_ms, unsigned long long* avoided,
+                                  unsigned long long* waited, unsigned long long* in_frame) {
+    Warm& w = warm();
+    *prebuilt = w.prebuilt.load();
+    *prebuilt_ms = w.prebuiltUs.load() / 1000;
+    *avoided = w.avoided.load();
+    *waited = w.waited.load();
+    *in_frame = w.inFrame.load();
+}
+
 hakios_metal_kernel* hakios_metal_kernel_compile_bitcode_constants(const void* bitcode, size_t size, const hakios_metal_constant* constants, unsigned count) {
     std::string why;
-    std::unique_ptr<CompiledKernel> k = compileAir(bitcode, size, &why, constantsOf(constants, count));
+    std::shared_ptr<CompiledKernel> k;
+    if (warm().on) {
+        k = warmKernel(bitcode, size, constantsOf(constants, count), &why, false);
+    } else {
+        k = std::shared_ptr<CompiledKernel>(compileAir(bitcode, size, &why, constantsOf(constants, count)));
+    }
     if (k == nullptr) {
         failed(why);
         return nullptr;
@@ -1026,10 +1427,26 @@ void hakios_metal_cb_set_gmem_clear2d(hakios_metal_cb* cb, int on) {
     cb->cb->setGmemClear2d(on != 0);
 }
 
+void hakios_metal_cb_set_gmem_skip_empty(hakios_metal_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemSkipEmpty(on != 0); });
+    cb->cb->setGmemSkipEmpty(on != 0);
+}
+
 void hakios_metal_cb_set_pass_sync(hakios_metal_cb* cb, int level) {
     const uint8_t l = uint8_t(level < 0 ? 0 : level > 2 ? 2 : level);
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, l] { cb->cb->setPassSync(l); });
     cb->cb->setPassSync(l);
+}
+
+void hakios_metal_cb_set_gmem_tile_wfi(hakios_metal_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemTileWfi(on != 0); });
+    cb->cb->setGmemTileWfi(on != 0);
+}
+
+void hakios_metal_cb_set_fetch_barrier(hakios_metal_cb* cb, int mode) {
+    const bool on = mode != 0;
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setFetchBarrierLean(on); });
+    cb->cb->setFetchBarrierLean(on);
 }
 
 void hakios_metal_cb_set_overlap(hakios_metal_cb* cb, int draws) {
@@ -1961,6 +2378,14 @@ void hakios_metal_cb_commit(hakios_metal_cb* cb, void (*callback)(hakios_metal_c
     }
     cb->cb->commit();
 }
+
+int hakios_metal_queue_async_submit(hakios_metal_queue* q) { return q != nullptr && q->queue->asyncSubmit() ? 1 : 0; }
+
+int hakios_metal_cb_on_scheduled(hakios_metal_cb* cb, void (*callback)(hakios_metal_cb*, void*), void* context) {
+    return cb->cb->onScheduled([cb, callback, context](CommandBuffer&) { callback(cb, context); }) ? 1 : 0;
+}
+
+void hakios_metal_async_note_wait(void) { noteAsyncFenceWait(); }
 
 int hakios_metal_cb_path(hakios_metal_cb* cb, double out[13]) {
     syncOne(cb);
