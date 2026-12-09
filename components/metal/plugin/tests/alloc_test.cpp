@@ -1,0 +1,238 @@
+// The per-draw encoding's heap traffic, and its output held fixed while that traffic is cut: a CoreAnimation-like
+// sequence (several passes of many draws, four pipelines, constant ranges of every path, scissors and bindings changing,
+// textures kept) is encoded in each of the three pass modes, and
+//   - every word the command buffers submit is hashed: the hash is the one the encoder gave before its containers were
+//     reused across draws, passes and buffers (reusing memory must not change a byte of what the GPU is told);
+//   - the global operator new is counted (this test binary only: the replacement below), per draw in a steady state.
+// SPDX-License-Identifier: MIT
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+#include <string>
+#include <vector>
+
+#include "hakios-metal/command.hpp"
+#include "hakios-metal/fake_gpu.hpp"
+#include "hakios-metal/render.hpp"
+#include "hakios-metal/texture.hpp"
+#include "fixtures/tri_attr_vs_air.hpp"
+#include "fixtures/tri_color_fs_air.hpp"
+#include "fixtures/tri_color_vs_air.hpp"
+#include "fixtures/tri_flat_fs_air.hpp"
+#include "fixtures/tri_flat_vs_air.hpp"
+#include "fixtures/tri_tex_fs_air.hpp"
+#include "test.hpp"
+
+// (the replacements below pair malloc with free: a compiler that inlines a delete into a new it can see calls that a mismatch)
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
+
+static std::atomic<uint64_t> g_news{0};
+
+void* operator new(size_t n) {
+    g_news.fetch_add(1, std::memory_order_relaxed);
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void* operator new[](size_t n) {
+    g_news.fetch_add(1, std::memory_order_relaxed);
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
+void operator delete[](void* p, size_t) noexcept { std::free(p); }
+
+namespace {
+
+using namespace hakios::metal;
+namespace kernels = hakios::metal::kernels;
+
+// the fake GPU behind a transport that hashes every run of words a submission names, as it is submitted
+class HashingGpu : public Transport {
+public:
+    HashingGpu() : fake_(new FakeGpu()) {}
+    FakeGpu* fake() { return fake_.get(); }
+    uint64_t hash = 14695981039346656037ull;
+    uint64_t words = 0;
+    int call(uint32_t request, void* data, size_t size) override {
+        if (request == kGemSubmit && size == sizeof(MsmGemSubmit)) {
+            auto* s = static_cast<MsmGemSubmit*>(data);
+            auto* bos = reinterpret_cast<const MsmSubmitBo*>(uintptr_t(s->bos));
+            auto* cmds = reinterpret_cast<const MsmSubmitCmd*>(uintptr_t(s->cmds));
+            for (uint32_t i = 0; i < s->nr_cmds; i++) {
+                const std::vector<uint8_t> b = fake_->memory(bos[cmds[i].submit_idx].presumed + cmds[i].submit_offset, cmds[i].size);
+                mix(cmds[i].size);
+                for (uint8_t c : b) mix(c);
+                words += cmds[i].size / 4;
+            }
+        }
+        return fake_->call(request, data, size);
+    }
+    void* map(uint32_t handle, uint64_t size) override { return fake_->map(handle, size); }
+    void unmap(uint32_t handle, void* address) override { fake_->unmap(handle, address); }
+    int64_t nowNs() override { return fake_->nowNs(); }
+
+private:
+    void mix(uint64_t v) {
+        hash = (hash ^ v) * 1099511628211ull;
+    }
+    std::unique_ptr<FakeGpu> fake_;
+};
+
+struct Run {
+    uint64_t hash = 0, words = 0;
+    double newsPerDraw = 0;   // operator new calls per draw, in the last (steady-state) command buffer
+    uint32_t draws = 0;
+};
+
+Run encode(const char* mode, bool syn) {
+    auto h = std::make_unique<HashingGpu>();
+    HashingGpu* hg = h.get();
+    Gpu gpu(std::move(h));
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    Run run;
+    if (!queue) { std::fprintf(stderr, "no queue: %s\n", why.c_str()); return run; }
+    auto tex = [&](uint32_t w, uint32_t hh, uint32_t usage) {
+        TextureDesc d;
+        d.format = PixelFormat::kRGBA8Unorm;
+        d.width = w; d.height = hh; d.usage = usage;
+        return Texture::make(gpu, d, &why);
+    };
+    std::shared_ptr<Texture> targets[3];
+    for (auto& t : targets) t = tex(828, 1792, kTextureUsageRenderTarget | kTextureUsageRead);
+    std::vector<std::shared_ptr<Texture>> src;
+    for (int i = 0; i < 8; i++) src.push_back(tex(64 + 32 * i, 64 + 16 * i, kTextureUsageRead));
+    Sampler smp;
+    if (!makeSampler(SamplerDesc{}, &smp, &why)) return run;
+    auto vb = newBuffer(gpu, 1 << 16, &why);
+    auto ub = newBuffer(gpu, 1 << 16, &why);
+    auto sb = newBuffer(gpu, 4096, &why);   // (a range 64 bytes long at its last 48: the slow path's)
+    if (!vb || !ub || !sb) return run;
+
+    Program flat{kernels::tri_flat_vs_air, kernels::tri_flat_fs_air, Linkage{}, "tri_flat"};
+    Program tx{kernels::tri_color_vs_air, kernels::tri_tex_fs_air, Linkage{}, "tri_tex"};
+    Program attr{kernels::tri_attr_vs_air, kernels::tri_color_fs_air, Linkage{}, "tri_attr"};
+    attr.vertexDescriptor.attributes[0] = VertexAttribute{VertexFormat::kFloat2, 0, 0};
+    attr.vertexDescriptor.attributes[1] = VertexAttribute{VertexFormat::kUChar4Normalized, 8, 0};
+    attr.vertexDescriptor.layouts[0] = VertexLayout{12, VertexStep::kPerVertex, 1};
+    Program txBlend = tx;
+    txBlend.blend = ColorBlend{true, 0, 0, 1, 7, 1, 7, 0xf};
+    static uint32_t imm[128];
+    for (uint32_t i = 0; i < 128; i++) imm[i] = 0x3f800000u + i;
+    if (syn) {
+        for (Program* p : {&flat, &tx, &attr, &txBlend}) {
+            for (Stage* s : {&p->vs, &p->fs}) {
+                Kernel& k = s->k;
+                k.immediates = imm;
+                k.numImmediates = 128;
+                k.immediatesOffsetVec4 = 0;
+                k.constlen = std::max<uint32_t>(k.constlen, 64);
+                k.uboRanges[0] = KernelUboRange{0, 36, 0, 64};
+                k.numUboRanges = 1;
+            }
+        }
+        // the vertex stage of two programs reads its range from the module's constant table instead of a buffer
+        for (Program* p : {&flat, &txBlend}) {
+            Kernel& k = p->vs.k;
+            k.constantDataUbo = 1;
+            k.constantDataOffset = 0;
+            k.constantDataSize = 16;
+            k.uboRanges[0] = KernelUboRange{0, 0, 0, 64};
+        }
+    }
+    const uint64_t skew = syn ? 8 : 0;
+    Program* progs[4] = {&flat, &tx, &attr, &txBlend};
+
+    render::Options o;
+    o.gmem = std::strcmp(mode, "sys") != 0;
+    o.gmemBinning = true;
+    const int kBuffers = 5, kPasses = 3, kDraws = 30;
+    uint64_t before = 0;
+    for (int round = 0; round < kBuffers; round++) {
+        auto cb = queue->commandBuffer();
+        cb->setGmem(o.gmem);
+        cb->setGmemMinDraws(std::strcmp(mode, "dual") == 0 ? 14 : 0);
+        cb->setGmemBinning(true);
+        cb->setGmemTuned(true);
+        // (the draws' own arguments built first: only what CommandBuffer::draw allocates is counted)
+        struct Args { Program* p; Draw d; Bindings vsb, fsb; int pass; };
+        std::vector<Args> args;
+        for (int ps = 0; ps < kPasses; ps++) {
+            for (int i = 0; i < kDraws; i++) {
+                const int k = i + ps * 7;
+                Program& p = *progs[k % 4];
+                Args a{&p, Draw{}, Bindings{}, Bindings{}, ps};
+                a.d.vertexCount = 6;
+                a.d.viewport = Viewport{0, 0, 828, 1792, 0, 1};
+                a.d.scissor = Scissor{uint32_t(k * 7 % 300), uint32_t(k * 13 % 900), 200 + uint32_t(k % 50), 100 + uint32_t(k % 70)};
+                if (&p == &attr) a.vsb.buffers = {Binding{vb.get(), uint64_t(k % 16) * 256 + skew}};
+                else a.vsb.buffers = {Binding{ub.get(), uint64_t(k % 16) * 256 + skew}, Binding{ub.get(), 4096 + skew}};
+                a.fsb.buffers = {Binding{ub.get(), uint64_t(k % 8) * 256 + skew}};
+                if (syn && k % 5 == 0) a.fsb.buffers = {Binding{sb.get(), 4096 - 48}};   // the slow read
+                if (&p == &tx || &p == &txBlend) {
+                    a.fsb.textures = {src[k % 8].get()};
+                    a.fsb.samplers = {&smp};
+                }
+                args.push_back(std::move(a));
+            }
+        }
+        RenderPass passes[kPasses];
+        for (int ps = 0; ps < kPasses; ps++) {
+            passes[ps].color0 = targets[(round + ps) % 3].get();
+            passes[ps].load = ps == 1 ? LoadAction::kClear : LoadAction::kLoad;
+        }
+        uint64_t news = 0;
+        for (Args& a : args) {
+            before = g_news.load();
+            const bool ok = cb->draw(*a.p, passes[a.pass], a.d, a.vsb, a.fsb, o);
+            news += g_news.load() - before;
+            if (!ok) {
+                std::fprintf(stderr, "draw: %s\n", cb->error().c_str());
+                return run;
+            }
+        }
+        const uint32_t n = uint32_t(args.size());
+        run.newsPerDraw = double(news) / n;
+        run.draws = n;
+        cb->commit();
+        cb->waitUntilCompleted();
+        if (cb->status() != CommandBuffer::kCompleted) {
+            std::fprintf(stderr, "not completed: %s | %s\n", cb->error().c_str(), hg->fake()->stats().lastFault.c_str());
+            return run;
+        }
+    }
+    run.hash = hg->hash;
+    run.words = hg->words;
+    return run;
+}
+
+}  // namespace
+
+// What the encoder wrote before the allocations were cut (38.7 operator new a draw in gmem then, 2.3 now) (hash of every submitted byte, and their count in words): the
+// buffers' GPU addresses are in the words, so a change in what is allocated and in what order shows here as well.
+TEST(alloc_the_command_stream_of_a_pass_sequence_is_unchanged) {
+    struct Case { const char* mode; bool syn; uint64_t hash, words; };
+    const Case cases[] = {
+        {"gmem", false, 0xef3c8a93c6e137b5ull, 148749}, {"sys", false, 0x6e38e9c9649600f0ull, 122020}, {"dual", false, 0x1ac9e6816cf7622full, 103703},
+        {"gmem", true, 0xade26e5c1ab79f81ull, 259981},  {"sys", true, 0xe543b22e257f4570ull, 261060},  {"dual", true, 0xde1faa45ff3733e0ull, 150223},
+    };
+    for (const Case& c : cases) {
+        const Run r = encode(c.mode, c.syn);
+        std::printf("       alloc golden %s%s: {0x%llxull, %llu}, %.2f operator new a draw (%u draws in the last buffer)\n", c.mode, c.syn ? "+syn" : "",
+                    (unsigned long long)r.hash, (unsigned long long)r.words, r.newsPerDraw, r.draws);
+        CHECK(r.words != 0);
+        // (38 and more before the encoder kept its containers across draws, passes and buffers; what is left is each pass's
+        // diagnostics -- the profile's strings -- and the first buffers' growth)
+        CHECK(r.newsPerDraw < 6.0);
+        if (c.hash != 0) {
+            CHECK_EQ(r.hash, c.hash);
+            CHECK_EQ(r.words, c.words);
+        }
+    }
+}

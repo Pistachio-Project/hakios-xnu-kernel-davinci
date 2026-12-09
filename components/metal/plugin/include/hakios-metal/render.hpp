@@ -706,22 +706,26 @@ public:
     // a new pass: nothing known
     void reset();
     void swap(GroupCache& o);
-    size_t entries(uint32_t g) const { return g_[g].entries.size(); }
+    size_t entries(uint32_t g) const { return g_[g].count; }
 private:
-    struct Delta { int from; std::vector<uint32_t> wire; };   // the packets that change the registers from what key FROM left to this key's
+    // (the entries, the deltas and the program keys are slots kept across reset() and reused with the memory of their vectors:
+    // a new pass's first draws made every one of them anew, an allocation or four each -- COUNT of them are live)
+    struct Delta { int from = 0; std::vector<uint32_t> wire; };   // the packets that change the registers from what key FROM left to this key's
     struct Entry {
-        uint64_t hash;
-        int program;                   // the program key's number, -1 for a group that has none
+        uint64_t hash = 0;
+        int program = -1;              // the program key's number, -1 for a group that has none
         std::vector<uint8_t> key;      // the group's own bytes
         std::vector<uint32_t> words;   // the group's writes in order, [reg, count, values...]*
         std::vector<uint32_t> wire;    // ...as the packets that make them
         std::vector<Delta> deltas;
+        size_t deltaCount = 0;
     };
     struct G {
         std::vector<Entry> entries;
+        size_t count = 0;
         int last = -1;
     };
-    struct ProgramKey { uint64_t hash; std::vector<uint8_t> bytes, stages; };
+    struct ProgramKey { uint64_t hash = 0; std::vector<uint8_t> bytes, stages; };
     static constexpr int kSame = -1, kNew = -2;
     static constexpr size_t kMaxEntries = 96, kMaxPrograms = 256;
     G g_[kGroupCount];
@@ -730,6 +734,7 @@ private:
     int newProgram_[kGroupCount] = {};
     std::vector<uint8_t> newKey_[kGroupCount];
     std::vector<ProgramKey> programs_;
+    size_t programCount_ = 0;
     int programId_ = 0;
     const std::vector<uint32_t>& delta(G& grp, int from, int to);
 };

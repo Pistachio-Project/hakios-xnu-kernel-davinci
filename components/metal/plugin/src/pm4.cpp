@@ -6,6 +6,7 @@ namespace hakios::metal::pm4 {
 
 std::vector<std::pair<uint32_t, uint32_t>> ibRuns(const std::vector<uint32_t>& words, uint32_t max) {
     std::vector<std::pair<uint32_t, uint32_t>> runs;
+    runs.reserve(words.size() / max + 1);   // (one allocation, not a doubling a run)
     uint32_t start = 0;
     for (size_t i = 0; i < words.size();) {
         const size_t next = i + 1 + decode(words[i]).count;   // (a packet is at most 1 + kMaxType7Count words, far below MAX)

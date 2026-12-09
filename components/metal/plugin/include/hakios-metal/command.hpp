@@ -505,6 +505,8 @@ private:
     // every draw, each grew from nothing a word at a time -- nine allocations for a draw's 350 words, and the phone's
     // allocator hands large frees back to the system (madvise), which the samples of a draw call showed beside them
     pm4::Stream drawBody_, drawBodySys_;
+    pm4::Stream closeTail_;                // (a pass's tail, closePass)
+    pm4::Stream drawHead_, drawHeadSys_;   // (a new pass's head, the batch start and the pass begin: kept like the bodies, cleared by each draw)
     std::vector<uint8_t> drawKey_;   // render.cpp: draw's program key, built here so that its memory is kept
     render::GroupCache newBody_, newSys_;   // a pass's first draw's groups, until the pass's record is taken
     std::vector<BoUse> uses_;
@@ -724,6 +726,19 @@ private:
     std::vector<std::unique_ptr<Bo>> idle_;
     // (under lock_) command buffers' streams' memory, given back at submit for the next command buffer (pm4::Stream::release)
     std::vector<std::vector<uint32_t>> spareStreams_;
+    // (under lock_) the passes' records the committed command buffers kept with their streams', shadows' and group caches' memory
+    // (CommandBuffer::retirePass), for the next buffers' passes: the first pass of every buffer made all of it anew
+    std::vector<std::unique_ptr<CommandBuffer::OpenPass>> sparePasses_;
+    // (under lock_) the group caches of a pass's first draw (CommandBuffer::newBody_, newSys_) of a committed buffer, with their entries
+    render::GroupCache spareNewBody_, spareNewSys_;
+    bool haveSpareNew_ = false;
+    std::unique_ptr<CommandBuffer::OpenPass> takeSparePass() {
+        std::lock_guard<std::mutex> g(lock_);
+        if (sparePasses_.empty()) return nullptr;
+        std::unique_ptr<CommandBuffer::OpenPass> p = std::move(sparePasses_.back());
+        sparePasses_.pop_back();
+        return p;
+    }
     bool quit_ = false;
     // set by the destructor when it runs on the waiter's own thread (the last reference let go there), which it cannot
     // join: the thread is detached and the waiter, which holds this flag and not the queue, returns at once

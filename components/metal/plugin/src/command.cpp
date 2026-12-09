@@ -19,6 +19,7 @@ namespace hakios::metal {
 
 namespace {
 constexpr size_t kCommandBo = 64 * 1024;           // one command buffer's packets, at most (grown when needed)
+constexpr size_t kSparePasses = 2;                  // passes' records (their streams, shadows and group caches) a queue keeps for the next buffers
 constexpr size_t kSpareStreams = 4;                 // command buffers' stream memory a queue keeps for the next ones
 constexpr int64_t kPatienceNs = 5000000000;        // a fence not passed in 5 s: the GPU is hung, the buffer is an error
 constexpr uint32_t kFillHead = 64;                 // words written by CP_MEM_WRITE before the copies double them
@@ -1254,6 +1255,11 @@ std::shared_ptr<CommandBuffer> CommandQueue::commandBuffer() {
         cb->stream_.adopt(std::move(spareStreams_.back()));
         spareStreams_.pop_back();
     }
+    if (haveSpareNew_) {
+        cb->newBody_.swap(spareNewBody_);
+        cb->newSys_.swap(spareNewSys_);
+        haveSpareNew_ = false;
+    }
     return cb;
 }
 
@@ -1404,6 +1410,14 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     }
     // (its words are in the GPU's buffer now: the memory goes to the next command buffer, a few kept at most)
     if (spareStreams_.size() < kSpareStreams) spareStreams_.push_back(cb->stream_.release());
+    if (cb->sparePass_ != nullptr && sparePasses_.size() < kSparePasses) sparePasses_.push_back(std::move(cb->sparePass_));
+    if (!haveSpareNew_) {
+        cb->newBody_.reset();
+        cb->newSys_.reset();
+        cb->newBody_.swap(spareNewBody_);
+        cb->newSys_.swap(spareNewSys_);
+        haveSpareNew_ = true;
+    }
     commitSeq_++;
     cb->status_ = CommandBuffer::kCommitted;
     if (async) {   // (also from a handler on the submitter's own thread: pushed behind what is pending, the order kept)

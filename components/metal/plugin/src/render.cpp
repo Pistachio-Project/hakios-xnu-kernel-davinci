@@ -248,10 +248,32 @@ struct PushedRange {
     uint64_t bufferOffset = 0;
 };
 
+// A draw's pushed ranges, kept from draw to draw: the ranges are reset and handed out again with the memory of their WORDS,
+// where a vector of fresh ranges made one allocation a range a stage a draw
+struct PushedRanges {
+    std::vector<PushedRange> pool;
+    size_t count = 0;
+    void clear() { count = 0; }
+    PushedRange& next() {
+        if (count == pool.size()) pool.emplace_back();
+        PushedRange& p = pool[count++];
+        p.words.clear();
+        p.copy = false;
+        p.copyAt = 0;
+        p.buffer = nullptr;
+        p.bufferOffset = 0;
+        return p;
+    }
+    std::vector<PushedRange>::iterator begin() { return pool.begin(); }
+    std::vector<PushedRange>::iterator end() { return pool.begin() + std::ptrdiff_t(count); }
+    std::vector<PushedRange>::const_iterator begin() const { return pool.begin(); }
+    std::vector<PushedRange>::const_iterator end() const { return pool.begin() + std::ptrdiff_t(count); }
+};
+
 // The stage's pushed ranges against its own [[buffer(n)]] table, by compute's rules (compute.cpp: the range is ir3's,
 // in whole vec4 and padded -- a 16-byte float4 is pushed as 64 bytes -- so the read must stay inside the bound object's
 // pages, not inside the length bound; it must land inside the stage's constlen). False with *why naming the stage.
-bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* out, std::string* why) {
+bool pushedRanges(const Stage& s, const Bindings& b, PushedRanges* out, std::string* why) {
     const Kernel& k = s.k;
     auto name = [&s]() { return std::string(stageName(s)); };   // (built only for a refusal: a string a draw is an allocation a draw)
     for (uint32_t i = 0; i < k.numUboRanges; i++) {
@@ -262,12 +284,15 @@ bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* o
             if (r.offsetVec4 + r.sizeDwords / 4 > k.constlen) {
                 return refuse(why, name() + ": its constant data's range at vec4 " + n(r.offsetVec4) + " runs past its constlen of " + n(k.constlen));
             }
-            PushedRange p{r.offsetVec4, r.sizeDwords / 4, 0, std::vector<uint32_t>(r.sizeDwords, 0u)};
+            PushedRange& p = out->next();
+            p.offsetVec4 = r.offsetVec4;
+            p.units = r.sizeDwords / 4;
+            p.from = 0;
+            p.words.assign(r.sizeDwords, 0u);
             for (uint32_t d = 0; d < r.sizeDwords; d++) {
                 const uint64_t at = uint64_t(r.startDword + d) * 4;
                 if (at + 4 <= k.constantDataSize) p.words[d] = k.words[k.constantDataOffset / 4 + r.startDword + d];
             }
-            out->push_back(std::move(p));
             continue;
         }
         if (r.block >= b.buffers.size() || b.buffers[r.block].buffer == nullptr) {
@@ -293,7 +318,11 @@ bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* o
                 return refuse(why, name() + " reads " + n(r.sizeDwords * 4) + " bytes at " + n(r.startDword * 4) + " of constant buffer " + n(r.block) + "; " +
                                        n(bytes) + " are bound and " + n(mapped) + " mapped behind the offset, and nothing maps them here to load from");
             }
-            PushedRange p{r.offsetVec4, r.sizeDwords / 4, 0, std::vector<uint32_t>(r.sizeDwords, 0u)};
+            PushedRange& p = out->next();
+            p.offsetVec4 = r.offsetVec4;
+            p.units = r.sizeDwords / 4;
+            p.from = 0;
+            p.words.assign(r.sizeDwords, 0u);
             const uint8_t* at = static_cast<const uint8_t*>(x.buffer->contents()) + x.offset;
             phase::slowReads++;
             phase::slowReadBytes += bytes < uint64_t(r.sizeDwords) * 4 ? bytes : uint64_t(r.sizeDwords) * 4;
@@ -301,16 +330,17 @@ bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* o
                 const uint64_t byte = uint64_t(r.startDword + d) * 4;
                 if (byte + 4 <= bytes) memcpy(&p.words[d], at + byte, 4);
             }
-            out->push_back(std::move(p));
             continue;
         }
-        PushedRange p{r.offsetVec4, r.sizeDwords / 4, x.buffer->gpuAddress() + x.offset + 4ull * r.startDword, {}};
+        PushedRange& p = out->next();
+        p.offsetVec4 = r.offsetVec4;
+        p.units = r.sizeDwords / 4;
+        p.from = x.buffer->gpuAddress() + x.offset + 4ull * r.startDword;
         if (p.from % 16 != 0) {
             p.copy = true;
             p.buffer = x.buffer;
             p.bufferOffset = x.offset + 4ull * r.startDword;
         }
-        out->push_back(std::move(p));
     }
     return true;
 }
@@ -405,47 +435,47 @@ struct VertexFetch {
 // a step other than per vertex, a stride of 0, no buffer bound at the layout's index, and a fetch that reads past the
 // bound length for the draw's last vertex (Metal requires the bytes to be there; the GPU would read whatever follows).
 bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, const Bindings& b, VertexFetch* f, std::string* why) {
-    const std::string name = stageName(vs);
+    auto name = [&vs]() { return std::string(stageName(vs)); };   // (built only for a refusal: a string a draw is an allocation a draw)
     for (uint32_t i = 0; i < vs.numInputs; i++) {
         const StageInput& in = vs.inputs[i];
         if (in.sysval || in.regid == kRegidNone) continue;
         if (in.slot < kVertAttribGeneric0 || in.slot - kVertAttribGeneric0 >= kMaxVertexAttributes) {
-            return refuse(why, name + ": an input at slot " + n(in.slot) + " that is not a [[stage_in]] attribute");
+            return refuse(why, name() + ": an input at slot " + n(in.slot) + " that is not a [[stage_in]] attribute");
         }
         const uint32_t loc = in.slot - kVertAttribGeneric0;
         const VertexAttribute& a = vd.attributes[loc];
         if (a.format == VertexFormat::kInvalid) {
-            return refuse(why, name + " reads [[attribute(" + n(loc) + ")]], which the vertex descriptor does not describe");
+            return refuse(why, name() + " reads [[attribute(" + n(loc) + ")]], which the vertex descriptor does not describe");
         }
         const VertexFormatInfo* fi = vertexFormatInfo(a.format);
         if (fi == nullptr) {
-            return refuse(why, name + ": [[attribute(" + n(loc) + ")]] is MTLVertexFormat " + n(uint32_t(a.format)) +
+            return refuse(why, name() + ": [[attribute(" + n(loc) + ")]] is MTLVertexFormat " + n(uint32_t(a.format)) +
                                    ": the 1010102, RG11B10 and RGB9E5 formats are not served");
         }
         if (a.bufferIndex >= kMaxVertexBuffers) {
-            return refuse(why, name + ": [[attribute(" + n(loc) + ")]] is fetched from buffer " + n(a.bufferIndex) + ": the layouts are 0 to 30");
+            return refuse(why, name() + ": [[attribute(" + n(loc) + ")]] is fetched from buffer " + n(a.bufferIndex) + ": the layouts are 0 to 30");
         }
         if (a.offset > 0xfff) {
-            return refuse(why, name + ": [[attribute(" + n(loc) + ")]] at offset " + n(a.offset) + ": VFD_DECODE_INSTR.OFFSET holds 12 bits");
+            return refuse(why, name() + ": [[attribute(" + n(loc) + ")]] at offset " + n(a.offset) + ": VFD_DECODE_INSTR.OFFSET holds 12 bits");
         }
         const VertexLayout& l = vd.layouts[a.bufferIndex];
         const bool perInstance = l.step == VertexStep::kPerInstance;
         if (l.step != VertexStep::kPerVertex && !perInstance) {
-            return refuse(why, name + ": buffer " + n(a.bufferIndex) + " steps " + (l.step == VertexStep::kConstant ? "constantly" : "in an unknown way") +
+            return refuse(why, name() + ": buffer " + n(a.bufferIndex) + " steps " + (l.step == VertexStep::kConstant ? "constantly" : "in an unknown way") +
                                    ": per-vertex and per-instance fetch are served");
         }
         if (perInstance && l.stepRate == 0) {
-            return refuse(why, name + ": buffer " + n(a.bufferIndex) + " steps per instance at a rate of 0: Metal's step rate is 1 or more");
+            return refuse(why, name() + ": buffer " + n(a.bufferIndex) + " steps per instance at a rate of 0: Metal's step rate is 1 or more");
         }
         if (l.stride == 0 || l.stride > 0xfff) {
-            return refuse(why, name + ": buffer " + n(a.bufferIndex) + "'s stride of " + n(l.stride) + ": 1 to 4095 bytes (VFD_FETCH_STRIDE holds 12 bits)");
+            return refuse(why, name() + ": buffer " + n(a.bufferIndex) + "'s stride of " + n(l.stride) + ": 1 to 4095 bytes (VFD_FETCH_STRIDE holds 12 bits)");
         }
         if (a.bufferIndex >= b.buffers.size() || b.buffers[a.bufferIndex].buffer == nullptr) {
-            return refuse(why, name + ": no buffer bound at index " + n(a.bufferIndex) + " (the vertex buffer of [[attribute(" + n(loc) + ")]])");
+            return refuse(why, name() + ": no buffer bound at index " + n(a.bufferIndex) + " (the vertex buffer of [[attribute(" + n(loc) + ")]])");
         }
         const Binding& x = b.buffers[a.bufferIndex];
         if (x.offset > x.buffer->length()) {
-            return refuse(why, name + ": buffer " + n(a.bufferIndex) + ": offset " + n(x.offset) + " lies past its end");
+            return refuse(why, name() + ": buffer " + n(a.bufferIndex) + ": offset " + n(x.offset) + " lies past its end");
         }
         const uint64_t bytes = x.buffer->length() - x.offset;
         // the last element the draw fetches: for a per-instance attribute baseInstance + (instanceCount - 1) / stepRate
@@ -461,7 +491,7 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
                                               : uint64_t(draw.vertexStart) + (draw.vertexCount == 0 ? 0 : draw.vertexCount - 1);
             const uint64_t need = last * l.stride + a.offset + fi->bytes;
             if (need > bytes) {
-                return refuse(why, name + ": [[attribute(" + n(loc) + ")]] of " + (perInstance ? "instance step " : "vertex ") + n(uint32_t(last)) + " ends at byte " +
+                return refuse(why, name() + ": [[attribute(" + n(loc) + ")]] of " + (perInstance ? "instance step " : "vertex ") + n(uint32_t(last)) + " ends at byte " +
                                        n(need) + " of buffer " + n(a.bufferIndex) + "; " + n(bytes) + " are bound");
             }
             // per instance: INSTANCED and the divisor in VFD_DECODE_STEP_RATE (tu6_emit_vertex_input, tu_pipeline.cc:2345-2354);
@@ -604,7 +634,7 @@ static_assert(kConstCopyAt % 16 == 0 && kConstCopyAt < kConstCopyEnd, "room for 
 
 // Each range to be copied a place in the table's copy room, in order; one that does not fit is read here instead (its
 // buffer's pages are this processor's to read, slowly). False with *why when that buffer is mapped nowhere.
-bool placeCopies(std::vector<PushedRange>* ranges, uint32_t* at, const Stage& stage, std::string* why) {
+bool placeCopies(PushedRanges* ranges, uint32_t* at, const Stage& stage, std::string* why) {
     for (PushedRange& r : *ranges) {
         if (!r.copy) continue;
         if (*at + r.units * 16 <= kConstCopyEnd) {
@@ -681,11 +711,11 @@ Attachment attachmentOf(const RenderPass& p, uint32_t i) {
 
 bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, StageTextures* out, std::string* why, const GmemPlan* gmem = nullptr) {
     const Kernel& k = fs.k;
-    const std::string name = stageName(fs);
+    auto name = [&fs]() { return std::string(stageName(fs)); };   // (built only for a refusal)
     out->numTex = k.numTextureSlots;
     if (out->numTex == 0) {
         if (fs.numSamplerPrefetch != 0) {
-            return refuse(why, name + " prefetches a texture and loads none: ir3's tables disagree");
+            return refuse(why, name() + " prefetches a texture and loads none: ir3's tables disagree");
         }
         return true;
     }
@@ -697,11 +727,11 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
             // a framebuffer fetch's slot (compiler.cpp: lowerFbRead): the attachment it reads, at the level the pass draws
             const Attachment a = attachmentOf(pass, kt.fbTarget - 1u);
             if (a.texture == nullptr) {
-                return refuse(why, name + " reads [[color(" + n(kt.fbTarget - 1u) + ")]] through framebuffer fetch and the pass has no colour attachment " +
+                return refuse(why, name() + " reads [[color(" + n(kt.fbTarget - 1u) + ")]] through framebuffer fetch and the pass has no colour attachment " +
                                        n(kt.fbTarget - 1u));
             }
             if (a.slice != 0) {
-                return refuse(why, name + " reads [[color(" + n(kt.fbTarget - 1u) + ")]] through framebuffer fetch from slice " + n(a.slice) +
+                return refuse(why, name() + " reads [[color(" + n(kt.fbTarget - 1u) + ")]] through framebuffer fetch from slice " + n(a.slice) +
                                        ": a fetch from a layer, face or plane past the first is not served");
             }
             TexConst d = a.texture->levelDescriptor(a.level);
@@ -723,7 +753,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
             continue;
         }
         if (t >= b.textures.size() || b.textures[t] == nullptr) {
-            return refuse(why, name + ": no texture bound at index " + n(t));
+            return refuse(why, name() + ": no texture bound at index " + n(t));
         }
         const Texture* tex = b.textures[t];
         if (kt.isNull || ((b.nullMask >> t) & 1) != 0) {
@@ -736,17 +766,17 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
             continue;
         }
         if (!tex->isShaped(kt)) {
-            return refuse(why, name + " samples texture " + n(t) + " as " +
+            return refuse(why, name() + " samples texture " + n(t) + " as " +
                                    (kt.dim == kTexDim1D ? "1D" : kt.dim == kTexDim2D ? "2D" : kt.dim == kTexDim3D ? "3D" : kt.dim == kTexDimCube ? "a cube" : kt.dim == kTexDimMS ? "2D multisample" : "another kind") +
                                    (kt.isArray ? " array" : "") + " and texture " + n(t) + " is of type " + n(uint32_t(tex->type())) +
                                    ": 1D, 2D, 2D array, 2D multisample, cube and 3D, each as itself, are served in a draw");
         }
         if (kt.element != tex->info().element) {
-            return refuse(why, "texture " + n(t) + " is " + tex->info().name + " (" + elementOf(tex->info().element) + "); " + name + " reads it as texture2d<" +
+            return refuse(why, "texture " + n(t) + " is " + tex->info().name + " (" + elementOf(tex->info().element) + "); " + name() + " reads it as texture2d<" +
                                    elementOf(kt.element) + ">");
         }
         if ((tex->usage() & kTextureUsageRead) == 0) {
-            return refuse(why, "texture " + n(t) + " was made without shader-read usage; " + name + " samples it");
+            return refuse(why, "texture " + n(t) + " was made without shader-read usage; " + name() + " samples it");
         }
         TexConst d = tex->sampledDescriptor();
         memcpy(out->texWords[t], d.dword, sizeof d.dword);
@@ -776,18 +806,18 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
         if (glassOn && b.samplers[m]->words[0] != 0) glassSampler(out->sampWords[m], glassCap88);
     }
     if (fs.numSamplerPrefetch > kMaxSamplerPrefetch) {
-        return refuse(why, name + " has " + n(fs.numSamplerPrefetch) + " texture prefetches: ir3 makes at most " + n(kMaxSamplerPrefetch));
+        return refuse(why, name() + " has " + n(fs.numSamplerPrefetch) + " texture prefetches: ir3 makes at most " + n(kMaxSamplerPrefetch));
     }
     for (uint32_t i = 0; i < fs.numSamplerPrefetch; i++) {
         const SamplerPrefetch& pf = fs.prefetch[i];
         if (pf.bindless != 0) {
-            return refuse(why, name + "'s prefetch " + n(i) + " is bindless: the textures here are SB6_FS_TEX tables");
+            return refuse(why, name() + "'s prefetch " + n(i) + " is bindless: the textures here are SB6_FS_TEX tables");
         }
         if (pf.cmd != TEX_PREFETCH_SAM) {
-            return refuse(why, name + "'s prefetch " + n(i) + " is not a plain sample (TEX_PREFETCH_SAM): no other prefetch is written here");
+            return refuse(why, name() + "'s prefetch " + n(i) + " is not a plain sample (TEX_PREFETCH_SAM): no other prefetch is written here");
         }
         if (pf.texId >= out->numTex || k.textures[pf.texId].kind != kTexSampled || ((k.samplerMask >> pf.sampId) & 1) == 0) {
-            return refuse(why, name + "'s prefetch " + n(i) + " samples texture " + n(pf.texId) + " with sampler " + n(pf.sampId) +
+            return refuse(why, name() + "'s prefetch " + n(i) + " samples texture " + n(pf.texId) + " with sampler " + n(pf.sampId) +
                                    ": not a texture and a sampler the FS declares");
         }
     }
@@ -1375,7 +1405,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // each stage's pushed constant ranges out of its own [[buffer(n)]] table (Metal's setVertexBuffer / setFragmentBuffer)
     // (each thread's own vectors, emptied here and kept: made anew, they were an allocation or two a draw)
     clk.mark(phase::kStage);
-    thread_local std::vector<PushedRange> vsRanges, fsRanges;
+    thread_local PushedRanges vsRanges, fsRanges;
     vsRanges.clear();
     fsRanges.clear();
     if (!pushedRanges(vs, vsBindings, &vsRanges, why) || !pushedRanges(fs, fsBindings, &fsRanges, why)) {
@@ -1899,7 +1929,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // (ST6_CONSTANTS, direct, at immediatesOffsetVec4)
     // ... then the pushed constant ranges, indirect, as compute uploads them (fd6_emit_user_consts / tu6_emit_xs's ranges,
     // tu_shader.cc:1397-1421) into the stage's own block
-    auto programOf = [&](bool genc, Group group, const Stage& s, const Bindings& b, const std::vector<PushedRange>& ranges, const std::vector<uint32_t>& ubos, uint64_t address,
+    auto programOf = [&](bool genc, Group group, const Stage& s, const Bindings& b, const PushedRanges& ranges, const std::vector<uint32_t>& ubos, uint64_t address,
                          uint32_t ctrlReg0, uint32_t regCtrl0, uint32_t regInstrlen, uint32_t regObjFirstExec, uint32_t regHwStackOffset) {
         pm4::Stream& rs = sinkOf(group);
         if (genc) reg(rs, regCtrl0, ctrlReg0);
@@ -2135,10 +2165,11 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // (a depth written by the stage, into a pass with a depth attachment: its register, and FRAG_WRITES_Z, as
         // tu6_emit_fs_outputs sets them for a stage writing FRAG_RESULT_DEPTH)
         const bool fragDepth = fs.depthRegid != kRegidNone && pass.depth != nullptr;
-        std::vector<uint32_t> out = {components, spFsOutputCntl0(fragDepth ? fs.depthRegid : kRegidNone, kRegidNone, kRegidNone, dual),
-                                     A6XX_SP_FS_OUTPUT_CNTL1_MRT(numRt)};
-        for (uint32_t i = 0; i < numOut; i++) out.push_back(spFsOutputReg(fs.colorRegid[i], fs.colorHalf[i] != 0));
-        sl.registers(REG_A6XX_SP_FS_RENDER_COMPONENTS, out.data(), uint32_t(out.size()));
+        uint32_t out[3 + kMaxColorOutputs] = {components, spFsOutputCntl0(fragDepth ? fs.depthRegid : kRegidNone, kRegidNone, kRegidNone, dual),
+                                              A6XX_SP_FS_OUTPUT_CNTL1_MRT(numRt)};
+        uint32_t nOut = 3;
+        for (uint32_t i = 0; i < numOut; i++) out[nOut++] = spFsOutputReg(fs.colorRegid[i], fs.colorHalf[i] != 0);
+        sl.registers(REG_A6XX_SP_FS_RENDER_COMPONENTS, out, nOut);
         regs(sl, REG_A6XX_RB_FS_OUTPUT_CNTL0, {(fragDepth ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_Z : 0u) | (dual ? A6XX_RB_FS_OUTPUT_CNTL0_DUAL_COLOR_IN_ENABLE : 0u),
                                                    A6XX_RB_FS_OUTPUT_CNTL1_MRT(numRt), components});
     }
@@ -2369,31 +2400,34 @@ void GroupCache::setProgramKey(const void* key, size_t n, const void* vs, const 
         return k.hash == h && k.bytes.size() == n && memcmp(k.bytes.data(), key, n) == 0 && k.stages.size() == 2 * stageBytes &&
                memcmp(k.stages.data(), vs, stageBytes) == 0 && memcmp(k.stages.data() + stageBytes, fs, stageBytes) == 0;
     };
-    if (programId_ < int(programs_.size()) && same(programs_[size_t(programId_)])) return;   // (the last draw's program, most often)
-    for (size_t i = 0; i < programs_.size(); i++) {
+    if (programId_ < int(programCount_) && same(programs_[size_t(programId_)])) return;   // (the last draw's program, most often)
+    for (size_t i = 0; i < programCount_; i++) {
         if (same(programs_[i])) {
             programId_ = int(i);
             return;
         }
     }
-    if (programs_.size() >= kMaxPrograms) reset();   // (the entries name programs by number)
-    ProgramKey k{h, std::vector<uint8_t>(static_cast<const uint8_t*>(key), static_cast<const uint8_t*>(key) + n), std::vector<uint8_t>(2 * stageBytes)};
+    if (programCount_ >= kMaxPrograms) reset();   // (the entries name programs by number)
+    if (programCount_ == programs_.size()) programs_.emplace_back();
+    ProgramKey& k = programs_[programCount_];
+    k.hash = h;
+    k.bytes.assign(static_cast<const uint8_t*>(key), static_cast<const uint8_t*>(key) + n);
+    k.stages.resize(2 * stageBytes);
     memcpy(k.stages.data(), vs, stageBytes);
     memcpy(k.stages.data() + stageBytes, fs, stageBytes);
-    programs_.push_back(std::move(k));
-    programId_ = int(programs_.size()) - 1;
+    programId_ = int(programCount_++);
 }
 
 bool GroupCache::need(uint32_t g, bool withProgram, const void* extra, size_t n) {
     G& grp = g_[g];
     const int program = withProgram ? programId_ : -1;
     auto equal = [&](const Entry& e) { return e.program == program && e.key.size() == n && (n == 0 || memcmp(e.key.data(), extra, n) == 0); };
-    if (grp.last >= 0 && equal(grp.entries[size_t(grp.last)])) {
+    if (grp.last >= 0 && size_t(grp.last) < grp.count && equal(grp.entries[size_t(grp.last)])) {
         pending_[g] = kSame;
         return false;
     }
     const uint64_t h = hashBytes(extra, n, 0x9e3779b97f4a7c15ull + uint64_t(program + 1));
-    for (size_t i = 0; i < grp.entries.size(); i++) {
+    for (size_t i = 0; i < grp.count; i++) {
         if (grp.entries[i].hash == h && equal(grp.entries[i])) {
             pending_[g] = int(i);
             return false;
@@ -2425,17 +2459,18 @@ bool flatten(const pm4::Stream& s, std::vector<uint32_t>* flat) {
 
 const std::vector<uint32_t>& GroupCache::delta(G& grp, int from, int to) {
     Entry& dst = grp.entries[size_t(to)];
-    for (const Delta& d : dst.deltas) {
-        if (d.from == from) return d.wire;
+    for (size_t i = 0; i < dst.deltaCount; i++) {
+        if (dst.deltas[i].from == from) return dst.deltas[i].wire;
     }
     // the registers the last key's words left, then the new key's, each written only if it differs (a thread's own shadow, emptied
     // after: a pass makes a few dozen of these, and a hash map of them was most of the draws' time)
     thread_local CommandBuffer::RegShadow held;
+    thread_local pm4::Stream out;   // (and its own stream, emptied here and kept: its 2 KB made anew was an allocation a miss)
+    out.clear();
     const std::vector<uint32_t>& before = grp.entries[size_t(from)].words;
     for (size_t i = 0; i < before.size(); i += 2 + before[i + 1]) {
         for (uint32_t k = 0; k < before[i + 1]; k++) held.hold(before[i] + k, before[i + 2 + k]);
     }
-    pm4::Stream out;
     const std::vector<uint32_t>& now = dst.words;
     for (size_t i = 0; i < now.size(); i += 2 + now[i + 1]) {
         uint32_t runStart = 0, runLen = 0;
@@ -2455,8 +2490,11 @@ const std::vector<uint32_t>& GroupCache::delta(G& grp, int from, int to) {
         flush();
     }
     held.clear();
-    dst.deltas.push_back(Delta{from, out.release()});
-    return dst.deltas.back().wire;
+    if (dst.deltaCount == dst.deltas.size()) dst.deltas.emplace_back();
+    Delta& d = dst.deltas[dst.deltaCount++];
+    d.from = from;
+    d.wire.assign(out.words().begin(), out.words().end());
+    return d.wire;
 }
 
 void GroupCache::emitOne(uint32_t g, pm4::Stream& to) {
@@ -2466,19 +2504,27 @@ void GroupCache::emitOne(uint32_t g, pm4::Stream& to) {
     pending_[g] = kSame;
     G& grp = g_[g];
     if (p == kNew) {
-        std::vector<uint32_t> flat;
+        thread_local std::vector<uint32_t> flat;   // (a thread's own, kept)
+        flat.clear();
         if (!flatten(out[g], &flat)) {
             // (a group writes registers and nothing else; if one ever does not, it is written as it is, every draw)
             to.append(out[g].words().data(), out[g].words().size());
             grp.last = -1;
             return;
         }
-        if (grp.entries.size() >= kMaxEntries) {
-            grp.entries.clear();
+        if (grp.count >= kMaxEntries) {
+            grp.count = 0;
             grp.last = -1;
         }
-        grp.entries.push_back(Entry{newHash_[g], newProgram_[g], std::move(newKey_[g]), std::move(flat), out[g].words(), {}});
-        p = int(grp.entries.size()) - 1;
+        if (grp.count == grp.entries.size()) grp.entries.emplace_back();
+        Entry& e = grp.entries[grp.count];
+        e.words.assign(flat.begin(), flat.end());
+        e.hash = newHash_[g];
+        e.program = newProgram_[g];
+        e.key.swap(newKey_[g]);   // (the slot's old bytes' memory goes to the next key: need() assigns into it)
+        e.wire.assign(out[g].words().begin(), out[g].words().end());
+        e.deltaCount = 0;
+        p = int(grp.count++);
     }
     const std::vector<uint32_t>& wire = grp.last < 0 ? grp.entries[size_t(p)].wire : delta(grp, grp.last, p);
     to.append(wire.data(), wire.size());
@@ -2490,11 +2536,12 @@ void GroupCache::forget() {
 }
 
 void GroupCache::reset() {
+    // (the slots stay with their memory: only what is live is forgotten)
     for (G& g : g_) {
-        g.entries.clear();
+        g.count = 0;
         g.last = -1;
     }
-    programs_.clear();
+    programCount_ = 0;
     programId_ = 0;
 }
 
@@ -2547,16 +2594,16 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
         if (a.texture == nullptr) continue;
         const Texture& t = *a.texture;
         const FormatInfo& f = t.info();
-        const std::string which = "colour attachment " + n(i) + " (" + f.name + " " + n(t.width()) + "x" + n(t.height()) + ")";
+        auto which = [&]() { return "colour attachment " + n(i) + " (" + f.name + " " + n(t.width()) + "x" + n(t.height()) + ")"; };   // (built only for a refusal)
         // (the formats the phone's GMEM test draws; another size or class is left in sysmem until one does)
         if (t.samples() != 1 || f.depth || f.twoPlane || f.blockW != 1 || f.blockH != 1 || f.pvrtcBpp != 0 ||
             (f.bytesPerPixel != 4 && f.bytesPerPixel != 8) || f.element != kElemFloat) {
-            return refuse(why, which + ": GMEM takes single-sampled 4- and 8-byte float formats");
+            return refuse(why, which() + ": GMEM takes single-sampled 4- and 8-byte float formats");
         }
-        if (a.level >= t.levels()) return refuse(why, which + ": no such level");
+        if (a.level >= t.levels()) return refuse(why, which() + ": no such level");
         // (a compressed one is loaded and stored by the same event blit, told the UBWC layout: encodeGmem)
         const TextureLevel L = t.level(a.level);
-        if (L.width != W || L.height != H) return refuse(why, which + ": not the window's size, " + n(W) + "x" + n(H));
+        if (L.width != W || L.height != H) return refuse(why, which() + ": not the window's size, " + n(W) + "x" + n(H));
         // The event blit moves whole 16 x 4 granules: past the right edge it reads and writes the row's padding, past
         // the bottom the rows after the last (turnip: tu_attachment_store_unaligned, "x2/y2 can be unaligned if equal
         // to the size of the image, since it will write into padding space"). What it stores there is what it
@@ -2565,7 +2612,7 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
         const uint64_t start = base - t.buffer()->gpuAddress();
         if (L.pitch < uint64_t(alignUp(W, kGmemAlignW)) * f.bytesPerPixel || L.pitch % 64 != 0 ||
             start + uint64_t(alignUp(H, kGmemAlignH)) * L.pitch > t.buffer()->length()) {
-            return refuse(why, which + ": rows without room for the event blit's granules past the edge");
+            return refuse(why, which() + ": rows without room for the event blit's granules past the edge");
         }
         if ((likely >> i) & 1) bytes += f.bytesPerPixel;
     }
@@ -3500,7 +3547,10 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
     }
     clk.mark(render::phase::kPlan);
     Piece passTable;
-    pm4::Stream head, headSys;
+    pm4::Stream& head = drawHead_;
+    pm4::Stream& headSys = drawHeadSys_;
+    head.clear();
+    headSys.clear();
     pm4::Stream& body = drawBody_;
     pm4::Stream& bodySys = drawBodySys_;
     body.clear();
@@ -3658,7 +3708,8 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         open_->table = passTable.gpuAddress();
         if (dual) {
             appendDeduped(open_->sysStream, headSys, open_->regs);
-            open_->headGmem = std::move(head);
+            open_->headGmem.clear();   // (a copy: HEAD stays this buffer's, with its memory, for the next pass)
+            open_->headGmem.append(head.words().data(), head.size());
         } else if (options.dedupRegs) {
             appendDeduped(stream_, head, open_->regs);
         } else {
@@ -3758,7 +3809,7 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         pt.draws++;
         pt.maxFsWords = std::max(pt.maxFsWords, program.fs.k.numWords);
         pt.blended += program.blend.enabled ? 1 : 0;
-        const std::string pn = program.name != nullptr ? program.name : "?";
+        const char* const pn = program.name != nullptr ? program.name : "?";   // (not a string: a name past 15 bytes was an allocation a draw)
         bool found = false;
         for (auto& n : pt.names) {
             if (n.first == pn) { n.second++; found = true; break; }
@@ -4111,7 +4162,8 @@ void CommandBuffer::closePass() {
             profiled_.back().touched = uint8_t(open_->written | open_->read);
         }
     }
-    pm4::Stream tail;
+    pm4::Stream& tail = closeTail_;   // (the buffer's own, kept)
+    tail.clear();
     render::encodeEnd(tail, open_->pass, open_->table, open_->options);
     appendStream(stream_, tail);
     stampEnd();
@@ -4122,6 +4174,7 @@ void CommandBuffer::closePass() {
 
 std::unique_ptr<CommandBuffer::OpenPass> CommandBuffer::takePass() {
     if (sparePass_ != nullptr) return std::move(sparePass_);
+    if (std::unique_ptr<OpenPass> p = queue_.takeSparePass()) return p;   // (one a committed buffer left)
     return std::make_unique<OpenPass>();
 }
 
