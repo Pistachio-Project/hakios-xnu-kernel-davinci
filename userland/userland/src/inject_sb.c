@@ -1225,11 +1225,16 @@ load_tweaks(void)
  * The frame rates SpringBoard's display links ask for. After a page of the home screen settles, something of
  * SpringBoard's goes on drawing at exactly 30 a second for most of a second (its run loop and the window server's
  * frames 33.3 ms apart, tl: a and tl: g). It is UIKit's: the display link of UIViewInProcessAnimationManager, which
- * runs the animations done in the application's own process, asks for 20..30. With dl_max=1 (the default) the rates
+ * runs the animations done in the application's own process, asks for 20..30. With dl_max=1 or more (2 is the default) the rates
  * asked of that one are dropped and it runs at the panel's rate; on an iPhone with ProMotion the lower rate saves
  * power, here the panel refreshes at 120 whatever is drawn. The other display links keep what they ask (the clock's
  * 10 and 60, the motion effects' 32): run at 120 they woke SpringBoard six times as often for nothing.
  * With touch_lat=1 every display link made and every rate asked of one is said ("hakios: display link ...").
+ * Also dropped (the default; dl_max=1: UIViewInProcessAnimationManager's alone) is a range that prefers less than 60 a second while it allows 60 or more: AnimationKit's spring link
+ * for the home screen's pages asks 20..120 preferring 30 (AnimationKit+0x1d3b8, +0x2b21c) at a swipe's start and again as
+ * the page settles, so SpringBoard drew every second panel tick for most of a second -- run 000800, 113 of the 156 late
+ * frames of the second round of swipes, with the GPU idle; with it run 005007 had 52.8 fps against 48.6, swipes 56.5 and 54.4.
+ * Links that allow less than 60 (the clock, motion effects) keep what they ask. dl_max=0: every rate asked is kept.
  */
 typedef struct {
 	float minimum, maximum, preferred;
@@ -1238,7 +1243,7 @@ typedef struct {
 static id (*original_display_link_with)(id self, SEL selector, id target, SEL action);
 static void (*original_set_fps)(id self, SEL selector, long fps);
 static void (*original_set_range)(id self, SEL selector, frame_rate_range range);
-static bool dl_say, dl_max = true;
+static bool dl_say, dl_max = true, dl_slow = true;   /* (dl_slow: not with dl_max=1 or 0) */
 static unsigned dl_said;
 #define DL_SAY_MAX 300
 #define DL_FULL_FOR "UIViewInProcessAnimationManager"
@@ -1299,11 +1304,13 @@ set_range(id self, SEL selector, frame_rate_range range)
 {
 	char who[256];
 
+	const bool slow = dl_slow && range.preferred > 0 && range.preferred < 60 && (range.maximum == 0 || range.maximum >= 60);
+
 	if (dl_say && dl_said++ < DL_SAY_MAX) {
 		say("hakios: display link %p asked for %.0f..%.0f, %.0f a second%s by %s\n", (void *)self, range.minimum,
-		    range.maximum, range.preferred, full_rate(self) ? " (dropped)" : "", caller(__builtin_return_address(0), who, sizeof(who)));
+		    range.maximum, range.preferred, full_rate(self) || slow ? " (dropped)" : "", caller(__builtin_return_address(0), who, sizeof(who)));
 	}
-	if (full_rate(self)) {
+	if (full_rate(self) || slow) {
 		range = (frame_rate_range){ 0, 0, 0 };
 	}
 	original_set_range(self, selector, range);
@@ -1398,6 +1405,7 @@ display_link_rates(void)
 	}
 	dl_say = boot_arg(arguments, "touch_lat=1");
 	dl_max = !boot_arg(arguments, "dl_max=0");
+	dl_slow = dl_max && !boot_arg(arguments, "dl_max=1");
 	animation_rates(arguments);
 	if (!dl_say && !dl_max) {
 		return;
@@ -1423,7 +1431,7 @@ display_link_rates(void)
 		method_setImplementation(range, (IMP)set_range);
 	}
 	say("hakios: display links: made %s, fps %s, range %s%s\n", made ? "ok" : "NO", fps ? "ok" : "NO", range ? "ok" : "NO",
-	    dl_max ? "; " DL_FULL_FOR "'s at the panel's rate (dl_max=1)" : "");
+	    dl_slow ? "; " DL_FULL_FOR "'s and those preferring under 60 at the panel's rate (dl_max=2)" : dl_max ? "; " DL_FULL_FOR "'s at the panel's rate (dl_max=1)" : "");
 }
 
 /*
