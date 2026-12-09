@@ -826,6 +826,22 @@ ls_on(void)
 
 static int ls_keep;                     /* load: the saved identity is this boot's image's */
 
+/*
+ * Boot-arg icons_reset=1: the saved icon caches are not put back even when the image's identity is kept (ls_keep), so
+ * that iconservicesagent draws the icons again: with a kept identity its cache lasts across boots, and what an earlier
+ * boot drew wrong (blank, without the GPU) would stay. Default off: the caches are kept as before.
+ */
+static int icons_reset_wanted = -1;
+
+static int
+icons_reset_on(void)
+{
+	if (icons_reset_wanted < 0) {
+		icons_reset_wanted = boot_arg_is("icons_reset", "1");
+	}
+	return icons_reset_wanted;
+}
+
 /* IconServices' caches: the system group's, and the mobile user's */
 static int
 is_icon_cache(const char *relative)
@@ -1894,6 +1910,10 @@ unpack_one(int make)
 	/* (nor the keychain an archive saved with var_store_keychain=1 holds, unless this boot asks for it too) */
 	if (make && strncmp(relative, KEYCHAIN "/", sizeof(KEYCHAIN)) == 0 && !keychain_kept()) {
 		make = 0;
+		skipped_load++;
+	}
+	if (make && icons_reset_on() && is_icon_cache(relative)) {
+		make = 0;               /* (icons_reset=1) */
 		skipped_load++;
 	}
 	if (make && !ls_keep && (is_launchservices_store(relative) || (ls_on() && is_icon_cache(relative)))) {
