@@ -1,13 +1,6 @@
 /*
- * An exception nothing catches, named on the console before the application aborts (linked into
- * libhakios-statusbar.dylib, which etc/inject.conf gives every application): an application's log does not reach
- * ours, and the kernel's backtrace of the abort shows only where the exception was rethrown. Camera and Photos
- * aborted so after photographs were taken (logs/093853-run.log, logs/095629-run.log in hakios-sm7325), both
- * where NSXPC rethrows (-[_NSXPCConnectionRequestedReplies endTransactionForSequence:completionHandler:]) from a
- * reply of -[LNClientConnection fetchAppShortcutParametersForMangledName:withCompletionHandler:].
- *
- * The addresses are where it was thrown; the kernel's "crash" line gives the shared cache's slide.
- * CoreFoundation's own handler (its "Terminating app" line) is called after.
+ * The Objective-C exception that nothing catches is named by exception_log.c (libhakios-exc.dylib); this file,
+ * linked into libhakios-statusbar.dylib (every non-hidden application), keeps the one repair below.
  */
 #include <fcntl.h>
 #include <objc/message.h>
@@ -18,8 +11,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-static objc_uncaught_exception_handler previous_handler;
 
 static void
 say(const char *format, ...)
@@ -35,39 +26,6 @@ say(const char *format, ...)
 	if (fd >= 0) {
 		write(fd, line, strlen(line));
 		close(fd);
-	}
-}
-
-static const char *
-utf8(id string)
-{
-	return string != nil ? ((const char *(*)(id, SEL))objc_msgSend)(string, sel_registerName("UTF8String")) : NULL;
-}
-
-static void
-uncaught(id exception)
-{
-	id addresses = ((id (*)(id, SEL))objc_msgSend)(exception, sel_registerName("callStackReturnAddresses"));
-	long count = addresses != nil ? ((long (*)(id, SEL))objc_msgSend)(addresses, sel_registerName("count")) : 0;
-	const char *name = utf8(((id (*)(id, SEL))objc_msgSend)(exception, sel_registerName("name")));
-	const char *reason = utf8(((id (*)(id, SEL))objc_msgSend)(exception, sel_registerName("reason")));
-	char line[300];
-	size_t used = 0;
-
-	say("hakios: %s: uncaught %s: %.300s\n", getprogname(), name != NULL ? name : "?", reason != NULL ? reason : "(no reason)");
-	for (long i = 0; i < count && i < 20; i++) {
-		id number = ((id (*)(id, SEL, long))objc_msgSend)(addresses, sel_registerName("objectAtIndex:"), i);
-		unsigned long a = ((unsigned long (*)(id, SEL))objc_msgSend)(number, sel_registerName("unsignedLongValue"));
-		int w = snprintf(line + used, sizeof(line) - used, " %lx", a);
-
-		if (w < 0 || (size_t)w >= sizeof(line) - used) {
-			break;
-		}
-		used += (size_t)w;
-	}
-	say("hakios: %s: thrown from%s\n", getprogname(), used != 0 ? line : " (no addresses)");
-	if (previous_handler != NULL) {
-		previous_handler(exception);
 	}
 }
 
@@ -105,7 +63,6 @@ uncaught_init(void)
 	Class url = objc_getClass("NSURL");
 	Method m = url != Nil ? class_getInstanceMethod(url, sel_registerName("initFileURLWithPath:isDirectory:")) : NULL;
 
-	previous_handler = objc_setUncaughtExceptionHandler(uncaught);
 	if (m != NULL) {
 		original_file_url = (id (*)(id, SEL, id, BOOL))method_getImplementation(m);
 		method_setImplementation(m, (IMP)file_url_with_path);
