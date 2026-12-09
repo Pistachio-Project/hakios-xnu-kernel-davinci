@@ -472,6 +472,15 @@ void hakios_metal_prewarm_report(unsigned long long* tex_served, unsigned long l
     *held_kb = gPrewarmHeld.load() >> 10;
 }
 
+// the fence-to-handlers-done latency of the command buffers since the last call: how many, the sum and the worst, ns. Counters only
+void hakios_metal_handler_report(unsigned long long* n, unsigned long long* total_ns, unsigned long long* max_ns) {
+    uint64_t a, b, c;
+    takeHandlerStats(&a, &b, &c);
+    *n = a;
+    *total_ns = b;
+    *max_ns = c;
+}
+
 // metal_async_free=1: see Gpu::setAsyncFree. MB bounds the bytes waiting (0: 32)
 void hakios_metal_async_free_start(hakios_metal_device* d, unsigned mb) {
     if (d != nullptr) d->gpu->setAsyncFree(true, uint64_t(mb == 0 ? 32 : mb) << 20);

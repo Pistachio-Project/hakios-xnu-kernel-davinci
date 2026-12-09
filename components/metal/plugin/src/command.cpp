@@ -750,12 +750,22 @@ CommandBuffer::~CommandBuffer() {
     }
 }
 
+// The end of a buffer, in two parts. completeGpu is what the GPU's end of it needs at once (the status, the slabs, the stamps, the tuning):
+// on the queue's waiter, a few microseconds. runHandlers is the completion handlers (arbitrary CPU work of the application's) and, after
+// them, the waiters' wake. finish() is both in a row, the waiter's own turn (HAKIOS_METAL_HANDLER_THREAD off, the refused commit, the
+// deferrer's); with the handler thread on, the waiter does the first and hands the buffer to the queue's handler thread for the second.
 void CommandBuffer::finish(Status s, bool recycle) {
     // (the queue kept alive to the end of this, whatever the handlers let go of: on the waiter's thread the waiter
     // holds it too, but a refused commit finishes on the committing thread, a deferred one on the Deferrer's)
     const std::shared_ptr<CommandQueue> queue = owner_;
+    completeGpu(s, recycle);
+    runHandlers();
+}
+
+void CommandBuffer::completeGpu(Status s, bool recycle) {
     markScheduled();   // (a buffer that failed or finished without the mark, an error before the driver call: the scheduled stage is over too, first)
-    waitScheduledHandler();   // (and its handler, if another thread is still in it: scheduled handlers before completed ones)
+    waitScheduledHandler();   // (and its handler, if another thread is still in it: scheduled handlers before completed ones. Here and not on
+                              // the handler thread, so that status_ is not written under a scheduled handler that reads it)
     status_ = s;
     if (s == kCompleted && counts_.binnedPasses != 0) queue_.checkVsc();
     if (s == kCompleted && tuning_) {
@@ -774,11 +784,19 @@ void CommandBuffer::finish(Status s, bool recycle) {
     }
     // (when !recycle -- a wait that timed out with no reset -- kept_, slab_, slabs_ and keptAny_ stay referenced so none
     // of their memory is freed or pooled while the GPU may still be reading it; the queue quarantines the whole buffer)
+}
+
+void CommandBuffer::runHandlers() {
     handlersAt_ = queue_.gpuClockNs();
     for (auto& h : handlers_) {
         h(*this);
     }
     handlers_.clear();
+    handlersDoneAt_ = queue_.gpuClockNs();
+    // (the fence to the end of the handlers, for the fps line: with the handler thread on, what the handlers waited for behind the others')
+    if (completedAt_ != 0) noteHandlerLatency(handlersDoneAt_ - completedAt_);
+    // (finished_ and the waiters after the handlers, in either mode: waitUntilCompleted returns when the handlers have run, as
+    // Metal's does, and what a handler leaves behind is there to be seen by whoever waited for it)
     {
         std::lock_guard<std::mutex> g(lock_);
         finished_ = true;
@@ -870,10 +888,10 @@ bool CommandBuffer::fill(const Buffer& b, uint64_t offset, uint64_t length, uint
 // was). Woken by the core's interrupt the waiter waited 7 to 40 ms for a core behind the window server's own busy threads; the submitter
 // (metal_async_submit) is on the render thread's critical path in the same way. Always USER_INTERACTIVE explicitly, never the class of the
 // first thread that happened to commit (which may be a deferrer's or a GCD queue's), and metal_wprio=N (the same fixed priority) applies to both.
-static void setThreadPriority(const char* what) {
+static void setThreadPriority(const char* what, bool allowFixed = true) {
     const char* q = getenv("HAKIOS_METAL_WAITER_QOS");
     const char* wp = getenv("HAKIOS_METAL_WAITER_PRIO");
-    const int prio = wp != nullptr && wp[0] != 0 ? atoi(wp) : 0;
+    const int prio = allowFixed && wp != nullptr && wp[0] != 0 ? atoi(wp) : 0;
     bool fixed = false;
     if (prio > 0) {
         // (metal_wprio=N) A fixed priority N, as CoreAnimation's render threads have theirs (54, 55). The class below
@@ -895,7 +913,7 @@ static void setThreadPriority(const char* what) {
     if (!fixed && (q == nullptr || q[0] != '0')) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 }
 #else
-static void setThreadPriority(const char*) {}
+static void setThreadPriority(const char*, bool = true) {}
 #endif
 
 // metal_async_submit's account, one for the process: a line every 5 s it was used
@@ -954,6 +972,62 @@ struct AsyncStats {
 
 void noteAsyncFenceWait() { AsyncStats::get().wait(); }
 
+// the fence-to-handlers-done account of the fps line: all the buffers of the process since the last report
+static std::atomic<uint64_t> gHandlerN{0}, gHandlerTotalNs{0}, gHandlerMaxNs{0};
+
+void noteHandlerLatency(int64_t ns) {
+    if (ns < 0) ns = 0;
+    gHandlerN++;
+    gHandlerTotalNs += uint64_t(ns);
+    uint64_t m = gHandlerMaxNs.load();
+    while (uint64_t(ns) > m && !gHandlerMaxNs.compare_exchange_weak(m, uint64_t(ns))) {}
+}
+
+void takeHandlerStats(uint64_t* n, uint64_t* totalNs, uint64_t* maxNs) {
+    *n = gHandlerN.exchange(0);
+    *totalNs = gHandlerTotalNs.exchange(0);
+    *maxNs = gHandlerMaxNs.exchange(0);
+}
+
+// HAKIOS_METAL_HANDLER_THREAD=1/0; unset: on when the waiter has a fixed priority (metal_wprio), off otherwise
+static bool handlerThreadWanted() {
+    const char* e = getenv("HAKIOS_METAL_HANDLER_THREAD");
+    if (e != nullptr && e[0] != 0) return e[0] != '0';
+    const char* wp = getenv("HAKIOS_METAL_WAITER_PRIO");
+    return wp != nullptr && wp[0] != 0 && atoi(wp) > 0;
+}
+
+static void logHandlerThreadOnce() {
+    static std::atomic<bool> said{false};
+    if (said.exchange(true)) return;
+    const char* wp = getenv("HAKIOS_METAL_WAITER_PRIO");
+    const int prio = wp != nullptr && wp[0] != 0 ? atoi(wp) : 0;
+    const char* q = getenv("HAKIOS_METAL_WAITER_QOS");
+    const char* qos = q != nullptr && q[0] == '0' ? "unchanged" : "USER_INTERACTIVE (the class, never the fixed priority)";
+    char waiter[96];
+    if (prio > 0) snprintf(waiter, sizeof(waiter), "fixed priority %d", prio);
+    else snprintf(waiter, sizeof(waiter), "QoS %s", q != nullptr && q[0] == '0' ? "unchanged" : "USER_INTERACTIVE");
+    fprintf(stderr, "HakiosMetal: handler thread: on (waiter at %s, handlers at QoS %s)\n", waiter, qos);
+}
+
+void CommandQueue::handlerLoop(std::shared_ptr<HandlerState> hs) {
+    setThreadPriority("the completion handler thread", false);
+    std::unique_lock<std::mutex> g(hs->m);
+    for (;;) {
+        hs->cv.wait(g, [&] { return hs->quit || !hs->q.empty(); });
+        if (hs->q.empty()) return;   // quitting, and nothing left to run: the queue's destructor, after the waiter's end
+        HandlerItem it = std::move(hs->q.front());
+        hs->q.pop_front();
+        g.unlock();
+        it.cb->runHandlers();
+        // The buffer let go of first, then the queue: it may be the last reference, and the queue's destructor then runs on this
+        // thread, which it cannot join (it detaches it). HS is ours, so nothing of the queue is read after this.
+        it.cb.reset();
+        it.self.reset();
+        g.lock();
+    }
+}
+
 // --- CommandQueue -----------------------------------------------------------------------------------------------
 
 std::shared_ptr<CommandQueue> CommandQueue::make(Gpu& gpu, std::string* why) {
@@ -975,6 +1049,11 @@ std::shared_ptr<CommandQueue> CommandQueue::make(Gpu& gpu, std::string* why) {
     {
         const char* as = getenv("HAKIOS_METAL_ASYNC_SUBMIT");   // (the plug-in's boot-arg metal_async_submit=1)
         q->asyncSubmit_ = as != nullptr && as[0] != 0 && as[0] != '0';
+    }
+    if (handlerThreadWanted()) {
+        logHandlerThreadOnce();
+        q->hs_ = std::make_shared<HandlerState>();
+        q->handlerThread_ = std::thread([hs = q->hs_] { CommandQueue::handlerLoop(hs); });
     }
     q->thread_ = std::thread([p = q.get(), orphaned = q->orphaned_] { p->waiter(orphaned); });
     const char* pre = getenv("HAKIOS_METAL_PREFILL");
@@ -1148,6 +1227,22 @@ CommandQueue::~CommandQueue() {
     } else if (thread_.joinable()) {
         thread_.join();
     }
+    if (hs_ != nullptr) {
+        // (the waiter is over: nothing more is pushed. What is still queued runs first -- each such buffer holds the queue, so
+        // this is only reached with the queue empty, but the thread would drain it all the same)
+        {
+            std::lock_guard<std::mutex> g(hs_->m);
+            hs_->quit = true;
+        }
+        hs_->cv.notify_all();
+        if (handlerThread_.get_id() == std::this_thread::get_id()) {
+            // the last reference went inside a completion handler, on the handler thread: it cannot join itself; it returns
+            // once the handler that is running does, reading only HS_ (which it holds)
+            handlerThread_.detach();
+        } else if (handlerThread_.joinable()) {
+            handlerThread_.join();
+        }
+    }
     idle_.clear();
     gpu_.closeQueue(id_);
 }
@@ -1297,8 +1392,9 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     memcpy(cb->commands_->cpu(), w.data() + from, 4 * (w.size() - from));
     std::unique_lock<std::mutex> g(lock_);  // the fences of one queue are handed out in commit order
     const bool async = asyncSubmit_;
-    const bool onOwnThreads = thread_.get_id() == std::this_thread::get_id() || submitThread_.get_id() == std::this_thread::get_id();
-    if (inflightLimit_ != 0 && !onOwnThreads) {   // (not on the waiter's or the submitter's own thread: a handler's commit)
+    const bool onOwnThreads = thread_.get_id() == std::this_thread::get_id() || submitThread_.get_id() == std::this_thread::get_id() ||
+                              handlerThread_.get_id() == std::this_thread::get_id();
+    if (inflightLimit_ != 0 && !onOwnThreads) {   // (not on the waiter's, the handler thread's or the submitter's own thread: a handler's commit)
         // (back-pressure: the waiter notifies as each buffer completes. A buffer waited for 2 s is given anyway.)
         changed_.wait_for(g, std::chrono::seconds(2), [this] { return quit_ || inFlight_.size() + pendingSubmits_ < inflightLimit_; });
     }
@@ -1451,7 +1547,9 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
             g.unlock();
         }
         finishFrom_ = gpu_.transport().nowNs();
-        cb->finish(e == 0 ? CommandBuffer::kCompleted : CommandBuffer::kError, !poisoned);
+        const bool split = hs_ != nullptr;
+        if (split) cb->completeGpu(e == 0 ? CommandBuffer::kCompleted : CommandBuffer::kError, !poisoned);   // (the handlers: the handler thread's)
+        else cb->finish(e == 0 ? CommandBuffer::kCompleted : CommandBuffer::kError, !poisoned);
         finishTo_ = gpu_.transport().nowNs();
         g.lock();
         inFlight_.pop_front();
@@ -1466,6 +1564,15 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
             cb->earlyBos_.clear();
         }
         g.unlock();
+        if (split) {
+            // to the handler thread, in the order of the fences (this is the only pusher), each holding its buffer and the queue; the
+            // waiter touches nothing of the buffer from here
+            {
+                std::lock_guard<std::mutex> hg(hs_->m);
+                hs_->q.push_back(HandlerItem{cb, self});
+            }
+            hs_->cv.notify_one();
+        }
         // The buffer let go of first (its stamps go back to the queue's pool, which SELF keeps), then the queue: SELF
         // may be the last reference, and the queue's destructor then runs here, on this thread, and says so through
         // ORPHANED -- after which nothing of the queue may be touched.

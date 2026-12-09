@@ -576,3 +576,203 @@ TEST(async_submit_a_synchronous_commit_waits_for_pending_ones) {
     CHECK_EQ(static_cast<uint8_t*>(b->contents())[0], 77);
     q.reset();
 }
+
+// --- the handler thread (HAKIOS_METAL_HANDLER_THREAD): the waiter completes a buffer and the queue's handler thread runs its handlers -------
+
+namespace {
+// the variable set for the queues made in its scope, put back after
+struct HandlerThreadEnv {
+    explicit HandlerThreadEnv(const char* v) { setenv("HAKIOS_METAL_HANDLER_THREAD", v, 1); }
+    ~HandlerThreadEnv() { unsetenv("HAKIOS_METAL_HANDLER_THREAD"); }
+};
+}  // namespace
+
+TEST(handler_thread_runs_scheduled_before_completed_and_keeps_the_commit_order) {
+    for (int on = 0; on < 2; on++) {
+        for (int async = 0; async < 2; async++) {
+            HandlerThreadEnv env(on ? "1" : "0");
+            Rig r(true, 100);
+            r.queue->setAsyncSubmit(async != 0);
+            auto b = buffer(r, 65536);
+            const int n = 300;
+            std::mutex m;
+            std::vector<int> order, schedOrder;
+            std::set<std::thread::id> threads;
+            std::atomic<int> bad{0};
+            std::vector<std::unique_ptr<std::atomic<bool>>> schedDone;
+            for (int i = 0; i < n; i++) schedDone.push_back(std::make_unique<std::atomic<bool>>(false));
+            std::vector<std::shared_ptr<CommandBuffer>> all;
+            for (int i = 0; i < n; i++) {
+                auto cb = r.queue->commandBuffer();
+                cb->fill(*b, 4 * (i % 1000), 4, uint8_t(i));
+                std::atomic<bool>* flag = schedDone[i].get();
+                cb->onScheduled([flag, i](CommandBuffer&) {
+                    if (i % 7 == 0) std::this_thread::sleep_for(std::chrono::microseconds(300));
+                    flag->store(true);
+                });
+                cb->addCompletedHandler([&, flag, i](CommandBuffer& c) {
+                    if (!flag->load()) bad++;
+                    if (c.status() != CommandBuffer::kCompleted) bad++;
+                    std::lock_guard<std::mutex> g(m);
+                    order.push_back(i);
+                    threads.insert(std::this_thread::get_id());
+                });
+                cb->commit();
+                all.push_back(cb);
+            }
+            for (auto& cb : all) cb->waitUntilCompleted();
+            CHECK_EQ(bad.load(), 0);
+            CHECK_EQ(order.size(), size_t(n));
+            bool inOrder = true;
+            for (int i = 0; i < int(order.size()); i++) inOrder = inOrder && order[i] == i;
+            CHECK(inOrder);
+            CHECK_EQ(threads.size(), size_t(1));   // (one thread runs a queue's handlers either way)
+            CHECK(threads.count(std::this_thread::get_id()) == 0);
+        }
+    }
+}
+
+TEST(handler_thread_waiter_does_not_wait_for_a_slow_handler) {
+    // with the thread on, the next buffer completes (its status is set) while the first's handler is still running; the waiters of both
+    // wake only after their own handlers
+    HandlerThreadEnv env("1");
+    Rig r(true, 0);
+    auto b = buffer(r, 4096);
+    std::atomic<bool> release{false}, firstDone{false}, secondRan{false};
+    auto c1 = r.queue->commandBuffer();
+    c1->fill(*b, 0, 4, 1);
+    c1->addCompletedHandler([&](CommandBuffer&) {
+        for (int i = 0; i < 5000 && !release.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        firstDone.store(true);
+    });
+    c1->commit();
+    auto c2 = r.queue->commandBuffer();
+    c2->fill(*b, 4, 4, 2);
+    c2->addCompletedHandler([&](CommandBuffer&) { secondRan.store(firstDone.load()); });
+    c2->commit();
+    for (int i = 0; i < 5000 && c2->status() != CommandBuffer::kCompleted; i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(c2->status() == CommandBuffer::kCompleted);   // (the GPU's end of it is done)
+    CHECK(!firstDone.load());                            // (the first's handler still holds the thread)
+    release.store(true);
+    c2->waitUntilCompleted();
+    CHECK(firstDone.load());
+    CHECK(secondRan.load());   // (the second's handler began after the first's returned)
+    c1->waitUntilCompleted();
+}
+
+TEST(wait_until_completed_returns_after_the_handlers_in_either_mode) {
+    for (int on = 0; on < 2; on++) {
+        HandlerThreadEnv env(on ? "1" : "0");
+        Rig r(true, 200);
+        auto b = buffer(r, 4096);
+        for (int i = 0; i < 50; i++) {
+            std::atomic<int> ran{0};
+            auto cb = r.queue->commandBuffer();
+            cb->fill(*b, 0, 4, uint8_t(i));
+            cb->addCompletedHandler([&](CommandBuffer&) {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                ran.fetch_add(1);
+            });
+            cb->addCompletedHandler([&](CommandBuffer&) { ran.fetch_add(1); });
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK_EQ(ran.load(), 2);
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+        }
+        auto never = r.queue->commandBuffer();
+        never->waitUntilCompleted();   // (not committed: returns)
+    }
+}
+
+TEST(handler_thread_a_queue_let_go_of_inside_its_last_handler) {
+    for (int on = 0; on < 2; on++) {
+        HandlerThreadEnv env(on ? "1" : "0");
+        auto f = std::make_unique<FakeGpu>(true, 100, true);
+        auto gpu = std::make_unique<Gpu>(std::move(f));
+        std::string why;
+        auto b = newBuffer(*gpu, 4096, &why);
+        CHECK(b != nullptr);
+        for (int round = 0; round < 20; round++) {
+            std::atomic<int> done{0};
+            std::weak_ptr<CommandQueue> weak;
+            {
+                auto queue = CommandQueue::make(*gpu, &why);
+                weak = queue;
+                // the handler owns the caller's only reference to the queue: when it returns the handler's buffer and the thread's let go
+                auto holder = std::make_shared<std::shared_ptr<CommandQueue>>(queue);
+                auto cb = queue->commandBuffer();
+                cb->fill(*b, 0, 4, uint8_t(round));
+                cb->addCompletedHandler([holder, &done](CommandBuffer&) {
+                    holder->reset();
+                    done.fetch_add(1);
+                });
+                cb->commit();
+            }   // (the caller's references go here, the queue's last in the handler or after it)
+            for (int spin = 0; spin < 3000 && !(done.load() == 1 && weak.expired()); spin++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            CHECK_EQ(done.load(), 1);
+            CHECK(weak.expired());   // (and destroyed, on whichever thread was last)
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));   // (a detached thread's last lines)
+    }
+}
+
+TEST(handler_thread_shutdown_runs_the_handlers_still_pending) {
+    for (int on = 0; on < 2; on++) {
+        HandlerThreadEnv env(on ? "1" : "0");
+        auto f = std::make_unique<FakeGpu>(true, 0, true);
+        auto gpu = std::make_unique<Gpu>(std::move(f));
+        std::string why;
+        auto b = newBuffer(*gpu, 65536, &why);
+        CHECK(b != nullptr);
+        const int n = 40;
+        std::mutex m;
+        std::vector<int> order;
+        std::weak_ptr<CommandQueue> weak;
+        {
+            auto queue = CommandQueue::make(*gpu, &why);
+            weak = queue;
+            for (int i = 0; i < n; i++) {
+                auto cb = queue->commandBuffer();
+                cb->fill(*b, 4 * i, 4, uint8_t(i));
+                cb->addCompletedHandler([&, i](CommandBuffer&) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));   // (handlers pile up behind each other)
+                    std::lock_guard<std::mutex> g(m);
+                    order.push_back(i);
+                });
+                cb->commit();
+            }
+        }   // the queue and every buffer let go of with the handlers pending: each buffer in flight holds the queue to its handlers' end
+        for (int spin = 0; spin < 5000 && !weak.expired(); spin++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(weak.expired());
+        std::lock_guard<std::mutex> g(m);
+        CHECK_EQ(order.size(), size_t(n));
+        bool inOrder = true;
+        for (int i = 0; i < int(order.size()); i++) inOrder = inOrder && order[i] == i;
+        CHECK(inOrder);
+    }
+}
+
+TEST(handler_thread_a_handler_may_commit_without_back_pressure) {
+    // inflight limit 1: a commit from the handler thread must not wait for the handler's own buffer to leave the queue
+    setenv("HAKIOS_METAL_INFLIGHT", "1", 1);
+    HandlerThreadEnv env("1");
+    Rig r(true, 0);
+    unsetenv("HAKIOS_METAL_INFLIGHT");
+    auto b = buffer(r, 4096);
+    std::atomic<int> chained{0};
+    std::shared_ptr<CommandBuffer> second;
+    auto cb = r.queue->commandBuffer();
+    cb->fill(*b, 0, 4, 1);
+    cb->addCompletedHandler([&](CommandBuffer&) {
+        second = r.queue->commandBuffer();
+        second->fill(*b, 4, 4, 2);
+        second->commit();
+        chained.fetch_add(1);
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK_EQ(chained.load(), 1);
+    second->waitUntilCompleted();
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1));
+}

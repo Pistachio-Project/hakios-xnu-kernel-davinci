@@ -340,6 +340,9 @@ private:
                      const uint32_t* immediates, const compute::Options& options);
     // the end of it, however it ends: the status, the handlers (which see that status), and only then the waiters
     void finish(Status s, bool recycle = true);
+    // finish's two halves (see command.cpp): the GPU's end of the buffer, and the completion handlers followed by the waiters' wake
+    void completeGpu(Status s, bool recycle);
+    void runHandlers();
     // (a buffer used twice in a row, as a draw's target and tables are, once: Gpu::submit merges a buffer's uses)
     void use(const Buffer& b, bool write) {
         const Bo* bo = &b.bo();
@@ -527,7 +530,7 @@ private:
     int64_t committedAt_ = 0, completedAt_ = 0;
     // the buffer's path, for a slow one (microsecond hops; see pathHops): when the caller asked to commit, the submission left (before
     // and after the driver's call), the handlers began; and the kernel's own times for the fence
-    int64_t commitCalledAt_ = 0, submitCallAt_ = 0, submitReturnAt_ = 0, handlersAt_ = 0;
+    int64_t commitCalledAt_ = 0, submitCallAt_ = 0, submitReturnAt_ = 0, handlersAt_ = 0, handlersDoneAt_ = 0;
     HakiosFenceTimes kernelTimes_{};
     int64_t prevFinishFrom_ = 0, prevFinishTo_ = 0;   // when the waiter was busy finishing the buffer before this one (handlers, slabs)
     struct PassEnd { uint32_t words, draws; };
@@ -547,6 +550,10 @@ public:
     bool pathHops(double out[13]) const;   // (10 hops, then the submissions ahead in the ring and of those another program's)
 private:
 };
+
+// the fence-to-handlers-done latency of every buffer, for the fps line (hakios_metal_handler_report): counters only, any thread
+void noteHandlerLatency(int64_t ns);
+void takeHandlerStats(uint64_t* n, uint64_t* totalNs, uint64_t* maxNs);
 
 // (metal_async_submit: a wait for a fence that was not yet there, counted for the 5 s line)
 void noteAsyncFenceWait();
@@ -722,6 +729,20 @@ private:
     // join: the thread is detached and the waiter, which holds this flag and not the queue, returns at once
     std::shared_ptr<bool> orphaned_ = std::make_shared<bool>(false);
     std::thread thread_;
+    // HAKIOS_METAL_HANDLER_THREAD (boot-arg metal_handler_thread; default on when metal_wprio is set): the waiter hands a completed buffer
+    // to this thread, which runs its completion handlers in commit order, and the waiter does not wait for them. Everything the
+    // thread uses is in HS_, which it holds itself: it never touches the queue except through the buffers it was given (each holds
+    // the queue), so a queue freed inside its last handler -- on this thread -- has nothing of its own left to read here.
+    struct HandlerItem { std::shared_ptr<CommandBuffer> cb; std::shared_ptr<CommandQueue> self; };
+    struct HandlerState {
+        std::mutex m;
+        std::condition_variable cv;
+        std::deque<HandlerItem> q;
+        bool quit = false;
+    };
+    static void handlerLoop(std::shared_ptr<HandlerState> hs);
+    std::shared_ptr<HandlerState> hs_;   // null: the waiter runs the handlers itself
+    std::thread handlerThread_;
 };
 
 }  // namespace hakios::metal

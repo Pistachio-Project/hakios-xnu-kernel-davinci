@@ -2646,6 +2646,9 @@ hm_own_cache_dir(const char *dir)
 		/* boot-arg metal_wprio=N: the completion waiter thread at fixed priority N (CoreAnimation's own threads have 54 and 55) instead of
 		 * the class USER_INTERACTIVE, which a daemon gets as USER_INITIATED, 37 (default: the class) */
 		if ((at = strstr(args, "metal_wprio=")) != NULL) setenv("HAKIOS_METAL_WAITER_PRIO", at + strlen("metal_wprio="), 1);
+		/* boot-arg metal_handler_thread=0/1: the completion handlers run on a thread of the queue's own (at the class USER_INTERACTIVE, not
+		 * metal_wprio's fixed priority) instead of on the waiter (default: on when metal_wprio is set, off otherwise) */
+		if ((at = strstr(args, "metal_handler_thread=")) != NULL) setenv("HAKIOS_METAL_HANDLER_THREAD", at[strlen("metal_handler_thread=")] == '0' ? "0" : "1", 1);
 		/* boot-arg metal_memlow_hold=N (default 0: as before): the texture cache's wipe when memory is short waits until the shortage has lasted N
 		 * seconds (see Gpu::recycleStats for what that risks; run 224603 panicked with the caches held) */
 		if ((at = strstr(args, "metal_memlow_hold=")) != NULL) {
@@ -7989,6 +7992,13 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				hm_print("fps: ... prewarm (metal_prewarm=%u): %llu texture allocations and %llu buffers served by memory made ahead in this "
 					 "window, %llu KB; %llu KB of texture memory still held for the first user\n", hm_prewarm_mb, texServed, poolServed,
 					 servedKb, heldKb);
+			}
+			{
+				unsigned long long hn, htotal, hmax;
+
+				hakios_metal_handler_report(&hn, &htotal, &hmax);
+				if (hn != 0) hm_print("fps: ... completion handlers: %llu buffers, fence to handlers done avg %.2f ms, max %.2f ms\n", hn,
+						      (double)htotal / hn / 1e6, (double)hmax / 1e6);
 			}
 			if (hm_async_free) {
 				unsigned long long closes, bytes, qmax, inl;

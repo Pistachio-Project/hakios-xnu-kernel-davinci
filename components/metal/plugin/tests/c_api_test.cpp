@@ -1275,3 +1275,41 @@ TEST(c_api_prewarm_thread_ends_with_its_device) {
     const std::string rm = "rm -rf " + std::string(dir);
     (void)system(rm.c_str());
 }
+
+namespace {
+// 46dae65a (the Pixel 4a port): the last owner of the queue let go inside a command buffer's completion, as the plug-in does when an
+// application released its MTLCommandQueue with a buffer still in flight (-[HakiosMetalCommandBuffer dealloc] releasing the queue in
+// hm_completed): the queue's destructor joining the thread it ran on
+struct LastOwner {
+    hakios_metal_queue* q;
+    std::atomic<int> done{0};
+};
+void freeQueueToo(hakios_metal_cb* cb, void* context) {
+    auto* o = static_cast<LastOwner*>(context);
+    hakios_metal_cb_free(cb);
+    hakios_metal_queue_free(o->q);
+    o->done.fetch_add(1);
+}
+}  // namespace
+
+TEST(c_api_a_queue_freed_inside_its_last_buffers_callback) {
+    for (int on = 0; on < 2; on++) {   // (the waiter's own thread, and the handler thread)
+        setenv("HAKIOS_METAL_HANDLER_THREAD", on ? "1" : "0", 1);
+        hakios_metal_device* d = hakios_metal_open_fake();
+        hakios_metal_buffer* b = hakios_metal_buffer_new(d, 4096);
+        for (int round = 0; round < 20; round++) {
+            LastOwner o;
+            o.q = hakios_metal_queue_new(d);
+            hakios_metal_cb* c = hakios_metal_cb_new(o.q);
+            hakios_metal_cb_fill(c, b, 0, 64, uint8_t(round));
+            hakios_metal_cb_commit(c, freeQueueToo, &o);
+            for (int spin = 0; spin < 2000 && o.done.load() == 0; spin++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            CHECK_EQ(o.done.load(), 1);
+        }
+        // (the queues are let go on threads of their own: give them the time to finish before the device closes)
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        hakios_metal_buffer_free(b);
+        hakios_metal_close(d);
+        unsetenv("HAKIOS_METAL_HANDLER_THREAD");
+    }
+}

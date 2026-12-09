@@ -102,6 +102,9 @@ void hakios_metal_queue_prewarm(hakios_metal_queue *queue);
 void hakios_metal_async_free_start(hakios_metal_device *d, unsigned mb);
 void hakios_metal_async_free_report(unsigned long long *closes, unsigned long long *bytes, unsigned long long *queue_max,
 				    unsigned long long *inline_frees);
+/* the tally since the last call of the command buffers' fence-to-handlers-done time (the waiter's return from the fence to the end of the
+ * completion handlers): buffers, the sum and the worst, ns; counters only, any thread. Logged: "handler thread: on (...)" once */
+void hakios_metal_handler_report(unsigned long long *n, unsigned long long *total_ns, unsigned long long *max_ns);
 void hakios_metal_pool_counts(unsigned *given, unsigned *shared, unsigned *full, unsigned *big, unsigned *prefilled, unsigned *refills);
 /* the oldest stage-cache miss not yet told, into BUF (1 when there was one, 0 when none) */
 int hakios_metal_cache_note(char *buf, size_t size);
