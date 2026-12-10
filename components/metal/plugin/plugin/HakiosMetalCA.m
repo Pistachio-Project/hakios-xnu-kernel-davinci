@@ -92,6 +92,7 @@
 #include <fcntl.h>
 #include <notify.h>
 #include <dispatch/dispatch.h>
+#include <os/lock.h>
 #import <Metal/Metal.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -1932,6 +1933,33 @@ hm_dump_refused(const char *label, id function)
 	hm_dump_function(label, function, "metal_dump=refused", NULL, 0);
 }
 
+#define HM_FN_MEMO_MAX 1024
+@interface HMFnMemoEntry : NSObject {
+@public
+	id library;             /* retained: the pointer in the key stays this library's */
+	id value;               /* retained: the function (nil for a declaration entry) */
+	NSData *air;            /* a declaration entry: the function's AIR hash, or nil */
+	NSArray *declared;      /* a declaration entry: the function's MTLFunctionConstants by index */
+	BOOL replayed;          /* made by the replay thread, not by a call (for the line's "replay hits") */
+	unsigned long long stamp;
+}
+- (BOOL)valueIsSet;
+@end
+@implementation HMFnMemoEntry
+- (BOOL)valueIsSet
+{
+	return value != nil;
+}
+- (void)dealloc
+{
+	[library release];
+	[value release];
+	[declared release];
+	[air release];
+	[super dealloc];
+}
+@end
+
 @implementation HakiosMetalDevice
 
 /* Declared at +load because Metal loads this bundle and is therefore already in the process; -initWithAcceleratorPort:
@@ -2078,8 +2106,12 @@ hm_fn_name(id self, SEL sel, NSString *name)
 	return f;
 }
 
+static id hm_fn_constants(id self, SEL sel, NSString *name, MTLFunctionConstantValues *values, NSError **error);
+static void hm_fn_async_install(Class library);
+
+/* the base class's call with the stand-ins (below: hm_fn_constants times it and memoises it) */
 static id
-hm_fn_constants(id self, SEL sel, NSString *name, MTLFunctionConstantValues *values, NSError **error)
+hm_fn_constants_stock(id self, SEL sel, NSString *name, MTLFunctionConstantValues *values, NSError **error)
 {
 	id f = hm_orig_fn_constants(self, sel, name, values, error);
 	NSString *other = hm_stand_in(name, f != nil);
@@ -2108,6 +2140,7 @@ hm_library_stand_ins(void)
 		if (a != NULL) hm_orig_fn_name = (id (*)(id, SEL, NSString *))method_setImplementation(a, (IMP)hm_fn_name);
 		if (b != NULL) hm_orig_fn_constants = (id (*)(id, SEL, NSString *, MTLFunctionConstantValues *, NSError **))
 			method_setImplementation(b, (IMP)hm_fn_constants);
+		if (library != Nil) hm_fn_async_install(library);
 	});
 }
 
@@ -2514,6 +2547,867 @@ hm_stitch_msg_uint(id object, const char *name)
 	return [object respondsToSelector:sel] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(object, sel) : 0;
 }
 static NSData *hm_stitch_data_of(id object);
+static unsigned hm_data_type_bytes(MTLDataType t);
+
+/*
+ * boot-arg metal_fn_memo (1 by default; metal_fn_memo=0: no memo, the measurement line stays; metal_fn_memo=2: verify).
+ * -[_MTLLibrary newFunctionWithName:constantValues:error:] has MTLCompilerService specialise the function at every call
+ * (backboardd's worker threads waited a median 80 ms for 62 such requests per run). A call is now keyed by the library, the
+ * function's name and the values of every constant the function declares, and a repeated key gets the function made before
+ * (retained once more: the method is a "new" one). The key is built only from what has been checked: the declared constants
+ * are read from an unspecialised -newFunctionWithName: of the same library (functionConstantsDictionary, sorted by index) and
+ * each one's value from the values object through -constantValueWithFunctionConstant:, called only after its type encoding
+ * said it takes an object and returns a pointer; a value of a width not known, or a method that is not what is expected, makes
+ * the call unkeyable and the base class's call is made as before. Entries hold a retain on their library, so a pointer in a key
+ * cannot be taken by another library while the entry lives; the memo is bounded to HM_FN_MEMO_MAX entries (least recently
+ * used first) and its lock is never held across a call into Metal. With metal_fn_memo=2 a hit makes the function afresh too
+ * and compares name and -specializationAirScript bytes, logs a difference once and returns the fresh function.
+ * -newFunctionWithDescriptor:error: and :completionHandler: are timed and memoised the same way (key: name, specializedName,
+ * options, constants; a descriptor with binary archives is not keyed; a hit on the handler form runs the handler later on a
+ * global queue). The library in a key is its function's AIR (a hash of the unspecialised bitcodeData) when it has one, so
+ * library objects of one content share entries; its pointer otherwise.
+ * The line, at most once in 5 s per process when something was asked:
+ * "fn constants: N calls, D distinct, H memo hits, X ms in the base call (max Y ms)".
+ */
+
+enum { HM_K_CONST, HM_K_DESC, HM_K_DASYNC, HM_K_N };   /* the three calls timed: ...constantValues:error:, ...Descriptor:error:, ...Descriptor:completionHandler: */
+static unsigned long long hm_fn_kcalls[HM_K_N], hm_fn_kus[HM_K_N], hm_fn_kmax[HM_K_N];
+static unsigned long long hm_fn_replay_hits, hm_fn_replay_built, hm_fn_hits, hm_fn_unkeyed, hm_fn_mismatch, hm_fn_verified, hm_fn_declUs, hm_fn_async_a;
+static os_unfair_lock hm_fn_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary *hm_fn_table;       /* key bytes (NSData) -> HMFnMemoEntry, under hm_fn_lock */
+static NSMutableSet *hm_fn_seen, *hm_fn_seen_nolib;   /* 128-bit hashes of the keys asked (with and without the library), under hm_fn_lock */
+static unsigned long long hm_fn_clock;
+
+static int
+hm_fn_memo_mode(void)
+{
+	static int mode = -1;
+
+	if (mode < 0) mode = hm_boot_arg_set("metal_fn_memo=0") ? 0 : hm_boot_arg_set("metal_fn_memo=2") ? 2 : 1;
+	return mode;
+}
+
+static void
+hm_fn_account(int kind, unsigned long long us)
+{
+	unsigned long long seen = __atomic_load_n(&hm_fn_kmax[kind], __ATOMIC_RELAXED);
+
+	__atomic_fetch_add(&hm_fn_kus[kind], us, __ATOMIC_RELAXED);
+	while (us > seen && !__atomic_compare_exchange_n(&hm_fn_kmax[kind], &seen, us, YES, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+/* why a call had no key (the counts go in the line, the first few are said with the function): */
+enum { HM_UK_CLASS, HM_UK_NAME, HM_UK_ARCHIVES, HM_UK_DECL, HM_UK_METHOD, HM_UK_WIDTH, HM_UK_WIDE, HM_UK_KEY, HM_UK_N };
+static const char *const hm_uk_names[HM_UK_N] = { "class", "name", "archives", "decl", "method", "width", "wide", "key" };
+static unsigned long long hm_uk_count[HM_UK_N];
+
+static void hm_fn_uk(int why, const char *name, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void
+hm_fn_uk(int why, const char *name, const char *fmt, ...)
+{
+	static unsigned told;
+	char detail[120];
+	va_list ap;
+
+	__atomic_fetch_add(&hm_uk_count[why], 1, __ATOMIC_RELAXED);
+	if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) >= 12) return;
+	va_start(ap, fmt);
+	vsnprintf(detail, sizeof(detail), fmt, ap);
+	va_end(ap);
+	hm_print("fn constants: unkeyable (%s): %s: %s\n", hm_uk_names[why], name != NULL ? name : "(nil)", detail);
+}
+
+/* the bytes of a function constant's value of type T for the key: every scalar and 2 to 4 component vector of 32 bits or less, at the size
+ * of its packed form (a 3-component vector is 3 components, not 4); 0 for what is not known */
+static unsigned
+hm_fn_type_bytes(MTLDataType t)
+{
+	switch (t) {
+	case MTLDataTypeInt3: case MTLDataTypeUInt3: case MTLDataTypeFloat3: return 12;
+	case MTLDataTypeInt4: case MTLDataTypeUInt4: case MTLDataTypeFloat4: return 16;
+	default: return hm_data_type_bytes(t);
+	}
+}
+
+static void
+hm_fn_report(void)
+{
+	static unsigned long long lastAt, lastCalls;
+	unsigned long long now = hm_stitch_now_us(), n[HM_K_N], total = 0, d, d2, entries;
+	char extra[640], uk[200] = "";
+	size_t used = 0;
+
+	for (int i = 0; i < HM_K_N; i++) {
+		n[i] = __atomic_load_n(&hm_fn_kcalls[i], __ATOMIC_RELAXED);
+		total += n[i];
+	}
+	total += __atomic_load_n(&hm_fn_async_a, __ATOMIC_RELAXED);
+	if (total == 0 || total == lastCalls || (lastAt != 0 && now - lastAt < 5000000ull)) return;
+	lastAt = now;
+	lastCalls = total;
+	os_unfair_lock_lock(&hm_fn_lock);
+	d = [hm_fn_seen count];
+	d2 = [hm_fn_seen_nolib count];
+	entries = [hm_fn_table count];
+	os_unfair_lock_unlock(&hm_fn_lock);
+	for (int i = 0; i < HM_UK_N; i++) {
+		unsigned long long c = __atomic_load_n(&hm_uk_count[i], __ATOMIC_RELAXED);
+
+		if (c != 0) used += (size_t)snprintf(uk + used, sizeof(uk) - used, "%s%s %llu", used ? ", " : "", hm_uk_names[i], c);
+	}
+	snprintf(extra, sizeof(extra), " [desc %llu calls %llu ms (max %llu), desc-async %llu calls %llu ms (max %llu), values-async %llu calls, %llu without the library, %llu unkeyable (%s), %llu ms in key lookups, replay hits %llu (built %llu), %llu verified, %llu mismatched, %llu entries%s]",
+		 n[HM_K_DESC], __atomic_load_n(&hm_fn_kus[HM_K_DESC], __ATOMIC_RELAXED) / 1000, __atomic_load_n(&hm_fn_kmax[HM_K_DESC], __ATOMIC_RELAXED) / 1000,
+		 n[HM_K_DASYNC], __atomic_load_n(&hm_fn_kus[HM_K_DASYNC], __ATOMIC_RELAXED) / 1000, __atomic_load_n(&hm_fn_kmax[HM_K_DASYNC], __ATOMIC_RELAXED) / 1000,
+		 __atomic_load_n(&hm_fn_async_a, __ATOMIC_RELAXED), d2, __atomic_load_n(&hm_fn_unkeyed, __ATOMIC_RELAXED), uk,
+		 __atomic_load_n(&hm_fn_declUs, __ATOMIC_RELAXED) / 1000, __atomic_load_n(&hm_fn_replay_hits, __ATOMIC_RELAXED), __atomic_load_n(&hm_fn_replay_built, __ATOMIC_RELAXED), __atomic_load_n(&hm_fn_verified, __ATOMIC_RELAXED),
+		 __atomic_load_n(&hm_fn_mismatch, __ATOMIC_RELAXED), entries,
+		 hm_fn_memo_mode() == 0 ? ", metal_fn_memo=0: off" : hm_fn_memo_mode() == 2 ? ", metal_fn_memo=2: verifying" : "");
+	hm_print("fn constants: %llu calls, %llu distinct, %llu memo hits, %llu ms in the base call (max %llu ms)%s\n",
+		 n[HM_K_CONST], d, __atomic_load_n(&hm_fn_hits, __ATOMIC_RELAXED), __atomic_load_n(&hm_fn_kus[HM_K_CONST], __ATOMIC_RELAXED) / 1000,
+		 __atomic_load_n(&hm_fn_kmax[HM_K_CONST], __ATOMIC_RELAXED) / 1000, extra);
+}
+
+/* inserts ADD under KEY (the table made when missing), evicting the least recently used above HM_FN_MEMO_MAX; what leaves
+ * is released here, after the lock */
+static void
+hm_fn_insert(NSData *key, HMFnMemoEntry *add)
+{
+	NSMutableArray *victims = [NSMutableArray array];
+
+	os_unfair_lock_lock(&hm_fn_lock);
+	if (hm_fn_table == nil) hm_fn_table = [[NSMutableDictionary alloc] init];
+	add->stamp = ++hm_fn_clock;
+	{
+		id old = [hm_fn_table objectForKey:key];
+
+		if (old != nil) [victims addObject:old];
+	}
+	[hm_fn_table setObject:add forKey:key];
+	while ([hm_fn_table count] > HM_FN_MEMO_MAX) {
+		id oldKey = nil;
+		unsigned long long oldest = ~0ull;
+
+		for (id k in hm_fn_table) {
+			HMFnMemoEntry *x = [hm_fn_table objectForKey:k];
+
+			if (x->stamp < oldest) {
+				oldest = x->stamp;
+				oldKey = k;
+			}
+		}
+		if (oldKey == nil) break;
+		[victims addObject:[hm_fn_table objectForKey:oldKey]];
+		[hm_fn_table removeObjectForKey:oldKey];
+	}
+	os_unfair_lock_unlock(&hm_fn_lock);
+	[victims removeAllObjects];
+}
+
+/* a memoised function for KEY, retained, or nil */
+static id
+hm_fn_lookup(NSData *key)
+{
+	HMFnMemoEntry *e;
+	id hit = nil;
+	BOOL replayed = NO;
+
+	os_unfair_lock_lock(&hm_fn_lock);
+	e = [hm_fn_table objectForKey:key];
+	if (e != nil && e->value != nil) {
+		e->stamp = ++hm_fn_clock;
+		hit = [e->value retain];
+		replayed = e->replayed;
+	}
+	os_unfair_lock_unlock(&hm_fn_lock);
+	if (replayed) __atomic_fetch_add(&hm_fn_replay_hits, 1, __ATOMIC_RELAXED);
+	return hit;
+}
+
+/* YES when KEY has a function in the memo (the replay's look, which is no use of it) and the table's size */
+static BOOL
+hm_fn_has(NSData *key, NSUInteger *size)
+{
+	BOOL has;
+
+	os_unfair_lock_lock(&hm_fn_lock);
+	has = [[hm_fn_table objectForKey:key] valueIsSet];
+	*size = [hm_fn_table count];
+	os_unfair_lock_unlock(&hm_fn_lock);
+	return has;
+}
+
+static void
+hm_fn_store(NSData *key, id library, id function, BOOL replayed)
+{
+	HMFnMemoEntry *add = [[HMFnMemoEntry alloc] init];
+
+	add->library = [library retain];
+	add->value = [function retain];
+	add->replayed = replayed;
+	hm_fn_insert(key, add);
+	[add release];
+}
+
+/* The declaration entry of (LIBRARY, NAME): its MTLFunctionConstants sorted by index, and the library's content identity
+ * for this function: a 128-bit hash of the unspecialised function's bitcodeData (*AIR; nil when it has none), so that the
+ * same function in two library objects made from the same bytes is one key. NIL result, *OK = NO: not usable. */
+static NSArray *
+hm_fn_declared(id library, NSString *name, BOOL *ok, NSData **air)
+{
+	uintptr_t ptr = (uintptr_t)library;
+	NSMutableData *id_ = [NSMutableData dataWithBytes:"D" length:1];
+	NSArray *result = nil;
+	NSData *hash = nil;
+	HMFnMemoEntry *e;
+	unsigned long long t0;
+
+	*ok = NO;
+	*air = nil;
+	[id_ appendBytes:&ptr length:sizeof(ptr)];
+	[id_ appendData:[name dataUsingEncoding:NSUTF8StringEncoding]];
+	os_unfair_lock_lock(&hm_fn_lock);
+	e = [hm_fn_table objectForKey:id_];
+	if (e != nil) {
+		e->stamp = ++hm_fn_clock;
+		result = [[e->declared retain] autorelease];
+		hash = [[e->air retain] autorelease];
+	}
+	os_unfair_lock_unlock(&hm_fn_lock);
+	if (e != nil) {
+		*ok = YES;
+		*air = hash;
+		return result;
+	}
+	if (hm_orig_fn_name == NULL) return nil;
+	t0 = hm_stitch_now_us();
+	id fn = hm_orig_fn_name(library, @selector(newFunctionWithName:), name);   /* unspecialised: no compiler */
+	NSDictionary *dict = nil;
+
+	if (fn != nil && hm_stitch_returns(fn, @selector(functionConstantsDictionary), '@')) dict = [fn functionConstantsDictionary];
+	if (dict != nil && [dict isKindOfClass:[NSDictionary class]]) {
+		NSMutableArray *list = [NSMutableArray array];
+		BOOL good = YES;
+
+		for (id c in [dict allValues]) {
+			if (![c respondsToSelector:@selector(index)] || ![c respondsToSelector:@selector(type)]) good = NO;
+			[list addObject:c];
+		}
+		if (good) {
+			[list sortUsingComparator:^NSComparisonResult(id a, id b) {
+				NSUInteger x = [(MTLFunctionConstant *)a index], y = [(MTLFunctionConstant *)b index];
+				return x < y ? NSOrderedAscending : x > y ? NSOrderedDescending : NSOrderedSame;
+			}];
+			result = list;
+		}
+	}
+	if (result != nil) {
+		NSData *bitcode = hm_stitch_data_of(hm_stitch_msg(fn, "bitcodeData"));
+
+		if ([bitcode length] != 0) {
+			uint64_t h[2];
+
+			stitch_hash([bitcode bytes], [bitcode length], h);
+			hash = [NSData dataWithBytes:h length:sizeof(h)];
+		}
+	}
+	[fn release];
+	__atomic_fetch_add(&hm_fn_declUs, hm_stitch_now_us() - t0, __ATOMIC_RELAXED);
+	if (result == nil) return nil;
+	*ok = YES;
+	*air = hash;
+	{
+		HMFnMemoEntry *add = [[HMFnMemoEntry alloc] init];
+
+		add->library = [library retain];
+		add->declared = [result copy];
+		add->air = [hash retain];
+		hm_fn_insert(id_, add);
+		[add release];
+	}
+	return result;
+}
+
+enum { HM_FS_AIR, HM_FS_NAME, HM_FS_SPEC, HM_FS_CONSTS, HM_FS_N };   /* why a call was not recorded as a recipe */
+static const char *const hm_fs_names[HM_FS_N] = { "noair", "name", "spec", "constants" };
+static unsigned long long hm_fs_count[HM_FS_N];
+
+/* The key of the call into KEY / NOLIB (the same without the library's identity, for the distinct count); NO when the
+ * values cannot be read with certainty. The library's identity is the hash of the function's AIR when it has one (two
+ * library objects of one content share entries), its pointer otherwise (the entry's retain keeps the pointer's owner).
+ * DESC: a descriptor's call (SPEC its specializedName, OPTIONS its options) rather than the name's. */
+static BOOL
+hm_fn_key(id library, NSString *name, id values, BOOL desc, NSString *spec, NSUInteger options, struct stitch_key *key, struct stitch_key *nolib, struct fn_recipe *rec)
+{
+	SEL valueSel = sel_getUid("constantValueWithFunctionConstant:");
+	BOOL ok = NO, usable = YES;
+	NSData *air = nil;
+	NSArray *declared = hm_fn_declared(library, name, &ok, &air);
+	const char *utf8 = [name UTF8String];
+
+	if (!ok || utf8 == NULL) {
+		hm_fn_uk(HM_UK_DECL, utf8, "no usable declaration (the library has no such function, or its constants dictionary is not usable)");
+		return NO;
+	}
+	if ([declared count] != 0 && values != nil) {
+		/* the method must take (id) and return a pointer, or it is not called */
+		Method m = class_getInstanceMethod(object_getClass(values), valueSel);
+		char arg[16] = "";
+
+		if (m == NULL || method_getNumberOfArguments(m) != 3) usable = NO;
+		else {
+			method_getArgumentType(m, 2, arg, sizeof(arg));
+			if (arg[0] != '@' || !hm_stitch_returns(values, valueSel, '^')) usable = NO;
+		}
+	}
+	if (!usable) {
+		hm_fn_uk(HM_UK_METHOD, utf8, "constantValueWithFunctionConstant: on %s is not (id) -> pointer", class_getName(object_getClass(values)));
+		return NO;
+	}
+	stitch_fn_key_begin(key, air != nil ? 0 : (uintptr_t)library, utf8);
+	stitch_fn_key_begin(nolib, 0, utf8);
+	/* the recipe the replay can rebuild this call from (only the constants given are kept): only for a function with an AIR
+	 * identity and a short name, with at most FN_RECIPE_CONSTS constants given; the reason is counted when there is none */
+	memset(rec, 0, sizeof(*rec));
+	rec->kind = desc ? 1 : 0;
+	if (air == nil || [air length] != sizeof(rec->air)) {
+		rec->kind = 0xff;
+		__atomic_fetch_add(&hm_fs_count[HM_FS_AIR], 1, __ATOMIC_RELAXED);
+	} else if (strlen(utf8) >= FN_RECIPE_NAME) {
+		rec->kind = 0xff;
+		__atomic_fetch_add(&hm_fs_count[HM_FS_NAME], 1, __ATOMIC_RELAXED);
+	} else if (strlen([spec UTF8String] ?: "") >= FN_RECIPE_NAME) {
+		rec->kind = 0xff;
+		__atomic_fetch_add(&hm_fs_count[HM_FS_SPEC], 1, __ATOMIC_RELAXED);
+	} else if ([declared count] > 255) {
+		rec->kind = 0xff;
+		__atomic_fetch_add(&hm_fs_count[HM_FS_CONSTS], 1, __ATOMIC_RELAXED);
+	}
+	if (rec->kind != 0xff) {
+		memcpy(rec->air, [air bytes], sizeof(rec->air));
+		strcpy(rec->name, utf8);
+		if (spec != nil) strcpy(rec->spec, [spec UTF8String]);
+		rec->options = options;
+		rec->ndecl = (uint8_t)[declared count];
+	}
+	stitch_key_str(key, air != nil ? "air" : "ptr");
+	if (air != nil) stitch_key_bytes(key, [air bytes], [air length]);
+	for (id c in declared) {
+		const void *v = NULL;
+		unsigned bytes = hm_fn_type_bytes((MTLDataType)[(MTLFunctionConstant *)c type]);
+
+		if (bytes == 0) {
+			hm_fn_uk(HM_UK_WIDTH, utf8, "constant %lu of data type %lu: width not known", (unsigned long)[(MTLFunctionConstant *)c index], (unsigned long)[(MTLFunctionConstant *)c type]);
+			return NO;
+		}
+		if (bytes > 16) {
+			hm_fn_uk(HM_UK_WIDE, utf8, "constant %lu of data type %lu: %u bytes", (unsigned long)[(MTLFunctionConstant *)c index], (unsigned long)[(MTLFunctionConstant *)c type], bytes);
+			return NO;
+		}
+		if (values != nil) v = ((const void *(*)(id, SEL, id))objc_msgSend)(values, valueSel, c);
+		if (rec->kind != 0xff && v != NULL) {
+			NSUInteger index = [(MTLFunctionConstant *)c index], type = [(MTLFunctionConstant *)c type];
+
+			if (rec->nconst >= FN_RECIPE_CONSTS || index > 65535 || type > 65535) {
+				rec->kind = 0xff;
+				__atomic_fetch_add(&hm_fs_count[HM_FS_CONSTS], 1, __ATOMIC_RELAXED);
+			} else {
+				struct fn_recipe_const *rc = &rec->c[rec->nconst++];
+
+				rc->index = (uint16_t)index;
+				rc->type = (uint16_t)type;
+				rc->length = (uint8_t)bytes;
+				memcpy(rc->bytes, v, bytes);
+			}
+		}
+		if (stitch_fn_key_value(key, [(MTLFunctionConstant *)c index], [(MTLFunctionConstant *)c type], v, bytes) != 0 ||
+		    stitch_fn_key_value(nolib, [(MTLFunctionConstant *)c index], [(MTLFunctionConstant *)c type], v, bytes) != 0) {
+			hm_fn_uk(HM_UK_KEY, utf8, "key refused a value");
+			return NO;
+		}
+	}
+	if (desc) {
+		stitch_key_str(key, "desc");
+		stitch_key_str(key, [spec UTF8String]);
+		stitch_key_u64(key, options);
+		stitch_key_str(nolib, "desc");
+		stitch_key_str(nolib, [spec UTF8String]);
+		stitch_key_u64(nolib, options);
+	}
+	return !key->failed && !nolib->failed;
+}
+
+/*
+ * The specialisation replay (boot-arg metal_fn_replay, on when metal_fn_memo is on; metal_fn_replay=0: off). Metal's first
+ * specialisation of a function is MTLCompilerService's work, seconds of it per boot for the same functions (backboardd waited
+ * 24 s in a run). Every call that returned a function is recorded as a recipe (stitch_cache.h: struct fn_recipe) in
+ * HAKIOS_METAL_CACHE/functions/PROCESS.list, rewritten 5 s after a change; the next boot, the first time a process sees a
+ * library, a serial utility-priority queue rebuilds the recipes whose function (name and AIR hash) that library has: with
+ * public API (MTLFunctionConstantValues setConstantValue:, MTLFunctionDescriptor), through the ORIGINAL stock method, so that
+ * what the memo gets is a real function of Apple's own path. A recipe whose key the memo has is skipped; the replay stops
+ * 16 entries short of the memo's bound. A live call that asks for a key being built may build it too (duplicate work, never
+ * a wrong answer). Verification (metal_fn_memo=2) compares hits on replayed entries as on any other.
+ */
+static struct fn_recipe *hm_fr_list;
+static uint32_t hm_fr_n;
+static NSMutableArray *hm_fr_keys;          /* per slot: the key's NSData once a call or the replay computed it, else NSNull */
+static NSMutableDictionary *hm_fr_index;    /* key -> NSNumber slot */
+static BOOL hm_fr_dirty, hm_fr_scheduled;
+static char hm_fr_process[64];
+
+static BOOL
+hm_fn_replay_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) on = hm_fn_memo_mode() != 0 && !hm_boot_arg_set("metal_fn_replay=0") ? 1 : 0;
+	return on;
+}
+
+static dispatch_queue_t
+hm_fr_queue(void)
+{
+	static dispatch_queue_t q;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		q = dispatch_queue_create("hakios.fn-replay", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+	});
+	return q;
+}
+
+/* the functions directory (NULL: no cache directory, nothing is recorded or replayed); loads the file once */
+static const char *
+hm_fr_dir(void)
+{
+	static char dir[512];
+	static BOOL ok;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		struct fn_recipe *list = NULL;
+		uint32_t n = 0, kept = 0;
+		const char *why = "";
+		const char *prog = getprogname();
+
+		ok = hm_fn_replay_on() && prog != NULL && stitch_cache_subdir(getenv("HAKIOS_METAL_CACHE"), "functions", dir, sizeof(dir)) == 0;
+		if (!ok) return;
+		strlcpy(hm_fr_process, prog, sizeof(hm_fr_process));
+		hm_fr_list = (struct fn_recipe *)calloc(FN_RECIPE_MAX, sizeof(struct fn_recipe));
+		hm_fr_keys = [[NSMutableArray alloc] init];
+		hm_fr_index = [[NSMutableDictionary alloc] init];
+		if (hm_fr_list == NULL) {
+			ok = NO;
+			return;
+		}
+		if (fn_recipes_load(dir, hm_fr_process, hm_stitch_os_build(), &list, &n, &why) == 0) {
+			for (uint32_t i = 0; i < n; i++) {
+				if (++list[i].age >= FN_RECIPE_MAX_AGE) continue;   /* not used by a live call for FN_RECIPE_MAX_AGE boots */
+				hm_fr_list[kept++] = list[i];
+				[hm_fr_keys addObject:[NSNull null]];
+			}
+			free(list);
+			hm_fr_n = kept;
+			hm_print("fn replay: %u recipes recorded by earlier boots (%u dropped as unused)\n", kept, n - kept);
+		} else if (strcmp(why, "nofile") != 0) {
+			hm_print("fn replay: recipes not used: %s\n", why);
+		}
+	});
+	return ok ? dir : NULL;
+}
+
+/* a live call used RECIPE (whose key is KEY): it is kept (age 0), or added; saved a little later */
+static void
+hm_fr_touch(NSData *key, NSData *recipe)
+{
+	const struct fn_recipe *rec;
+	NSNumber *at;
+	BOOL schedule = NO;
+
+	if (key == nil || [recipe length] != sizeof(struct fn_recipe) || hm_fr_dir() == NULL) return;
+	rec = (const struct fn_recipe *)[recipe bytes];
+	if (rec->kind == 0xff) return;
+	os_unfair_lock_lock(&hm_fn_lock);
+	at = [hm_fr_index objectForKey:key];
+	if (at == nil) {
+		uint32_t i;
+
+		for (i = 0; i < hm_fr_n; i++) {
+			if (fn_recipe_same(&hm_fr_list[i], rec)) break;
+		}
+		if (i == hm_fr_n) {
+			if (hm_fr_n < FN_RECIPE_MAX) {
+				hm_fr_n++;
+				[hm_fr_keys addObject:[NSNull null]];
+			} else {   /* full: the longest unused one goes */
+				uint32_t worst = 0;
+
+				for (uint32_t j = 1; j < hm_fr_n; j++) {
+					if (hm_fr_list[j].age > hm_fr_list[worst].age) worst = j;
+				}
+				i = worst;
+				if ([hm_fr_keys[i] isKindOfClass:[NSData class]]) [hm_fr_index removeObjectForKey:hm_fr_keys[i]];
+			}
+			hm_fr_list[i] = *rec;
+			hm_fr_list[i].age = 0;
+			hm_fr_dirty = YES;
+		}
+		hm_fr_keys[i] = key;
+		[hm_fr_index setObject:@(i) forKey:key];
+		at = @(i);
+	}
+	if (hm_fr_list[[at unsignedIntValue]].age != 0) {
+		hm_fr_list[[at unsignedIntValue]].age = 0;
+		hm_fr_dirty = YES;
+	}
+	if (hm_fr_dirty && !hm_fr_scheduled) schedule = hm_fr_scheduled = YES;
+	os_unfair_lock_unlock(&hm_fn_lock);
+	if (schedule) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), hm_fr_queue(), ^{
+			struct fn_recipe *copy;
+			uint32_t n;
+
+			os_unfair_lock_lock(&hm_fn_lock);
+			hm_fr_dirty = hm_fr_scheduled = NO;
+			n = hm_fr_n;
+			copy = (struct fn_recipe *)malloc((n != 0 ? n : 1) * sizeof(*copy));
+			if (copy != NULL) memcpy(copy, hm_fr_list, (size_t)n * sizeof(*copy));
+			os_unfair_lock_unlock(&hm_fn_lock);
+			if (copy != NULL) {
+				char why[120] = "";
+				size_t used = 0;
+				int rc = fn_recipes_save(hm_fr_dir(), hm_fr_process, hm_stitch_os_build(), copy, n);
+
+				for (int i = 0; i < HM_FS_N; i++) {
+					unsigned long long c = __atomic_load_n(&hm_fs_count[i], __ATOMIC_RELAXED);
+
+					if (c != 0) used += (size_t)snprintf(why + used, sizeof(why) - used, "%s%s %llu", used ? ", " : "", hm_fs_names[i], c);
+				}
+				if (rc != 0) hm_print("fn replay: the recipes could not be written (errno %d)\n", errno);
+				else hm_print("fn replay: wrote %u recipes (not recorded: %s)\n", n, used != 0 ? why : "none");
+			}
+			free(copy);
+		});
+	}
+}
+
+static void hm_fn_replay_seen(id library);
+
+/* the key's bytes (nil, counted, when not keyable) of a call, and the distinct counts noted */
+static NSData *
+hm_fn_make_key(id library, NSString *name, id values, BOOL desc, NSString *spec, NSUInteger options, NSData **recipe)
+{
+	struct stitch_key key, nolib;
+	struct fn_recipe rec;
+	NSData *data = nil;
+
+	if (recipe != NULL) {   /* (a live call: the replay asks for no recipe) */
+		*recipe = nil;
+		hm_fn_replay_seen(library);
+	}
+	stitch_key_init(&key);
+	stitch_key_init(&nolib);
+	if (name != nil && hm_fn_key(library, name, values, desc, spec, options, &key, &nolib, &rec)) {
+		uint64_t h[2], g[2];
+		NSData *a, *b;
+
+		data = [NSData dataWithBytes:key.bytes length:key.length];
+		if (recipe != NULL) *recipe = [NSData dataWithBytes:&rec length:sizeof(rec)];
+		if (recipe == NULL) {
+			stitch_key_free(&key);
+			stitch_key_free(&nolib);
+			return data;   /* (the replay: no counts) */
+		}
+		stitch_hash(key.bytes, key.length, h);
+		stitch_hash(nolib.bytes, nolib.length, g);
+		a = [NSData dataWithBytes:h length:sizeof(h)];
+		b = [NSData dataWithBytes:g length:sizeof(g)];
+		os_unfair_lock_lock(&hm_fn_lock);
+		if (hm_fn_seen == nil) {
+			hm_fn_seen = [[NSMutableSet alloc] init];
+			hm_fn_seen_nolib = [[NSMutableSet alloc] init];
+		}
+		if ([hm_fn_seen count] < 50000) [hm_fn_seen addObject:a];
+		if ([hm_fn_seen_nolib count] < 50000) [hm_fn_seen_nolib addObject:b];
+		os_unfair_lock_unlock(&hm_fn_lock);
+	} else if (recipe != NULL) {
+		__atomic_fetch_add(&hm_fn_unkeyed, 1, __ATOMIC_RELAXED);
+	}
+	stitch_key_free(&key);
+	stitch_key_free(&nolib);
+	return data;
+}
+
+static BOOL
+hm_fn_same(id a, id b)
+{
+	NSData *x = hm_stitch_data_of(hm_stitch_msg(a, "specializationAirScript")), *y = hm_stitch_data_of(hm_stitch_msg(b, "specializationAirScript"));
+	NSString *n = [a name], *m = [b name];
+
+	return (n == m || [n isEqualToString:m]) && (x == y || [x isEqualToData:y]);
+}
+
+/* The synchronous call of KIND through the memo: a hit is the function kept (mode 1), the base call CALL's answer is kept
+ * (modes 1 and 2); mode 2 makes the base call on a hit too and compares. CALL is timed here. */
+static id
+hm_fn_run(id self, NSData *keyData, NSData *recipe, NSString *name, int kind, id (^call)(void))
+{
+	int mode = hm_fn_memo_mode();
+	id hit = nil, f;
+	unsigned long long t0;
+
+	if (keyData != nil && mode != 0 && (hit = hm_fn_lookup(keyData)) != nil && mode == 1) {
+		__atomic_fetch_add(&hm_fn_hits, 1, __ATOMIC_RELAXED);
+		hm_fr_touch(keyData, recipe);
+		hm_fn_report();
+		return hit;
+	}
+	t0 = hm_stitch_now_us();
+	f = call();
+	hm_fn_account(kind, hm_stitch_now_us() - t0);
+	if (hit != nil) {   /* mode 2 */
+		__atomic_fetch_add(&hm_fn_verified, 1, __ATOMIC_RELAXED);
+		if (f != nil && !hm_fn_same(hit, f)) {
+			__atomic_fetch_add(&hm_fn_mismatch, 1, __ATOMIC_RELAXED);
+			HM_ONCE("fn constants: memo mismatch for %s: the memoised function's name or specializationAirScript differs from a fresh one (fresh returned)\n", [name UTF8String]);
+			hm_fn_store(keyData, self, f, NO);
+		}
+		[hit release];
+	} else if (f != nil && keyData != nil && mode != 0) {
+		hm_fn_store(keyData, self, f, NO);
+	}
+	if (f != nil) hm_fr_touch(keyData, recipe);
+	hm_fn_report();
+	return f;
+}
+
+static id
+hm_fn_constants(id self, SEL sel, NSString *name, MTLFunctionConstantValues *values, NSError **error)
+{
+	NSData *keyData, *recipe;
+
+	__atomic_fetch_add(&hm_fn_kcalls[HM_K_CONST], 1, __ATOMIC_RELAXED);
+	keyData = hm_fn_make_key(self, name, values, NO, nil, 0, &recipe);
+	return hm_fn_run(self, keyData, recipe, name, HM_K_CONST, ^id{ return hm_fn_constants_stock(self, sel, name, values, error); });
+}
+
+/* A MTLFunctionDescriptor read with its public getters (name, specializedName, options, constantValues, binaryArchives); a
+ * descriptor with binary archives, or one that is not what it should be, has no key (nil). *NAME its name. */
+static NSData *
+hm_fn_desc_key(id library, id descriptor, NSString **name, NSData **recipe)
+{
+	*name = nil;
+	*recipe = nil;
+	if (descriptor == nil || ![descriptor isKindOfClass:[MTLFunctionDescriptor class]]) {
+		__atomic_fetch_add(&hm_fn_unkeyed, 1, __ATOMIC_RELAXED);
+		hm_fn_uk(HM_UK_CLASS, NULL, "descriptor class %s", descriptor != nil ? class_getName([descriptor class]) : "(nil)");
+		return nil;
+	}
+	*name = [descriptor name];
+	if (*name == nil) {
+		__atomic_fetch_add(&hm_fn_unkeyed, 1, __ATOMIC_RELAXED);
+		hm_fn_uk(HM_UK_NAME, NULL, "descriptor has no name");
+		return nil;
+	}
+	/* (binary archives only let Metal skip compiling: the function is the same specialisation, so they are not in the key;
+	 * a hit is returned without them, the replay builds without them) */
+	return hm_fn_make_key(library, *name, [descriptor constantValues], YES, [descriptor specializedName] ?: @"", (NSUInteger)[descriptor options], recipe);
+}
+
+/* The other ways to the same service. -newFunctionWithDescriptor:error: is timed and memoised like the constants' call;
+ * -newFunctionWithDescriptor:completionHandler: is timed from the call until its handler runs (the handler wrapped), and a
+ * memo hit (mode 1) runs the handler later on a global queue, never inside the call; modes 0 and 2 serve no hit from it (2
+ * only stores); the values-and-handler form is only counted. */
+static void (*hm_orig_async_a)(id, SEL, NSString *, id, id);
+static void (*hm_orig_async_b)(id, SEL, id, id);
+static id (*hm_orig_async_c)(id, SEL, id, NSError **);
+
+static void
+hm_async_a(id self, SEL sel, NSString *name, id values, id handler)
+{
+	__atomic_fetch_add(&hm_fn_async_a, 1, __ATOMIC_RELAXED);
+	hm_orig_async_a(self, sel, name, values, handler);
+	hm_fn_report();
+}
+
+static void
+hm_async_b(id self, SEL sel, id descriptor, void (^handler)(id, NSError *))
+{
+	NSString *name;
+	NSData *keyData, *recipe;
+	int mode = hm_fn_memo_mode();
+	unsigned long long t0 = hm_stitch_now_us();
+
+	__atomic_fetch_add(&hm_fn_kcalls[HM_K_DASYNC], 1, __ATOMIC_RELAXED);
+	keyData = hm_fn_desc_key(self, descriptor, &name, &recipe);
+	if (handler == nil) {
+		hm_orig_async_b(self, sel, descriptor, handler);
+		hm_fn_report();
+		return;
+	}
+	if (keyData != nil && mode == 1) {
+		id hit = hm_fn_lookup(keyData);
+
+		if (hit != nil) {
+			__atomic_fetch_add(&hm_fn_hits, 1, __ATOMIC_RELAXED);
+			hm_fr_touch(keyData, recipe);
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				handler(hit, nil);
+				[hit release];
+			});
+			hm_fn_report();
+			return;
+		}
+	}
+	hm_orig_async_b(self, sel, descriptor, ^(id function, NSError *error) {
+		hm_fn_account(HM_K_DASYNC, hm_stitch_now_us() - t0);
+		if (function != nil && keyData != nil && mode != 0) {
+			hm_fn_store(keyData, self, function, NO);
+			hm_fr_touch(keyData, recipe);
+		}
+		handler(function, error);
+	});
+	hm_fn_report();
+}
+
+static id
+hm_async_c(id self, SEL sel, id descriptor, NSError **error)
+{
+	NSString *name;
+	NSData *keyData, *recipe;
+
+	__atomic_fetch_add(&hm_fn_kcalls[HM_K_DESC], 1, __ATOMIC_RELAXED);
+	keyData = hm_fn_desc_key(self, descriptor, &name, &recipe);
+	return hm_fn_run(self, keyData, recipe, name, HM_K_DESC, ^id{ return hm_orig_async_c(self, sel, descriptor, error); });
+}
+
+/* the libraries a replay pass was started for (at most 16 per process, each retained for the pass) */
+static unsigned long long hm_fr_pass_count, hm_fr_total_built, hm_fr_total_us;
+static uintptr_t hm_fr_seen_libs[16];
+static unsigned hm_fr_seen_n;
+
+/* One pass over the recipes for LIBRARY, on the replay queue. */
+static void
+hm_fn_replay_pass(id library)
+{
+	struct fn_recipe *list;
+	uint32_t n;
+	unsigned long long t0 = hm_stitch_now_us();
+	unsigned applicable = 0, built = 0, skipped = 0, failed = 0;
+	BOOL first;
+
+	os_unfair_lock_lock(&hm_fn_lock);
+	n = hm_fr_n;
+	list = (struct fn_recipe *)malloc((n != 0 ? n : 1) * sizeof(*list));
+	if (list != NULL) memcpy(list, hm_fr_list, (size_t)n * sizeof(*list));
+	first = hm_fr_pass_count++ == 0;
+	os_unfair_lock_unlock(&hm_fn_lock);
+	if (list == NULL) return;
+	for (uint32_t i = 0; i < n; i++) @autoreleasepool {
+		const struct fn_recipe *r = &list[i];
+		NSString *name = [NSString stringWithUTF8String:r->name];
+		BOOL ok = NO;
+		NSData *air = nil, *key;
+		NSUInteger size;
+		MTLFunctionConstantValues *values;
+		NSArray *declared;
+		id f = nil;
+		NSError *error = nil;
+
+		if (name == nil || (r->kind == 1 && hm_orig_async_c == NULL)) continue;
+		declared = hm_fn_declared(library, name, &ok, &air);
+		if (!ok || [air length] != sizeof(r->air) || memcmp([air bytes], r->air, sizeof(r->air)) != 0 || [declared count] != r->ndecl) continue;   /* not this library's function */
+		applicable++;
+		values = [[[MTLFunctionConstantValues alloc] init] autorelease];
+		for (unsigned j = 0; j < r->nconst; j++) {
+			[values setConstantValue:r->c[j].bytes type:(MTLDataType)r->c[j].type atIndex:r->c[j].index];
+		}
+		NSString *spec = [NSString stringWithUTF8String:r->spec] ?: @"";
+
+		key = hm_fn_make_key(library, name, values, r->kind == 1, r->kind == 1 ? spec : nil, r->kind == 1 ? (NSUInteger)r->options : 0, NULL);
+		if (key == nil) {
+			failed++;
+			continue;
+		}
+		BOOL has = hm_fn_has(key, &size);
+
+		if (size + 16 >= HM_FN_MEMO_MAX) break;   /* (the memo is full: nothing of the live path is to be evicted for this) */
+		if (has) {
+			skipped++;
+			continue;
+		}
+		if (r->kind == 0) {
+			f = hm_fn_constants_stock(library, @selector(newFunctionWithName:constantValues:error:), name, values, &error);
+		} else {
+			MTLFunctionDescriptor *d = [MTLFunctionDescriptor functionDescriptor];
+
+			d.name = name;
+			if ([spec length] != 0) d.specializedName = spec;
+			d.options = (MTLFunctionOptions)r->options;
+			d.constantValues = values;
+			f = hm_orig_async_c(library, @selector(newFunctionWithDescriptor:error:), d, &error);
+		}
+		if (f == nil) {
+			failed++;
+			continue;
+		}
+		if (!hm_fn_has(key, &size)) {   /* (a live call may have made it meanwhile: then its entry stays) */
+			hm_fn_store(key, library, f, YES);
+			built++;
+			__atomic_fetch_add(&hm_fn_replay_built, 1, __ATOMIC_RELAXED);
+		} else {
+			skipped++;
+		}
+		[f release];
+	}
+	free(list);
+	{
+		unsigned long long us = hm_stitch_now_us() - t0;
+
+		__atomic_fetch_add(&hm_fr_total_us, us, __ATOMIC_RELAXED);
+		if (first) {
+			hm_print("fn replay: %u recipes for library %p, %u built in %llu ms, %u skipped (already in memo), %u failed\n",
+				 applicable, (void *)library, built, us / 1000, skipped, failed);
+		}
+	}
+}
+
+/* the first time a process sees a library (up to 16 of them): a replay pass for it on the replay queue */
+static void
+hm_fn_replay_seen(id library)
+{
+	BOOL start = NO;
+
+	if (!hm_fn_replay_on() || hm_fr_dir() == NULL || library == nil) return;
+	os_unfair_lock_lock(&hm_fn_lock);
+	if (hm_fr_n != 0 && hm_fr_seen_n < 16) {
+		start = YES;
+		for (unsigned i = 0; i < hm_fr_seen_n; i++) {
+			if (hm_fr_seen_libs[i] == (uintptr_t)library) start = NO;
+		}
+		if (start) hm_fr_seen_libs[hm_fr_seen_n++] = (uintptr_t)library;
+	}
+	os_unfair_lock_unlock(&hm_fn_lock);
+	if (!start) return;
+	[library retain];
+	dispatch_async(hm_fr_queue(), ^{
+		hm_fn_replay_pass(library);
+		[library release];
+	});
+}
+
+static void
+hm_fn_async_install(Class library)
+{
+	Method a = class_getInstanceMethod(library, sel_getUid("newFunctionWithName:constantValues:completionHandler:"));
+	Method b = class_getInstanceMethod(library, sel_getUid("newFunctionWithDescriptor:completionHandler:"));
+	Method c = class_getInstanceMethod(library, sel_getUid("newFunctionWithDescriptor:error:"));
+
+	if (a != NULL && method_getNumberOfArguments(a) == 5) hm_orig_async_a = (void (*)(id, SEL, NSString *, id, id))method_setImplementation(a, (IMP)hm_async_a);
+	if (b != NULL && method_getNumberOfArguments(b) == 4) hm_orig_async_b = (void (*)(id, SEL, id, id))method_setImplementation(b, (IMP)hm_async_b);
+	if (c != NULL && method_getNumberOfArguments(c) == 4) hm_orig_async_c = (id (*)(id, SEL, id, NSError **))method_setImplementation(c, (IMP)hm_async_c);
+	hm_print("fn constants: async variants on _MTLLibrary: constantValues:completionHandler: %s, descriptor:completionHandler: %s, descriptor:error: %s\n",
+		 hm_orig_async_a ? "yes" : "no", hm_orig_async_b ? "yes" : "no", hm_orig_async_c ? "yes" : "no");
+}
 
 
 /* one stitching node (a function node with its arguments and control dependencies, or an input node) as a tree into KEY;

@@ -217,3 +217,77 @@ TEST(stitch_cache_an_open_directory_is_closed_again) {
     struct stat st;
     CHECK(stat(out, &st) == 0 && (st.st_mode & 0777) == 0700);
 }
+
+TEST(stitch_cache_function_memo_keys_tell_specialisations_apart) {
+    const uint32_t one = 1, two = 2;
+    auto build = [&](uintptr_t lib, const char* name, const uint32_t* v0, const uint32_t* v1) {
+        Key k;
+        stitch_fn_key_begin(&k.k, lib, name);
+        CHECK(stitch_fn_key_value(&k.k, 0, 29, v0, 4) == 0);
+        CHECK(stitch_fn_key_value(&k.k, 1, 29, v1, 4) == 0);
+        return std::string((const char*)k.k.bytes, k.k.length);
+    };
+    const std::string base = build(0x1000, "VfxXgh", &one, &two);
+    CHECK(base == build(0x1000, "VfxXgh", &one, &two));          // the same request: the same key
+    CHECK(base != build(0x2000, "VfxXgh", &one, &two));          // another library
+    CHECK(base != build(0x1000, "VfxXg", &one, &two));           // another name
+    CHECK(base != build(0x1000, "VfxXgh", &two, &two));          // another value
+    CHECK(base != build(0x1000, "VfxXgh", &one, nullptr));       // a constant given or not given
+    CHECK(build(0x1000, "f", nullptr, nullptr) != build(0x1000, "f", &one, nullptr));
+    Key wide;
+    stitch_fn_key_begin(&wide.k, 1, "f");
+    const uint8_t big[17] = {};
+    CHECK(stitch_fn_key_value(&wide.k, 0, 1, big, 17) == -1);
+    CHECK(stitch_fn_key_value(&wide.k, 0, 1, big, 16) == 0);   // a four-component 32-bit vector is exact     // wider than the word: unkeyable
+}
+
+static fn_recipe makeRecipe(const char* name, uint32_t v) {
+    fn_recipe r;
+    memset(&r, 0, sizeof(r));
+    r.kind = 1;
+    r.options = 2;
+    r.nconst = 1;
+    r.ndecl = 2;
+    for (int i = 0; i < 16; i++) r.air[i] = uint8_t(i * 3 + 1);
+    strcpy(r.name, name);
+    strcpy(r.spec, "spec");
+    r.c[0] = {0, 29, 4, {}, 0};
+    memcpy(r.c[0].bytes, &v, 4);
+    return r;
+}
+
+TEST(stitch_cache_function_recipes_round_trip_and_are_refused_when_wrong) {
+    TempDir t;
+    char dir[512];
+    CHECK(stitch_cache_subdir(t.path.c_str(), "functions", dir, sizeof(dir)) == 0);
+    CHECK(std::string(dir).find("/functions") != std::string::npos);
+    fn_recipe list[3] = {makeRecipe("VfxXgh", 1), makeRecipe("A3Xghfc", 7), makeRecipe("B", 9)};
+    CHECK(fn_recipes_save(dir, "backboardd", "24A100", list, 3) == 0);
+    fn_recipe* got = nullptr;
+    uint32_t n = 0;
+    const char* why = "";
+    CHECK(fn_recipes_load(dir, "backboardd", "24A100", &got, &n, &why) == 0);
+    CHECK(n == 3);
+    CHECK(fn_recipe_same(&got[0], &list[0]) && fn_recipe_same(&got[1], &list[1]));
+    CHECK(!fn_recipe_same(&got[0], &list[1]));
+    free(got);
+    // another OS build, another process, a damaged byte, a bad name
+    CHECK(fn_recipes_load(dir, "backboardd", "24A101", &got, &n, &why) == -1);
+    CHECK(fn_recipes_load(dir, "SpringBoard", "24A100", &got, &n, &why) == -1);
+    CHECK(fn_recipes_load(dir, "../x", "24A100", &got, &n, &why) == -1);
+    CHECK(fn_recipes_save(dir, "a/b", "24A100", list, 3) == -1);
+    std::string path = std::string(dir) + "/backboardd.list";
+    FILE* f = fopen(path.c_str(), "r+b");
+    CHECK(f != nullptr);
+    fseek(f, 80, SEEK_SET);
+    fputc(0x55, f);
+    fclose(f);
+    CHECK(fn_recipes_load(dir, "backboardd", "24A100", &got, &n, &why) == -1);
+    // an empty list is a believed file, and a group-writable one is not
+    CHECK(fn_recipes_save(dir, "empty", "24A100", list, 0) == 0);
+    CHECK(fn_recipes_load(dir, "empty", "24A100", &got, &n, &why) == 0 && n == 0);
+    free(got);
+    std::string e = std::string(dir) + "/empty.list";
+    chmod(e.c_str(), 0660);
+    CHECK(fn_recipes_load(dir, "empty", "24A100", &got, &n, &why) == -1);
+}
