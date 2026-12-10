@@ -282,6 +282,12 @@ if os.environ.get('BOARD') == 'davinci':
 BACKGROUND = ('com.apple.biomed', 'com.apple.healthd', 'com.apple.dasd', 'com.apple.contextstored',
               'com.apple.searchd', 'com.apple.suggestd', 'com.apple.coreduetd', 'com.apple.parsecd',
               'com.apple.geod', 'com.apple.knowledgeconstructiond', 'com.apple.cloudd')
+# davinci: chronod too (widget renders on the CPU: 16-19% of all log lines in a ui_bench run, active right before
+# backboardd's 200-250 ms BLOCKED frames, e.g. the Control Center dismiss in every run, logs/012553-run.log).
+# 2026-12-10 ui_bench, 2 runs vs 3 controls: 1% low 12.8/14.8 vs 9.2-10.2, 54.9 vs 53.1 fps, BLOCKED frames 1-3 vs 3-5
+# (logs/132536, 134522 vs 124449, 125709, 131604); widgets still drawn.
+if os.environ.get('BOARD') == 'davinci':
+    BACKGROUND += ('com.apple.chronod',)
 
 
 def quiet_background(label, job):
