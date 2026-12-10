@@ -618,6 +618,8 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 static void hm_fps_shadow(BOOL in, double seconds);   /* metal_fps's count of the copies below */
 static void hm_fps_encoded(double seconds, BOOL held);   /* metal_fps: a buffer's making to its commit */
 static BOOL hm_timeline_on(void);   /* metal_fps=timeline */
+static BOOL hm_touch_lat_on(void);   /* touch_lat=1 */
+static BOOL hm_stamps_on(void);   /* a consumer of a buffer's made/committed times is on */
 static void hm_fps_waited(double seconds);   /* metal_fps: time in -waitUntilCompleted */
 static void hm_fps_drew(double seconds, unsigned cpu);   /* metal_fps: our time in a draw call */
 static void hm_fps_core(double seconds);   /* metal_fps: the core's time in a draw call */
@@ -1446,6 +1448,7 @@ HM_REFUSES_OUT_LOUD
 	HakiosMetalTexture *_vsTextures[HM_MAX_TEXTURES];         /* the vertex stage's, the same way */
 	HakiosMetalSamplerState *_vsSamplers[HM_MAX_SAMPLERS];
 	unsigned _vsHighestTexture, _vsHighestSampler;
+	BOOL _vsTexDirty;                           /* vertex textures/samplers changed since they were last synced to the core */
 	NSMutableArray *_scratch;                   /* the buffers -setVertexBytes:/-setFragmentBytes: made */
 	MTLWinding _frontFacingWinding;             /* -setFrontFacingWinding:'s, also in _pass.winding for the draws */
 	char _refused[160];                         /* a binding or state this encoder could not take: the next draw is failed by it */
@@ -2366,6 +2369,17 @@ hm_boot_arg_set(const char *what)
 	size_t size = sizeof(args) - 1;
 
 	return sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, what) != NULL;
+}
+
+/* boot-arg metal_wsqos (default 1; metal_wsqos=0: not): the window server's threads that make command buffers are raised once to
+ * QOS_CLASS_USER_INTERACTIVE (they ran below the compositor's own threads, so a frame's encoding waited behind lesser work) */
+static bool
+hm_ws_qos_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) on = hm_boot_arg_set("metal_wsqos=0") ? 0 : 1;
+	return on != 0;
 }
 
 /* boot-arg metal_pipe_warm (default 1 since 2026-12-09; metal_pipe_warm=0: as before). A compute pipeline is compiled from its AIR at every request (no stage cache
@@ -8130,6 +8144,14 @@ HM_REFUSES_OUT_LOUD
 
 - (instancetype)initWithHakiosQueue:(HakiosMetalCommandQueue *)queue
 {
+	if (hm_ws_qos_on() && hm_window_server()) {
+		/* (metal_wsqos) the window server's threads that make command buffers, raised once each (as upstream 0988e7a3) */
+		static __thread BOOL qosSet;
+		if (!qosSet) {
+			qosSet = YES;
+			pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+		}
+	}
 	/* what IOGPUMetalCommandBuffer sends to super. THIS CALL BLOCKS when the queue's semaphore is empty, so by the
 	 * time it returns a slot is held and owed (see -hakiosPaySlot) */
 	self = [super initWithQueue:queue retainedReferences:YES synchronousDebugMode:NO];
@@ -8138,7 +8160,7 @@ HM_REFUSES_OUT_LOUD
 	}
 	_queue = [queue retain];
 	_cb = hakios_metal_cb_new([queue hakiosQueue]);
-	_createdAt = hm_now();
+	_createdAt = hm_stamps_on() ? hm_now() : 0.0;
 	if (_cb != NULL) {
 		hakios_metal_cb_skip_refused(_cb, !hm_strict());
 		hakios_metal_cb_set_profile(_cb, hm_fps_on());
@@ -8291,9 +8313,17 @@ HM_REFUSES_OUT_LOUD
 /* The times Metal reports: the start is when the work was committed (host clock), the end that plus what the GPU
  * says it took (hakios_metal_cb_gpu_nanoseconds: commit to fence). The kernel's times are the same two numbers --
  * there is no separate kernel scheduler clock to read on this port. */
-- (CFTimeInterval)GPUStartTime    { return _committedAt; }
+/* (the window server's MetalContext::flush reads these: when the commit was not stamped, taken at the first look, back from now by
+ * what the GPU spent, so that End - Start is still the GPU's time) */
+- (CFTimeInterval)GPUStartTime
+{
+	if (_committedAt == 0.0 && _committed) {
+		_committedAt = hm_now() - (double)hakios_metal_cb_gpu_nanoseconds(_cb) / 1e9;
+	}
+	return _committedAt;
+}
 - (double)hakiosCreatedAt         { return _createdAt; }
-- (CFTimeInterval)GPUEndTime      { return _committedAt + (double)hakios_metal_cb_gpu_nanoseconds(_cb) / 1e9; }
+- (CFTimeInterval)GPUEndTime      { return [self GPUStartTime] + (double)hakios_metal_cb_gpu_nanoseconds(_cb) / 1e9; }
 - (CFTimeInterval)kernelStartTime { return [self GPUStartTime]; }
 - (CFTimeInterval)kernelEndTime   { return [self GPUEndTime]; }
 
@@ -10171,6 +10201,28 @@ hm_timeline_on(void)
 	return on != 0;
 }
 
+/* boot-arg touch_lat=1: "tl: M" lines of every command buffer */
+static BOOL
+hm_touch_lat_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) on = hm_boot_arg_set("touch_lat=1") ? 1 : 0;
+	return on != 0;
+}
+
+/* whether a command buffer's made and committed times are taken: the fps/lf lines and HITCH logic (metal_fps or ui_bench=; the lf
+ * lines and the HITCH breakdown, with hm_rt_dump, are inside them), the timeline and touch_lat. Without those, neither is read
+ * (-GPUStartTime makes its own, lazily). */
+static BOOL
+hm_stamps_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) on = (hm_fps_on() || hm_timeline_on() || hm_touch_lat_on()) ? 1 : 0;
+	return on != 0;
+}
+
 static void
 hm_timeline(double created, double committed, double completed, double gpu)
 {
@@ -10188,24 +10240,21 @@ hm_completed(hakios_metal_cb *cb, void *context)
 {
 	HakiosMetalCommandBuffer *self = (HakiosMetalCommandBuffer *)context;
 
-	hm_timeline([self hakiosCreatedAt], [self GPUStartTime], hm_now(), (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e9);
-	{
+	const BOOL needTime = hm_stamps_on();
+	const double now = needTime ? hm_now() : 0.0;
+
+	if (hm_timeline_on()) {
+		hm_timeline([self hakiosCreatedAt], [self GPUStartTime], now, (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e9);
+	}
+	if (hm_touch_lat_on()) {
 		/* (hakios) boot-arg touch_lat=1: "tl: M made US committed US done US gpu US" of every command buffer, in
 		 * the microseconds of mach_absolute_time the other "tl:" lines use (the display's tl: v and tl: y beside it) */
-		static int lines = -1;
-
-		if (lines < 0) {
-			char args[1024] = "";
-			size_t size = sizeof(args) - 1;
-
-			lines = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "touch_lat=1") != NULL;
-		}
-		if (lines) {
-			fprintf(stderr, "tl: M made %.0f committed %.0f done %.0f gpu %.0f\n", [self hakiosCreatedAt] * 1e6,
-				[self GPUStartTime] * 1e6, hm_now() * 1e6, (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e3);
-		}
+		fprintf(stderr, "tl: M made %.0f committed %.0f done %.0f gpu %.0f\n", [self hakiosCreatedAt] * 1e6,
+			[self GPUStartTime] * 1e6, now * 1e6, (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e3);
 	}
-	hm_fps_note(NO, (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e9, hm_now() - [self GPUStartTime], cb);
+	if (hm_fps_on()) {
+		hm_fps_note(NO, (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e9, now - [self GPUStartTime], cb);
+	}
 	/* hakios-metal's queue thread has no autorelease pool of its own, and the NSError built here and whatever a
 	 * handler autoreleases would otherwise leak, silently, once per command buffer */
 	if ([self hakiosDeferCompleted]) return;   /* (async submit: after the scheduled handlers, which let go of the reference) */
@@ -10345,7 +10394,7 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 		return;
 	}
 	_committed = YES;
-	_committedAt = hm_now();
+	_committedAt = hm_stamps_on() ? hm_now() : 0.0;
 	/* (metal_prewarm: a queue that commits what renders into a window server surface is CoreAnimation's; a flag test per commit) */
 	if (_ioTarget && hm_prewarm_mb != 0) hakios_metal_queue_prewarm([_queue hakiosQueue]);
 	/* each turned framebuffer drawn into, laid into its surface by the 2D engine after everything that drew it */
@@ -10356,7 +10405,9 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 	for (NSArray *w in _waits) {
 		met = met && [[w objectAtIndex:0] hakiosReached:[[w objectAtIndex:1] unsignedLongLongValue]];
 	}
-	hm_fps_encoded(_committedAt - _createdAt, !met || [_queue hakiosDeferring]);
+	if (hm_fps_on()) {
+		hm_fps_encoded(_committedAt - _createdAt, !met || [_queue hakiosDeferring]);
+	}
 	if (!met || [_queue hakiosDeferring]) {
 		/* held: committed to the GPU from the queue's own serial queue once every value it waits for has come */
 		NSArray *waits = [_waits copy];
@@ -10374,11 +10425,11 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 		return;
 	}
 	{
-		const double began = hm_now();
+		const double began = hm_fps_on() ? hm_now() : 0.0;
 
 		const BOOL later = [self hakiosCommitToCore];
 
-		hm_fps_commit(hm_now() - began);
+		if (began != 0.0) hm_fps_commit(hm_now() - began);
 		if (!later) [self hakiosScheduledNow];   /* (after the timing, as before) */
 	}
 }
@@ -10465,10 +10516,10 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 		dispatch_semaphore_signal(_sent);
 	}
 	{
-		const double began = hm_now();
+		const double began = hm_fps_on() ? hm_now() : 0.0;
 
 		hakios_metal_cb_wait(_cb);   /* returns after the completion callback has run: the handlers are delivered by then */
-		hm_fps_waited(hm_now() - began);
+		if (began != 0.0) hm_fps_waited(hm_now() - began);
 	}
 }
 
@@ -12156,6 +12207,7 @@ hm_spec_queue(void)
 	_colorTexture = [texture retain];
 	_pass = *pass;
 	_frontFacingWinding = MTLWindingClockwise;   /* Metal's default */
+	_vsTexDirty = YES;
 	hm_mask_begin(&_pass, &_mask);
 	return self;
 }
@@ -12398,6 +12450,7 @@ hm_spec_queue(void)
 	[texture retain];
 	[table[index] release];
 	table[index] = texture;
+	if (vertex) _vsTexDirty = YES;
 	[(HakiosMetalTexture *)texture hakiosRefreshShadow];
 	if (texture != nil && index + 1 > *highest) {
 		*highest = (unsigned)index + 1;
@@ -12422,6 +12475,7 @@ hm_spec_queue(void)
 	[sampler retain];
 	[table[index] release];
 	table[index] = sampler;
+	if (vertex) _vsTexDirty = YES;
 	if (sampler != nil && index + 1 > *highest) {
 		*highest = (unsigned)index + 1;
 	}
@@ -13111,7 +13165,10 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	for (unsigned i = 0; i < _vsHighestSampler; i++) {
 		vsSamp[i] = _vsSamplers[i] != nil ? [_vsSamplers[i] hakiosSampler] : NULL;
 	}
-	hakios_metal_cb_set_vertex_textures(cb, vsTex, _vsHighestTexture, vsSamp, _vsHighestSampler);
+	if (_vsTexDirty || _vsHighestTexture != 0 || _vsHighestSampler != 0) {
+		hakios_metal_cb_set_vertex_textures(cb, vsTex, _vsHighestTexture, vsSamp, _vsHighestSampler);
+		_vsTexDirty = NO;
+	}
 	hakios_metal_program *program = [_pipeline hakiosProgramFor:fs offsets:_fsOffsets count:_fsHighest];
 
 	if ([_pipeline hakiosCanSpecialise]) {
