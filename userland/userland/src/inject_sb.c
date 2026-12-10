@@ -1875,6 +1875,105 @@ home_screen_pages(void)
 
 
 /*
+ * The home screen's content kept visible under Control Center (boot-arg sb_keepvis; default on, sb_keepvis=0 off).
+ * When Control Center finishes presenting, -[SBHomeScreenController _controlCenterDidPresent:] (27.2: 0x227a1c248) does,
+ * once the notification's window scene is its own and the presenting view occludesUnderlyingContent:
+ *   [self addIconOcclusionReason:4 updateVisibleIcons:YES]; [[self iconManager] setEditing:NO]; [[self iconManager] cancelAllDrags]
+ * and -[SBHomeScreenController _controlCenterWillDismiss:] (0x227a1c324) is its inverse (removeIconOcclusionReason:4
+ * updateVisibleIcons:YES). The reason (an option mask, 4 = Control Center) reaches -[SBHIconManager setContentVisibility:], which
+ * runs the per-icon -[SBIconView setContentVisibility:] loop (~50 ms) and, for widgets, a synchronous snapshot round trip to the
+ * render server (~80 ms) -- and the dismiss and the next swipe's restore run the loop back (~71 ms). setContentVisibility: returns
+ * at once when the value is unchanged (its first three instructions), so with the reason never added neither the hide nor the
+ * restore does anything. The two handlers do nothing else needing the occlusion, so they are kept (editing off, drags
+ * cancelled); only the add and the remove of reason 4 made from inside them are dropped. Others' reasons (and any other caller's
+ * reason 4) go through, so an application in front still hides the home screen.
+ */
+static void (*original_cc_did_present)(id, SEL, id);
+static void (*original_cc_will_dismiss)(id, SEL, id);
+static void (*original_add_occlusion)(id, SEL, unsigned long, BOOL);
+static void (*original_remove_occlusion)(id, SEL, unsigned long, BOOL);
+static int cc_handler_depth;
+static unsigned keepvis_skipped;
+
+#define KEEPVIS_CC_REASON 4UL
+#define KEEPVIS_SAY_EVERY 10
+
+static bool
+keepvis_skip(const char *what, unsigned long reasons)
+{
+	if (cc_handler_depth <= 0 || reasons != KEEPVIS_CC_REASON) {
+		return false;
+	}
+	if (++keepvis_skipped % KEEPVIS_SAY_EVERY == 1) {
+		say("hakios: sb_keepvis: %s of Control Center's occlusion skipped (%u so far)\n", what, keepvis_skipped);
+	}
+	return true;
+}
+
+static void
+keepvis_add_occlusion(id self, SEL selector, unsigned long reasons, BOOL update)
+{
+	if (!keepvis_skip("add", reasons)) {
+		original_add_occlusion(self, selector, reasons, update);
+	}
+}
+
+static void
+keepvis_remove_occlusion(id self, SEL selector, unsigned long reasons, BOOL update)
+{
+	if (!keepvis_skip("remove", reasons)) {
+		original_remove_occlusion(self, selector, reasons, update);
+	}
+}
+
+static void
+keepvis_did_present(id self, SEL selector, id notification)
+{
+	cc_handler_depth++;
+	original_cc_did_present(self, selector, notification);
+	cc_handler_depth--;
+}
+
+static void
+keepvis_will_dismiss(id self, SEL selector, id notification)
+{
+	cc_handler_depth++;
+	original_cc_will_dismiss(self, selector, notification);
+	cc_handler_depth--;
+}
+
+static void
+home_screen_keep_visible(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	Class cls = objc_getClass("SBHomeScreenController");
+	Method present, dismiss, add, remove;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && boot_arg(arguments, "sb_keepvis=0")) {
+		return;
+	}
+	present = cls ? class_getInstanceMethod(cls, sel_registerName("_controlCenterDidPresent:")) : NULL;
+	dismiss = cls ? class_getInstanceMethod(cls, sel_registerName("_controlCenterWillDismiss:")) : NULL;
+	add = cls ? class_getInstanceMethod(cls, sel_registerName("addIconOcclusionReason:updateVisibleIcons:")) : NULL;
+	remove = cls ? class_getInstanceMethod(cls, sel_registerName("removeIconOcclusionReason:updateVisibleIcons:")) : NULL;
+	if (present == NULL || dismiss == NULL || add == NULL || remove == NULL) {
+		say("hakios: the home screen not kept visible under Control Center (sb_keepvis): %s not found\n",
+		    cls == NULL ? "SBHomeScreenController" : present == NULL ? "_controlCenterDidPresent:" :
+		    dismiss == NULL ? "_controlCenterWillDismiss:" : add == NULL ? "addIconOcclusionReason:updateVisibleIcons:" :
+		    "removeIconOcclusionReason:updateVisibleIcons:");
+		return;
+	}
+	/* (the occlusion hooks first: they act only inside the handlers, which are hooked last) */
+	original_add_occlusion = (void (*)(id, SEL, unsigned long, BOOL))method_setImplementation(add, (IMP)keepvis_add_occlusion);
+	original_remove_occlusion = (void (*)(id, SEL, unsigned long, BOOL))method_setImplementation(remove, (IMP)keepvis_remove_occlusion);
+	original_cc_did_present = (void (*)(id, SEL, id))method_setImplementation(present, (IMP)keepvis_did_present);
+	original_cc_will_dismiss = (void (*)(id, SEL, id))method_setImplementation(dismiss, (IMP)keepvis_will_dismiss);
+	say("hakios: home screen kept visible under Control Center (sb_keepvis)\n");
+}
+
+
+/*
  * The card's clip held through the close gesture's end. When the finger lets go of an app being closed, SpringBoard
  * lays the switcher out for the end of the close -- the card's clipping view (_SBFActualClippingView) goes to its final
  * bounds, 414x414 of the 896 points the card is tall -- and commits that (-[SBFluidSwitcherGestureWorkspaceTransaction
@@ -2078,6 +2177,7 @@ hakios_springboard_init(void)
 	clock_sweep_off();
 	focus_updates_off();
 	home_screen_pages();
+	home_screen_keep_visible();
 	sb_clip_hold_install();
 	/*
 	 * Everything the Metal driver says, it says with printf, and SpringBoard's standard output
