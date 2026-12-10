@@ -248,6 +248,7 @@ static fn_recipe makeRecipe(const char* name, uint32_t v) {
     r.options = 2;
     r.nconst = 1;
     r.ndecl = 2;
+    r.seq = v;
     for (int i = 0; i < 16; i++) r.air[i] = uint8_t(i * 3 + 1);
     strcpy(r.name, name);
     strcpy(r.spec, "spec");
@@ -270,6 +271,7 @@ TEST(stitch_cache_function_recipes_round_trip_and_are_refused_when_wrong) {
     CHECK(n == 3);
     CHECK(fn_recipe_same(&got[0], &list[0]) && fn_recipe_same(&got[1], &list[1]));
     CHECK(!fn_recipe_same(&got[0], &list[1]));
+    CHECK(got[1].seq == 7 && got[2].seq == 9);   // the order of first use travels with the recipe
     free(got);
     // another OS build, another process, a damaged byte, a bad name
     CHECK(fn_recipes_load(dir, "backboardd", "24A101", &got, &n, &why) == -1);

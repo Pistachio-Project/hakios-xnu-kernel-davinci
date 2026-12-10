@@ -101,7 +101,7 @@ struct fn_recipe {
 	uint8_t age;                    /* boots since a live call used it (not part of the identity) */
 	uint8_t nconst;                 /* constants given (c[0..nconst)) */
 	uint8_t ndecl;                  /* constants the function declares (the library's function must declare as many) */
-	uint32_t pad2;
+	uint32_t seq;                   /* order of first use in the boot that last used it (not part of the identity); 0: unknown */
 	uint64_t options;
 	uint8_t air[16];
 	char name[FN_RECIPE_NAME];

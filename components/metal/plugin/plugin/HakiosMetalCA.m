@@ -2953,6 +2953,85 @@ static NSMutableArray *hm_fr_keys;          /* per slot: the key's NSData once a
 static NSMutableDictionary *hm_fr_index;    /* key -> NSNumber slot */
 static BOOL hm_fr_dirty, hm_fr_scheduled;
 static char hm_fr_process[64];
+static NSMutableDictionary *hm_fn_inflight;     /* key -> dispatch_group of the build in flight (live or replay), under hm_fn_lock */
+static NSMutableSet *hm_fn_inflight_replay;     /* of those, the keys the replay is building */
+static NSMutableSet *hm_fr_done;                /* keys the replay has been through (built, skipped or failed) */
+static NSMutableIndexSet *hm_fr_touched;        /* slots a live call used in this boot (their seq is this boot's) */
+static uint32_t hm_fr_seqno;
+static unsigned long long hm_fn_start_us;
+static unsigned hm_fn_slow_told;
+
+/* seconds since the plug-in was loaded (the process's start, near enough) */
+static double
+hm_fn_since(void)
+{
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{ hm_fn_start_us = hm_stitch_now_us(); });
+	return (double)(hm_stitch_now_us() - hm_fn_start_us) / 1e6;
+}
+
+/* a build of KEY is begun: the group to wait on when another is building it (*OWNER NO, the group retained: release it), or
+ * a new one this call now owns (*OWNER YES; hm_fn_end when it is made) */
+static NSMutableDictionary *hm_fn_inflight_at;   /* key -> when it began (a build whose owner never ended is not waited for after 15 s) */
+
+static dispatch_group_t
+hm_fn_begin(NSData *key, BOOL replay, BOOL *owner)
+{
+	dispatch_group_t g;
+	unsigned long long now = hm_stitch_now_us();
+
+	os_unfair_lock_lock(&hm_fn_lock);
+	if (hm_fn_inflight == nil) {
+		hm_fn_inflight = [[NSMutableDictionary alloc] init];
+		hm_fn_inflight_replay = [[NSMutableSet alloc] init];
+		hm_fn_inflight_at = [[NSMutableDictionary alloc] init];
+	}
+	g = [hm_fn_inflight objectForKey:key];
+	if (g != nil && now - [[hm_fn_inflight_at objectForKey:key] unsignedLongLongValue] > 15000000ull) {
+		dispatch_group_leave(g);   /* (stale: its waiters go free, its owner's end finds another group and does nothing) */
+		[hm_fn_inflight removeObjectForKey:key];
+		[hm_fn_inflight_replay removeObject:key];
+		g = nil;
+	}
+	*owner = g == nil;
+	if (g == nil) {
+		g = dispatch_group_create();
+		dispatch_group_enter(g);
+		[hm_fn_inflight setObject:g forKey:key];
+		[hm_fn_inflight_at setObject:@(now) forKey:key];
+		if (replay) [hm_fn_inflight_replay addObject:key];
+		[g release];   /* (the dictionary has it) */
+	}
+	[g retain];
+	os_unfair_lock_unlock(&hm_fn_lock);
+	return g;
+}
+
+static void
+hm_fn_end(NSData *key, dispatch_group_t g)
+{
+	BOOL mine;
+
+	os_unfair_lock_lock(&hm_fn_lock);
+	mine = [hm_fn_inflight objectForKey:key] == g;
+	if (mine) {
+		[hm_fn_inflight removeObjectForKey:key];
+		[hm_fn_inflight_replay removeObject:key];
+		[hm_fn_inflight_at removeObjectForKey:key];
+	}
+	os_unfair_lock_unlock(&hm_fn_lock);
+	if (mine) dispatch_group_leave(g);
+	[g release];
+}
+
+/* waits for the build GROUP is of, at most 5 s */
+static void
+hm_fn_wait(dispatch_group_t g)
+{
+	dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+	[g release];
+}
 
 static BOOL
 hm_fn_replay_on(void)
@@ -3054,6 +3133,13 @@ hm_fr_touch(NSData *key, NSData *recipe)
 		hm_fr_keys[i] = key;
 		[hm_fr_index setObject:@(i) forKey:key];
 		at = @(i);
+		[hm_fr_touched removeIndex:i];
+	}
+	if (hm_fr_touched == nil) hm_fr_touched = [[NSMutableIndexSet alloc] init];
+	if (![hm_fr_touched containsIndex:[at unsignedIntValue]]) {   /* first use in this boot: its place in the order of use */
+		[hm_fr_touched addIndex:[at unsignedIntValue]];
+		hm_fr_list[[at unsignedIntValue]].seq = ++hm_fr_seqno;
+		hm_fr_dirty = YES;
 	}
 	if (hm_fr_list[[at unsignedIntValue]].age != 0) {
 		hm_fr_list[[at unsignedIntValue]].age = 0;
@@ -3146,6 +3232,39 @@ hm_fn_same(id a, id b)
 	return (n == m || [n isEqualToString:m]) && (x == y || [x isEqualToData:y]);
 }
 
+/* why a live specialisation took the compiler (for the "fn slow" line), looked at before the call */
+static const char *
+hm_fr_why(NSData *key, NSData *recipe)
+{
+	const struct fn_recipe *rec = [recipe length] == sizeof(struct fn_recipe) ? (const struct fn_recipe *)[recipe bytes] : NULL;
+	const char *why = "not-recorded";
+
+	if (!hm_fn_replay_on()) return "replay-off";
+	if (key == nil || rec == NULL || rec->kind == 0xff) return "not-recorded";
+	os_unfair_lock_lock(&hm_fn_lock);
+	if ([hm_fn_inflight_replay containsObject:key]) why = "replay-inflight";
+	else if ([hm_fr_done containsObject:key]) why = "replay-done-miss";
+	else if ([hm_fr_index objectForKey:key] != nil) why = "live-repeat";   /* a live call made it earlier in this boot, and it left the memo */
+	else {
+		for (uint32_t i = 0; i < hm_fr_n; i++) {
+			if (fn_recipe_same(&hm_fr_list[i], rec)) {
+				why = "replay-pending";
+				break;
+			}
+		}
+	}
+	os_unfair_lock_unlock(&hm_fn_lock);
+	return why;
+}
+
+/* a live call that went to the compiler and took over 30 ms: "fn slow: NAME ms=X path=... t=SECONDS why=..." (60 a process) */
+static void
+hm_fn_slow(NSString *name, unsigned long long us, const char *path, const char *why)
+{
+	if (us < 30000 || __atomic_fetch_add(&hm_fn_slow_told, 1, __ATOMIC_RELAXED) >= 60) return;
+	hm_print("fn slow: %s ms=%llu path=%s t=%.1f why=%s\n", [name UTF8String], us / 1000, path, hm_fn_since(), why);
+}
+
 /* The synchronous call of KIND through the memo: a hit is the function kept (mode 1), the base call CALL's answer is kept
  * (modes 1 and 2); mode 2 makes the base call on a hit too and compares. CALL is timed here. */
 static id
@@ -3153,7 +3272,10 @@ hm_fn_run(id self, NSData *keyData, NSData *recipe, NSString *name, int kind, id
 {
 	int mode = hm_fn_memo_mode();
 	id hit = nil, f;
-	unsigned long long t0;
+	unsigned long long t0, us;
+	BOOL owner = NO;
+	dispatch_group_t group = nil;
+	const char *why = "";
 
 	if (keyData != nil && mode != 0 && (hit = hm_fn_lookup(keyData)) != nil && mode == 1) {
 		__atomic_fetch_add(&hm_fn_hits, 1, __ATOMIC_RELAXED);
@@ -3161,9 +3283,27 @@ hm_fn_run(id self, NSData *keyData, NSData *recipe, NSString *name, int kind, id
 		hm_fn_report();
 		return hit;
 	}
+	if (hit == nil && keyData != nil && mode != 0) {
+		why = hm_fr_why(keyData, recipe);
+		group = hm_fn_begin(keyData, NO, &owner);
+		if (!owner) {   /* another thread, or the replay, is making this very function: wait for it (5 s at most) */
+			hm_fn_wait(group);
+			group = nil;
+			if ((hit = hm_fn_lookup(keyData)) != nil && mode == 1) {
+				__atomic_fetch_add(&hm_fn_hits, 1, __ATOMIC_RELAXED);
+				hm_fr_touch(keyData, recipe);
+				hm_fn_report();
+				return hit;
+			}
+		}
+	} else if (hit == nil) {
+		why = hm_fr_why(keyData, recipe);
+	}
 	t0 = hm_stitch_now_us();
 	f = call();
-	hm_fn_account(kind, hm_stitch_now_us() - t0);
+	us = hm_stitch_now_us() - t0;
+	hm_fn_account(kind, us);
+	if (hit == nil) hm_fn_slow(name, us, kind == HM_K_CONST ? "values" : "desc", why);
 	if (hit != nil) {   /* mode 2 */
 		__atomic_fetch_add(&hm_fn_verified, 1, __ATOMIC_RELAXED);
 		if (f != nil && !hm_fn_same(hit, f)) {
@@ -3175,6 +3315,7 @@ hm_fn_run(id self, NSData *keyData, NSData *recipe, NSString *name, int kind, id
 	} else if (f != nil && keyData != nil && mode != 0) {
 		hm_fn_store(keyData, self, f, NO);
 	}
+	if (owner) hm_fn_end(keyData, group);
 	if (f != nil) hm_fr_touch(keyData, recipe);
 	hm_fn_report();
 	return f;
@@ -3229,13 +3370,34 @@ hm_async_a(id self, SEL sel, NSString *name, id values, id handler)
 	hm_fn_report();
 }
 
+/* the base class's completion-handler call, its handler wrapped: the time is taken, the function kept in the memo, the build
+ * (OWNER: this call's) ended */
+static void
+hm_fn_async_base(id self, SEL sel, id descriptor, void (^handler)(id, NSError *), NSData *keyData, NSData *recipe, int mode, BOOL owner,
+		 dispatch_group_t group, NSString *name, const char *why)
+{
+	unsigned long long t0 = hm_stitch_now_us();
+
+	hm_orig_async_b(self, sel, descriptor, ^(id function, NSError *error) {
+		unsigned long long us = hm_stitch_now_us() - t0;
+
+		hm_fn_account(HM_K_DASYNC, us);
+		hm_fn_slow(name, us, "desc-async", why);
+		if (function != nil && keyData != nil && mode != 0) {
+			hm_fn_store(keyData, self, function, NO);
+			hm_fr_touch(keyData, recipe);
+		}
+		if (owner) hm_fn_end(keyData, group);
+		handler(function, error);
+	});
+}
+
 static void
 hm_async_b(id self, SEL sel, id descriptor, void (^handler)(id, NSError *))
 {
 	NSString *name;
 	NSData *keyData, *recipe;
 	int mode = hm_fn_memo_mode();
-	unsigned long long t0 = hm_stitch_now_us();
 
 	__atomic_fetch_add(&hm_fn_kcalls[HM_K_DASYNC], 1, __ATOMIC_RELAXED);
 	keyData = hm_fn_desc_key(self, descriptor, &name, &recipe);
@@ -3258,14 +3420,37 @@ hm_async_b(id self, SEL sel, id descriptor, void (^handler)(id, NSError *))
 			return;
 		}
 	}
-	hm_orig_async_b(self, sel, descriptor, ^(id function, NSError *error) {
-		hm_fn_account(HM_K_DASYNC, hm_stitch_now_us() - t0);
-		if (function != nil && keyData != nil && mode != 0) {
-			hm_fn_store(keyData, self, function, NO);
-			hm_fr_touch(keyData, recipe);
+	if (keyData != nil && mode != 0) {
+		BOOL owner;
+		const char *why = hm_fr_why(keyData, recipe);
+		dispatch_group_t group = hm_fn_begin(keyData, NO, &owner);
+
+		if (!owner) {   /* someone is making it: the handler runs when that is done (or in 5 s, after a build of its own) */
+			void (^h)(id, NSError *) = [handler copy];
+
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				id hit;
+
+				hm_fn_wait(group);
+				hit = mode == 1 ? hm_fn_lookup(keyData) : nil;
+				if (hit != nil) {
+					__atomic_fetch_add(&hm_fn_hits, 1, __ATOMIC_RELAXED);
+					hm_fr_touch(keyData, recipe);
+					h(hit, nil);
+					[hit release];
+				} else {
+					hm_fn_async_base(self, sel, descriptor, h, keyData, recipe, mode, NO, nil, name, why);
+				}
+				[h release];
+			});
+			hm_fn_report();
+			return;
 		}
-		handler(function, error);
-	});
+		hm_fn_async_base(self, sel, descriptor, handler, keyData, recipe, mode, YES, group, name, why);
+		hm_fn_report();
+		return;
+	}
+	hm_fn_async_base(self, sel, descriptor, handler, keyData, recipe, mode, NO, nil, name, hm_fr_why(keyData, recipe));
 	hm_fn_report();
 }
 
@@ -3285,34 +3470,55 @@ static unsigned long long hm_fr_pass_count, hm_fr_total_built, hm_fr_total_us;
 static uintptr_t hm_fr_seen_libs[16];
 static unsigned hm_fr_seen_n;
 
-/* One pass over the recipes for LIBRARY, on the replay queue. */
+static int
+hm_fr_by_seq(const void *a, const void *b)
+{
+	uint32_t x = ((const struct fn_recipe *)a)->seq, y = ((const struct fn_recipe *)b)->seq;
+
+	if (x == 0) x = UINT32_MAX;   /* (unknown order: last) */
+	if (y == 0) y = UINT32_MAX;
+	return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/* One pass over the recipes for LIBRARY, on the replay queue, in the order the earlier boot first used them. The thread asks
+ * for QOS_CLASS_USER_INITIATED for the first 3 s of the pass (the first pass at the start of a process is the one the live
+ * path is waiting behind, and a request's QoS is what MTLCompilerService serves it at), then QOS_CLASS_UTILITY. */
 static void
 hm_fn_replay_pass(id library)
 {
 	struct fn_recipe *list;
-	uint32_t n;
+	uint32_t n, done = 0;
 	unsigned long long t0 = hm_stitch_now_us();
-	unsigned applicable = 0, built = 0, skipped = 0, failed = 0;
-	BOOL first;
+	double began = hm_fn_since();
+	unsigned applicable = 0, built = 0, skipped = 0, failed = 0, pass;
+	BOOL fast = YES;
+	unsigned reported = 0;
 
 	os_unfair_lock_lock(&hm_fn_lock);
 	n = hm_fr_n;
 	list = (struct fn_recipe *)malloc((n != 0 ? n : 1) * sizeof(*list));
 	if (list != NULL) memcpy(list, hm_fr_list, (size_t)n * sizeof(*list));
-	first = hm_fr_pass_count++ == 0;
+	pass = (unsigned)hm_fr_pass_count++;
 	os_unfair_lock_unlock(&hm_fn_lock);
 	if (list == NULL) return;
+	qsort(list, n, sizeof(*list), hm_fr_by_seq);
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 	for (uint32_t i = 0; i < n; i++) @autoreleasepool {
 		const struct fn_recipe *r = &list[i];
 		NSString *name = [NSString stringWithUTF8String:r->name];
-		BOOL ok = NO;
+		BOOL ok = NO, owner = NO;
 		NSData *air = nil, *key;
 		NSUInteger size;
 		MTLFunctionConstantValues *values;
 		NSArray *declared;
 		id f = nil;
 		NSError *error = nil;
+		dispatch_group_t group;
 
+		if (fast && hm_stitch_now_us() - t0 > 3000000ull) {
+			fast = NO;
+			pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+		}
 		if (name == nil || (r->kind == 1 && hm_orig_async_c == NULL)) continue;
 		declared = hm_fn_declared(library, name, &ok, &air);
 		if (!ok || [air length] != sizeof(r->air) || memcmp([air bytes], r->air, sizeof(r->air)) != 0 || [declared count] != r->ndecl) continue;   /* not this library's function */
@@ -3331,9 +3537,16 @@ hm_fn_replay_pass(id library)
 		BOOL has = hm_fn_has(key, &size);
 
 		if (size + 16 >= HM_FN_MEMO_MAX) break;   /* (the memo is full: nothing of the live path is to be evicted for this) */
+		done++;
 		if (has) {
 			skipped++;
-			continue;
+			goto mark;
+		}
+		group = hm_fn_begin(key, YES, &owner);
+		if (!owner) {   /* a live call is making it right now: not twice */
+			[group release];
+			skipped++;
+			goto mark;
 		}
 		if (r->kind == 0) {
 			f = hm_fn_constants_stock(library, @selector(newFunctionWithName:constantValues:error:), name, values, &error);
@@ -3348,9 +3561,7 @@ hm_fn_replay_pass(id library)
 		}
 		if (f == nil) {
 			failed++;
-			continue;
-		}
-		if (!hm_fn_has(key, &size)) {   /* (a live call may have made it meanwhile: then its entry stays) */
+		} else if (!hm_fn_has(key, &size)) {   /* (a live call may have made it meanwhile: then its entry stays) */
 			hm_fn_store(key, library, f, YES);
 			built++;
 			__atomic_fetch_add(&hm_fn_replay_built, 1, __ATOMIC_RELAXED);
@@ -3358,15 +3569,25 @@ hm_fn_replay_pass(id library)
 			skipped++;
 		}
 		[f release];
+		hm_fn_end(key, group);
+		if (f != nil && built % 32 == 0 && built != 0 && built != reported) {
+			reported = built;
+			hm_print("fn replay: pass %u progress: %u built, %u of %u recipes done, t=%.1f s\n", pass, built, done, n, hm_fn_since());
+		}
+mark:
+		os_unfair_lock_lock(&hm_fn_lock);
+		if (hm_fr_done == nil) hm_fr_done = [[NSMutableSet alloc] init];
+		[hm_fr_done addObject:key];
+		os_unfair_lock_unlock(&hm_fn_lock);
 	}
 	free(list);
 	{
 		unsigned long long us = hm_stitch_now_us() - t0;
 
 		__atomic_fetch_add(&hm_fr_total_us, us, __ATOMIC_RELAXED);
-		if (first) {
-			hm_print("fn replay: %u recipes for library %p, %u built in %llu ms, %u skipped (already in memo), %u failed\n",
-				 applicable, (void *)library, built, us / 1000, skipped, failed);
+		if (pass < 16) {
+			hm_print("fn replay: %u recipes for library %p, %u built in %llu ms, %u skipped (already in memo or being made), %u failed (pass %u began t=%.1f s, ended t=%.1f s)\n",
+				 applicable, (void *)library, built, us / 1000, skipped, failed, pass, began, hm_fn_since());
 		}
 	}
 }
@@ -3398,6 +3619,7 @@ hm_fn_replay_seen(id library)
 static void
 hm_fn_async_install(Class library)
 {
+	(void)hm_fn_since();   /* the clock of the "t=" in the lines starts here */
 	Method a = class_getInstanceMethod(library, sel_getUid("newFunctionWithName:constantValues:completionHandler:"));
 	Method b = class_getInstanceMethod(library, sel_getUid("newFunctionWithDescriptor:completionHandler:"));
 	Method c = class_getInstanceMethod(library, sel_getUid("newFunctionWithDescriptor:error:"));
