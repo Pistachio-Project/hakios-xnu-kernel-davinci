@@ -34,6 +34,7 @@
  *     answered, with that program's layers.
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CGAffineTransform.h>
 #include <CoreGraphics/CGGeometry.h>
 #include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
@@ -46,6 +47,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <sys/stat.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -1974,6 +1976,217 @@ home_screen_keep_visible(void)
 
 
 /*
+ * Control Center's status bar kept between presentations (boot-arg sb_ccreuse; default on, sb_ccreuse=0 off).
+ * Every present costs the main thread a fresh CCUIStatusBar: -[CCUIHeaderPocketView setMode:orientationHint:] (27.2:
+ * 0x226c3e3e4) returns at once when the mode is unchanged; else it removes and releases the old header background view and
+ * the old status bar, and, for mode 1 and 2 (0 = dismissed: nothing is built), builds the new one --
+ *   [[CCUIStatusBar alloc] initWithFrame:self.bounds windowScene:scene]; setOrientation:hint; setAlignCompactAndExpandedStatusBars:
+ *   (mode == 1); setDelegate:self.statusBarDelegate; addSubview:; prepareForPresentation; setNeedsLayout; layoutIfNeeded;
+ *   _updateAlpha
+ * and -[CCUIMainViewController _endDismissalWithUUID:animated:] (0x226c4f2ac) ends with setMode:0 orientationHint:0 on the
+ * overlayHeaderView, so each dismiss destroys the bar and each open builds it again (initWithFrame:windowScene: ~24 ms of the
+ * 341 ms open turn -- STUIStatusBar's visual provider and regions -- and the teardown in the ~34 ms of the dismiss).
+ * Here, when a mode change to 0 is about to release the bar, one reference of it is kept; when the next mode change builds
+ * one, -[CCUIStatusBar initWithFrame:windowScene:] (inside that call only) hands back the kept bar for the same window scene
+ * (after releasing the not yet initialised allocation), its frame, alpha, transform and hidden state set back to what a new
+ * one has. Everything the original then does to the new bar (orientation, alignment, delegate, addSubview, prepare, layout,
+ * alpha) it does to this one, and attaching it to the window registers it with the status bar server again, which pushes the
+ * current data, as for a new one. Nothing else is touched; the module views, glass views and traits are not.
+ */
+static void (*original_hp_set_mode)(id, SEL, unsigned long, long);
+static id (*original_ccsb_init)(id, SEL, CGRect, id);
+static id ccreuse_parked;
+static int ccreuse_depth;
+static unsigned ccreuse_parks, ccreuse_reuses, ccreuse_misses;
+
+#define CCREUSE_SAY_EVERY 10
+#define CCREUSE_DIAG_CALLS 12
+
+static void
+ccreuse_set_mode(id self, SEL selector, unsigned long mode, long hint)
+{
+	long current = ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("mode"));
+	static unsigned calls;
+
+	if (calls < CCREUSE_DIAG_CALLS) {
+		calls++;
+		say("hakios: sb_ccreuse: setMode:%lu orientationHint:%ld on a %s (mode was %ld, statusBar %s, parked %s)\n", mode, hint,
+		    object_getClassName(self), current, ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("statusBar")) ?
+		    object_getClassName(((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("statusBar"))) : "nil",
+		    ccreuse_parked ? "yes" : "no");
+	}
+	if (mode == 0 && current != 0 && ccreuse_parked == nil) {
+		id bar = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("statusBar"));
+
+		if (bar != nil) {
+			ccreuse_parked = ((id (*)(id, SEL))objc_msgSend)(bar, sel_registerName("retain"));
+			ccreuse_parks++;
+			if (ccreuse_parks <= CCREUSE_DIAG_CALLS || ccreuse_parks % CCREUSE_SAY_EVERY == 1) {
+				say("hakios: sb_ccreuse: Control Center's status bar %p parked (%u so far)\n", (void *)bar, ccreuse_parks);
+			}
+		}
+	}
+	ccreuse_depth++;
+	original_hp_set_mode(self, selector, mode, hint);
+	ccreuse_depth--;
+}
+
+static id
+ccreuse_init(id self, SEL selector, CGRect frame, id scene)
+{
+	id bar = ccreuse_parked;
+	static unsigned calls;
+
+	if (calls < CCREUSE_DIAG_CALLS) {
+		calls++;
+		say("hakios: sb_ccreuse: %s initWithFrame:windowScene: (inside setMode: %d, parked %s%s%s)\n", object_getClassName(self),
+		    ccreuse_depth, bar ? "yes" : "no", bar ? ", its superview " : "",
+		    bar ? (((id (*)(id, SEL))objc_msgSend)(bar, sel_registerName("superview")) ? "set" : "nil") : "");
+	}
+	if (ccreuse_depth > 0 && bar != nil) {
+		ccreuse_parked = nil;
+		id superview = ((id (*)(id, SEL))objc_msgSend)(bar, sel_registerName("superview"));
+		id bar_scene = ((id (*)(id, SEL))objc_msgSend)(bar, sel_registerName("windowScene"));
+
+		if (superview == nil && (bar_scene == nil || bar_scene == scene)) {
+			CGAffineTransform identity = { 1, 0, 0, 1, 0, 0 }; /* (CGAffineTransformIdentity: CoreGraphics is not linked here) */
+
+			((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
+			((void (*)(id, SEL, CGRect))objc_msgSend)(bar, sel_registerName("setFrame:"), frame);
+			((void (*)(id, SEL, CGFloat))objc_msgSend)(bar, sel_registerName("setAlpha:"), 1.0);
+			((void (*)(id, SEL, CGAffineTransform))objc_msgSend)(bar, sel_registerName("setTransform:"), identity);
+			((void (*)(id, SEL, BOOL))objc_msgSend)(bar, sel_registerName("setHidden:"), NO);
+			ccreuse_reuses++;
+			if (ccreuse_reuses <= CCREUSE_DIAG_CALLS || ccreuse_reuses % CCREUSE_SAY_EVERY == 1) {
+				say("hakios: sb_ccreuse: Control Center's status bar %p reused (%u so far, %u parked, %u not usable; its scene %p, asked %p)\n",
+				    (void *)bar, ccreuse_reuses, ccreuse_parks, ccreuse_misses, (void *)bar_scene, (void *)scene);
+			}
+			return bar;
+		}
+		ccreuse_misses++;
+		say("hakios: sb_ccreuse: the parked bar %p not usable: superview %p, its scene %p, asked %p (%u so far)\n", (void *)bar,
+		    (void *)superview, (void *)bar_scene, (void *)scene, ccreuse_misses);
+		((void (*)(id, SEL))objc_msgSend)(bar, sel_registerName("release"));
+	}
+	return original_ccsb_init(self, selector, frame, scene);
+}
+
+static void
+cc_status_bar_reuse(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	Class pocket, bar;
+	Method set_mode, init;
+	SEL needed[] = { sel_registerName("mode"), sel_registerName("statusBar"), sel_registerName("windowScene"),
+	    sel_registerName("superview"), sel_registerName("setFrame:"), sel_registerName("setAlpha:"),
+	    sel_registerName("setTransform:"), sel_registerName("setHidden:") };
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && boot_arg(arguments, "sb_ccreuse=0")) {
+		return;
+	}
+	pocket = objc_getClass("CCUIHeaderPocketView");
+	bar = objc_getClass("CCUIStatusBar");
+	set_mode = pocket ? class_getInstanceMethod(pocket, sel_registerName("setMode:orientationHint:")) : NULL;
+	init = bar ? class_getInstanceMethod(bar, sel_registerName("initWithFrame:windowScene:")) : NULL;
+	if (set_mode == NULL || init == NULL || !class_respondsToSelector(pocket, needed[0]) ||
+	    !class_respondsToSelector(pocket, needed[1]) || !class_respondsToSelector(bar, needed[2]) ||
+	    !class_respondsToSelector(bar, needed[3]) || !class_respondsToSelector(bar, needed[4]) ||
+	    !class_respondsToSelector(bar, needed[5]) || !class_respondsToSelector(bar, needed[6]) ||
+	    !class_respondsToSelector(bar, needed[7])) {
+		say("hakios: Control Center's status bar not reused (sb_ccreuse): %s not found\n",
+		    pocket == NULL ? "CCUIHeaderPocketView" : bar == NULL ? "CCUIStatusBar" :
+		    set_mode == NULL ? "setMode:orientationHint:" : init == NULL ? "initWithFrame:windowScene:" : "a selector");
+		return;
+	}
+	original_ccsb_init = (id (*)(id, SEL, CGRect, id))method_setImplementation(init, (IMP)ccreuse_init);
+	original_hp_set_mode = (void (*)(id, SEL, unsigned long, long))method_setImplementation(set_mode, (IMP)ccreuse_set_mode);
+	say("hakios: Control Center's status bar kept between presentations (sb_ccreuse)\n");
+}
+
+
+/*
+ * Keyboard reloads with nothing to show skipped (boot-arg sb_kbskip=1; default off: opt-in).
+ * Every key-window change in SpringBoard (a window made key or hidden, Control Center's pop) runs
+ * -[UIKeyboardSceneDelegate _reloadInputViewsForResponder:force:fromBecomeFirstResponder:] (27.2: 0x1847e5f14), 15-21 ms. The
+ * method itself is not skippable whole: before any input set is touched it tells UIKeyboardArbiter's observers
+ * (willReloadInputViewsWithOldResponder:), consults the scene's keyboard client component, and updates the keyboard focus
+ * assertion (updateActiveInputAssertionForResponder:, responderNeedsKeyboardFocus:) for the new responder. The work that has
+ * nothing to do when no keyboard is involved is further in: -[UIKeyboardSceneDelegate setInputViews:animationStyle:]
+ * (0x18481ab40) -- the one that runs prepareToMoveKeyboardForInputViewSet: (remote keyboard window, UIKBScreenTraits, render
+ * config). UIKit already leaves it at once when the delegate holds no set (ivar +16 nil), the new set isEmpty and the
+ * scene's responder (ivar +32) does not _disableAutomaticKeyboardUI. This also leaves it when the held set exists but
+ * isEmpty as well (nothing shown, nothing to show). The reload's own earlier steps still run. Not proven for a responder
+ * that changes from one to another while both sets are empty (the focus assertion is updated in the skipped part), hence off.
+ */
+static void (*original_set_input_views)(id, SEL, id, long);
+static ptrdiff_t kb_current_offset = -1, kb_responder_offset = -1;
+static SEL kb_empty_sel, kb_disable_sel;
+static unsigned kbskip_count;
+
+#define KBSKIP_SAY_EVERY 10
+
+static bool
+kbskip_responds(id object, SEL selector)
+{
+	return object != nil && class_respondsToSelector(object_getClass(object), selector);
+}
+
+static void
+kbskip_set_input_views(id self, SEL selector, id views, long style)
+{
+	id current = *(id *)((char *)self + kb_current_offset);
+	id responder = *(id *)((char *)self + kb_responder_offset);
+
+	if (kbskip_responds(views, kb_empty_sel) && kbskip_responds(current, kb_empty_sel) && kbskip_responds(responder, kb_disable_sel) &&
+	    ((BOOL (*)(id, SEL))objc_msgSend)(views, kb_empty_sel) && ((BOOL (*)(id, SEL))objc_msgSend)(current, kb_empty_sel) &&
+	    !((BOOL (*)(id, SEL))objc_msgSend)(responder, kb_disable_sel)) {
+		if (++kbskip_count % KBSKIP_SAY_EVERY == 1) {
+			say("hakios: sb_kbskip: keyboard reload skipped (%u so far)\n", kbskip_count);
+		}
+		return;
+	}
+	original_set_input_views(self, selector, views, style);
+}
+
+static void
+keyboard_reload_skip(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	Class cls;
+	Method m;
+	Ivar set_ivar, responder_ivar;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || !boot_arg(arguments, "sb_kbskip=1")) {
+		return;
+	}
+	cls = objc_getClass("UIKeyboardSceneDelegate");
+	m = cls ? class_getInstanceMethod(cls, sel_registerName("setInputViews:animationStyle:")) : NULL;
+	kb_empty_sel = sel_registerName("isEmpty");
+	kb_disable_sel = sel_registerName("_disableAutomaticKeyboardUI");
+	if (m == NULL) {
+		say("hakios: keyboard reload not skipped (sb_kbskip): %s\n", cls == NULL ? "no UIKeyboardSceneDelegate" : "no setInputViews:animationStyle:");
+		return;
+	}
+	/* (by name: the early return at the top of the method tests _containerWindow == nil, then the new set isEmpty and
+	 * !_responder._disableAutomaticKeyboardUI; the held set is _inputViewSet) */
+	set_ivar = class_getInstanceVariable(cls, "_inputViewSet");
+	responder_ivar = class_getInstanceVariable(cls, "_responder");
+	if (set_ivar == NULL || responder_ivar == NULL) {
+		say("hakios: keyboard reload not skipped (sb_kbskip): no ivar %s\n", set_ivar == NULL ? "_inputViewSet" : "_responder");
+		return;
+	}
+	kb_current_offset = ivar_getOffset(set_ivar);
+	kb_responder_offset = ivar_getOffset(responder_ivar);
+	say("hakios: sb_kbskip: _inputViewSet at +%ld (%s), _responder at +%ld (%s)\n", (long)kb_current_offset,
+	    ivar_getTypeEncoding(set_ivar), (long)kb_responder_offset, ivar_getTypeEncoding(responder_ivar));
+	/* (that the objects answer isEmpty and _disableAutomaticKeyboardUI is checked at each call) */
+	original_set_input_views = (void (*)(id, SEL, id, long))method_setImplementation(m, (IMP)kbskip_set_input_views);
+	say("hakios: keyboard reloads with nothing to show skipped (sb_kbskip=1)\n");
+}
+
+/*
  * The card's clip held through the close gesture's end. When the finger lets go of an app being closed, SpringBoard
  * lays the switcher out for the end of the close -- the card's clipping view (_SBFActualClippingView) goes to its final
  * bounds, 414x414 of the 896 points the card is tall -- and commits that (-[SBFluidSwitcherGestureWorkspaceTransaction
@@ -2178,6 +2391,8 @@ hakios_springboard_init(void)
 	focus_updates_off();
 	home_screen_pages();
 	home_screen_keep_visible();
+	cc_status_bar_reuse();
+	keyboard_reload_skip();
 	sb_clip_hold_install();
 	/*
 	 * Everything the Metal driver says, it says with printf, and SpringBoard's standard output
