@@ -22,6 +22,7 @@
 #include <kern/policy_internal.h>
 #include <kern/thread_group.h>
 #include <kern/sched_clutch.h>
+#include <ipc/ipc_importance.h>
 #include <mach/task_policy.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
@@ -35,6 +36,10 @@
 
 extern uint32_t hakios_amp_enabled;
 extern _Atomic uint64_t hakios_amp_time[2][TH_BUCKET_SCHED_MAX];
+extern uint64_t hakios_amp_keep_abs[TH_BUCKET_SCHED_MAX];
+extern _Atomic uint64_t hakios_amp_budget_steals[3], hakios_amp_budget_armed, hakios_amp_budget_timers, hakios_amp_budget_idle_timers;
+extern uint32_t hakios_amp_ui_spill;
+extern _Atomic uint64_t hakios_amp_ui_displace, hakios_amp_ui_spill_n;
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 extern void loader_log_line(const char *line);
 void hakios_amp_start(void);
@@ -338,7 +343,47 @@ report_top(uint64_t window)
  * Redone every 500 ms (new processes, a new frontmost app). A group the policy once moved is put back by it.
  */
 static uint32_t ui_mode;
-#define AMP_TGS 192
+#define AMP_TGS 512
+#define AMP_TGS_SPARE 128       /* more groups than AMP_TGS: these are put on P whatever they are (a group that cannot be classified is not left at E) */
+
+/*
+ * Boot-arg amp_ui_names=a,b,c (default backboardd,SpringBoard): processes that are UI whatever their role (backboardd,
+ * the window server, reports role 0 and TASK_GRAPHICS_SERVER is not set for it; nothing else tells it from a daemon:
+ * its FIX threads belong to other tasks' work as well). Compared by name only in the 500 ms look, never at a wake.
+ */
+static char ui_names[64] = "backboardd,SpringBoard";
+
+static bool
+ui_name_match(const char *n)
+{
+	size_t nl = n ? strlen(n) : 0;
+
+	for (const char *p = ui_names; nl && *p;) {
+		const char *e = p;
+
+		while (*e && *e != ',') {
+			e++;
+		}
+		if ((size_t)(e - p) == nl && strncmp(n, p, nl) == 0) {
+			return true;
+		}
+		p = *e ? e + 1 : e;
+	}
+	return false;
+}
+
+/*
+ * With amp_ui_spill=1: a task that holds an importance boost (a receiver with a live assertion: a UI process or
+ * another sent it a message and waits) is UI while it holds it: MTLCompilerService compiling for backboardd. The
+ * donor is not known, so a boost from a daemon counts too.
+ */
+static bool
+task_boosted_receiver(task_t t)
+{
+	ipc_importance_task_t imp = t->task_imp_base;
+
+	return imp != IIT_NULL && imp->iit_receiver && imp->iit_assertcnt > 0;
+}
 
 static bool
 task_is_ui(task_t t)
@@ -346,21 +391,23 @@ task_is_ui(task_t t)
 	const char *n = task_best_name(t);
 	int role = proc_get_effective_task_policy(t, TASK_POLICY_ROLE);
 
-	if (t == kernel_task || (n && (strncmp(n, "backboardd", 16) == 0 || strncmp(n, "SpringBoard", 16) == 0))) {
+	if (t == kernel_task || ui_name_match(n)) {
 		return true;
 	}
-	if (role == TASK_FOREGROUND_APPLICATION) {
+	if (role == TASK_FOREGROUND_APPLICATION || (hakios_amp_ui_spill && task_boosted_receiver(t))) {
 		return true;
 	}
 	return ui_mode == 1 && (role == TASK_CONTROL_APPLICATION || role == TASK_GRAPHICS_SERVER);
 }
 
+static uint32_t ui_tgs_seen, ui_tgs_dropped;    /* thread groups of the last look, and those beyond the table (AMP_TGS + AMP_TGS_SPARE) */
 static uint32_t ui_demoted;     /* thread groups with their DF at E at the last look */
 
 static void
 ui_policy_apply(void)
 {
-	static struct { struct thread_group *tg; bool ui; } tgs[AMP_TGS];
+	static struct { struct thread_group *tg; bool ui; } tgs[AMP_TGS + AMP_TGS_SPARE];
+	unsigned int dropped = 0;
 	unsigned int n = 0;
 	pset_id_t e_pset = PSET_ID_INVALID, p_pset = PSET_ID_INVALID;
 	task_t t;
@@ -385,37 +432,53 @@ ui_policy_apply(void)
 
 		task_lock(t);
 		queue_iterate(&t->threads, th, thread_t, task_threads) {
-			struct thread_group *tg = thread_group_get(th);
+			struct thread_group *tg;
 			unsigned int i;
+			spl_t s = splsched();
 
+			/* The thread's group changes under the thread lock, and the thread holds no reference of its own */
+			thread_lock(th);
+			tg = thread_group_get(th);
+			if (tg != NULL) {
+				thread_group_retain(tg);
+			}
+			thread_unlock(th);
+			splx(s);
 			if (tg == NULL) {
 				continue;
 			}
 			for (i = 0; i < n && tgs[i].tg != tg; i++) {
 			}
-			if (i == n) {
-				if (n >= AMP_TGS) {
-					continue;
-				}
-				tgs[n].tg = thread_group_retain(tg);
+			if (i < n) {
+				thread_group_release(tg);       /* (already held from an earlier thread) */
+			} else if (n >= AMP_TGS + AMP_TGS_SPARE) {
+				dropped++;
+				thread_group_release(tg);
+				continue;
+			} else {
+				tgs[n].tg = tg;
 				tgs[n].ui = false;
 				n++;
 			}
-			tgs[i].ui |= ui;
+			tgs[i].ui |= ui || i >= AMP_TGS;
 		}
 		task_unlock(t);
 	}
 	lck_mtx_unlock(&tasks_threads_lock);
 
 	ui_demoted = 0;
+	ui_tgs_seen = n;
+	ui_tgs_dropped = dropped;
 	for (unsigned int i = 0; i < n; i++) {
 		pset_id_t want[TH_BUCKET_SCHED_MAX];
 
 		for (int b = 0; b < TH_BUCKET_SCHED_MAX; b++) {
-			want[b] = (b == TH_BUCKET_SHARE_UT || b == TH_BUCKET_SHARE_BG || (b == TH_BUCKET_SHARE_DF && !tgs[i].ui)) ? e_pset : p_pset;
+			want[b] = (b == TH_BUCKET_SHARE_UT || b == TH_BUCKET_SHARE_BG || (b == TH_BUCKET_SHARE_DF && !tgs[i].ui) ||
+		    (hakios_amp_ui_spill && !tgs[i].ui && (b == TH_BUCKET_SHARE_FG || b == TH_BUCKET_SHARE_IN))) ? e_pset : p_pset;
 		}
 		ui_demoted += !tgs[i].ui;
-		sched_edge_tg_preferred_pset_change(tgs[i].tg, want, 0);
+		/* With amp_ui_spill the threads of a group moved to E that run on P now are told to go (the stock option: an AST or IPI each), not left to look "foreign" until they block */
+		sched_edge_tg_preferred_pset_change(tgs[i].tg, want, hakios_amp_ui_spill ? SCHED_PERFCONTROL_PREFERRED_PSET_MIGRATE_RUNNING : 0);
 		thread_group_release(tgs[i].tg);
 	}
 }
@@ -426,8 +489,9 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	uint64_t idle_before[MAX_CPUS] = { 0 }, then = mach_absolute_time();
 	uint64_t bucket_before[2][TH_BUCKET_SCHED_MAX] = { { 0 } }, ui_ticks;
+	uint64_t budget_before[6] = { 0 };
 
-	nanoseconds_to_absolutetime(500 * NSEC_PER_MSEC, &ui_ticks);
+	nanoseconds_to_absolutetime((hakios_amp_ui_spill ? 250 : 500) * NSEC_PER_MSEC, &ui_ticks);
 
 	for (;;) {
 		char line[300];
@@ -476,6 +540,24 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 			bucket_before[1][b] = e;
 		}
 		at += snprintf(line + at, sizeof(line) - at, " ui=%u demoted_tgs=%u", ui_mode, ui_demoted);
+		if (hakios_amp_ui_spill) {
+			at += snprintf(line + at, sizeof(line) - at, " ui_displace=%llu ui_spill=%llu tgs=%u tgs_dropped=%u",
+			    os_atomic_load(&hakios_amp_ui_displace, relaxed), os_atomic_load(&hakios_amp_ui_spill_n, relaxed), ui_tgs_seen, ui_tgs_dropped);
+		}
+		if (hakios_amp_keep_abs[TH_BUCKET_FIXPRI] || hakios_amp_keep_abs[TH_BUCKET_SHARE_FG] || hakios_amp_keep_abs[TH_BUCKET_SHARE_IN]) {
+			/* with a budget: since the last line, the budget steals by bucket (an E processor took a thread that had waited its budget) and the timers that woke them */
+			uint64_t now_budget[6] = {
+				os_atomic_load(&hakios_amp_budget_steals[TH_BUCKET_FIXPRI], relaxed),
+				os_atomic_load(&hakios_amp_budget_steals[TH_BUCKET_SHARE_FG], relaxed),
+				os_atomic_load(&hakios_amp_budget_steals[TH_BUCKET_SHARE_IN], relaxed),
+				os_atomic_load(&hakios_amp_budget_timers, relaxed), os_atomic_load(&hakios_amp_budget_idle_timers, relaxed),
+				os_atomic_load(&hakios_amp_budget_armed, relaxed)
+			};
+			at += snprintf(line + at, sizeof(line) - at, " budget_steals=%llu/%llu/%llu budget_timers=%llu budget_idle=%llu budget_armed=%llu",
+			    now_budget[0] - budget_before[0], now_budget[1] - budget_before[1], now_budget[2] - budget_before[2],
+			    now_budget[3] - budget_before[3], now_budget[4] - budget_before[4], now_budget[5] - budget_before[5]);
+			memcpy(budget_before, now_budget, sizeof(budget_before));
+		}
 		snprintf(line + at, sizeof(line) - at, "\n");
 		amp_say(line);
 		if (samp_ms) {
@@ -505,6 +587,12 @@ hakios_amp_start(void)
 	PE_parse_boot_argn("amp_samp", &samp_ms, sizeof(samp_ms));
 	PE_parse_boot_argn("amp_ktop", &ktop_on, sizeof(ktop_on));
 	PE_parse_boot_argn("amp_ui", &ui_mode, sizeof(ui_mode));
+	PE_parse_boot_argn("amp_ui_names", ui_names, sizeof(ui_names));
+	/* amp_ui_spill=1 (needs the look amp_ui= makes: it turns it on): FG and IN work of non-UI groups goes to E too */
+	PE_parse_boot_argn("amp_ui_spill", &hakios_amp_ui_spill, sizeof(hakios_amp_ui_spill));
+	if (hakios_amp_ui_spill && !ui_mode) {
+		ui_mode = 1;
+	}
 	if (kernel_thread_start(amp_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}

@@ -315,7 +315,7 @@ prof_all_thread(__unused void *arg, __unused wait_result_t wr)
  * at to be matched with the plug-in's HITCH lines; so are runnable episodes ("RUNNABLE": a thread kept off the CPUs).
  * Every waitprof_secs (default 5) the 8 waits that held threads longest in all, and the threads' time shares.
  */
-#define WP_MAXT         2
+#define WP_MAXT         4       /* (was 2: a third name, chronod on 2026-12-10, was dropped without a word) */
 #define WP_THREADS      192
 #define WP_AGG          256
 #define WP_BT           6
