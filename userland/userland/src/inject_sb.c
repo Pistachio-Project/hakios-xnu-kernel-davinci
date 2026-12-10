@@ -1237,6 +1237,9 @@ load_tweaks(void)
  * the page settles, so SpringBoard drew every second panel tick for most of a second -- run 000800, 113 of the 156 late
  * frames of the second round of swipes, with the GPU idle; with it run 005007 had 52.8 fps against 48.6, swipes 56.5 and 54.4.
  * Links that allow less than 60 (the clock, motion effects) keep what they ask. dl_max=0: every rate asked is kept.
+ * dl_max=3 (opt-in): also every setPreferredFramesPerSecond: under 60, from any caller, and a range with a floor of 30 or more, no
+ * preferred rate and a maximum of 60 or more (30..120, 48..120), go at the default (0,0,0); in the applications too where libhakios-layers
+ * is inserted (LAYERS="Preferences"). touch_lat=1 says each distinct request once, with the time of the tl: lines.
  */
 typedef struct {
 	float minimum, maximum, preferred;
@@ -1245,9 +1248,47 @@ typedef struct {
 static id (*original_display_link_with)(id self, SEL selector, id target, SEL action);
 static void (*original_set_fps)(id self, SEL selector, long fps);
 static void (*original_set_range)(id self, SEL selector, frame_rate_range range);
-static bool dl_say, dl_max = true, dl_slow = true;   /* (dl_slow: not with dl_max=1 or 0) */
+static bool dl_say, dl_max = true, dl_slow = true, dl_all;   /* (dl_slow: not with dl_max=1 or 0; dl_all: dl_max=3) */
 static unsigned dl_said;
-#define DL_SAY_MAX 300
+/*
+ * touch_lat=1 says each distinct (kind, caller, rate) once, at the time of the "tl:" lines (microseconds of
+ * mach_absolute_time), so that the swipes, Control Center and the applications' requests all get logged and a
+ * repeating request does not fill the log: "hakios: display link P asked ... by CALLER at US". DL_SAY_MAX is the
+ * number of distinct ones kept.
+ */
+#define DL_SAY_MAX 600
+static struct { uintptr_t caller; float a, b, c; unsigned kind; } dl_seen[DL_SAY_MAX];
+
+static uint64_t
+dl_now_us(void)
+{
+	static mach_timebase_info_data_t tb;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return mach_absolute_time() * tb.numer / tb.denom / 1000;
+}
+
+/* true the first time this request is seen (dl_say only; the table is racy by design: a repeat line is harmless) */
+static bool
+dl_first(unsigned kind, const void *caller_pc, float a, float b, float c)
+{
+	unsigned n = dl_said;
+
+	for (unsigned i = 0; i < n && i < DL_SAY_MAX; i++) {
+		if (dl_seen[i].kind == kind && dl_seen[i].caller == (uintptr_t)caller_pc && dl_seen[i].a == a && dl_seen[i].b == b &&
+		    dl_seen[i].c == c) {
+			return false;
+		}
+	}
+	if (n >= DL_SAY_MAX) {
+		return false;
+	}
+	dl_seen[n] = (typeof(dl_seen[0])){ (uintptr_t)caller_pc, a, b, c, kind };
+	dl_said = n + 1;
+	return true;
+}
 #define DL_FULL_FOR "UIViewInProcessAnimationManager"
 static char dl_full;                    /* the key of the mark a display link made for DL_FULL_FOR carries */
 
@@ -1282,9 +1323,9 @@ display_link_with(id self, SEL selector, id target, SEL action)
 	if (link != NULL && target != NULL && strcmp(object_getClassName(target), DL_FULL_FOR) == 0) {
 		objc_setAssociatedObject(link, &dl_full, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
 	}
-	if (dl_say && dl_said++ < DL_SAY_MAX) {
-		say("hakios: display link %p made for -[%s %s] by %s\n", (void *)link, target ? object_getClassName(target) : "nil",
-		    action ? sel_getName(action) : "", caller(__builtin_return_address(0), who, sizeof(who)));
+	if (dl_say && dl_first(0, __builtin_return_address(0), 0, 0, (float)(uintptr_t)(target ? object_getClass(target) : NULL))) {
+		say("hakios: display link %p made for -[%s %s] by %s at %llu\n", (void *)link, target ? object_getClassName(target) : "nil",
+		    action ? sel_getName(action) : "", caller(__builtin_return_address(0), who, sizeof(who)), dl_now_us());
 	}
 	return link;
 }
@@ -1293,12 +1334,16 @@ static void
 set_fps(id self, SEL selector, long fps)
 {
 	char who[256];
+	/* dl_max=3: any link asking for less than 60 a second goes at the default (0: the panel's rate), as a range preferring
+	 * less is (set_range). 0 and not 60: 0 is what a link that asks for nothing has, which CA runs at the display's rate;
+	 * 60 would pin a link that CA might run faster on a panel that has one. */
+	const bool drop = full_rate(self) || (dl_all && fps > 0 && fps < 60);
 
-	if (dl_say && dl_said++ < DL_SAY_MAX) {
-		say("hakios: display link %p asked for %ld a second%s by %s\n", (void *)self, fps, full_rate(self) ? " (dropped)" : "",
-		    caller(__builtin_return_address(0), who, sizeof(who)));
+	if (dl_say && dl_first(1, __builtin_return_address(0), (float)fps, 0, 0)) {
+		say("hakios: display link %p asked for %ld a second%s by %s at %llu\n", (void *)self, fps, drop ? " (dropped)" : "",
+		    caller(__builtin_return_address(0), who, sizeof(who)), dl_now_us());
 	}
-	original_set_fps(self, selector, full_rate(self) ? 0 : fps);
+	original_set_fps(self, selector, drop ? 0 : fps);
 }
 
 static void
@@ -1306,11 +1351,17 @@ set_range(id self, SEL selector, frame_rate_range range)
 {
 	char who[256];
 
-	const bool slow = dl_slow && range.preferred > 0 && range.preferred < 60 && (range.maximum == 0 || range.maximum >= 60);
+	const bool high = range.maximum == 0 || range.maximum >= 60;
+	/* dl_max=3: nothing preferred, but a floor of 30 or more (30..120, 48..120): CA may run it as slowly as the floor.
+	 * Rewritten to 0,0,0, the "no request" every link starts with (and the rewrite dl_max=2 proved on the spring link): CA's
+	 * own choice, the panel's rate. Not to "preferred 60": that would only be right while the panel's rate is 60. */
+	const bool slow = (dl_slow && range.preferred > 0 && range.preferred < 60 && high) ||
+	    (dl_all && range.preferred == 0 && range.minimum >= 30 && high);
 
-	if (dl_say && dl_said++ < DL_SAY_MAX) {
-		say("hakios: display link %p asked for %.0f..%.0f, %.0f a second%s by %s\n", (void *)self, range.minimum,
-		    range.maximum, range.preferred, full_rate(self) || slow ? " (dropped)" : "", caller(__builtin_return_address(0), who, sizeof(who)));
+	if (dl_say && dl_first(2, __builtin_return_address(0), range.minimum, range.maximum, range.preferred)) {
+		say("hakios: display link %p asked for %.0f..%.0f, %.0f a second%s by %s at %llu\n", (void *)self, range.minimum,
+		    range.maximum, range.preferred, full_rate(self) || slow ? " (dropped)" : "",
+		    caller(__builtin_return_address(0), who, sizeof(who)), dl_now_us());
 	}
 	if (full_rate(self) || slow) {
 		range = (frame_rate_range){ 0, 0, 0 };
@@ -1408,6 +1459,7 @@ display_link_rates(void)
 	dl_say = boot_arg(arguments, "touch_lat=1");
 	dl_max = !boot_arg(arguments, "dl_max=0");
 	dl_slow = dl_max && !boot_arg(arguments, "dl_max=1");
+	dl_all = dl_max && boot_arg(arguments, "dl_max=3");
 	animation_rates(arguments);
 	if (!dl_say && !dl_max) {
 		return;
@@ -1433,6 +1485,7 @@ display_link_rates(void)
 		method_setImplementation(range, (IMP)set_range);
 	}
 	say("hakios: display links: made %s, fps %s, range %s%s\n", made ? "ok" : "NO", fps ? "ok" : "NO", range ? "ok" : "NO",
+	    dl_all ? "; " DL_FULL_FOR "'s, every request under 60 a second or with a floor of 30 or more and none preferred, at the panel's rate (dl_max=3)" :
 	    dl_slow ? "; " DL_FULL_FOR "'s and those preferring under 60 at the panel's rate (dl_max=2)" : dl_max ? "; " DL_FULL_FOR "'s at the panel's rate (dl_max=1)" : "");
 }
 
@@ -2003,6 +2056,9 @@ hakios_springboard_init(void)
 			say_fd = 2;
 		}
 		say("hakios: in %s[%d]: its layers are said on the notification com.hakios.layers\n", name, getpid());
+		/* (the display link rates in an application, too: dl_max and touch_lat, as in SpringBoard; the library gets here
+		 * through etc/inject.conf's libhakios-layers line, root26-darwin.sh LAYERS="Preferences") */
+		display_link_rates();
 		notify_register_dispatch("com.hakios.layers", &token, dispatch_get_main_queue(), ^(__unused int t) {
 			layers();
 		});
