@@ -4,7 +4,7 @@
 # system image links into /System/Library/Extensions (mkimage26.py). Metal loads it in every program that asks for
 # a device once the kernel names it (boot-arg metal=1), CoreAnimation's renderer in backboardd first.
 #
-# It is components/metal/plugin/plugin/HakiosMetalCA.m, the plug-in that serves CoreAnimation (with plugin/ca_paths.c), over components/metal/plugin/'s driver built with its
+# It is components/metal/plugin/plugin/HakiosMetalCA.m, the plug-in that serves CoreAnimation (with plugin/ca_paths.c and plugin/stitch_cache.c), over components/metal/plugin/'s driver built with its
 # compiler (make ios MESA=1) and Mesa's compiler archives (components/metal/plugin/tools/mk-mesa.sh). Like the other libraries:
 # pacstrip, then ldid; root26-darwin.sh signs it ad hoc with the rest.
 set -e
@@ -37,7 +37,7 @@ for f in open first_problem status formats variant_hook; do
 done
 # shellcheck disable=SC2086  # (DYN, MESA_LIBS and M2V_LEFT are lists of words)
 $DYN -bundle -framework Foundation -framework IOKit -framework IOSurface -framework Metal -lobjc \
-	-I"$M/include" -I"$M/plugin" -o "$OBJ/HakiosMetal" "$M/plugin/HakiosMetalCA.m" "$M/plugin/ca_paths.c" "$M/out/ios/libhakios-metal.a" $MESA_LIBS -lc++ \
+	-I"$M/include" -I"$M/plugin" -o "$OBJ/HakiosMetal" "$M/plugin/HakiosMetalCA.m" "$M/plugin/ca_paths.c" "$M/plugin/stitch_cache.c" "$M/out/ios/libhakios-metal.a" $MESA_LIBS -lc++ \
 	$M2V_LEFT
 pac_strip "$OBJ/HakiosMetal"
 "$LDID" -S "$OBJ/HakiosMetal"

@@ -111,6 +111,7 @@
 
 #include "hakios-metal/hakios_metal.h"
 #include "ca_paths.h"
+#include "stitch_cache.h"
 #include "frame_score.h"
 
 /* --- printing ----------------------------------------------------------------------------------------------- */
@@ -2363,6 +2364,404 @@ hm_pipe_warm_report(void)
 		 pre, ms, avoided, waited, inFrame);
 }
 
+/*
+ * The stitched libraries' disk cache (plugin/stitch_cache.c; boot-arg metal_stitch_cache=0 turns it off, on by default).
+ * -newLibraryWithStitchedDescriptor: sent MTLCompilerService the same three CoreImage graphs of iconservicesagent at every
+ * boot and again inside a run (5 to 8 s of big-core CPU per 3-minute run, in competition with the window server). A request
+ * now looks for its descriptor's key on disk first: a hit is the cached .metallib rebuilt by the base class's
+ * -newLibraryWithData:, a miss is the base class's call as before, whose library's metallib bytes are kept -- but only when
+ * Metal rebuilds from them a library whose every function has the very bitcode of the original (hm_stitch_store), so that a
+ * hit is what the compiler service would have said. A descriptor the key cannot describe in full (a node or attribute of a
+ * kind not known here, a specialised function, binary archives) is not cached at all.
+ *
+ * The key: the cache's version, the OS build (kern.osversion), the options, the input functions in order (name, type and a
+ * 128-bit hash of the bitcode: the library's identity is its AIR), and each graph (name, nodes, output node, attributes) as
+ * a tree. The file is DIR/stitched/HEX.stitch of the process's own cache directory (HAKIOS_METAL_CACHE: per user).
+ */
+static unsigned long long hm_stitch_requests, hm_stitch_hits, hm_stitch_misses, hm_stitch_uncached, hm_stitch_baseUs, hm_stitch_saved, hm_stitch_saveFailed;
+
+/* why a request was not cacheable (hm_stitch_key_of): the reasons' counts, and the first few said with the classes involved */
+enum { HM_SW_DESC, HM_SW_ARCHIVES, HM_SW_FNAME, HM_SW_NOAIR, HM_SW_NODE, HM_SW_ATTR, HM_SW_GNAME, HM_SW_KEY, HM_SW_N };
+static const char *const hm_stitch_why_names[HM_SW_N] = { "descriptor", "archives", "fname", "noair", "node", "attr", "gname", "key" };
+static unsigned long long hm_stitch_why_count[HM_SW_N];
+static char hm_stitch_why_detail[160];   /* the last refusal's detail, set by hm_stitch_no */
+
+static BOOL
+hm_stitch_no(int why, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static BOOL
+hm_stitch_no(int why, const char *fmt, ...)
+{
+	va_list ap;
+
+	__atomic_fetch_add(&hm_stitch_why_count[why], 1, __ATOMIC_RELAXED);
+	va_start(ap, fmt);
+	vsnprintf(hm_stitch_why_detail, sizeof(hm_stitch_why_detail), fmt, ap);
+	va_end(ap);
+	{
+		static unsigned told;
+
+		if (told++ < 3) hm_print("stitch cache: uncacheable (%s): %s\n", hm_stitch_why_names[why], hm_stitch_why_detail);
+	}
+	return NO;
+}
+
+static int
+hm_stitch_cache_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) on = hm_boot_arg_set("metal_stitch_cache=0") ? 0 : 1;
+	return on;
+}
+
+/* the process's stitched directory, made once; NULL when there is no cache directory or it is not this user's */
+static const char *
+hm_stitch_dir(void)
+{
+	static char dir[512];
+	static dispatch_once_t once;
+	static BOOL ok;
+
+	dispatch_once(&once, ^{
+		ok = stitch_cache_dir(getenv("HAKIOS_METAL_CACHE"), dir, sizeof(dir)) == 0;
+	});
+	return ok ? dir : NULL;
+}
+
+static const char *
+hm_stitch_os_build(void)
+{
+	static char build[64];
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		size_t size = sizeof(build) - 1;
+
+		if (sysctlbyname("kern.osversion", build, &size, NULL, 0) != 0) strcpy(build, "unknown");
+	});
+	return build;
+}
+
+static unsigned long long
+hm_stitch_now_us(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (unsigned long long)t.tv_sec * 1000000ull + (unsigned long long)t.tv_nsec / 1000;
+}
+
+/* the counters' line, at most once in 5 s and only when they changed (hm_pipe_warm_report's style) */
+static void
+hm_stitch_report(void)
+{
+	static unsigned long long lastAt, lastRequests;
+	unsigned long long now = hm_stitch_now_us(), requests = __atomic_load_n(&hm_stitch_requests, __ATOMIC_RELAXED);
+
+	char why[160] = "";
+	size_t used = 0;
+
+	if (requests == 0 || requests == lastRequests || (lastAt != 0 && now - lastAt < 5000000ull)) return;
+	lastAt = now;
+	lastRequests = requests;
+	for (int i = 0; i < HM_SW_N; i++) {
+		unsigned long long c = __atomic_load_n(&hm_stitch_why_count[i], __ATOMIC_RELAXED);
+
+		if (c != 0) used += (size_t)snprintf(why + used, sizeof(why) - used, "%s%s %llu", used ? ", " : "", hm_stitch_why_names[i], c);
+	}
+	if (used == 0) strcpy(why, "none");
+	hm_print("stitch cache: %llu stitched requests, %llu hits, %llu misses, %llu uncacheable, %llu ms in the base call (%llu saved, %llu not)%s [uncacheable: %s]\n",
+		 requests, __atomic_load_n(&hm_stitch_hits, __ATOMIC_RELAXED), __atomic_load_n(&hm_stitch_misses, __ATOMIC_RELAXED),
+		 __atomic_load_n(&hm_stitch_uncached, __ATOMIC_RELAXED), __atomic_load_n(&hm_stitch_baseUs, __ATOMIC_RELAXED) / 1000,
+		 __atomic_load_n(&hm_stitch_saved, __ATOMIC_RELAXED), __atomic_load_n(&hm_stitch_saveFailed, __ATOMIC_RELAXED),
+		 hm_stitch_cache_on() ? "" : " [metal_stitch_cache=0: off]", why);
+}
+
+/* YES when OBJECT has a method SEL that returns an object (encoding '@'): Metal's undocumented methods are called
+ * only then. -[_MTLLibrary libraryData] on iOS 27 returns something that is not an object, and taking it for one
+ * crashed iconservicesagent with SIGBUS in libobjc (logs/150254-run.log) */
+static BOOL
+hm_stitch_returns(id object, SEL sel, char want)
+{
+	Method m = object != nil ? class_getInstanceMethod(object_getClass(object), sel) : NULL;
+	char type[64] = "";
+
+	if (m == NULL) return NO;
+	method_getReturnType(m, type, sizeof(type));
+	/* skip type qualifiers (r, n, N, o, O, R, V) */
+	const char *t = type;
+	while (*t != 0 && strchr("rnNoORV", *t) != NULL) t++;
+	if (*t == want) return YES;
+	static int said;
+	if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 4)
+		hm_print("stitch cache: -[%s %s] returns '%s', not '%c': not called\n", class_getName(object_getClass(object)), sel_getName(sel), type, want);
+	return NO;
+}
+
+static id
+hm_stitch_msg(id object, const char *name)
+{
+	SEL sel = sel_getUid(name);
+
+	return hm_stitch_returns(object, sel, '@') ? ((id (*)(id, SEL))objc_msgSend)(object, sel) : nil;
+}
+
+static NSUInteger
+hm_stitch_msg_uint(id object, const char *name)
+{
+	SEL sel = sel_getUid(name);
+
+	return [object respondsToSelector:sel] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(object, sel) : 0;
+}
+static NSData *hm_stitch_data_of(id object);
+
+
+/* one stitching node (a function node with its arguments and control dependencies, or an input node) as a tree into KEY;
+ * NO for what it does not know */
+static BOOL
+hm_stitch_node_key(struct stitch_key *key, id node, unsigned depth, unsigned *budget)
+{
+	if (node == nil) return hm_stitch_no(HM_SW_NODE, "a nil node");
+	if (depth > 64 || *budget == 0) return hm_stitch_no(HM_SW_KEY, "graph deeper than 64 or over 20000 nodes");
+	(*budget)--;
+	stitch_key_str(key, class_getName([node class]));
+	if ([node respondsToSelector:sel_getUid("argumentIndex")]) {
+		stitch_key_str(key, "input");
+		stitch_key_u64(key, hm_stitch_msg_uint(node, "argumentIndex"));
+		return YES;
+	}
+	if ([node respondsToSelector:sel_getUid("arguments")] && [node respondsToSelector:sel_getUid("name")]) {
+		NSString *name = hm_stitch_msg(node, "name");
+		NSArray *arguments = hm_stitch_msg(node, "arguments"), *deps = hm_stitch_msg(node, "controlDependencies");
+
+		if (![name isKindOfClass:[NSString class]]) return hm_stitch_no(HM_SW_NODE, "function node %s has no name string", class_getName([node class]));
+		stitch_key_str(key, "function");
+		stitch_key_str(key, [name UTF8String]);
+		stitch_key_u64(key, [arguments count]);
+		for (id a in arguments) {
+			if (!hm_stitch_node_key(key, a, depth + 1, budget)) return NO;
+		}
+		stitch_key_u64(key, [deps count]);
+		for (id d in deps) {
+			if (!hm_stitch_node_key(key, d, depth + 1, budget)) return NO;
+		}
+		return YES;
+	}
+	/* any other node (iOS 27 CoreImage graphs: MTLFunctionStitchingBuiltinThreadPositionInGrid, ...InputBufferAddress,
+	 * logs/143256, 144158): described by every field of every class between it and NSObject -- integers, floats and
+	 * booleans by value, strings and numbers by value, arrays and other nodes as trees; a field of any other kind (a
+	 * pointer, a struct, an object of an unknown class) and the node is refused, so a key never leaves a field out */
+	if (strncmp(class_getName([node class]), "MTLFunctionStitching", 20) != 0)
+		return hm_stitch_no(HM_SW_NODE, "a %s where a node was expected", class_getName([node class]));
+	stitch_key_str(key, "fields");
+	for (Class c = [node class]; c != Nil && c != [NSObject class]; c = class_getSuperclass(c)) {
+		unsigned count = 0;
+		Ivar *ivars = class_copyIvarList(c, &count);
+
+		stitch_key_str(key, class_getName(c));
+		stitch_key_u64(key, count);
+		for (unsigned i = 0; i < count; i++) {
+			const char *type = ivar_getTypeEncoding(ivars[i]), *name = ivar_getName(ivars[i]);
+			const char *at = (const char *)(__bridge void *)node + ivar_getOffset(ivars[i]);
+			char t = type != NULL ? type[0] : 0;
+
+			stitch_key_str(key, name);
+			stitch_key_str(key, type);
+			if (t == 'c' || t == 'C' || t == 'B') stitch_key_u64(key, *(const uint8_t *)at);
+			else if (t == 's' || t == 'S') stitch_key_u64(key, *(const uint16_t *)at);
+			else if (t == 'i' || t == 'I' || t == 'f') stitch_key_u64(key, *(const uint32_t *)at);
+			else if (t == 'l' || t == 'L' || t == 'q' || t == 'Q' || t == 'd') stitch_key_u64(key, *(const uint64_t *)at);
+			else if (t == '@') {
+				id value = object_getIvar(node, ivars[i]);
+
+				if (value == nil) stitch_key_str(key, "nil");
+				else if ([value isKindOfClass:[NSString class]]) stitch_key_str(key, [(NSString *)value UTF8String]);
+				else if ([value isKindOfClass:[NSNumber class]]) stitch_key_str(key, [[(NSNumber *)value stringValue] UTF8String]);
+				else if ([value isKindOfClass:[NSArray class]]) {
+					stitch_key_u64(key, [(NSArray *)value count]);
+					for (id v in (NSArray *)value) {
+						if (!hm_stitch_node_key(key, v, depth + 1, budget)) { free(ivars); return NO; }
+					}
+				} else if (strncmp(class_getName([value class]), "MTLFunctionStitching", 20) == 0) {
+					if (!hm_stitch_node_key(key, value, depth + 1, budget)) { free(ivars); return NO; }
+				} else {
+					free(ivars);
+					return hm_stitch_no(HM_SW_NODE, "node class %s: field %s holds a %s", class_getName([node class]), name, class_getName([value class]));
+				}
+			} else {
+				free(ivars);
+				return hm_stitch_no(HM_SW_NODE, "node class %s: field %s of type %s", class_getName([node class]), name, type ? type : "?");
+			}
+		}
+		free(ivars);
+	}
+	return YES;
+}
+
+/* KEY for DESCRIPTOR; NO (the request is then not cached) when it holds something this does not describe in full */
+static BOOL
+hm_stitch_key_of(struct stitch_key *key, id descriptor)
+{
+	NSArray *functions = hm_stitch_msg(descriptor, "functions"), *graphs = hm_stitch_msg(descriptor, "functionGraphs");
+	NSArray *archives = hm_stitch_msg(descriptor, "binaryArchives");
+	unsigned budget = 20000;
+
+	if (![functions isKindOfClass:[NSArray class]] || ![graphs isKindOfClass:[NSArray class]] || [functions count] == 0) {
+		return hm_stitch_no(HM_SW_DESC, "descriptor %s: functions %s, functionGraphs %s", class_getName([descriptor class]),
+				    functions != nil ? class_getName([functions class]) : "nil", graphs != nil ? class_getName([graphs class]) : "nil");
+	}
+	if ([archives count] != 0) return hm_stitch_no(HM_SW_ARCHIVES, "%lu binary archives", (unsigned long)[archives count]);
+	stitch_key_str(key, "hakios-stitch");
+	stitch_key_str(key, STITCH_CACHE_VERSION);
+	stitch_key_str(key, hm_stitch_os_build());
+	stitch_key_u64(key, hm_stitch_msg_uint(descriptor, "options"));
+	stitch_key_u64(key, [functions count]);
+	for (id function in functions) {
+		NSString *name = hm_stitch_msg(function, "name");
+		NSData *air = hm_stitch_msg(function, "bitcodeData");
+		id script = hm_stitch_msg(function, "specializationAirScript");   /* (the declared constants are in the AIR; the values are here) */
+		NSData *values = hm_stitch_data_of(script);
+
+		if (![name isKindOfClass:[NSString class]]) return hm_stitch_no(HM_SW_FNAME, "function class %s has no name string", class_getName([function class]));
+		if (![air isKindOfClass:[NSData class]] || [air length] == 0) {
+			return hm_stitch_no(HM_SW_NOAIR, "function %s (%s) has no bitcodeData (answers it: %s)", [name UTF8String], class_getName([function class]),
+					    [function respondsToSelector:sel_getUid("bitcodeData")] ? "yes, empty" : "no");
+		}
+		if (script != nil && values == nil) {
+			return hm_stitch_no(HM_SW_NOAIR, "function %s: specializationAirScript is a %s, not bytes", [name UTF8String], class_getName([script class]));
+		}
+		stitch_key_str(key, [name UTF8String]);
+		stitch_key_u64(key, hm_stitch_msg_uint(function, "functionType"));
+		stitch_key_bytes(key, [air bytes], [air length]);
+		stitch_key_u64(key, values != nil);
+		if (values != nil) stitch_key_bytes(key, [values bytes], [values length]);
+	}
+	stitch_key_u64(key, [graphs count]);
+	for (id graph in graphs) {
+		NSString *name = hm_stitch_msg(graph, "functionName");
+		NSArray *nodes = hm_stitch_msg(graph, "nodes"), *attributes = hm_stitch_msg(graph, "attributes");
+
+		if (![name isKindOfClass:[NSString class]]) return hm_stitch_no(HM_SW_GNAME, "graph class %s has no functionName string", class_getName([graph class]));
+		stitch_key_str(key, [name UTF8String]);
+		stitch_key_u64(key, [nodes count]);
+		for (id node in nodes) {
+			if (!hm_stitch_node_key(key, node, 0, &budget)) return NO;
+		}
+		/* a graph whose function writes through a buffer has no output node (nil): that, said, is part of the key */
+		id output = hm_stitch_msg(graph, "outputNode");
+		if (output == nil) stitch_key_str(key, "no output node");
+		else if (!hm_stitch_node_key(key, output, 0, &budget)) return NO;
+		stitch_key_u64(key, [attributes count]);
+		for (id attribute in attributes) {
+			const char *cls = class_getName([attribute class]);
+
+			if (strncmp(cls, "MTLFunctionStitchingAttribute", 29) != 0) return hm_stitch_no(HM_SW_ATTR, "attribute class %s", cls);
+			stitch_key_str(key, cls);
+		}
+	}
+	return !key->failed || hm_stitch_no(HM_SW_KEY, "key over %u bytes", (unsigned)STITCH_CACHE_MAX_KEY);
+}
+
+/* the bytes of a data object of either kind (NSData, dispatch_data), or nil */
+static NSData *
+hm_stitch_data_of(id object)
+{
+	if ([object isKindOfClass:[NSData class]]) return object;
+	if (object != nil && strncmp(class_getName([object class]), "OS_dispatch_data", 16) == 0) {
+		const void *bytes = NULL;
+		size_t size = 0;
+		dispatch_data_t map = dispatch_data_create_map((dispatch_data_t)object, &bytes, &size);
+		NSData *copy = size != 0 ? [NSData dataWithBytes:bytes length:size] : nil;
+
+		dispatch_release(map);
+		return copy;
+	}
+	return nil;
+}
+
+/* The metallib bytes behind LIBRARY, if it has any to give: -libraryData (the bytes, or an object that has them as -data),
+ * or -serializeToURL:error: into a temporary file of the cache. HOW says which. nil when neither answers, which is said
+ * once per process with the library's candidate methods (the base class is Metal's own and not documented). */
+static NSData *
+hm_stitch_bytes_of(id library, const char *dir, const char **how)
+{
+	NSData *bytes = nil;
+	SEL data = sel_getUid("libraryData"), serialize = sel_getUid("serializeToURL:error:");
+
+	if (hm_stitch_returns(library, data, '@')) {
+		id raw = ((id (*)(id, SEL))objc_msgSend)(library, data);
+
+		bytes = hm_stitch_data_of(raw);
+		if (bytes == nil && raw != nil) bytes = hm_stitch_data_of(hm_stitch_msg(raw, "data"));
+		if (bytes != nil) {
+			*how = "libraryData";
+			return bytes;
+		}
+	}
+	if (hm_stitch_returns(library, serialize, 'B') || hm_stitch_returns(library, serialize, 'c')) {
+		char path[640];
+		NSError *error = nil;
+		BOOL ok;
+
+		snprintf(path, sizeof(path), "%s/serialize-%d.tmp", dir, (int)getpid());
+		ok = ((BOOL (*)(id, SEL, NSURL *, NSError **))objc_msgSend)(library, serialize, [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]], &error);
+		if (ok) bytes = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path]];
+		unlink(path);
+		if (bytes != nil) {
+			*how = "serializeToURL";
+			return bytes;
+		}
+	}
+	{
+		static BOOL told;
+
+		if (!told) {
+			char list[900] = "";
+			size_t used = 0;
+
+			told = YES;
+			for (Class c = object_getClass(library); c != Nil && used < sizeof(list) - 80; c = class_getSuperclass(c)) {
+				unsigned count = 0;
+				Method *methods = class_copyMethodList(c, &count);
+
+				for (unsigned i = 0; i < count && used < sizeof(list) - 80; i++) {
+					const char *n = sel_getName(method_getName(methods[i]));
+
+					if (strcasestr(n, "data") != NULL || strcasestr(n, "serial") != NULL || strcasestr(n, "bytes") != NULL ||
+					    strcasestr(n, "archive") != NULL) {
+						used += (size_t)snprintf(list + used, sizeof(list) - used, " %s.%s", class_getName(c), n);
+					}
+				}
+				free(methods);
+			}
+			hm_print("stitch cache: a stitched library (%s) gives no metallib bytes (libraryData: %s, serializeToURL: %s), so nothing is cached; candidates:%s\n",
+				 class_getName(object_getClass(library)), [library respondsToSelector:data] ? "answers, but not as bytes" : "no",
+				 [library respondsToSelector:serialize] ? "answers, but wrote nothing" : "no", list);
+		}
+	}
+	*how = "none";
+	return nil;
+}
+
+/* whether REBUILT is the library ORIGINAL is: the same function names, and for each the same bitcode */
+static BOOL
+hm_stitch_same_library(id original, id rebuilt)
+{
+	NSArray *names = [original functionNames];
+
+	if (rebuilt == nil || ![[NSSet setWithArray:names] isEqualToSet:[NSSet setWithArray:[rebuilt functionNames]]]) return NO;
+	for (NSString *name in names) {
+		id a = [original newFunctionWithName:name], b = [rebuilt newFunctionWithName:name];
+		NSData *x = hm_stitch_msg(a, "bitcodeData"), *y = hm_stitch_msg(b, "bitcodeData");
+		BOOL same = x != nil && [x isEqualToData:y] && hm_stitch_msg_uint(a, "functionType") == hm_stitch_msg_uint(b, "functionType");
+
+		[a release];
+		[b release];
+		if (!same) return NO;
+	}
+	return YES;
+}
+
 /* boot-arg metal_prewarm=N (default 0: off, today's behaviour): the window server makes N MB of GPU memory ahead, on threads of its own at
  * low priority, in the pools the first Control Center open and the first swipe home would otherwise make it in a frame (hakios-metal:
  * hakios_metal_prewarm_start). N / 2 MB goes to the texture cache, N / 4 to the buffer pools of the first two queues that present; 64 is the suggestion */
@@ -3980,6 +4379,7 @@ hm_pipeline_note(double ms)
 
 	hm_cache_notes();
 	hm_pipe_warm_report();
+	hm_stitch_report();
 	hm_pipe_account(ms, NO);
 	pipelines++;
 	__atomic_fetch_add(&hm_pipelines_total, 1, __ATOMIC_RELAXED);
@@ -4372,8 +4772,12 @@ hm_pipeline_note(double ms)
 - (id)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error
 {
 	NSError *mine = nil;
-	id library = [super newLibraryWithSource:source options:options error:&mine];
+	id library;
 
+	/* (every process that asks, once: the compiler service's work is what the stitched cache cannot save) */
+	HM_ONCE("a library from source requested by %s (pid %d), %lu characters: Metal's compiler service compiles it, nothing caches it here\n",
+		getprogname(), (int)getpid(), (unsigned long)[source length]);
+	library = [super newLibraryWithSource:source options:options error:&mine];
 	if (library == nil) {
 		hm_print("refused: a library from source: Metal's compiler service gave none: %s\n",
 			 mine != nil ? [[mine localizedDescription] UTF8String] : "no error said");
@@ -4392,22 +4796,86 @@ hm_pipeline_note(double ms)
 	struct objc_super up = { self, [self superclass] };
 	NSError *mine = nil;
 	id library = nil;
+	struct stitch_key key;
+	const char *dir = hm_stitch_cache_on() ? hm_stitch_dir() : NULL;
+	BOOL cacheable = NO, hit = NO;
 
-	if ([[self superclass] instancesRespondToSelector:_cmd]) {
-		library = ((id (*)(struct objc_super *, SEL, id, NSError **))objc_msgSendSuper)(&up, _cmd, descriptor, &mine);
+	stitch_key_init(&key);
+	__atomic_fetch_add(&hm_stitch_requests, 1, __ATOMIC_RELAXED);
+	if (dir != NULL) {
+		cacheable = hm_stitch_key_of(&key, descriptor);
 	}
+	if (cacheable) {
+		uint8_t *bytes = NULL;
+		size_t length = 0;
+		const char *why = "";
+
+		if (stitch_cache_load(dir, &key, &bytes, &length, &why) == 0) {
+			dispatch_data_t data = dispatch_data_create(bytes, length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+			NSError *rebuildError = nil;
+
+			library = ((id (*)(struct objc_super *, SEL, dispatch_data_t, NSError **))objc_msgSendSuper)(&up, @selector(newLibraryWithData:error:),
+												     data, &rebuildError);
+			dispatch_release(data);
+			free(bytes);
+			hit = library != nil;
+			if (!hit) {
+				hm_print("stitch cache: a cached library did not load (%s); asking the compiler service\n",
+					 rebuildError != nil ? [[rebuildError localizedDescription] UTF8String] : "no error said");
+			}
+		}
+	}
+	if (hit) {
+		__atomic_fetch_add(&hm_stitch_hits, 1, __ATOMIC_RELAXED);
+	} else {
+		unsigned long long began = hm_stitch_now_us();
+
+		if ([[self superclass] instancesRespondToSelector:_cmd]) {
+			library = ((id (*)(struct objc_super *, SEL, id, NSError **))objc_msgSendSuper)(&up, _cmd, descriptor, &mine);
+		}
+		__atomic_fetch_add(&hm_stitch_baseUs, hm_stitch_now_us() - began, __ATOMIC_RELAXED);
+		__atomic_fetch_add(cacheable ? &hm_stitch_misses : &hm_stitch_uncached, 1, __ATOMIC_RELAXED);
+		if (cacheable && library != nil) {
+			const char *how = "none";
+			NSData *bytes = hm_stitch_bytes_of(library, dir, &how);
+			BOOL saved = NO;
+
+			if (bytes != nil && [bytes length] <= STITCH_CACHE_MAX_ENTRY) {
+				dispatch_data_t data = dispatch_data_create([bytes bytes], [bytes length], NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+				NSError *rebuildError = nil;
+				id again = ((id (*)(struct objc_super *, SEL, dispatch_data_t, NSError **))objc_msgSendSuper)(&up, @selector(newLibraryWithData:error:),
+													       data, &rebuildError);
+
+				dispatch_release(data);
+				/* (kept only when Metal rebuilds the same library from the bytes: the function names, and each one's bitcode) */
+				if (hm_stitch_same_library(library, again)) {
+					saved = stitch_cache_save(dir, &key, [bytes bytes], [bytes length]) == 0;
+				} else {
+					static unsigned toldDiffer;
+
+					if (toldDiffer++ < 3) {
+						hm_print("stitch cache: the library rebuilt from its %s bytes (%lu) is not the original; not cached\n", how, (unsigned long)[bytes length]);
+					}
+				}
+				[again release];
+			}
+			__atomic_fetch_add(saved ? &hm_stitch_saved : &hm_stitch_saveFailed, 1, __ATOMIC_RELAXED);
+		}
+	}
+	stitch_key_free(&key);
 	{
 		static unsigned told;
 
 		if (told++ < 6) {
 			hm_print("a stitched library (%lu functions, %lu graphs): %s%s\n",
 			    (unsigned long)[[descriptor functions] count], (unsigned long)[[descriptor functionGraphs] count],
-			    library != nil ? "made; its functions: " : "NONE: ",
+			    library != nil ? (hit ? "from the cache; its functions: " : "made; its functions: ") : "NONE: ",
 			    library != nil ? [[[library functionNames] componentsJoinedByString:@", "] UTF8String]
 					   : mine != nil ? [[mine localizedDescription] UTF8String]
 							 : "the base class does not make them");
 		}
 	}
+	hm_stitch_report();
 	if (error != NULL) {
 		*error = mine;
 	}
