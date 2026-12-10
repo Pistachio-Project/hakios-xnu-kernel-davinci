@@ -1625,7 +1625,8 @@ focus_updates_off(void)
  * (Tried and left: keeping the neighbouring pages in view, -additionalPartialPagesToKeepVisible 1, which made the Today
  * view's widgets anew at each return to the first page, 400 ms; prefetching while settled, which moved the work to
  * the swipe's end; every cell counted in view, which kept the clock and widgets of the page out of view drawing.)
- * Boot-arg sb_pages=1: on (default here: as it was).
+ * On by default since 2026-12-10 (sb_pages=0: as it was). ui_bench, 2 runs against 3 flanking controls: 54.6 vs 53.1 fps,
+ * 1% low 11.3 vs 9.6, Settings opening 50-54 vs 37-48 fps (logs/125058, 130636 vs 124449, 125709, 131604).
  */
 typedef struct { unsigned long location, length; } index_range;
 static Class root_folder_view, icon_view_class;
@@ -1775,7 +1776,7 @@ home_screen_pages(void)
 	icon_view_class = objc_getClass("SBIconView");
 	icon_location = sel_registerName("iconLocation");
 	icon_visibility = icon_view_class ? class_getInstanceMethod(icon_view_class, sel_registerName("setContentVisibility:")) : NULL;
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || !boot_arg(arguments, "sb_pages=1")) {
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && boot_arg(arguments, "sb_pages=0")) {
 		return;
 	}
 	if (cells == NULL || idle == NULL || update == NULL || list_visibility == NULL || icon_visibility == NULL || index_set == NULL ||
