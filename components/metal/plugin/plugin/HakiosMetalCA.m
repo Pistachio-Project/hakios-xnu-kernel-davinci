@@ -9901,6 +9901,16 @@ hm_fps_encoded(double seconds, BOOL held)
 	pthread_mutex_unlock(&hm_fps.lock);
 }
 
+/* boot-arg metal_lf=0 turns off the "lf" lines (on by default): each frame of 33 ms or more that is not a hitch, at most 400 a process */
+static BOOL
+hm_lf_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) on = hm_boot_arg_set("metal_lf=0") ? 0 : 1;
+	return on;
+}
+
 static void
 hm_fps_commit(double seconds)
 {
@@ -9926,7 +9936,7 @@ hm_fps_commit(double seconds)
 			const double frame = now - hm_fps.lastFrame;
 			const BOOL hadFrame = hm_fps.lastFrame != 0;
 			unsigned hitchClass = 0;   /* for the second score: 1 IDLE, 2 COMPILE, 3 WAIT, 4 BLOCKED, 5 CPU of the breakdown below (0: not timed) */
-			BOOL hitch = NO;
+			BOOL hitch = NO, lfLine = NO;   /* lfLine: a frame of 33 ms or more and not a hitch (metal_lf) */
 
 			if (hm_fps.lastFrame != 0) {
 				if (frame >= 0.25) {
@@ -9943,6 +9953,7 @@ hm_fps_commit(double seconds)
 					if (frame > hm_fps.frameWorst) hm_fps.frameWorst = frame;
 					if (frame > hm_fps.frameWorstAll) hm_fps.frameWorstAll = frame;
 					hitch = frame >= 0.09995;   /* (a frame of 100.0 ms is one; > 0.1 left it out) */
+					lfLine = !hitch && frame >= 0.033 && hm_lf_on();
 					if (hm_bench_active) hm_bench_frame(frame, hitch);
 				} else {
 					hm_fps.idleFrames++;
@@ -10013,6 +10024,37 @@ hm_fps_commit(double seconds)
 						 compMs, loadMs, waitMs, other, encMs, procMs, thrMs, hm_fps.sinceFrameLatencyMax * 1e3);
 					pthread_mutex_unlock(&hm_fps.lock);
 					hm_print("%s\n", line2);
+					pthread_mutex_lock(&hm_fps.lock);
+				}
+			}
+			if (lfLine) {
+				/* "lf": a frame of 33 to 100 ms, its length and the uptime it ended at (the clock of the sbturn lines of inject.c) */
+				static unsigned lfSaid;   /* per process: at most 400 */
+
+				if (lfSaid < 400) {
+					/* the HITCH breakdown's fields, the same values and verdict (counters kept anyway; no new measurement) */
+					char lf[400];
+					struct timespec lup, pc;
+					const double procCpu = (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &pc), (double)pc.tv_sec + (double)pc.tv_nsec / 1e9);
+					const double thrCpu = (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &pc), (double)pc.tv_sec + (double)pc.tv_nsec / 1e9);
+					const unsigned long long pipeNs = __atomic_load_n(&hm_pipe_ns, __ATOMIC_RELAXED);
+					const double pipeMs = (double)(pipeNs - hm_fps.snapPipeNs) / 1e6;
+					const double waitMs = hm_fps.waited >= hm_fps.snapWaited ? (hm_fps.waited - hm_fps.snapWaited) * 1e3 : hm_fps.waited * 1e3;
+					const double procMs = (procCpu - hm_fps.snapProcCpu) * 1e3, thrMs = (thrCpu - hm_fps.snapThreadCpu) * 1e3;
+					const double other = frame * 1e3 - pipeMs - waitMs;
+					const char *verdict = pipeMs > 0.5 * frame * 1e3 ? "COMPILE" : waitMs > 0.5 * frame * 1e3 ? "WAIT" :
+							      procMs < 0.4 * frame * 1e3 ? "BLOCKED" : "CPU";
+					char slow[16];   /* the slowest GPU pass timed since the last frame began, ms (the HITCH line's, without its name) */
+
+					if (hm_fps.hitchSlowUs > 0) snprintf(slow, sizeof(slow), "%.1f", hm_fps.hitchSlowUs / 1e3);
+					else snprintf(slow, sizeof(slow), "-");
+					lfSaid++;
+					clock_gettime(CLOCK_MONOTONIC, &lup);
+					snprintf(lf, sizeof(lf), "fps: ... lf %.1f at %ld.%03d s cls %s wuc %.1f oth %.1f cpu %.1f/%.1f c2c %.1f cbs %u slow %s",
+						 frame * 1e3, (long)lup.tv_sec, (int)(lup.tv_nsec / 1000000), verdict, waitMs, other, procMs, thrMs,
+						 hm_fps.sinceFrameLatencyMax * 1e3, hm_fps.cbsSince, slow);
+					pthread_mutex_unlock(&hm_fps.lock);
+					hm_print("%s\n", lf);
 					pthread_mutex_lock(&hm_fps.lock);
 				}
 			}

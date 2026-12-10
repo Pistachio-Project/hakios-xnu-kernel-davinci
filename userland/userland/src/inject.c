@@ -1978,6 +1978,7 @@ static mach_port_t ws_main;            /* the process's main thread: its outer f
 static bool ws_turn_on;                         /* waitstack=sb */
 static uintptr_t ws_main_lo, ws_main_hi;        /* the main thread's stack */
 static volatile uint64_t ws_turn_woke;          /* mach time the main run loop woke; 0 while it waits */
+static volatile uint64_t ws_turn_end;           /* mach time the main run loop last went back to waiting: the end of the last turn */
 static volatile uint32_t ws_turns;              /* turns ended */
 static struct {
 	uintptr_t pc;
@@ -2003,6 +2004,7 @@ ws_turn_observer(__unused CFRunLoopObserverRef observer, CFRunLoopActivity activ
 	if (activity == kCFRunLoopAfterWaiting) {
 		ws_turn_woke = mach_absolute_time();
 	} else if (activity == kCFRunLoopBeforeWaiting) {
+		ws_turn_end = mach_absolute_time();
 		ws_turn_woke = 0;
 		ws_turns++;
 	}
@@ -2047,11 +2049,19 @@ ws_turn_say(uintptr_t cache, size_t cache_length)
 	unsigned said = 0;
 
 	if (tb.denom == 0) mach_timebase_info(&tb);
-	say("hakios: sbturn: %u samples of the main thread, the turn %llu ms or more; from its first sample to its last %llu ms, "
-	    "the thread on a core %llu ms of them\n", ws_turn_samples,
-	    (unsigned long long)((mach_absolute_time() - ws_turn_from) * tb.numer / tb.denom / 1000000),
-	    (unsigned long long)((ws_turn_at[1] - ws_turn_at[0]) * tb.numer / tb.denom / 1000000),
-	    (unsigned long long)((ws_turn_cpu[1] - ws_turn_cpu[0]) / 1000));
+	/* the turn's start (the run loop woke) and end (it went back to waiting), uptime in ms on the clock of CLOCK_MONOTONIC */
+	{
+		const uint64_t endAt = ws_turn_end >= ws_turn_from ? ws_turn_end : ws_turn_at[1];
+		const unsigned long long startMs = ws_turn_from * tb.numer / tb.denom / 1000000;
+		const unsigned long long endMs = endAt * tb.numer / tb.denom / 1000000;
+
+		say("hakios: sbturn: %u samples of the main thread, the turn %llu ms or more, start %llu.%03llu s end %llu.%03llu s; "
+		    "from its first sample to its last %llu ms, the thread on a core %llu ms of them\n", ws_turn_samples,
+		    (unsigned long long)((mach_absolute_time() - ws_turn_from) * tb.numer / tb.denom / 1000000),
+		    startMs / 1000, startMs % 1000, endMs / 1000, endMs % 1000,
+		    (unsigned long long)((ws_turn_at[1] - ws_turn_at[0]) * tb.numer / tb.denom / 1000000),
+		    (unsigned long long)((ws_turn_cpu[1] - ws_turn_cpu[0]) / 1000));
+	}
 	/* the shared path, from the outermost in */
 	used = (size_t)snprintf(line, sizeof(line), "hakios: sbturn path:");
 	for (uint32_t d = 0; d < 64; d++) {
