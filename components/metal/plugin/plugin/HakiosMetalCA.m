@@ -9888,6 +9888,24 @@ hm_fps_waited(double seconds)
 
 /* a command buffer's life from its making to -commit (the client's encoding, ours included), and whether it was held
  * for an event it waits on */
+/* The render thread's samples of one long frame (libhakios's hakios_rt_dump, waitstack=rt, in the same process): called with the
+ * frame's start and end on the plug-in's clock, outside any lock. Looked up once; absent when libhakios is not loaded. */
+static void
+hm_rt_dump(double startSeconds, double endSeconds, const char *tag)
+{
+	static void (*dump)(uint64_t, uint64_t, const char *);
+	static BOOL looked;
+	static mach_timebase_info_data_t tb;
+
+	if (!looked) {
+		mach_timebase_info(&tb);
+		dump = (void (*)(uint64_t, uint64_t, const char *))dlsym(RTLD_DEFAULT, "hakios_rt_dump");
+		looked = YES;
+	}
+	if (dump == NULL || tb.numer == 0) return;
+	dump((uint64_t)(startSeconds * 1e9 * tb.denom / tb.numer), (uint64_t)(endSeconds * 1e9 * tb.denom / tb.numer), tag);
+}
+
 static void
 hm_fps_encoded(double seconds, BOOL held)
 {
@@ -9934,6 +9952,7 @@ hm_fps_commit(double seconds)
 			 * first frame after a pause (a quarter of a second or more, or before three frames within 50 ms of each other) is the
 			 * pause's end, not a slow frame -- counted as one it made the 1% low a measure of how often the screen rests */
 			const double frame = now - hm_fps.lastFrame;
+			const double frameStart = hm_fps.lastFrame;   /* (kept: the lock is let go for the render-thread dump) */
 			const BOOL hadFrame = hm_fps.lastFrame != 0;
 			unsigned hitchClass = 0;   /* for the second score: 1 IDLE, 2 COMPILE, 3 WAIT, 4 BLOCKED, 5 CPU of the breakdown below (0: not timed) */
 			BOOL hitch = NO, lfLine = NO;   /* lfLine: a frame of 33 ms or more and not a hitch (metal_lf) */
@@ -10024,6 +10043,12 @@ hm_fps_commit(double seconds)
 						 compMs, loadMs, waitMs, other, encMs, procMs, thrMs, hm_fps.sinceFrameLatencyMax * 1e3);
 					pthread_mutex_unlock(&hm_fps.lock);
 					hm_print("%s\n", line2);
+					{
+						char tag[48];
+
+						snprintf(tag, sizeof(tag), "H%.0f@%ld.%03d", frame * 1e3, (long)up.tv_sec, (int)(up.tv_nsec / 1000000));
+						hm_rt_dump(frameStart, now, tag);   /* (unlocked, as the print) */
+					}
 					pthread_mutex_lock(&hm_fps.lock);
 				}
 			}
@@ -10055,6 +10080,12 @@ hm_fps_commit(double seconds)
 						 hm_fps.sinceFrameLatencyMax * 1e3, hm_fps.cbsSince, slow);
 					pthread_mutex_unlock(&hm_fps.lock);
 					hm_print("%s\n", lf);
+					if (frame >= 0.045) {
+						char tag[48];
+
+						snprintf(tag, sizeof(tag), "%.0f@%ld.%03d", frame * 1e3, (long)lup.tv_sec, (int)(lup.tv_nsec / 1000000));
+						hm_rt_dump(frameStart, now, tag);
+					}
 					pthread_mutex_lock(&hm_fps.lock);
 				}
 			}

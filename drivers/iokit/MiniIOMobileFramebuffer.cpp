@@ -218,6 +218,14 @@ bindDrawer(unsigned index, const char * who)
 }
 #define SWAP_QUEUE              3                       /* frames that may wait for the panel at most (fb_queue: 2 by default, 3 to try) */
 static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
+/*
+ * Boot-arg fb_swapwait=1 (default 0; 2: see swapsBefore): SwapWait(id) is answered as the real IOMobileFramebuffer does: it returns when swap id is done (its
+ * flip has latched, or it was given up), not at once. CoreAnimation's IOMFBDisplay::can_update_ calls it (swap_wait_timeout, polling every
+ * 100 us) for the frames it has in flight before it lets the next update draw, so the window server stays off a surface the panel still
+ * fetches. (The type-7 RelbufInfo notification is only frame timing for it: wait_for_relbuf_info.) Waits 20 ms at most, then says done.
+ */
+static TUNABLE(uint32_t, gSwapWait, "fb_swapwait", 0);
+#define SWAPWAIT_MS     20
 static inline unsigned
 swapQueue(void)
 {
@@ -753,6 +761,7 @@ public:
 	IOLock *        fSwapLock;              /* around the next five */
 	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
+	uint32_t        fSwapDone;              /* (fb_swapwait) the highest swap id that is done: on the panel, or given up */
 	unsigned        fSwapFirst, fSwapsWaiting, fSwapsDeferred;     /* (fSwapsDeferred: fb_scanout_ring=2, flipped, not yet latched) */
 	/*
 	 * ... and not whenever the GPU happens to be done, but on a beat of the refresh rate
@@ -815,6 +824,8 @@ public:
 	void ringCopy(uint8_t * to, const uint8_t * from, size_t bytes);
 	void scanoutFlip(void);
 	void scanoutComplete(void);
+	void swapWaitFor(uint32_t id);
+	unsigned swapsBefore(uint32_t id);
 	void presenter(void);
 	static void presenterMain(void * self, wait_result_t result);
 	void reportFrameTimes(void);
@@ -2153,11 +2164,50 @@ scanoutLetGo(void)
 	}
 }
 
+/*
+ * fb_swapwait=2: swap K is done when every swap before it has latched (its flip taken over), not when K itself has: the surface K replaced
+ * is let go then, which is all CoreAnimation needs (can_update_ waits for the swap before the one it draws, 1 ms of budget in all, and
+ * skips the tick when it is not done). With the lock: how many swaps before id are still on their way to the panel.
+ */
+unsigned
+IOMobileFramebuffer::swapsBefore(uint32_t id)
+{
+	unsigned n = 0;
+
+	for (unsigned i = 0; i < fSwapsDeferred + fSwapsWaiting; i++) {
+		unsigned slot = (fSwapFirst + SWAP_QUEUE - fSwapsDeferred + i) % SWAP_QUEUE;
+
+		n += (int32_t) (swapWord(fSwap[slot], SWAP_ID) - id) < 0;
+	}
+	return n;
+}
+
+/* fb_swapwait=1: SwapWait(id): until swap id is done. Nothing in flight, or an id never begun: done. */
+void
+IOMobileFramebuffer::swapWaitFor(uint32_t id)
+{
+	AbsoluteTime deadline;
+
+	clock_interval_to_deadline(SWAPWAIT_MS, kMillisecondScale, &deadline);
+	IOLockLock(fSwapLock);
+	while ((int32_t) (id - fSwapID) <= 0 && (gSwapWait >= 2 ? swapsBefore(id) != 0 :
+	    ((int32_t) (id - fSwapDone) > 0 && fSwapsWaiting + fSwapsDeferred != 0))) {
+		if (IOLockSleepDeadline(fSwapLock, &fSwapsWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+			break;
+		}
+	}
+	IOLockUnlock(fSwapLock);
+}
+
 void
 IOMobileFramebuffer::scanoutComplete(void)
 {
 	IOLockLock(fSwapLock);
 	if (fSwapsDeferred != 0) {
+		/* (the oldest one deferred: the slots before fSwapFirst, still as they were put there) */
+		uint32_t id = swapWord(fSwap[(fSwapFirst + SWAP_QUEUE - fSwapsDeferred) % SWAP_QUEUE], SWAP_ID);
+
+		fSwapDone = fSwapDone < id ? id : fSwapDone;
 		fSwapsDeferred--;
 	}
 	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
@@ -2567,6 +2617,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fStatWaiting += mach_absolute_time() - began;
 			/* nothing of it is read: only its queue slot is given back (the presenter drops its surfaces) */
 			IOLockLock(fSwapLock);
+			fSwapDone = fSwapDone < swapWord(fSwap[fSwapFirst], SWAP_ID) ? swapWord(fSwap[fSwapFirst], SWAP_ID) : fSwapDone;
 			fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
 			fSwapsWaiting--;
 			fStatLost++;
@@ -2804,6 +2855,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	bool deferred = direct && gScanoutRing == 2 && gScanoutComplete == 0 && gScanoutReady && !gScanoutGaveUp;
 
 	IOLockLock(fSwapLock);
+	if (!deferred && fSwapDone < swapWord(swap, SWAP_ID)) {
+		fSwapDone = swapWord(swap, SWAP_ID);
+	}
 	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
 	fSwapsWaiting--;
 	if (deferred) {
@@ -3339,7 +3393,10 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		fOwner->present((const uint8_t *) args->structureInput);
 		return kIOReturnSuccess;
 
-	case kFBMethodSwapWait:                         /* a swap is on the screen as soon as it is made */
+	case kFBMethodSwapWait:                         /* a swap is on the screen as soon as it is made (fb_swapwait=1: when it is done) */
+		if (gSwapWait != 0 && args->scalarInputCount > 0 && in[0] != 0) {
+			fOwner->swapWaitFor((uint32_t) in[0]);
+		}
 		if (gTouchLat) {
 			hakios_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));

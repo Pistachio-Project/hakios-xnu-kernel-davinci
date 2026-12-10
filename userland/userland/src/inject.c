@@ -2512,12 +2512,243 @@ ws_sampler(void *unused)
 	return NULL;
 }
 
+/*
+ * Boot-arg waitstack=rt: the window server's render thread (CoreAnimation's CA::WindowServer::IOMFBServer::thread_body,
+ * render_for_time) sampled every millisecond, and its stacks of one long frame said afterwards. waitstack=1 keeps only the
+ * outermost frames of 24 stacks over 5 s; this keeps the last RT_N samples (about a quarter of a second), each with its
+ * mach_absolute_time and up to RT_DEPTH frames, innermost first. The Metal plug-in (HakiosMetalCA.m) calls hakios_rt_dump
+ * for a frame of 45 ms or more with the frame's start and end. The sampler takes no lock: thread_get_state and a walk of
+ * the frame pointers through vm_read_overwrite, as ws_sampler does; the ring is a seqlock, read by the dump without a lock.
+ * The render thread is the busiest of the threads named com.apple.coreanim* (looked for again every half second).
+ *
+ * Lines, one per distinct folded stack in the window, innermost frame first, frames as waitstack=1 says them (an unslid
+ * cache address, or Image+offset), cut into parts of under ~1000 characters:
+ *   hakios: rt TAG window: N samples, D distinct stacks, from X ms to Y ms of the frame (the ring held M of them)
+ *   hakios: rt TAG n=COUNT first=+A last=+B ms part=K: frames...
+ */
+#define RT_N 256
+#define RT_DEPTH 64
+#define RT_MAX_DUMPS 40
+struct rt_sample {
+	volatile uint32_t seq;          /* odd while being written */
+	uint32_t n;
+	uint64_t at;
+	uintptr_t frames[RT_DEPTH];
+};
+static struct rt_sample rt_ring[RT_N];
+static volatile uint64_t rt_head;       /* samples written */
+static bool rt_on;
+static struct rt_sample rt_win[RT_N];   /* the dump's copy (one dump at a time) */
+static volatile int rt_dumping;
+static unsigned rt_dumps;
+
+static thread_t
+rt_find(uint64_t *last_cpu_total)
+{
+	thread_act_array_t threads;
+	mach_msg_type_number_t count = 0;
+	thread_t best = MACH_PORT_NULL;
+	uint64_t best_cpu = 0;
+
+	if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+		return MACH_PORT_NULL;
+	}
+	for (mach_msg_type_number_t t = 0; t < count; t++) {
+		thread_extended_info_data_t ext;
+		mach_msg_type_number_t en = THREAD_EXTENDED_INFO_COUNT;
+		bool keep = false;
+
+		if (thread_info(threads[t], THREAD_EXTENDED_INFO, (thread_info_t)&ext, &en) == KERN_SUCCESS &&
+		    strncmp(ext.pth_name, "com.apple.coreanim", 18) == 0 && ext.pth_user_time + ext.pth_system_time >= best_cpu) {
+			if (best != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), best);
+			best = threads[t];
+			best_cpu = ext.pth_user_time + ext.pth_system_time;
+			keep = true;
+		}
+		if (!keep) mach_port_deallocate(mach_task_self(), threads[t]);
+	}
+	vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(threads[0]));
+	*last_cpu_total = best_cpu;
+	return best;
+}
+
+static void *
+rt_sampler(void *unused)
+{
+	mach_timebase_info_data_t tb;
+	thread_time_constraint_policy_data_t tc;
+	thread_t render = MACH_PORT_NULL;
+	unsigned ticks = 0;
+
+	(void)unused;
+	pthread_setname_np("hakios.rtstack");
+	mach_timebase_info(&tb);
+	/* (realtime, as waitstack=metal's sampler: the render thread runs at 54 and a lesser sampler runs only once it stops) */
+	tc.period = (uint32_t)(1000000ull * tb.denom / tb.numer);
+	tc.computation = (uint32_t)(300000ull * tb.denom / tb.numer);
+	tc.constraint = (uint32_t)(1000000ull * tb.denom / tb.numer);
+	tc.preemptible = 1;
+	if (thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tc,
+	    THREAD_TIME_CONSTRAINT_POLICY_COUNT) != KERN_SUCCESS) {
+		say("hakios: waitstack=rt: the sampler could not be made realtime\n");
+	}
+	for (;;) {
+		arm_thread_state64_t st;
+		mach_msg_type_number_t sn = ARM_THREAD_STATE64_COUNT;
+
+		usleep(1000);
+		/* (not looked for in the same tick as a sample: no thread is stopped while the list is made) */
+		if (render == MACH_PORT_NULL || ticks++ % 500 == 499) {
+			uint64_t cpu = 0;
+			const thread_t found = rt_find(&cpu);
+
+			if (found != MACH_PORT_NULL) {
+				if (render != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), render);
+				render = found;
+			}
+			continue;
+		}
+		if (thread_suspend(render) != KERN_SUCCESS) {
+			mach_port_deallocate(mach_task_self(), render);
+			render = MACH_PORT_NULL;
+			continue;
+		}
+		const uint64_t at = mach_absolute_time();
+
+		if (thread_get_state(render, ARM_THREAD_STATE64, (thread_state_t)&st, &sn) == KERN_SUCCESS) {
+			uintptr_t all[RT_DEPTH], fp = (uintptr_t)__darwin_arm_thread_state64_get_fp(st);
+			unsigned n = 0;
+
+			all[n++] = (uintptr_t)ptrauth_strip((void *)__darwin_arm_thread_state64_get_pc(st), ptrauth_key_function_pointer);
+			all[n++] = (uintptr_t)ptrauth_strip((void *)__darwin_arm_thread_state64_get_lr(st), ptrauth_key_return_address);
+			for (int d = 0; d < 200 && n < RT_DEPTH && fp != 0 && (fp & 7) == 0; d++) {
+				uint64_t frame[2];
+				vm_size_t read = 0;
+
+				if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof(frame), (vm_address_t)(uintptr_t)frame,
+				    &read) != KERN_SUCCESS || read != sizeof(frame)) {
+					break;
+				}
+				const uintptr_t ret = (uintptr_t)ptrauth_strip((void *)(uintptr_t)frame[1], ptrauth_key_return_address);
+
+				if (ret != 0 && ret != all[n - 1]) {
+					all[n++] = ret;
+				}
+				fp = (uintptr_t)frame[0];
+			}
+			thread_resume(render);
+			struct rt_sample *slot = &rt_ring[rt_head % RT_N];
+
+			slot->seq++;
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			slot->at = at;
+			slot->n = n;
+			memcpy(slot->frames, all, n * sizeof(all[0]));
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			slot->seq++;
+			__atomic_store_n(&rt_head, rt_head + 1, __ATOMIC_RELEASE);
+		} else {
+			thread_resume(render);
+		}
+	}
+	return NULL;
+}
+
+__attribute__((visibility("default"), used)) void
+hakios_rt_dump(uint64_t start_mach, uint64_t end_mach, const char *tag)
+{
+	static mach_timebase_info_data_t tb;
+	const uint64_t head = rt_on ? __atomic_load_n(&rt_head, __ATOMIC_ACQUIRE) : 0;
+	size_t cache_length = 0;
+	const uintptr_t cache = (uintptr_t)_dyld_get_shared_cache_range(&cache_length);
+	char line[1100];
+	unsigned w = 0, distinct = 0, held = 0;
+	static unsigned char done[RT_N];
+
+	if (!rt_on || rt_dumps >= RT_MAX_DUMPS || __atomic_exchange_n(&rt_dumping, 1, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	rt_dumps++;
+	if (tb.denom == 0) mach_timebase_info(&tb);
+	for (unsigned k = 0; k < RT_N && k < head; k++) {
+		struct rt_sample *src = &rt_ring[k];
+		const uint32_t s1 = __atomic_load_n(&src->seq, __ATOMIC_ACQUIRE);
+
+		held++;
+		if (s1 & 1) continue;
+		rt_win[w].at = src->at;
+		rt_win[w].n = src->n > RT_DEPTH ? RT_DEPTH : src->n;
+		memcpy(rt_win[w].frames, src->frames, sizeof(src->frames));
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&src->seq, __ATOMIC_ACQUIRE) != s1) continue;
+		if (rt_win[w].at >= start_mach && rt_win[w].at <= end_mach) w++;
+	}
+	/* (the ring's slots are not in time order: oldest first by stamp, a small insertion sort) */
+	for (unsigned i = 1; i < w; i++) {
+		static struct rt_sample tmp;
+
+		for (unsigned j = i; j > 0 && rt_win[j - 1].at > rt_win[j].at; j--) {
+			tmp = rt_win[j - 1];
+			rt_win[j - 1] = rt_win[j];
+			rt_win[j] = tmp;
+		}
+	}
+	memset(done, 0, sizeof(done));
+	for (unsigned i = 0; i < w; i++) {
+		if (!done[i]) distinct++;
+		for (unsigned j = i + 1; j < w; j++) {
+			if (!done[j] && rt_win[j].n == rt_win[i].n && memcmp(rt_win[j].frames, rt_win[i].frames, rt_win[i].n * sizeof(uintptr_t)) == 0) {
+				done[j] = 2;    /* a repeat of a stack seen earlier: counted with it */
+			}
+		}
+	}
+	{
+		int len = snprintf(line, sizeof(line), "hakios: rt %s window: %u samples, %u distinct stacks, ring held %u, frame %llu us\n",
+		    tag, w, distinct, held, (unsigned long long)((end_mach - start_mach) * tb.numer / tb.denom / 1000));
+		write(2, line, (size_t)len);
+	}
+	for (unsigned i = 0; i < w; i++) {
+		unsigned count = 1, part = 0;
+		uint64_t last = rt_win[i].at;
+		size_t used;
+
+		if (done[i] == 2) continue;
+		for (unsigned j = i + 1; j < w; j++) {
+			if (done[j] == 2 && rt_win[j].n == rt_win[i].n &&
+			    memcmp(rt_win[j].frames, rt_win[i].frames, rt_win[i].n * sizeof(uintptr_t)) == 0) {
+				count++;
+				last = rt_win[j].at;
+			}
+		}
+		for (unsigned from = 0; from < rt_win[i].n; part++) {
+			used = (size_t)snprintf(line, sizeof(line), "hakios: rt %s n=%u first=+%lld last=+%lld ms part=%u:", tag, count,
+			    (long long)(((int64_t)rt_win[i].at - (int64_t)start_mach) * (int64_t)tb.numer / (int64_t)tb.denom / 1000000),
+			    (long long)(((int64_t)last - (int64_t)start_mach) * (int64_t)tb.numer / (int64_t)tb.denom / 1000000), part);
+			used = ws_clamp(used, sizeof(line));
+			while (from < rt_win[i].n && used < 960) {
+				ws_frame(line + used, sizeof(line) - used - 2, rt_win[i].frames[from++], cache, cache_length);
+				used = ws_clamp(strlen(line), sizeof(line) - 2);
+			}
+			line[used++] = '\n';
+			write(2, line, used);
+		}
+	}
+	__atomic_store_n(&rt_dumping, 0, __ATOMIC_RELEASE);
+}
+
 static void
 wait_stack_start(const char *arguments)
 {
 	pthread_t thread;
 
 	ws_metal_on = strstr(arguments, "waitstack=metal") != NULL;
+	if (strstr(arguments, "waitstack=rt") != NULL && !rt_on) {
+		rt_on = true;
+		if (pthread_create(&thread, NULL, rt_sampler, NULL) == 0) {
+			pthread_detach(thread);
+		}
+		say("hakios: waitstack=rt: the render thread sampled every 1 ms; hakios_rt_dump says a long frame's stacks\n");
+	}
 	if (strstr(arguments, "waitstack=1") == NULL && !ws_metal_on) {
 		return;
 	}
