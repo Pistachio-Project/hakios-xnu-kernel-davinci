@@ -4230,7 +4230,8 @@ hm_own_cache_dir(const char *dir)
 	}
 	/* boot-arg metal_async_free=1 (default 0: off, today's behaviour; metal_async_free_mb=N bounds the bytes waiting, 32): the unmap and
 	 * close of a buffer let go on a CoreAnimation thread is done by a low-priority thread of the device (hakios_metal_async_free_start) */
-	if (hm_window_server() && hm_boot_arg_uint("metal_async_free=") != 0) {
+	/* boot-arg metal_bo_async (default ON; metal_bo_async=0 off; the old metal_async_free=N / metal_async_free_mb=N still set the bound, 256 MB) */
+	if (hm_window_server() && !hm_boot_arg_set("metal_bo_async=0")) {
 		hm_async_free = YES;
 		hakios_metal_async_free_start(_gpu, hm_boot_arg_uint("metal_async_free_mb="));
 	}
@@ -9573,10 +9574,13 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 					if (n < 0) break;
 					at += (size_t)n;
 				}
+				unsigned long long deferred, pendMax;
+
+				hakios_metal_async_free_deferred(&deferred, &pendMax);
 				hm_print("fps: ... texture memory cache (metal_tex_pool=0 turns it off; HAKIOS_METAL_TEXPOOL_MB 256, kept %d s): %llu textures "
 					 "given memory that came back, %llu made afresh (a kernel call each), %llu let go, %llu KB held; memory short %.1f s of the "
 					 "window in %llu episodes, fewest free %s, %llu KB thrown away by the memory-short trim (metal_memlow_hold=%u); "
-					 "made afresh most: %s\n", 4, hits, misses, trimmed, cachedKb, lowMs / 1000.0, episodes, minFree, trimKb, hm_memlow_hold, top[0] ? top : "-");
+					 "made afresh most: %s; frees deferred (metal_bo_async=0 off): %llu, max pending %.1f MB\n", 4, hits, misses, trimmed, cachedKb, lowMs / 1000.0, episodes, minFree, trimKb, hm_memlow_hold, top[0] ? top : "-", deferred, pendMax / 1048576.0);
 			}
 			{
 				unsigned idles, flushes, waits;

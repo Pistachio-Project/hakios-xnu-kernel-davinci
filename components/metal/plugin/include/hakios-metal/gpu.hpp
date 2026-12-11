@@ -157,7 +157,7 @@ extern std::atomic<void (*)(const char*)> gPrewarmLog;
 // boot-arg metal_async_free=1 (Gpu::setAsyncFree): the Bos that are let go and cannot be recycled have their unmap and close done by a
 // thread of the Gpu's, not by the thread that dropped them. The tally since the last call, any thread, counters only:
 // closes done there, their bytes, the most Bos waiting at once, and the ones done inline (queue full by bytes, memory short)
-extern std::atomic<uint64_t> gAsyncFreeCloses, gAsyncFreeBytes, gAsyncFreeQueueMax, gAsyncFreeInline;
+extern std::atomic<uint64_t> gAsyncFreeCloses, gAsyncFreeBytes, gAsyncFreeQueueMax, gAsyncFreeInline, gAsyncFreeDeferred, gAsyncFreePendingMaxBytes;
 void prewarmLog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 // the (size, flags) of memory the texture cache had to make afresh, as many at once as a 5 s window saw at most, kept in a file
 // (DIR/prewarm-sizes.txt) so that the next boot can make them ahead: what the first open of Control Center needed. The file is
@@ -258,7 +258,7 @@ public:
     // CAP_BYTES of them waiting (more, or memory short: done inline as before). OFF (and ~Gpu) finishes the queue first and ends
     // the thread. A Bo is let go only after its last user -- command buffers keep what they use until the fence has passed -- and
     // the close comes later still, so the kernel never sees it before the last use. allocatedBytes falls at ~Bo, as before.
-    void setAsyncFree(bool on, uint64_t capBytes = 32ull << 20);
+    void setAsyncFree(bool on, uint64_t capBytes = 256ull << 20);
     // until every queued close is done (the caller's thread waits)
     void flushFrees();
     uint64_t freesQueuedBytes();   // bytes of Bos queued or being closed now

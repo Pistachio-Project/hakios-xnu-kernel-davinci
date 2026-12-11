@@ -483,7 +483,7 @@ void hakios_metal_handler_report(unsigned long long* n, unsigned long long* tota
 
 // metal_async_free=1: see Gpu::setAsyncFree. MB bounds the bytes waiting (0: 32)
 void hakios_metal_async_free_start(hakios_metal_device* d, unsigned mb) {
-    if (d != nullptr) d->gpu->setAsyncFree(true, uint64_t(mb == 0 ? 32 : mb) << 20);
+    if (d != nullptr) d->gpu->setAsyncFree(true, uint64_t(mb == 0 ? 256 : mb) << 20);
 }
 
 void hakios_metal_async_free_report(unsigned long long* closes, unsigned long long* bytes, unsigned long long* queue_max,
@@ -492,6 +492,11 @@ void hakios_metal_async_free_report(unsigned long long* closes, unsigned long lo
     *bytes = gAsyncFreeBytes.exchange(0);
     *queue_max = gAsyncFreeQueueMax.exchange(0);
     *inline_frees = gAsyncFreeInline.exchange(0);
+}
+
+void hakios_metal_async_free_deferred(unsigned long long* deferred, unsigned long long* max_pending_bytes) {
+    *deferred = gAsyncFreeDeferred.exchange(0);
+    *max_pending_bytes = gAsyncFreePendingMaxBytes.exchange(0);
 }
 
 void hakios_metal_queue_prewarm(hakios_metal_queue* q) {

@@ -156,6 +156,7 @@ void Gpu::release(Bo& bo) {
 }
 
 std::atomic<uint64_t> gAsyncFreeCloses{0}, gAsyncFreeBytes{0}, gAsyncFreeQueueMax{0}, gAsyncFreeInline{0};
+std::atomic<uint64_t> gAsyncFreeDeferred{0}, gAsyncFreePendingMaxBytes{0};   // (the texture-cache line: frees handed to the thread; the most bytes waiting at once)
 thread_local bool Gpu::freeWorker_ = false;
 
 // (called by release, the Bo's accounting done) the unmap and close to the thread, when it runs and has room
@@ -173,6 +174,8 @@ bool Gpu::queueFree(Bo& bo) {
     }
     freeQ_.push_back(PendingFree{bo.handle_, bo.cpu_, bo.size_});
     freeBytes_ += bo.size_;
+    gAsyncFreeDeferred++;
+    for (uint64_t pm = gAsyncFreePendingMaxBytes.load(std::memory_order_relaxed); freeBytes_ > pm && !gAsyncFreePendingMaxBytes.compare_exchange_weak(pm, freeBytes_);) {}
     uint64_t seen = gAsyncFreeQueueMax.load(std::memory_order_relaxed);
     const uint64_t depth = freeQ_.size() + freeInFlight_;
     while (depth > seen && !gAsyncFreeQueueMax.compare_exchange_weak(seen, depth)) {}
@@ -306,7 +309,17 @@ bool memoryLow() {
     const uint64_t freeBytes = uint64_t(freePages) * 16384;   // (a page is 16 KB on this kernel; the threshold is generous for 4 KB ones)
     for (uint64_t mb = freeBytes >> 20, seen = gMinFreeMb.load(); mb < seen && !gMinFreeMb.compare_exchange_weak(seen, mb);) {}
     const bool wasLow = low.load();
-    low = freeBytes < (64ull << 20);   // (really short: under 64 MB free. The run with 192 MB or 1/16 of the memory as the bar kept nothing and cost 4 fps)
+    // (davinci, iOS 27: the kernel keeps free memory at 25-35 MB with 1.5 GB of file cache it can take back at once, so "free under 64 MB"
+    // said short nearly all the time and the caches kept nothing. Short now is what memorystatus says is available -- free, file cache and
+    // the like -- under 600 MB, above where it starts killing idle processes (468 MB). HAKIOS_METAL_MEMLOW=free: the old bar on free memory.)
+    static const bool byFree = [] { const char* e = getenv("HAKIOS_METAL_MEMLOW"); return e != nullptr && strcmp(e, "free") == 0; }();
+    int level = -1;
+    size_t lsize = sizeof(level);
+    if (!byFree && sysctlbyname("kern.memorystatus_level", &level, &lsize, nullptr, 0) == 0 && level >= 0 && level <= 100) {
+        low = total / 100 * uint64_t(level) < (600ull << 20);
+    } else {
+        low = freeBytes < (64ull << 20);   // (really short: under 64 MB free. The run with 192 MB or 1/16 of the memory as the bar kept nothing and cost 4 fps)
+    }
     if (!low.load()) gLowSinceNs = 0;
     else if (gLowSinceNs.load() == 0) gLowSinceNs = now;
     if (low.load() && !wasLow) gLowEpisodes++;
@@ -352,7 +365,7 @@ uint64_t poolBytes() {
 std::chrono::seconds poolSeconds() {
     static const long v = [] {
         const char* e = getenv("HAKIOS_METAL_TEXPOOL_SECONDS");
-        return e != nullptr && e[0] != 0 ? strtol(e, nullptr, 0) : 4L;
+        return e != nullptr && e[0] != 0 ? strtol(e, nullptr, 0) : (windowServerProcess() ? 30L : 4L);   // (the window server: Control Center's backdrops come back every few seconds)
     }();
     return std::chrono::seconds(v);
 }
