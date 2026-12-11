@@ -1998,13 +1998,49 @@ static uintptr_t ws_full[WS_FULL_SAMPLES][WS_FULL_DEPTH];
 static uint8_t ws_full_n[WS_FULL_SAMPLES];
 static unsigned ws_full_count, ws_full_turn;
 
+/*
+ * The main thread's own account across a turn: user and system time (us), and the task's faults, page-ins,
+ * copy-on-write faults and the thread's... (task_events_info: the whole task's, the main thread most of it in a long turn).
+ * Said in the turn's line: whether a long turn is the code itself (user) or the kernel under it (system, faults).
+ */
+#define WS_RU_N 6
+static uint64_t ws_ru_at[WS_RU_N], ws_ru_turn[WS_RU_N];
+
+static void
+ws_turn_rusage(uint64_t out[WS_RU_N])
+{
+	thread_basic_info_data_t bi;
+	mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+	task_events_info_data_t ev;
+	mach_msg_type_number_t evcount = TASK_EVENTS_INFO_COUNT;
+	const mach_port_t self = mach_thread_self();
+
+	memset(out, 0, WS_RU_N * sizeof(out[0]));
+	if (thread_info(self, THREAD_BASIC_INFO, (thread_info_t)&bi, &count) == KERN_SUCCESS) {
+		out[0] = (uint64_t)bi.user_time.seconds * 1000000 + (uint64_t)bi.user_time.microseconds;
+		out[1] = (uint64_t)bi.system_time.seconds * 1000000 + (uint64_t)bi.system_time.microseconds;
+	}
+	mach_port_deallocate(mach_task_self(), self);
+	if (task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&ev, &evcount) == KERN_SUCCESS) {
+		out[2] = (uint64_t)ev.faults;
+		out[3] = (uint64_t)ev.pageins;
+		out[4] = (uint64_t)ev.cow_faults;
+		out[5] = (uint64_t)ev.csw;
+	}
+}
+
 static void
 ws_turn_observer(__unused CFRunLoopObserverRef observer, CFRunLoopActivity activity, __unused void *info)
 {
 	if (activity == kCFRunLoopAfterWaiting) {
 		ws_turn_woke = mach_absolute_time();
+		ws_turn_rusage(ws_ru_at);
 	} else if (activity == kCFRunLoopBeforeWaiting) {
+		uint64_t now[WS_RU_N];
+
 		ws_turn_end = mach_absolute_time();
+		ws_turn_rusage(now);
+		for (unsigned i = 0; i < WS_RU_N; i++) ws_ru_turn[i] = now[i] - ws_ru_at[i];
 		ws_turn_woke = 0;
 		ws_turns++;
 	}
@@ -2061,6 +2097,9 @@ ws_turn_say(uintptr_t cache, size_t cache_length)
 		    startMs / 1000, startMs % 1000, endMs / 1000, endMs % 1000,
 		    (unsigned long long)((ws_turn_at[1] - ws_turn_at[0]) * tb.numer / tb.denom / 1000000),
 		    (unsigned long long)((ws_turn_cpu[1] - ws_turn_cpu[0]) / 1000));
+		say("hakios: sbturn ru: user %llu ms system %llu ms, faults %llu, pageins %llu, cow %llu, switches %llu (the task's)\n",
+		    (unsigned long long)(ws_ru_turn[0] / 1000), (unsigned long long)(ws_ru_turn[1] / 1000), (unsigned long long)ws_ru_turn[2],
+		    (unsigned long long)ws_ru_turn[3], (unsigned long long)ws_ru_turn[4], (unsigned long long)ws_ru_turn[5]);
 	}
 	/* the shared path, from the outermost in */
 	used = (size_t)snprintf(line, sizeof(line), "hakios: sbturn path:");
@@ -2528,7 +2567,7 @@ ws_sampler(void *unused)
  */
 #define RT_N 256
 #define RT_DEPTH 64
-#define RT_MAX_DUMPS 40
+#define RT_MAX_DUMPS 160
 struct rt_sample {
 	volatile uint32_t seq;          /* odd while being written */
 	uint32_t n;
@@ -2837,19 +2876,38 @@ hakios_init(void)
 		return;
 	}
 	slide = (uintptr_t)cache - CACHE_BASE;
-	if (strcmp(name, "SpringBoard") == 0) {
+	if (strcmp(name, "SpringBoard") == 0 || strcmp(name, "Preferences") == 0) {
 		char arguments[1024] = "";
 		size_t size = sizeof(arguments) - 1;
+		const bool sb = strcmp(name, "SpringBoard") == 0;
 
 		/* boot-arg waitstack=sb: the sampler in SpringBoard instead (its image made with WAITSTACK_SB=1, root26-darwin.sh),
-		 * and its main thread's long run loop turns profiled (ws_turn_say) */
-		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && strstr(arguments, "waitstack=sb") != NULL) {
+		 * and its main thread's long run loop turns profiled (ws_turn_say); waitstack=app: the same in Settings
+		 * (Preferences; WAITSTACK_APP=1) */
+		/* (in Settings without the boot-args: its sandbox may refuse kern.bootargs; this library is there only in an
+		 * image made with WAITSTACK_APP=1) */
+		const bool got = sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0;
+
+		if (!sb && !got) {
+			strlcpy(arguments, "waitstack=appfull", sizeof(arguments));
+		}
+		if ((got || !sb) && strstr(arguments, sb ? "waitstack=sb" : "waitstack=app") != NULL) {
+			if (!sb) {
+				/* (an application's stderr goes nowhere: its lines to the console instead, as inject_axdbg.c's) */
+				const int console = open("/dev/console", O_WRONLY | O_NOCTTY);
+
+				if (console >= 0) {
+					dup2(console, 2);
+					close(console);
+				}
+				say("hakios: %s: main-thread turn sampler on (boot-args %s)\n", name, got ? "read" : "refused");
+			}
 			const pthread_t me = pthread_self();   /* (the constructor runs on the main thread) */
 
 			ws_main_hi = (uintptr_t)pthread_get_stackaddr_np(me);
 			ws_main_lo = ws_main_hi - pthread_get_stacksize_np(me);
 			ws_turn_on = true;
-			ws_full_on = strstr(arguments, "waitstack=sbfull") != NULL;
+			ws_full_on = strstr(arguments, "waitstack=sbfull") != NULL || strstr(arguments, "waitstack=appfull") != NULL;
 			CFRunLoopAddObserver(CFRunLoopGetMain(), CFRunLoopObserverCreate(NULL, kCFRunLoopAfterWaiting, true, LONG_MIN,
 			    ws_turn_observer, NULL), kCFRunLoopCommonModes);
 			CFRunLoopAddObserver(CFRunLoopGetMain(), CFRunLoopObserverCreate(NULL, kCFRunLoopBeforeWaiting, true, LONG_MAX,

@@ -80,6 +80,9 @@ cp "$OBJ/child" "$T/bin/child"           # (init execs it and collects its exit 
 # job list's first line saves it when the run ends (ufs_write=1 lets it write darwin past the system's volumes)
 cp "$OBJ/var_store" "$T/bin/var_store"
 cp "$OBJ/net_test" "$T/bin/net_test"
+# cpu_bench: a core's clock, timer reads, load latency by working-set size, copy, objc_msgSend, page faults (upstream's
+# cpu_test.c; darwin/userland/cpu_bench.c), for a job list (RC_JOBS)
+$DYN -lobjc -o "$OBJ/cpu_bench" "$RN/userland/cpu_bench.c" && pac_strip "$OBJ/cpu_bench" && cp "$OBJ/cpu_bench" "$T/bin/cpu_bench" && chmod 755 "$T/bin/cpu_bench"
 # EXTRA_BIN="FILE ...": more programs of ours for a job list (a probe), into /hakios/bin, through pacstrip as the others
 for f in ${EXTRA_BIN:-}; do
 	pac_strip "$f" "$T/bin/$(basename "$f")"
@@ -164,6 +167,8 @@ CONF
 [ -z "${LAYERS:-}" ] || echo "/hakios/lib/libhakios-layers.dylib $LAYERS" >> $T/etc/inject.conf
 # WAITSTACK_SB=1: libhakios.dylib in SpringBoard as well, for its thread sampler (boot-arg waitstack=sb, inject.c)
 [ -z "${WAITSTACK_SB:-}" ] || echo "/hakios/lib/libhakios.dylib SpringBoard" >> "$T/etc/inject.conf"
+# WAITSTACK_APP=1: and in Settings (Preferences), for waitstack=app
+[ -z "${WAITSTACK_APP:-}" ] || echo "/hakios/lib/libhakios.dylib Preferences" >> "$T/etc/inject.conf"
 # the phone's own firmware, where it was taken from that phone (firmware/BOARD/fw/: the GPU's, the Wi-Fi
 # DSP's, the network to join), uncompressed in the image: the drivers read it where it lies in memory
 PLAIN=()
