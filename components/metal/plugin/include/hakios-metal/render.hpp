@@ -494,6 +494,7 @@ struct Options {
     bool vpc = true;             // the Linkage registers, VPC_VS_CLIP_CNTL(_V2), GRAS_VS_CL_CNTL, VPC_VS_LAYER_CNTL(_V2), GRAS_VS_LAYER_CNTL, PC_PS_CNTL
     bool fsInputs = true;        // SP_FS_PREFETCH_CNTL, HLSQ_CONTROL_1..5_REG, HLSQ_FS_CNTL_0, GRAS_CNTL, RB_RENDER_CONTROL0/1, RB_SAMPLE_CNTL,
                                  // GRAS_LRZ_PS_INPUT_CNTL, GRAS_SAMPLE_CNTL, VPC_VAR_DISABLE[0..3], VPC_CNTL_0
+    uint8_t deadMrt = 0;         // colour attachments a draw's outputs are not written to (GmemPlan::dead: no register, RB_MRT_CONTROL 0)
     bool fsOutputs = true;       // SP_FS_OUTPUT_CNTL0/1, SP_FS_OUTPUT_REG[0], SP/RB_RENDER_COMPONENTS, RB_FS_OUTPUT_CNTL0/1
     bool rast = true;            // GRAS_CL_CNTL, GRAS_SU_CNTL, GRAS_SU_POINT_MINMAX/SIZE, poly offsets, PC_PRIMITIVE_CNTL_0, polygon modes,
                                  // PC_RASTER_CNTL, VPC_UNKNOWN_9107, RB_UNKNOWN_8A00.., GRAS_SC_CNTL
@@ -536,6 +537,9 @@ struct Options {
                                  // holds two, and the third tile without it hung (probe --bin-trace)
     bool gmemSkipEmpty = false;  // (metal_gmem_skip_empty=1) in a binned pass the tiles' loads and stores of what is not cleared in them run only for a bin
                                  // the binning pass found a primitive in (CP_REG_TEST of VSC_STATE_REG, CP_COND_REG_EXEC: fd6_gmem.c's emit_conditional_ib)
+    bool gmemCondDraws = true;   // (with gmemSkipEmpty) a tile no primitive reaches does not run its draws' words either, nor the texture caches'
+                                 // invalidation a framebuffer fetch takes there: both behind the tile's VSC_STATE bit, as the conditional loads and
+                                 // stores are (origin/gpu-redwood 8aa0667c; boot-arg metal_conddraws=0 runs them in every tile, as before)
     bool gmemBinCorners = false; // a GMEM pass tiled over a corner of the screen is binned too, its grid laid on the window's bin grid
                                  // (gmemAlignToBins), instead of drawing every draw in each tile
     uint8_t gmemBinningStage = 0;   // (the bisect of that on the phone: 1 the binning pass without its draws, 2 with them but the tiles
@@ -569,6 +573,13 @@ struct GmemPlan {
     // the attachments given no share (a mask): gmemPlan's LIKELY left them out. A draw that would write or read one
     // cannot be drawn in these tiles (gmemNeeds); its pass ends there, as at any draw a tile cannot replay.
     uint32_t unplanned = 0;
+    // Of those, the ones written for nothing: not loaded (Clear or DontCare), stored by nothing (DontCare) and read by no
+    // draw of the pass's like (a framebuffer fetch: CommandQueue::everRead). CoreAnimation's main pass writes its path
+    // renderer's colour into attachment 1, RGBA16F, which it then throws away; with a bin of its own (8 bytes a pixel of
+    // the pass's 16) the screen was 56 bins, not 28 (origin/common 50b8854d). A draw's output to one is not written (no
+    // register for the slot, RB_MRT_CONTROL 0: Options::deadMrt), and a draw that reads one ends the tiles before it, as a
+    // draw into an unplanned one does -- its like then never has it dead again. Boot-arg metal_deadmrt=0: none is dead.
+    uint32_t dead = 0;
     // the render area, X0 Y0 X1 Y1 inclusive (what the draws can touch), the grid's corner (aligned to the tile
     // alignment) and the bins over it
     uint32_t area[4] = {}, x0 = 0, y0 = 0;

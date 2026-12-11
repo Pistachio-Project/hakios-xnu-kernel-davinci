@@ -487,11 +487,48 @@ uint32_t CommandQueue::lastDraws(uint64_t kind, uint32_t ordinal) {
     return it == lastDraws_.end() ? 0 : it->second;
 }
 
+namespace {
+// boot-arg metal_costfloor (HAKIOS_METAL_COSTFLOOR, set by the plug-in; default 1, 0: the pass-cost average and the draw peak's hold as before)
+bool costFloorOn() {
+    static const bool on = [] { const char* e = getenv("HAKIOS_METAL_COSTFLOOR"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
+// boot-arg metal_spareuses (HAKIOS_METAL_SPAREUSES, default 1, 0: every command buffer's list of used buffers grows from nothing and is freed)
+bool spareUsesOn() {
+    static const bool on = [] { const char* e = getenv("HAKIOS_METAL_SPAREUSES"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
+// The lists of buffers command buffers used (CommandBuffer::use), their memory kept for the next (origin/gpu-redwood 8aa0667c):
+// a list grew from nothing every frame, every doubling a copy and every large free a madvise. Command buffers are made and
+// destroyed on any thread (the app's, the waiter's, the handler thread's), so one process-wide lock, a few lists at most.
+struct SpareUses {
+    std::mutex lock;
+    std::vector<std::vector<BoUse>> kept;
+};
+SpareUses& spareUses() {
+    static SpareUses* s = new SpareUses;   // (never destroyed: a buffer may be destroyed as the process exits)
+    return *s;
+}
+constexpr size_t kSpareUses = 4;
+}  // namespace
+
 void CommandQueue::noteDraws(uint64_t kind, uint32_t ordinal, uint32_t draws) {
     std::lock_guard<std::mutex> g(lock_);
     lastDraws_[kindKey(kind, ordinal)] = draws;
     Peak& p = peakDraws_[kindKey(kind, ordinal)];
-    if (draws >= p.draws || ++p.below >= 16) p.draws = draws, p.below = 0;
+    // (the peak let go after 24 times below it, 16 with metal_costfloor=0: origin/common de37529f)
+    if (draws >= p.draws || ++p.below >= (costFloorOn() ? 24u : 16u)) p.draws = draws, p.below = 0;
+}
+
+uint32_t CommandQueue::everRead(uint64_t kind, uint32_t ordinal) {
+    std::lock_guard<std::mutex> g(lock_);
+    auto it = touched_.find(kindKey(kind, ordinal));
+    return it == touched_.end() || it->second.times == 0 ? ~0u : it->second.everRead;
+}
+
+void CommandQueue::noteRead(uint64_t kind, uint32_t ordinal, uint32_t read) {
+    std::lock_guard<std::mutex> g(lock_);
+    touched_[kindKey(kind, ordinal)].everRead |= read;
 }
 
 uint32_t CommandQueue::likelyTouched(uint64_t kind, uint32_t ordinal) {
@@ -525,7 +562,12 @@ void CommandQueue::tuned(uint64_t key, bool gmem, double us) {
     std::lock_guard<std::mutex> g(lock_);
     Tune& t = tune_[key];
     double& avg = t.us[gmem ? 1 : 0];
-    avg = t.runs[gmem ? 1 : 0]++ == 0 ? us : 0.75 * avg + 0.25 * us;
+    // (boot-arg metal_costfloor, default on, =0: the plain average as before. A time under half the average takes its place:
+    // what a pass costs has a floor and its odd times lie above it -- origin/common de37529f: the wallpaper's 11 draws into
+    // 832x1856 took 173 ms their one time in tiles, against 10.5 in sysmem, and a quarter's weight on the next times kept
+    // them in sysmem for good)
+    const bool first = t.runs[gmem ? 1 : 0]++ == 0;
+    avg = first || (costFloorOn() && us < 0.5 * avg) ? us : 0.75 * avg + 0.25 * us;
 }
 
 void CommandBuffer::stampStart(PassKind kind, uint32_t width, uint32_t height) {
@@ -748,6 +790,15 @@ CommandBuffer::~CommandBuffer() {
     if (finished_ && owner_ != nullptr) {
         queue_.giveBuffer(std::move(profileStamps_));
         queue_.giveBuffer(std::move(drawStamps_));
+    }
+    // its list of the buffers it used, memory and all, for the next buffer's (CommandQueue::commandBuffer)
+    if (uses_.capacity() != 0 && spareUsesOn()) {
+        SpareUses& u = spareUses();
+        std::lock_guard<std::mutex> g(u.lock);
+        if (u.kept.size() < kSpareUses) {
+            uses_.clear();
+            u.kept.push_back(std::move(uses_));
+        }
     }
 }
 
@@ -1250,6 +1301,15 @@ CommandQueue::~CommandQueue() {
 
 std::shared_ptr<CommandBuffer> CommandQueue::commandBuffer() {
     std::shared_ptr<CommandBuffer> cb(new CommandBuffer(shared_from_this()));
+    if (spareUsesOn()) {
+        SpareUses& u = spareUses();
+        std::lock_guard<std::mutex> g(u.lock);
+        if (!u.kept.empty()) {
+            cb->uses_ = std::move(u.kept.back());
+            u.kept.pop_back();
+            cb->uses_.clear();
+        }
+    }
     std::lock_guard<std::mutex> g(lock_);
     if (!spareStreams_.empty()) {
         cb->stream_.adopt(std::move(spareStreams_.back()));

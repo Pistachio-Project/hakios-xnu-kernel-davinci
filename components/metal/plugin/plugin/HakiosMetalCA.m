@@ -2346,7 +2346,8 @@ hm_shown(const char *name)
 		return true;
 	}
 	snprintf(list, sizeof(list), "%s", HM_SHOWN);
-	if ((at = strstr(args, "metal_procs=")) != NULL) {
+	/* (every metal_procs= among the boot-args: the board's own list and a run's) */
+	for (at = args; (at = strstr(at, "metal_procs=")) != NULL; at += 12) {
 		size_t used = strlen(list);
 
 		snprintf(list + used, sizeof(list) - used, ",%.*s", (int)strcspn(at + 12, " "), at + 12);
@@ -4185,6 +4186,15 @@ hm_own_cache_dir(const char *dir)
 			if (hm_memlow_hold != 0) setenv("HAKIOS_METAL_MEMLOW_HOLD", at + strlen("metal_memlow_hold="), 1);   /* (to the next space, strtol-style) */
 		}
 		if (hm_boot_arg_set("metal_cache_read=0")) setenv("HAKIOS_METAL_CACHE_READ", "0", 1);
+		/* boot-arg metal_costfloor=0 / metal_spareuses=0 (default 1: on): the pass-cost floor, the buffer-use lists kept (command.cpp) */
+		if (hm_boot_arg_set("metal_costfloor=0")) setenv("HAKIOS_METAL_COSTFLOOR", "0", 1);
+		/* boot-arg metal_reorder_loads=0 (default 1: on): read-only SSBO loads marked reorderable (compiler.cpp) */
+		if (hm_boot_arg_set("metal_reorder_loads=0")) setenv("HAKIOS_METAL_REORDER_LOADS", "0", 1);
+		if (hm_boot_arg_set("metal_spareuses=0")) setenv("HAKIOS_METAL_SPAREUSES", "0", 1);
+		/* boot-arg metal_deadmrt=0 / metal_conddraws=0 (default 1: on): no GMEM bin for an attachment written for nothing, and a tile no primitive reaches
+		 * skipping its draws and fetch invalidation (render.cpp; the latter needs metal_gmem_skip_empty on, as the conditional loads and stores do) */
+		if (hm_boot_arg_set("metal_deadmrt=0")) setenv("HAKIOS_METAL_DEADMRT", "0", 1);
+		if (hm_boot_arg_set("metal_conddraws=0")) setenv("HAKIOS_METAL_CONDDRAWS", "0", 1);
 		/* boot-arg metal_split_draws=N: a program but the window server gives the GPU its buffers in slices of about N draws (default 0: whole) */
 		if ((at = strstr(args, "metal_split_draws=")) != NULL && !hm_window_server()) setenv("HAKIOS_METAL_SPLIT_DRAWS", at + strlen("metal_split_draws="), 1);
 	}

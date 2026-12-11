@@ -221,7 +221,12 @@ public:
                       kGmemFetchWeight = 512, kGmemHeavyBarrier = 1024, kGmemNoShare = 8192, kGmemSysmemUnordered = 16384,
                       kGmemAlwaysDual = 32768, kGmemNoLikely = 65536,
                       kGmemFetchNoWait = 131072, kGmemFetchWait = 262144,
-                      kGmemFillUnkept = 1048576 };   // (with gmem_clear2d: the Clears of unkept, untouched attachments done as before, not left)
+                      kGmemFillUnkept = 1048576,
+                      // (render::Options::gmemCondDraws off: a tile no primitive reaches runs its draws' words, as before; the plug-in's metal_conddraws=0)
+                      kGmemUncondDraws = 1u << 24,
+                      // (an attachment the pass neither stores nor reads, written all the same, keeps its bin and its writes, as before:
+                      // GmemPlan::dead; the plug-in's metal_deadmrt=0)
+                      kGmemKeepDead = 1u << 31 };   // (with gmem_clear2d: the Clears of unkept, untouched attachments done as before, not left)
     void setGmemOff(uint32_t bits) { gmemOff_ = bits; }
     // GMEM or sysmem for each pass by CommandQueue::preferGmem (each pass stamped for it) rather than GMEM whenever a
     // pass can have it: what the plug-in asks; off by default, so that a test gets the mode it asks for
@@ -638,6 +643,10 @@ public:
     static constexpr uint32_t kLikelyTimes = 16;
     uint32_t likelyTouched(uint64_t kind, uint32_t ordinal);
     void noteTouched(uint64_t kind, uint32_t ordinal, uint32_t touched);
+    // ...and the attachments a draw of it has ever read (a framebuffer fetch): ~0u when not seen yet. One never read and
+    // never stored is written for nothing (GmemPlan::dead); once read, it never is again.
+    uint32_t everRead(uint64_t kind, uint32_t ordinal);
+    void noteRead(uint64_t kind, uint32_t ordinal, uint32_t read);
 
 
 private:
@@ -716,7 +725,7 @@ private:
     std::unordered_map<uint64_t, Peak> peakDraws_;        // (under lock_) noteDraws' too: peakDraws'
     // (under lock_) noteTouched's, by kind and ordinal: how many times noted, and for each attachment the count at the
     // last time it was touched (0: never)
-    struct Touched { uint32_t times = 0; uint32_t at[kMaxColorOutputs] = {}; };
+    struct Touched { uint32_t times = 0; uint32_t at[kMaxColorOutputs] = {}; uint32_t everRead = 0; };
     std::unordered_map<uint64_t, Touched> touched_;
     std::condition_variable changed_;
     std::deque<std::shared_ptr<CommandBuffer>> inFlight_;

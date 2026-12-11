@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <optional>
@@ -1376,7 +1377,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // (a dual-source stage's second colour is the blend's second source, not attachment 1's: it is kept)
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         if (i == 1 && program.fs.dualSrcBlend) continue;
-        if (program.fs.colorRegid[i] != kRegidNone && attachmentOf(pass, i).texture == nullptr) {
+        // (a dead one too -- GmemPlan::dead, Options::deadMrt: its output is written nowhere, as for a slot with no attachment)
+        if (program.fs.colorRegid[i] != kRegidNone && (attachmentOf(pass, i).texture == nullptr || ((o.deadMrt >> i) & 1))) {
             if (!fsDrawn) fsDrawn = program.fs;
             fsDrawn->colorRegid[i] = kRegidNone;
         }
@@ -1720,7 +1722,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // In a pass of depth alone it names the depth texture's, as RGBA8 -- 4 bytes a pixel as Depth32Float's plane is,
         // so its rows are the depth's rows -- which RB_MRT_CONTROL 0 never lets it write; memory the pass owns rather
         // than address 0, which nothing maps)
-        const Attachment a = attachmentOf(pass, i);
+        // (a dead one -- Options::deadMrt, its bin none -- as a slot with no attachment: its own format's rows from GMEM base 0 ran past
+        // the bins into the CCU's colour cache, origin/common 957b6417)
+        const Attachment a = ((o.deadMrt >> i) & 1) ? Attachment{} : attachmentOf(pass, i);
         const Texture* named = a.texture != nullptr ? a.texture : firstAttachment(pass) != pass.depth ? firstAttachment(pass) : nullptr;
         if (named == nullptr) {
             const FormatInfo& rgba = *formatInfo(PixelFormat::kRGBA8Unorm);
@@ -1736,7 +1740,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     }
     // each attachment's bin in a pass drawn in tiles
     for (uint32_t i = 0; gPass && gmem != nullptr && i < numRt; i++) {
-        if (attachmentOf(pass, i).texture != nullptr) mrts[i].baseGmem = gmem->base[i];
+        if (attachmentOf(pass, i).texture != nullptr && ((o.deadMrt >> i) & 1) == 0) mrts[i].baseGmem = gmem->base[i];
     }
     const a6xx_threadsize fsThreads = fs.k.doubleThreadsize ? THREAD128 : THREAD64;
     const uint32_t* ij = fs.ijRegid;
@@ -3015,28 +3019,36 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             // A framebuffer fetch reads GMEM through the texture caches, which still hold what the last tile's fetches
             // read at the same GMEM addresses (probe "GMEM: framebuffer fetch": 9221 pixels of 24 tiles from the tile
             // before): dropped once a tile, the loads waited for first
+            // (and, under gmemCondDraws, both the invalidation and the draws behind the tile's bit, as the conditional loads and stores are: where no
+            // primitive reaches the bin nothing of the draws can, and a fetch has nothing to read -- origin/gpu-redwood 8aa0667c measured the Control
+            // Center's glass passes, a few draws over 56 tiles of which most stay empty: 0.59 -> 0.50 ms, the GPU 15.56 -> 15.27 ms a frame.
+            // Boot-arg metal_conddraws=0: every tile runs them, as before. The timed tile's stamps are inside the predicate too)
+            const bool condDraws = skipEmpty && o.gmemCondDraws;
+            pm4::Stream drawn;
+            pm4::Stream& into = condDraws ? drawn : stream;
             if (fetch) {
-                stream.waitForIdle();
-                event(stream, CACHE_INVALIDATE);
+                into.waitForIdle();
+                event(into, CACHE_INVALIDATE);
             }
             // (an IB2: the draws' words once in memory, not once a tile in the stream; IB2s, past what one IB_SIZE counts)
             if (timing != nullptr && timing->tile == ty * plan.cols + tx) {
                 // the timed tile: each draw alone between two stamps of the always-on counter (CP_ALWAYS_ON_COUNTER)
                 auto stamp = [&](uint32_t slot) {
                     const uint64_t at = timing->stamps + 8ull * slot;
-                    stream.waitForIdle();
+                    into.waitForIdle();
                     const uint32_t w[3] = {CP_REG_TO_MEM_0_REG(0x0980) | CP_REG_TO_MEM_0_CNT(2) | CP_REG_TO_MEM_0_64B, uint32_t(at), uint32_t(at >> 32)};
-                    stream.packet(CP_REG_TO_MEM, w, 3);
+                    into.packet(CP_REG_TO_MEM, w, 3);
                 };
-                for (const auto& [at, words] : timing->prefix) stream.indirect(at, words);
+                for (const auto& [at, words] : timing->prefix) into.indirect(at, words);
                 for (const BinTiming::Interval& d : timing->draws) {
                     stamp(uint32_t(2 * d.slot));
-                    for (const auto& [at, words] : d.runs) stream.indirect(at, words);
+                    for (const auto& [at, words] : d.runs) into.indirect(at, words);
                     stamp(uint32_t(2 * d.slot + 1));
                 }
             } else {
-                for (const auto& [at, words] : bodies) stream.indirect(at, words);
+                for (const auto& [at, words] : bodies) into.indirect(at, words);
             }
+            if (condDraws) conditional(drawn);
             crumb(0x300 + ty * plan.cols + tx);
             // The command processor queues each tile's streams and lets one go only at this marker (tu6_render_tile's,
             // under hw binning): without it the third tile's CP_SET_BIN_DATA5 found the queue full and its draws hung
@@ -3276,6 +3288,19 @@ void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t lengt
 
 }  // namespace render
 
+namespace {
+// boot-arg metal_deadmrt=0 (HAKIOS_METAL_DEADMRT, set by the plug-in; default 1: on): no attachment is dead (GmemPlan::dead), each keeps its bin and its writes
+bool deadMrtOn() {
+    static const bool on = [] { const char* e = getenv("HAKIOS_METAL_DEADMRT"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
+// boot-arg metal_conddraws=0 (HAKIOS_METAL_CONDDRAWS, default 1: on): a tile no primitive reaches runs its draws' words and its fetch's cache invalidation all the same
+bool condDrawsOn() {
+    static const bool on = [] { const char* e = getenv("HAKIOS_METAL_CONDDRAWS"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
+}  // namespace
+
 // a pass's words onto the command buffer's stream, packet by packet, behind a NOP that marks where an encoder began
 // (for whoever reads the stream back)
 void appendStream(pm4::Stream& to, const pm4::Stream& from) {
@@ -3451,11 +3476,22 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
     // draw they cannot replay, and the pass goes on in a pass of its own planned anew; its like's next time has a bin
     // for it -- closePass notes it as touched)
     const uint32_t needs = render::gmemNeeds(program, pass);
-    const bool missed = tileable && joins && open_->gmem && (needs & open_->plan.unplanned) != 0;
-    if (missed) {
-        open_->missed |= needs & open_->plan.unplanned;
-        gmemWhy = "a draw into attachments " + std::to_string(needs & open_->plan.unplanned) + ", which the pass's like had not touched: no bin";
+    // (a dead attachment's writes are dropped, not missed; a read of one is: GmemPlan::dead)
+    // (by the stage's framebuffer-fetch slots themselves, not needs less what is drawn: a fetch of an attachment the same draw writes is a read too)
+    uint32_t fetched = 0;
+    for (uint32_t i = 0; i < kMaxTextureSlots && i < program.fs.k.numTextureSlots; i++) {
+        if (program.fs.k.textures[i].fbTarget != 0) fetched |= 1u << (program.fs.k.textures[i].fbTarget - 1u);
     }
+    const uint32_t deadNow = joins && open_->gmem ? open_->plan.dead : 0u;
+    const uint32_t wanted = (needs & ~deadNow) | fetched;
+    const bool missed = tileable && joins && open_->gmem && (wanted & open_->plan.unplanned) != 0;
+    if (missed) {
+        open_->missed |= wanted & open_->plan.unplanned;
+        gmemWhy = "a draw into attachments " + std::to_string(wanted & open_->plan.unplanned) + ", which the pass's like had not touched: no bin";
+    }
+    // (a fetch of a dead attachment is noted whether or not the tiles can take the draw, and in a pass already gone to sysmem: its earlier draws'
+    // writes to it were dropped, so the like must never have it dead again, or every frame would read what nothing wrote)
+    if (joins && (fetched & open_->plan.dead) != 0) queue_.noteRead(open_->kind, open_->ordinal, fetched & open_->plan.dead);
     if (joins && open_->dual && !tileable) {
         // (recorded both ways: the pass goes on in sysmem, what it has so far onto the stream)
         gmemWhy_ = gmemWhy;
@@ -3539,10 +3575,25 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
                 attached |= 1u << i;
                 if (!gmemClear2d_ && (i == 0 ? pass.load : pass.more[i - 1].load) == LoadAction::kClear) likely |= 1u << i;
             }
-            likely |= needs;
+            // (an attachment past 0 that the pass does not load (Clear only where the 2D fill stands in for the tile's clear), stores by
+            // nothing and that its like has never read by a framebuffer fetch: GmemPlan::dead -- not on a first sight, everRead ~0u,
+            // nor where this draw's fetch wants it. Boot-arg metal_deadmrt=0 / metal_gmem_off bit 31: none, as before)
+            uint32_t dead = 0;
+            const uint32_t read = queue_.everRead(kind, ordinal);
+            for (uint32_t i = 1; i < kMaxColorOutputs && deadMrtOn() && !(gmemOff_ & kGmemKeepDead) && read != ~0u; i++) {
+                const ColorAttachment& a = pass.more[i - 1];
+                if (a.texture != nullptr && a.load != LoadAction::kLoad && (a.load != LoadAction::kClear || gmemClear2d_) && a.store == StoreAction::kDontCare &&
+                    ((read >> i) & 1) == 0 && ((fetched >> i) & 1) == 0) {
+                    dead |= 1u << i;
+                }
+            }
+            likely = (likely | needs) & ~dead;
             render::GmemPlan narrow;
             std::string unused;
-            if ((attached & ~likely) != 0 && render::gmemPlan(pass, &narrow, &unused, likely)) plan = narrow;
+            if ((attached & ~likely) != 0 && render::gmemPlan(pass, &narrow, &unused, likely)) {
+                narrow.dead = dead & narrow.unplanned;
+                plan = narrow;
+            }
         }
     }
     clk.mark(render::phase::kPlan);
@@ -3585,6 +3636,7 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
     }
     clk.mark(render::phase::kBegin);
     render::Options encodeOptions = options;
+    encodeOptions.deadMrt = gmem ? uint8_t(plan.dead) : uint8_t(0);
     // The register state a draw's inputs decide in groups (render::GroupCache) is tracked per pass: a group is encoded only for a key
     // the pass has not seen, and written as what changed since the last draw (nothing when the key is the same). Not with
     // setFullState, or when the pass does not deduplicate: every draw then encodes all of its state (with dedupRegs, as before
@@ -3746,7 +3798,7 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
             open_->area[2] = std::max(open_->area[2], a[2]);
             open_->area[3] = std::max(open_->area[3], a[3]);
         }
-        open_->written |= render::drawnAttachments(program, pass);
+        open_->written |= render::drawnAttachments(program, pass) & ~open_->plan.dead;   // (a dead one's writes dropped)
         for (uint32_t i = 0; i < kMaxTextureSlots && i < program.fs.k.numTextureSlots; i++) {
             if (program.fs.k.textures[i].fbTarget != 0) open_->read |= 1u << (program.fs.k.textures[i].fbTarget - 1u);
         }
@@ -4018,7 +4070,10 @@ void CommandBuffer::closePass() {
     const uint32_t weight = gmemWeight(open_->draws, open_->fetches);
     if (open_->kind != 0) queue_.noteDraws(open_->kind, open_->ordinal, weight);
     // what it touched, for its like's GMEM next time (gmemPlan's LIKELY): known of a pass drawn for tiles, either way
-    if (open_->kind != 0 && open_->gmem) queue_.noteTouched(open_->kind, open_->ordinal, open_->written | open_->read | (gmemClear2d_ ? 0u : open_->clears) | open_->missed);
+    if (open_->kind != 0 && open_->gmem) {
+        queue_.noteTouched(open_->kind, open_->ordinal, open_->written | open_->read | (gmemClear2d_ ? 0u : open_->clears) | open_->missed);
+    }
+    if (open_->kind != 0 && open_->read != 0) queue_.noteRead(open_->kind, open_->ordinal, open_->read);   // (a pass gone to sysmem too: it read what it read)
     if (open_->dual) {
         // recorded both ways: tiles for a pass of enough draws (gmemWeight), else the sysmem words, head and all
         if (weight >= gmemMinDraws_) {
@@ -4132,6 +4187,7 @@ void CommandBuffer::closePass() {
         }
         render::Options gmemOptions = open_->options;
         gmemOptions.gmemSkipEmpty = gmemOptions.gmemSkipEmpty || gmemSkipEmpty_;
+        if (!condDrawsOn() || (gmemOff_ & kGmemUncondDraws)) gmemOptions.gmemCondDraws = false;
         render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, gmemOptions, load, store, open_->read != 0,
                            open_->clears, open_->clearWords, vsc, timing.tile != ~0u ? &timing : nullptr);
         {

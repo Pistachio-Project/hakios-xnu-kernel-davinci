@@ -1175,6 +1175,50 @@ struct OutputClasses {
     bool known[kOutputLocations] = {};
 };
 
+// boot-arg metal_reorder_loads (HAKIOS_METAL_REORDER_LOADS, set by the plug-in; default 1, 0: the buffer loads stay ordered as the
+// front end emits them). Also in the stage cache's key when on, so the two settings never share a cached stage.
+bool reorderLoadsOn() {
+    static const bool on = [] { const char* e = getenv("HAKIOS_METAL_REORDER_LOADS"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
+
+// A stage that writes no buffer, global or image memory has nothing a device-buffer read could alias, so each of its
+// load_ssbo may be reordered: ir3 then reads it with isam.v (the texture path, vectorised) instead of an ordered ldib, and
+// its preamble pass may hoist a uniform one into the prologue (ir3_nir_opt_preamble takes only loads that can reorder;
+// has_preamble is true on a6xx, ir3_compiler.c:202, and compileStage already toggles it). The front end emits these loads
+// with no access flags at all (air_load_ptr), and a `constant` buffer is a load_ubo there already, which ir3 treats as
+// reorderable -- so the other half of the idea is already ours. A stage with any store or atomic keeps its loads as
+// they were: a write through another binding could be what the load reads.
+// After the idea of UniXNU NativeMetal 4e85bc3 (cpp/air-to-nir promote_readonly_ssbo_can_reorder).
+void markReadOnlyLoadsReorderable(nir_shader* nir) {
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+                case nir_intrinsic_store_ssbo: case nir_intrinsic_ssbo_atomic: case nir_intrinsic_ssbo_atomic_swap:
+                case nir_intrinsic_store_global: case nir_intrinsic_global_atomic: case nir_intrinsic_global_atomic_swap:
+                case nir_intrinsic_image_store: case nir_intrinsic_image_atomic: case nir_intrinsic_image_atomic_swap:
+                case nir_intrinsic_bindless_image_store: case nir_intrinsic_bindless_image_atomic: case nir_intrinsic_bindless_image_atomic_swap:
+                case nir_intrinsic_store_deref: case nir_intrinsic_deref_atomic: case nir_intrinsic_deref_atomic_swap:
+                    return;   // (store_deref: a local's too, which only makes this the more careful)
+                default: break;
+                }
+            }
+        }
+    }
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic != nir_intrinsic_load_ssbo) continue;
+                nir_intrinsic_set_access(intr, gl_access_qualifier(nir_intrinsic_access(intr) | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+            }
+        }
+    }
+}
+
 // whether a stage writes memory a draw replayed tile by tile would write again: a store or an atomic on a device buffer
 // or on global memory, as the front end emits them (images are refused at the link)
 bool writesMemoryOf(nir_shader* nir) {
@@ -1461,6 +1505,7 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
     const uint32_t layout[3] = {uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel)), iboBase};
     mix(kCacheBuild, strlen(kCacheBuild));
     mix(layout, sizeof(layout));
+    if (reorderLoadsOn()) mix("reorder-loads", 14);   // (off: the old key, the old stages)
     mix(bitcode, size);
     for (const LinkedFunction& l : tLinked) {
         mix(l.name.data(), l.name.size() + 1);
@@ -1977,6 +2022,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
     OutputClasses classes;
     if (!walkOutputClasses(t.nir, classes, why)) return nullptr;
     out->writesMemory = writesMemoryOf(t.nir);
+    if (reorderLoadsOn() && !out->writesMemory) markReadOnlyLoadsReorderable(t.nir);
     if (!nullTextures(t, out->stage.k, true, why)) return nullptr;
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
     // a fragment stage's device buffers past the vertex stage's in the one IBO table: every SSBO index the front end
