@@ -245,11 +245,30 @@ static unsigned serial;
  */
 static const char *who = "store";
 
-/* Best-effort copy of a log line to the host line sink (192.168.9.80:8100), eviction-proof. */
+/* The host that runs sapd, its line sink (port 8100) and its proxy (port 8101): opt-in, none by default.
+ * HAKIOS_APPLEID_HOST=a.b.c.d in the environment (boot-arg caenv=HAKIOS_APPLEID_HOST=a.b.c.d) names it; unset,
+ * nothing leaves the phone for it: no log lines are copied out and no Apple request is re-pointed (these were
+ * hard-wired to one LAN address, 192.168.1.18, sending Apple-ID traffic in clear text to whoever held it). */
+static const char *
+appleid_host(void)
+{
+	static const char *host;
+	static int looked;
+
+	if (!looked) {
+		const char *e = getenv("HAKIOS_APPLEID_HOST");
+
+		looked = 1;
+		host = e != NULL && e[0] != 0 && inet_addr(e) != INADDR_NONE ? e : NULL;
+	}
+	return host;
+}
+
+/* Best-effort copy of a log line to the host line sink (HAKIOS_APPLEID_HOST:8100), eviction-proof. */
 static void
 sink_send(const char *buf, int n)
 {
-	int s = socket(AF_INET, SOCK_STREAM, 0);
+	int s = appleid_host() != NULL ? socket(AF_INET, SOCK_STREAM, 0) : -1;
 	struct sockaddr_in addr;
 	struct timeval tv = { .tv_sec = 0, .tv_usec = 300000 };
 
@@ -261,7 +280,7 @@ sink_send(const char *buf, int n)
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_family = AF_INET;
 	addr.sin_port = htons(8100);
-	addr.sin_addr.s_addr = inet_addr("192.168.1.18");
+	addr.sin_addr.s_addr = inet_addr(appleid_host());
 	if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
 		write(s, buf, (size_t)n);
 	}
@@ -630,11 +649,11 @@ rewrite_to_proxy(void *request_)
 		((char (*)(id, SEL, char *, long, unsigned long))objc_msgSend)(
 		    s, sel_registerName("getCString:maxLength:encoding:"), u, (long)sizeof(u), 4);
 	}
-	if (strstr(u, "https://auth.itunes.apple.com") == u) {
+	if (appleid_host() != NULL && strstr(u, "https://auth.itunes.apple.com") == u) {
 		char nu[460];
 		id ns, newurl, mreq;
 
-		snprintf(nu, sizeof(nu), "http://192.168.1.18:8101/_/%s", u + 8 /* strlen("https://") */);
+		snprintf(nu, sizeof(nu), "http://%s:8101/_/%s", appleid_host(), u + 8 /* strlen("https://") */);
 		ns = ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"),
 		    sel_registerName("stringWithUTF8String:"), nu);
 		newurl = ((id (*)(id, SEL, id))objc_msgSend)((id)objc_getClass("NSURL"),

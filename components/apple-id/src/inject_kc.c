@@ -40,8 +40,26 @@
 #include "absinthe_bag.h"
 
 /* The host that runs sapd also runs a tiny line sink here, so our log survives the kernel log flood. */
-#define KC_SINK_HOST "192.168.1.18"
 #define KC_SINK_PORT 8100
+
+/* The host that runs sapd, its line sink (port 8100) and its proxy (port 8101): opt-in, none by default.
+ * HAKIOS_APPLEID_HOST=a.b.c.d in the environment (boot-arg caenv=HAKIOS_APPLEID_HOST=a.b.c.d) names it; unset,
+ * nothing leaves the phone for it: no log lines are copied out and no Apple request is re-pointed (these were
+ * hard-wired to one LAN address, 192.168.1.18, sending Apple-ID traffic in clear text to whoever held it). */
+static const char *
+appleid_host(void)
+{
+	static const char *host;
+	static int looked;
+
+	if (!looked) {
+		const char *e = getenv("HAKIOS_APPLEID_HOST");
+
+		looked = 1;
+		host = e != NULL && e[0] != 0 && inet_addr(e) != INADDR_NONE ? e : NULL;
+	}
+	return host;
+}
 
 typedef int OSStatus;
 
@@ -92,7 +110,7 @@ say(const char *format, ...)
 			close(fd);
 		}
 		/* And best-effort to the host line sink over Wi-Fi, so it can be read live without ssh. */
-		s = socket(AF_INET, SOCK_STREAM, 0);
+		s = appleid_host() != NULL ? socket(AF_INET, SOCK_STREAM, 0) : -1;
 		if (s >= 0) {
 			struct sockaddr_in addr;
 			struct timeval tv = { .tv_sec = 0, .tv_usec = 300000 };
@@ -101,7 +119,7 @@ say(const char *format, ...)
 			memset(&addr, 0, sizeof(addr));
 			addr.sin_family = AF_INET;
 			addr.sin_port = htons(KC_SINK_PORT);
-			addr.sin_addr.s_addr = inet_addr(KC_SINK_HOST);
+			addr.sin_addr.s_addr = inet_addr(appleid_host());
 			if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
 				write(s, line, (size_t)n);
 			}
@@ -327,7 +345,7 @@ say_long(const char *s)
 		write(fd, s, (size_t)n);
 		close(fd);
 	}
-	sk = socket(AF_INET, SOCK_STREAM, 0);
+	sk = appleid_host() != NULL ? socket(AF_INET, SOCK_STREAM, 0) : -1;
 	if (sk >= 0) {
 		struct sockaddr_in addr;
 		struct timeval tv = { .tv_sec = 0, .tv_usec = 300000 };
@@ -336,7 +354,7 @@ say_long(const char *s)
 		memset(&addr, 0, sizeof(addr));
 		addr.sin_family = AF_INET;
 		addr.sin_port = htons(KC_SINK_PORT);
-		addr.sin_addr.s_addr = inet_addr(KC_SINK_HOST);
+		addr.sin_addr.s_addr = inet_addr(appleid_host());
 		if (connect(sk, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
 			write(sk, s, (size_t)n);
 		}
@@ -537,7 +555,6 @@ my_arrayForKey(id self, SEL cmd, id key)
  * to the host, and the host does the real HTTPS to Apple. Only auth.itunes.apple.com is redirected; the
  * signed catalog traffic is untouched.
  */
-#define KC_PROXY "http://192.168.1.18:8101/_/"
 
 static id
 rewrite_request(id request)
@@ -552,11 +569,11 @@ rewrite_request(id request)
 	}
 	/* ONLY GrandSlam (gsa) via proxy. auth.itunes (AMS media otp) must go DIRECT: AMS rejects a proxied
 	 * URL with AMSErrorDomain 300 "URL not trusted", which broke media sign-in after GrandSlam succeeded. */
-	if (strstr(u, "https://gsa.apple.com/grandslam") == u) {
+	if (appleid_host() != NULL && strstr(u, "https://gsa.apple.com/grandslam") == u) {
 		char nu[460];
 		id ns, newurl, mreq;
 
-		snprintf(nu, sizeof(nu), KC_PROXY "%s", u + strlen("https://"));
+		snprintf(nu, sizeof(nu), "http://%s:8101/_/%s", appleid_host(), u + strlen("https://"));
 		ns = ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"),
 		    sel_registerName("stringWithUTF8String:"), nu);
 		newurl = ((id (*)(id, SEL, id))objc_msgSend)((id)objc_getClass("NSURL"),
@@ -589,11 +606,11 @@ hooked_urlWithString(id self, SEL _cmd, id str)
 		char u[400] = "";
 		((char (*)(id, SEL, char *, long, unsigned long))objc_msgSend)(
 		    str, sel_registerName("getCString:maxLength:encoding:"), u, (long)sizeof(u), 4);
-		if (strncmp(u, "https://gsa.apple.com/grandslam", 31) == 0) {
+		if (appleid_host() != NULL && strncmp(u, "https://gsa.apple.com/grandslam", 31) == 0) {
 			char nu[460];
 			id ns;
 
-			snprintf(nu, sizeof(nu), "http://192.168.1.18:8101/_/%s", u + 8);
+			snprintf(nu, sizeof(nu), "http://%s:8101/_/%s", appleid_host(), u + 8);
 			ns = ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"),
 			    sel_registerName("stringWithUTF8String:"), nu);
 			say("hakios: kc: url-rewrite %s -> %s\n", u, nu);

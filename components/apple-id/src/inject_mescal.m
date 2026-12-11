@@ -20,12 +20,31 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <dispatch/dispatch.h>
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
 #include <unistd.h>
 
-#define SAPD_URL "http://192.168.1.18:8099/sign"
+/* The host that runs sapd, its line sink (port 8100) and its proxy (port 8101): opt-in, none by default.
+ * HAKIOS_APPLEID_HOST=a.b.c.d in the environment (boot-arg caenv=HAKIOS_APPLEID_HOST=a.b.c.d) names it; unset,
+ * nothing leaves the phone for it: no log lines are copied out and no Apple request is re-pointed (these were
+ * hard-wired to one LAN address, 192.168.1.18, sending Apple-ID traffic in clear text to whoever held it). */
+static const char *
+appleid_host(void)
+{
+	static const char *host;
+	static int looked;
+
+	if (!looked) {
+		const char *e = getenv("HAKIOS_APPLEID_HOST");
+
+		looked = 1;
+		host = e != NULL && e[0] != 0 && inet_addr(e) != INADDR_NONE ? e : NULL;
+	}
+	return host;
+}
 
 static bool ours;
 
@@ -54,7 +73,7 @@ say(const char *format, ...)
 static NSData *
 sapd_sign(NSData *data)
 {
-	NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@SAPD_URL]];
+	NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://%s:8099/sign", appleid_host()]]];
 	__block NSData *signature = nil;
 	dispatch_semaphore_t done = dispatch_semaphore_create(0);
 
@@ -108,6 +127,10 @@ hakios_mescal_init(void)
 	if (!ours) {
 		return;
 	}
+	if (appleid_host() == NULL) {
+		say("hakios: mescal: no HAKIOS_APPLEID_HOST; signData left as it is (nothing sent off the phone)\n");
+		return;
+	}
 	cls = objc_getClass("AMSMescalSession");
 	method = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("signData:bag:error:")) : NULL;
 	if (method == NULL) {
@@ -116,5 +139,5 @@ hakios_mescal_init(void)
 	}
 	old_signData = (id (*)(id, SEL, id, id, NSError **))method_getImplementation(method);
 	method_setImplementation(method, (IMP)new_signData);
-	say("hakios: mescal: -[AMSMescalSession signData:bag:error:] now delegates to sapd at " SAPD_URL "\n");
+	say("hakios: mescal: -[AMSMescalSession signData:bag:error:] now delegates to sapd at http://%s:8099/sign\n", appleid_host());
 }
