@@ -1875,6 +1875,456 @@ home_screen_pages(void)
 	say("hakios: the home screen keeps its pages' icons and their visibility through swipes (sb_pages=1)\n");
 }
 
+/*
+ * The App Library's pods left alone while the library is off screen (default on since 2026-12-11, boot-arg sb_lib_gate=0
+ * off: 145 pod updates a scripted run left out, fps 55.7 vs 56.1 within the fast tests' noise; earlier: opt-in, and
+ * independent of sb_pages, so it can be measured alone). The library is the page after the last icon page of the root
+ * folder and out of view during nearly every swipe, yet the long turns of a swipe (50-150 ms of the main thread) have
+ * -[SBHLibraryViewController enumeratePodIconListViewsUsingBlock:] in them: every pod list gets the folder's update of
+ * its visible cells, -[SBIconListView setCellVisibility:visibleGridCellIndexes:prefetchedGridCellIndexes:], which makes
+ * and configures the icon views of the cells (-[SBHLibraryCategoryPodIconListView configureIconView:forIcon:]; the
+ * method is SBIconListView's, v40@0:8q16@24@32 in 27.2, and the pod class, the only one of its kind, does not override
+ * it). So the pod class gets a method of its own with the same selector, which calls the one it inherited (or, if a
+ * later build gives the class its own, replaces that): a pod list that has been through the method once and is wholly
+ * to the left or right of its window (-[UIView convertRect:toView:] with nil, against the window's bounds, on the x axis
+ * only -- the pods below the fold of a library that is in view are not left out) does not run the call; the call is kept
+ * (cells, the two index sets, retained) in one of 32 slots that refer to their list weakly, and the last call of each
+ * list is run, in the order they were deferred, when the library gets to be on screen: -[SBRootFolderView
+ * _currentPageIndexDidChangeFromPageIndex:] (v24@0:8q16, required: without it the pods are left as they were), -[SBFolderView scrollViewDidScroll:] (v24@0:8@16, every tick while a call is kept), -[SBHLibraryViewController setContentVisibility:]
+ * (v24@0:8Q16) and setShouldPrewarmContent: (v20@0:8B16) run it after their own work, and a call made while the list is
+ * in view (the folder updates its cells as a page scrolls in, so that is usually the first sign of the library) drops
+ * the list's kept one, because it is newer. A list's first call is never deferred (nothing in it yet), and with no
+ * free slot, no window or an empty bounds the call goes through as it would have. Everything here runs on the main
+ * thread (UIKit's; the folder's updates are), so there is no lock. The turn that was in the swipe is in the arrival at
+ * the library now (the catch-up is the original work), hence the replay is not a gain of the library's own cost, only
+ * of the swipes that do not get there. The configuring of icons that the library's other callers ask for is not
+ * touched. Said at most every 10 s: "N pod updates deferred, M run on arrival".
+ */
+typedef struct { double x, y, width, height; } gate_rect;           /* (a CGRect, as arm64 passes it) */
+#define LIB_GATE_SLOTS 32
+#define GATE_SAY_EVERY_US 10000000ULL
+
+extern id objc_storeWeak(id *location, id object);
+extern id objc_loadWeakRetained(id *location);
+
+static void (*original_pod_cells)(id, SEL, long, id, id);
+static SEL pod_cells_sel;
+static id pod_slot_list[LIB_GATE_SLOTS], pod_slot_visible[LIB_GATE_SLOTS], pod_slot_prefetched[LIB_GATE_SLOTS];
+static long pod_slot_cells[LIB_GATE_SLOTS];
+static unsigned pod_slot_order[LIB_GATE_SLOTS];
+static bool pod_slot_used[LIB_GATE_SLOTS];
+static unsigned lib_kept;                       /* slots in use: the scroll trigger is one compare when 0 */
+static unsigned pod_order, lib_deferred, lib_replayed, lib_said_deferred;
+static uint64_t lib_next_say;
+static char lib_seen_key;
+static void (*original_lib_page_changed)(id, SEL, long);
+static void (*original_lib_visibility)(id, SEL, unsigned long);
+static void (*original_lib_prewarm_now)(id, SEL, BOOL);
+static void (*original_lib_scrolled)(id, SEL, id);
+
+static void
+lib_release(id object)
+{
+	if (object != nil) {
+		CFRelease((CFTypeRef)object);
+	}
+}
+
+static id
+lib_retain(id object)
+{
+	return object != nil ? (id)CFRetain((CFTypeRef)object) : nil;
+}
+
+static void
+lib_clear_slot(int i)
+{
+	objc_storeWeak(&pod_slot_list[i], nil);
+	if (pod_slot_used[i]) {
+		pod_slot_used[i] = false;
+		lib_kept--;
+	}
+	lib_release(pod_slot_visible[i]);
+	lib_release(pod_slot_prefetched[i]);
+	pod_slot_visible[i] = pod_slot_prefetched[i] = nil;
+}
+
+/* false only when the list is in a window and wholly to the left or right of it; anything unexpected is "on screen" */
+static bool
+lib_list_on_screen(id list)
+{
+	id window = ((id (*)(id, SEL))objc_msgSend)(list, sel_registerName("window"));
+	gate_rect bounds, in_window, screen;
+
+	if (window == nil) {
+		return true;
+	}
+	bounds = ((gate_rect (*)(id, SEL))objc_msgSend)(list, sel_registerName("bounds"));
+	screen = ((gate_rect (*)(id, SEL))objc_msgSend)(window, sel_registerName("bounds"));
+	if (bounds.width <= 0 || screen.width <= 0) {
+		return true;
+	}
+	in_window = ((gate_rect (*)(id, SEL, gate_rect, id))objc_msgSend)(list, sel_registerName("convertRect:toView:"), bounds, nil);
+	return in_window.x < screen.x + screen.width && in_window.x + in_window.width > screen.x;
+}
+
+static void
+lib_say_counts(void)
+{
+	uint64_t now = dl_now_us();
+
+	if (now >= lib_next_say && lib_deferred != lib_said_deferred) {
+		say("hakios: sb_lib_gate: %u pod updates deferred while the library was off screen, %u run on arrival\n", lib_deferred,
+		    lib_replayed);
+		lib_said_deferred = lib_deferred;
+		lib_next_say = now + GATE_SAY_EVERY_US;
+	}
+}
+
+/* the kept call of `list`, if any, dropped (a newer one is being made) */
+static void
+lib_forget(id list)
+{
+	for (int i = 0; i < LIB_GATE_SLOTS; i++) {
+		if (pod_slot_list[i] == list) {          /* (the weak slot holds the pointer while the object lives; nil after) */
+			lib_clear_slot(i);
+		}
+	}
+}
+
+static bool
+lib_defer(id list, long cells, id visible, id prefetched)
+{
+	int free_slot = -1;
+
+	for (int i = 0; i < LIB_GATE_SLOTS; i++) {
+		if (pod_slot_list[i] == list) {
+			free_slot = i;
+			break;
+		}
+		if (free_slot < 0 && (!pod_slot_used[i] || pod_slot_list[i] == nil)) {   /* (nil with `used`: the list died) */
+			free_slot = i;
+		}
+	}
+	if (free_slot < 0) {
+		return false;
+	}
+	lib_clear_slot(free_slot);          /* (also lets go of the index sets a dead list left in it) */
+	pod_slot_used[free_slot] = true;
+	lib_kept++;
+	objc_storeWeak(&pod_slot_list[free_slot], list);
+	pod_slot_cells[free_slot] = cells;
+	pod_slot_visible[free_slot] = lib_retain(visible);
+	pod_slot_prefetched[free_slot] = lib_retain(prefetched);
+	pod_slot_order[free_slot] = ++pod_order;
+	return true;
+}
+
+/* the deferred calls of the lists that are in view now, oldest first */
+static void
+lib_replay(void)
+{
+	for (;;) {
+		int pick = -1;
+
+		for (int i = 0; i < LIB_GATE_SLOTS; i++) {
+			if (!pod_slot_used[i]) {
+				continue;
+			}
+			{
+				id list = objc_loadWeakRetained(&pod_slot_list[i]);
+
+				if (list == nil) {
+					lib_clear_slot(i);      /* (the list died: its kept call and index sets go) */
+				} else if ((pick < 0 || (int)(pod_slot_order[i] - pod_slot_order[pick]) < 0) && lib_list_on_screen(list)) {
+					pick = i;
+				}
+				lib_release(list);
+			}
+		}
+		if (pick < 0) {
+			return;
+		}
+		{
+			id list = objc_loadWeakRetained(&pod_slot_list[pick]);
+			long cells = pod_slot_cells[pick];
+			id visible = lib_retain(pod_slot_visible[pick]), prefetched = lib_retain(pod_slot_prefetched[pick]);
+
+			lib_clear_slot(pick);
+			if (list != nil) {
+				lib_replayed++;
+				original_pod_cells(list, pod_cells_sel, cells, visible, prefetched);
+			}
+			lib_release(list);
+			lib_release(visible);
+			lib_release(prefetched);
+		}
+	}
+}
+
+static void
+pod_set_cell_visibility(id self, SEL selector, long cells, id visible, id prefetched)
+{
+	if (objc_getAssociatedObject(self, &lib_seen_key) != nil && !lib_list_on_screen(self) &&
+	    lib_defer(self, cells, visible, prefetched)) {
+		lib_deferred++;
+		lib_say_counts();
+		return;
+	}
+	lib_forget(self);
+	original_pod_cells(self, selector, cells, visible, prefetched);
+	objc_setAssociatedObject(self, &lib_seen_key, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+}
+
+static void
+lib_page_changed(id self, SEL selector, long from)
+{
+	original_lib_page_changed(self, selector, from);
+	lib_replay();
+}
+
+static void
+lib_content_visibility(id self, SEL selector, unsigned long visibility)
+{
+	original_lib_visibility(self, selector, visibility);
+	lib_replay();
+}
+
+/* every scroll tick of a folder view: the library's first visible pixels come well before the page index rounds over */
+static void
+lib_scrolled(id self, SEL selector, id scroll_view)
+{
+	original_lib_scrolled(self, selector, scroll_view);
+	if (lib_kept != 0) {
+		lib_replay();
+	}
+}
+
+static void
+lib_prewarm_replay(id self, SEL selector, BOOL warm)
+{
+	original_lib_prewarm_now(self, selector, warm);
+	lib_replay();
+}
+
+/* swizzle -[CLASS SELECTOR] when its type encoding is `types`; false (and why, said) otherwise */
+static bool
+gate_swizzle(const char *class_name, const char *selector, const char *types, IMP replacement, IMP *original_out)
+{
+	Class cls = objc_getClass(class_name);
+	Method m = cls ? class_getInstanceMethod(cls, sel_registerName(selector)) : NULL;
+
+	if (m == NULL || !same_types(method_getTypeEncoding(m), types)) {
+		say("hakios: -[%s %s]: %s; left alone\n", class_name, selector,
+		    m == NULL ? "not found" : method_getTypeEncoding(m) != NULL ? method_getTypeEncoding(m) : "no types");
+		return false;
+	}
+	*original_out = method_setImplementation(m, replacement);
+	return true;
+}
+
+static void
+library_pods_gate(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	Class pod = objc_getClass("SBHLibraryCategoryPodIconListView"), view = objc_getClass("UIView");
+	const char *rect = "{CGRect={CGPoint=dd}{CGSize=dd}}";
+	Method cells, window, bounds, convert;
+	char convert_types[96];
+	bool page_trigger;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || boot_arg(arguments, "sb_lib_gate=0")) {
+		return;
+	}
+	pod_cells_sel = sel_registerName("setCellVisibility:visibleGridCellIndexes:prefetchedGridCellIndexes:");
+	cells = pod ? class_getInstanceMethod(pod, pod_cells_sel) : NULL;
+	window = view ? class_getInstanceMethod(view, sel_registerName("window")) : NULL;
+	bounds = view ? class_getInstanceMethod(view, sel_registerName("bounds")) : NULL;
+	convert = view ? class_getInstanceMethod(view, sel_registerName("convertRect:toView:")) : NULL;
+	snprintf(convert_types, sizeof(convert_types), "%s56@0:8%s16@48", rect, rect);
+	if (cells == NULL || window == NULL || bounds == NULL || convert == NULL ||
+	    !same_types(method_getTypeEncoding(cells), "v40@0:8q16@24@32") || !same_types(method_getTypeEncoding(window), "@16@0:8") ||
+	    !same_types(method_getTypeEncoding(bounds), "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8") ||
+	    !same_types(method_getTypeEncoding(convert), convert_types)) {
+		say("hakios: sb_lib_gate: the library's pods: as they were (%s)\n",
+		    cells == NULL ? "no SBHLibraryCategoryPodIconListView setCellVisibility:..." :
+		    method_getTypeEncoding(cells) != NULL ? method_getTypeEncoding(cells) : "types?");
+		return;
+	}
+	/* the arrival: each leaves it as it is when it is not what 27.2 has; the pods are touched last, and only when the
+	 * page change (the one that is always there when the library gets to be the page in view) is in, since a deferred
+	 * call that nothing replays would leave its pod stale for good. scrollViewDidScroll: is SBFolderView's (the root
+	 * folder view inherits it) and catches up from the first visible pixel of the library, not at the page rounding. */
+	page_trigger = gate_swizzle("SBRootFolderView", "_currentPageIndexDidChangeFromPageIndex:", "v24@0:8q16",
+	    (IMP)lib_page_changed, (IMP *)&original_lib_page_changed);
+	gate_swizzle("SBFolderView", "scrollViewDidScroll:", "v24@0:8@16", (IMP)lib_scrolled, (IMP *)&original_lib_scrolled);
+	gate_swizzle("SBHLibraryViewController", "setContentVisibility:", "v24@0:8Q16", (IMP)lib_content_visibility,
+	    (IMP *)&original_lib_visibility);
+	gate_swizzle("SBHLibraryViewController", "setShouldPrewarmContent:", "v20@0:8B16", (IMP)lib_prewarm_replay,
+	    (IMP *)&original_lib_prewarm_now);
+	if (!page_trigger) {
+		say("hakios: sb_lib_gate: the library's pods: as they were (no page-change trigger)\n");
+		return;
+	}
+	original_pod_cells = (void (*)(id, SEL, long, id, id))method_getImplementation(cells);
+	/* (the pod class has none of its own at present: add one that goes to the inherited; if it has, replace that) */
+	if (!class_addMethod(pod, pod_cells_sel, (IMP)pod_set_cell_visibility, method_getTypeEncoding(cells))) {
+		Method own = class_getInstanceMethod(pod, pod_cells_sel);
+
+		original_pod_cells = (void (*)(id, SEL, long, id, id))method_setImplementation(own, (IMP)pod_set_cell_visibility);
+	}
+	say("hakios: the App Library's pods are left alone while it is off screen, caught up on arrival (sb_lib_gate=0 turns it off)\n");
+}
+
+/*
+ * Widget host updates that change nothing left out (default on since 2026-12-11; boot-arg sb_widget_idem=0 off. 231 of
+ * 522 updates in a scripted run were no-ops, fps 55.6 vs 56.1 within noise, swipes smoother by hand; mode 1 only, every
+ * call still made synchronously, none of them made later or merged). A swipe makes SpringBoard re-appear the widget host
+ * controllers of the home screen's pages (-[SBHWidgetStackViewController viewIsAppearing:] ->
+ * -[CHUISWidgetHostViewController setPresentationMode:], setAnimationsPaused:, setContentPaused:, setVisibility:), each
+ * of which can end in -[FBScene updateSettings...], a synchronous mach message to chronod's widget renderer. Here the
+ * four setters are given the check "is that already the value?": the getter of the same object (presentationMode,
+ * areAnimationsPaused, isContentPaused, visibility; all of ChronoUIServices 27.2, types Q16@0:8, B16@0:8, B16@0:8, Q16@0:8)
+ * is read and the call is not made when the new value is what it answers. Read from the code (27.2 shared cache, the
+ * setters' own first instructions, not run on the phone): setPresentationMode:, setAnimationsPaused: and setContentPaused:
+ * already compare with the instance variable their getter reads and leave at once when equal, and -_setVisibilitySettings:
+ * does a -isEqual: with its stored settings before it writes them or tells the scene -- so for a controller whose state is
+ * current nothing reaches the scene from a repeated value, and what this saves is the setter's own work (a settings copy
+ * and block for setVisibility:) and its log. It is there to count, not to promise: the line it says -- "N of M widget host
+ * updates were no-ops" -- is how many of the calls the filter held back (a call the setters would have turned away
+ * themselves). setVisibility: is only held back for 1, 2 or 3 (what the getter answers: 1 hidden or no settings, 2
+ * visible, 3 visible while transitioning) with the settings object -_visibilitySettings present, because with none a
+ * "1" makes them and the getter's 1 does not tell the difference; 0 and the rest go through. The setters of a controller
+ * not yet through its init, or of anything that is not a CHUISWidgetHostViewController, are not reached (the class is
+ * looked up by name, subclasses inherit the methods). The counts are of the main thread (UIKit's; the setters assert
+ * it) and are said at most every 10 s.
+ */
+static void (*original_widget_set_mode)(id, SEL, unsigned long);
+static void (*original_widget_set_anim_paused)(id, SEL, BOOL);
+static void (*original_widget_set_content_paused)(id, SEL, BOOL);
+static void (*original_widget_set_visibility)(id, SEL, unsigned long);
+static SEL widget_mode_sel, widget_anim_paused_sel, widget_content_paused_sel, widget_visibility_sel, widget_settings_sel;
+static unsigned widget_calls, widget_noops, widget_said_calls;
+static uint64_t widget_next_say;
+
+static void
+widget_say_counts(void)
+{
+	uint64_t now = dl_now_us();
+
+	if (now >= widget_next_say && widget_calls != widget_said_calls) {
+		say("hakios: sb_widget_idem: %u of %u widget host updates were no-ops\n", widget_noops, widget_calls);
+		widget_said_calls = widget_calls;
+		widget_next_say = now + GATE_SAY_EVERY_US;
+	}
+}
+
+static void
+widget_set_mode(id self, SEL selector, unsigned long mode)
+{
+	widget_calls++;
+	if (((unsigned long (*)(id, SEL))objc_msgSend)(self, widget_mode_sel) == mode) {
+		widget_noops++;
+		widget_say_counts();
+		return;
+	}
+	original_widget_set_mode(self, selector, mode);
+	widget_say_counts();
+}
+
+static void
+widget_set_anim_paused(id self, SEL selector, BOOL paused)
+{
+	widget_calls++;
+	if (((BOOL (*)(id, SEL))objc_msgSend)(self, widget_anim_paused_sel) == paused) {
+		widget_noops++;
+		widget_say_counts();
+		return;
+	}
+	original_widget_set_anim_paused(self, selector, paused);
+	widget_say_counts();
+}
+
+static void
+widget_set_content_paused(id self, SEL selector, BOOL paused)
+{
+	widget_calls++;
+	if (((BOOL (*)(id, SEL))objc_msgSend)(self, widget_content_paused_sel) == paused) {
+		widget_noops++;
+		widget_say_counts();
+		return;
+	}
+	original_widget_set_content_paused(self, selector, paused);
+	widget_say_counts();
+}
+
+static void
+widget_set_visibility(id self, SEL selector, unsigned long visibility)
+{
+	widget_calls++;
+	if (visibility >= 1 && visibility <= 3 && ((id (*)(id, SEL))objc_msgSend)(self, widget_settings_sel) != nil &&
+	    ((unsigned long (*)(id, SEL))objc_msgSend)(self, widget_visibility_sel) == visibility) {
+		widget_noops++;
+		widget_say_counts();
+		return;
+	}
+	original_widget_set_visibility(self, selector, visibility);
+	widget_say_counts();
+}
+
+static void
+widget_host_idempotent(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	Class host = objc_getClass("CHUISWidgetHostViewController");
+	unsigned done = 0;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || boot_arg(arguments, "sb_widget_idem=0")) {
+		return;
+	}
+	if (host == NULL) {
+		say("hakios: sb_widget_idem: no CHUISWidgetHostViewController; left alone\n");
+		return;
+	}
+	widget_mode_sel = sel_registerName("presentationMode");
+	widget_anim_paused_sel = sel_registerName("areAnimationsPaused");
+	widget_content_paused_sel = sel_registerName("isContentPaused");
+	widget_visibility_sel = sel_registerName("visibility");
+	widget_settings_sel = sel_registerName("_visibilitySettings");
+	/* each setter only together with the getter it is compared with, both by name and type */
+	{
+		Method g = class_getInstanceMethod(host, widget_mode_sel);
+
+		if (g != NULL && same_types(method_getTypeEncoding(g), "Q16@0:8") &&
+		    gate_swizzle("CHUISWidgetHostViewController", "setPresentationMode:", "v24@0:8Q16", (IMP)widget_set_mode,
+		    (IMP *)&original_widget_set_mode)) {
+			done++;
+		}
+		g = class_getInstanceMethod(host, widget_anim_paused_sel);
+		if (g != NULL && same_types(method_getTypeEncoding(g), "B16@0:8") &&
+		    gate_swizzle("CHUISWidgetHostViewController", "setAnimationsPaused:", "v20@0:8B16", (IMP)widget_set_anim_paused,
+		    (IMP *)&original_widget_set_anim_paused)) {
+			done++;
+		}
+		g = class_getInstanceMethod(host, widget_content_paused_sel);
+		if (g != NULL && same_types(method_getTypeEncoding(g), "B16@0:8") &&
+		    gate_swizzle("CHUISWidgetHostViewController", "setContentPaused:", "v20@0:8B16", (IMP)widget_set_content_paused,
+		    (IMP *)&original_widget_set_content_paused)) {
+			done++;
+		}
+		g = class_getInstanceMethod(host, widget_visibility_sel);
+		if (g != NULL && same_types(method_getTypeEncoding(g), "Q16@0:8") &&
+		    same_types(method_getTypeEncoding(class_getInstanceMethod(host, widget_settings_sel)), "@16@0:8") &&
+		    gate_swizzle("CHUISWidgetHostViewController", "setVisibility:", "v24@0:8Q16", (IMP)widget_set_visibility,
+		    (IMP *)&original_widget_set_visibility)) {
+			done++;
+		}
+	}
+	say("hakios: widget host updates that change nothing are left out (%u of 4 setters; sb_widget_idem=0 turns it off)\n", done);
+}
+
 
 /*
  * The home screen's content kept visible under Control Center (boot-arg sb_keepvis; default on, sb_keepvis=0 off).
@@ -2390,6 +2840,8 @@ hakios_springboard_init(void)
 	clock_sweep_off();
 	focus_updates_off();
 	home_screen_pages();
+	library_pods_gate();
+	widget_host_idempotent();
 	home_screen_keep_visible();
 	cc_status_bar_reuse();
 	keyboard_reload_skip();
