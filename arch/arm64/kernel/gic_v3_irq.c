@@ -90,6 +90,25 @@ static TUNABLE(uint32_t, gic_vtimer_intid, "vtimer_intid", 0);
 #define GIC_INTID_ESPI_MIN      4096        /* extended SPIs (GICv3.1): 4096 to 5119 */
 #define GIC_SPI_MOST            48          /* attached at a time */
 #define GIC_PRIORITY_DEFAULT    0xa0
+/*
+ * The EL1 virtual timer's PPI at a higher priority than the rest (the signals between processors, the
+ * drivers' interrupts).
+ *
+ * after the idea of UniXNU ArmCpu 60d4145 ("elevate timer PPI priority": 0x60 for the timer, 0x80 for
+ * everything else). With one priority for all, the GIC hands the core whichever pending interrupt has
+ * the lowest number first, and a burst of SPIs (storage, USB, the display's vsync) or of signals
+ * between the cores is taken before the scheduler's tick and the deadline timers that the UI's frame
+ * pacing hangs on; the tick is late by the length of the burst. With the timer at a higher priority
+ * the next acknowledge (gic_irq_handler's loop reads ICC_IAR1 until nothing is left) returns the
+ * timer first. No nesting comes of it: the handler runs with interrupts masked at the core, and
+ * ICC_PMR is 0xff, so only the order of acknowledging changes. (A GIC behind a secure state shows
+ * the non-secure world's priorities shifted right by one with the top bit set: 0x60 and 0xa0 stay
+ * in the same order, which is all that matters.)
+ *
+ * Boot-arg timer_prio=N, the timer's priority byte (lower is more urgent; default 0x60, the others
+ * are GIC_PRIORITY_DEFAULT = 0xa0). timer_prio=0 keeps the timer at the default, as it was.
+ */
+static TUNABLE(uint32_t, gic_timer_prio, "timer_prio", 0x60);
 
 static vm_offset_t gicd_base, gicr_base;
 /* the EL1 virtual timer's PPI: 27 on most chips; the SoC file's platform { timer-intid } where it is another (SM7150: 19) */
@@ -596,10 +615,11 @@ gic_v3_irq_cpu_init(void)
 		mine |= sgis;
 	}
 
-	/* Virtual timer PPI (and those): Group 1 (IRQ), default priority, enabled */
+	/* Virtual timer PPI (and those): Group 1 (IRQ), default priority (the timer's own: timer_prio), enabled */
 	gic_write32(gicr + GICR_IGROUPR0, gic_read32(gicr + GICR_IGROUPR0) | mine);
 	gic_write32(gicr + GICR_IGRPMODR0, gic_read32(gicr + GICR_IGRPMODR0) & ~mine);
-	*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(gic_intid_vtimer)) = GIC_PRIORITY_DEFAULT;
+	*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(gic_intid_vtimer)) =
+	    (gic_timer_prio != 0 && gic_timer_prio < 0x100) ? (uint8_t)gic_timer_prio : GIC_PRIORITY_DEFAULT;
 	gic_write32(gicr + GICR_ISENABLER0, mine);
 
 	/* Distributor: affinity routing, Group 1 enabled (normally already so) */

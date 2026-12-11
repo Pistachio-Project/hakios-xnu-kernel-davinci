@@ -264,6 +264,79 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	cpu_idle_exit(TRUE);
  }
+diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -48,6 +48,51 @@
+ #include <arm/misc_protos.h>
+ 
+ /*
++ * hakios: sync one page of code for the instruction fetch by virtual address, not by flushing every
++ * instruction cache of the machine.
++ *
++ * after the idea of UniXNU 06e5e42 (arm64-hotpath-cache-idle.patch: the PIPT instruction-cache fast
++ * path). Upstream's InvalidatePoU_IcacheRegion() on a core without __ARM_IC_NOALIAS_ICACHE__ ends in
++ * InvalidatePoU_Icache(), an "ic ialluis": it throws away the whole instruction cache of every core
++ * in the inner-shareable domain, for each executable page that is entered or paged in -- an app
++ * launch does this thousands of times and every core refetches its hot code afterwards. A core whose
++ * L1 instruction cache is physically tagged (CTR_EL0.L1Ip = PIPT: the Cortex-A76 here) or a
++ * non-aliasing virtually indexed one (VIPT: the Cortex-A55) needs only "ic ivau" on the page's
++ * lines: the maintenance is by address, broadcast to the other cores, and is complete after the
++ * dsb ish. The only cache type that needs the full invalidate is AIVIVT (L1Ip = 1), and it is left
++ * on the old path. (UniXNU accepts PIPT only and gives up for the whole machine if one core says
++ * otherwise; an A55 says VIPT, so on this SM7150 that would never fire. Linux's arm64 treats VIPT
++ * as non-aliasing for the same operation, so this does too.) The line size is the smallest of all
++ * cores, which CTR_EL0 reports the same on every core.
++ *
++ * Boot-arg icache_pipt=0 puts back the full invalidate.
++ */
++TUNABLE(bool, hakios_icache_pipt, "icache_pipt", true);
++
++static void
++hakios_icache_sync_page(vm_offset_t vaddr)
++{
++	uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
++	uint64_t l1ip = (ctr >> 14) & 3ULL;
++
++	if (!hakios_icache_pipt || l1ip < 2) {
++		InvalidatePoU_IcacheRegion(vaddr, PAGE_SIZE);
++		return;
++	}
++
++	vm_offset_t line = (vm_offset_t)4 << (ctr & 0xfULL);
++	vm_offset_t va = vaddr & ~(line - 1);
++	vm_offset_t end = vaddr + PAGE_SIZE;
++
++	/* the data written is cleaned to the point of unification before the instruction side looks */
++	CleanPoU_DcacheRegion(vaddr, PAGE_SIZE);
++	for (; va < end; va += line) {
++		__asm__ volatile ("ic ivau, %0" : : "r"(va) : "memory");
++	}
++	__asm__ volatile ("dsb ish\n\tisb" : : : "memory");
++}
++
++/*
+  * dcache_incoherent_io_flush64() dcache_incoherent_io_store64() result info
+  */
+ #define LWOpDone 1
+@@ -262,7 +307,7 @@
+ 
+ 	if (isphysmem(paddr)) {
+ 		vm_offset_t     vaddr = phystokv(paddr);
+-		InvalidatePoU_IcacheRegion(vaddr, PAGE_SIZE);
++		hakios_icache_sync_page(vaddr);
+ 	} else {
+ 		FlushPoC_Dcache();
+ 		InvalidatePoU_Icache();
+@@ -441,7 +486,7 @@
+ 
+ 	if (isphysmem(paddr)) {
+ 		vm_offset_t     vaddr = phystokv(paddr);
+-		InvalidatePoU_IcacheRegion(vaddr, PAGE_SIZE);
++		hakios_icache_sync_page(vaddr);
+ 	}
+ }
+ 
 diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
 --- a/osfmk/arm/commpage/commpage.c
 +++ b/osfmk/arm/commpage/commpage.c
