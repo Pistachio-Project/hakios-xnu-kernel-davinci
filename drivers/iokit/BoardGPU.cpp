@@ -96,6 +96,9 @@ extern "C" uint64_t MiniIOMobileFramebufferSinceFlipUs(void);
  * each on average, 23 ms at most, none given up. gpu_scanout_wait=0: no wait (as before).
  */
 static TUNABLE(uint32_t, gGPUScanoutWait, "gpu_scanout_wait", 2);
+/* Boot-arg gpu_pool2=1 (default 0, off: davinci A/B/A/B 56.7 vs 57.15 fps, 1% low 14.9 vs 18.6): gpuWait()/scanout waits look every 50 us for 8 tries, every 100 us for 8 more,
+ * then at the long interval; the kept-buffer pool is 96 buffers / 192 MB, from 16 KB up (earlier: flat wait; 48 / 160 MB / 256 KB). */
+static TUNABLE(uint32_t, gGPUPool2, "gpu_pool2", 0);
 struct scanout_hit {
 	char name[17];
 	uint8_t which;
@@ -741,9 +744,9 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	uint64_t began = mach_absolute_time(), patience;
 
 	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
-	for (bool waited = false;; waited = true) {
+	for (uint32_t iter = 0;; iter++) {
 		if (hakios_gpu_done(fence)) {
-			if (waited) {
+			if (iter != 0) {
 				gGPUStat.waits++;
 				gGPUStat.waiting += mach_absolute_time() - began;
 				hakios_gpu_noticed(fence);
@@ -753,13 +756,15 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 		if (mach_absolute_time() - began >= patience || gGPUReported) {
 			break;                  /* (a GPU that has stopped answering is not waited for again) */
 		}
+		const uint32_t askUs = gGPUPool2 == 0 ? GPU_ASK_AGAIN_US : iter < 8 ? 50 : iter < 16 ? 100 : GPU_ASK_AGAIN_US;
+
 		IOLockUnlock(gGPULock);
 		if (gGPUWaitMode == 0) {
-			delay_for_interval(GPU_ASK_AGAIN_US, NSEC_PER_USEC);
+			delay_for_interval(askUs, NSEC_PER_USEC);
 		} else {
 			/* asleep: the wait is put down first and the core looked at again, so that an interrupt in between is not lost */
 			assert_wait_timeout((event_t) &gGPUFenceEvents[fence % GPU_FENCE_EVENTS], THREAD_UNINT, (gGPUWaitMode == 1 && hakios_gpu_irq_on()) ?
-			    GPU_IRQ_BACKSTOP_US : GPU_ASK_AGAIN_US, NSEC_PER_USEC);
+			    MIN((uint32_t)GPU_IRQ_BACKSTOP_US, askUs) : askUs, NSEC_PER_USEC);
 			if (hakios_gpu_done(fence)) {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			} else {
@@ -999,10 +1004,13 @@ struct gpu_kept {
 	uint64_t                        address, size, since;
 	uint32_t                        flags;
 };
-#define GPU_KEPT                48
-#define GPU_KEPT_BYTES          (160ull << 20)
+#define GPU_KEPT                96              /* array size; the limit in use is gpuKeptMax() */
+#define GPU_KEPT_BYTES          (192ull << 20)  /* (gpu_pool2=0: 160 MB, see gpuKeptBytes()) */
 #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
-#define GPU_KEEP_FROM           (256u << 10)    /* bytes: smaller ones are not worth it */
+#define GPU_KEEP_FROM           (16u << 10)     /* bytes: smaller ones are not worth it (gpu_pool2=0: 256 KB, see gpuKeepFrom()) */
+static inline uint32_t gpuKeptMax(void) { return gGPUPool2 != 0 ? GPU_KEPT : 48; }
+static inline uint64_t gpuKeptBytes(void) { return gGPUPool2 != 0 ? GPU_KEPT_BYTES : (160ull << 20); }
+static inline uint32_t gpuKeepFrom(void) { return gGPUPool2 != 0 ? GPU_KEEP_FROM : (256u << 10); }
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
 
 class HakiosGPUUserClient : public IOUserClient
@@ -1464,7 +1472,7 @@ HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_
 	}
 	struct gpu_kept * place = NULL;
 
-	if (gGPUKeep == 0 || size < GPU_KEEP_FROM || size > GPU_KEPT_BYTES / 4 || memory == NULL ||
+	if (gGPUKeep == 0 || size < gpuKeepFrom() || size > gpuKeptBytes() / 4 || memory == NULL ||
 	    (kernel == NULL && OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL)) {
 		return false;
 	}
@@ -1472,14 +1480,14 @@ HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_
 		struct gpu_kept * oldest = NULL;
 
 		place = NULL;
-		for (uint32_t i = 0; i < GPU_KEPT; i++) {
+		for (uint32_t i = 0; i < gpuKeptMax(); i++) {
 			if (fKept[i].memory == NULL) {
 				place = place != NULL ? place : &fKept[i];
 			} else if (oldest == NULL || fKept[i].since < oldest->since) {
 				oldest = &fKept[i];
 			}
 		}
-		if (place != NULL && fKeptBytes + size <= GPU_KEPT_BYTES) {
+		if (place != NULL && fKeptBytes + size <= gpuKeptBytes()) {
 			break;
 		}
 		dropKept(oldest);
@@ -2040,6 +2048,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		int worst = 0;
 		uint64_t began = mach_absolute_time();
 		bool waited = false;
+		uint32_t polls = 0;
 
 		for (uint32_t i = 0; i < request->nr_bos; i++) {
 			struct gpu_buffer * b = buffer(bos[i].handle);
@@ -2089,7 +2098,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			}
 			waited = true;
 			stallUnlock(heldFrom, fProcName);
-			delay_for_interval(100, NSEC_PER_USEC);
+			delay_for_interval(gGPUPool2 != 0 && polls++ < 8 ? 50 : 100, NSEC_PER_USEC);
 			stallLock(&heldFrom, fProcName);
 			for (uint32_t i = 0; i < request->nr_bos && !still; i++) {
 				struct gpu_buffer * b = buffer(bos[i].handle);
