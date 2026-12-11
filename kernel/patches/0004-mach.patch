@@ -709,7 +709,23 @@ diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
 diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
 --- a/osfmk/kern/sched_clutch.c
 +++ b/osfmk/kern/sched_clutch.c
-@@ -1379,6 +1379,28 @@ sched_clutch_bucket_init(
+@@ -36,6 +36,7 @@
+ #include <kern/sched_clutch.h>
+ #include <kern/sched_common.h>
+ #include <kern/sched.h>
++#include <kern/startup.h>
+ #include <kern/task.h>
+ #include <kern/thread.h>
+ 
+@@ -146,6 +147,7 @@ static uint32_t sched_clutch_run_bucket_decr(sched_clutch_t, sched_bucket_t);
+ 
+ /* Clutch membership management */
+ static boolean_t sched_clutch_thread_insert(sched_clutch_root_t, thread_t, integer_t);
++static void sched_clutch_thread_remove_internal(sched_clutch_root_t, thread_t, uint64_t, sched_clutch_bucket_options_t, bool);
+ static void sched_clutch_thread_remove(sched_clutch_root_t, thread_t, uint64_t, sched_clutch_bucket_options_t);
+ static thread_t sched_clutch_hierarchy_thread_highest(sched_clutch_root_t, processor_t, thread_t, sched_clutch_traverse_mode_t);
+ 
+@@ -1379,6 +1381,28 @@ sched_clutch_bucket_init(
  	queue_init(&clutch_bucket->scb_thread_timeshare_queue);
  }
  
@@ -738,7 +754,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  /*
   * sched_clutch_bucket_group_init()
   *
-@@ -1401,7 +1423,7 @@ sched_clutch_bucket_group_init(
+@@ -1401,7 +1425,7 @@ sched_clutch_bucket_group_init(
  
  	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
  	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
@@ -747,7 +763,247 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  	/*
  	 * All thread groups should be initialized to be interactive; this allows the newly launched
  	 * thread groups to fairly compete with already running thread groups.
-@@ -4237,9 +4259,211 @@ sched_edge_init(void)
+@@ -1963,6 +1987,89 @@ sched_clutch_bucket_group_cpu_usage_update(
+ 	os_atomic_add(&(clutch_bucket_group->scbg_cpu_data.cpu_data.scbcd_cpu_used), (clutch_cpu_data_t)delta, relaxed);
+ }
+ 
++/*
++ * hakios, boot-arg ui_critical=1 (default on; ui_critical=0 is exactly the stock code in this file): three changes
++ * that keep the UI's thread groups (the ones thread_group_mark_ui_critical() has flagged THREAD_GROUP_FLAGS_CRITICAL:
++ * backboardd, SpringBoard and the other amp_ui_names, see hakios_amp.c) from losing their place to background work
++ * on a busy phone, and one that fixes the ageout of a group that waits for a core. On this device there is no
++ * performance controller (CLPC) to say "this group is critical" and act on it, so the scheduler has to.
++ *
++ *  1. The interactivity floor. The clutch scheduler gives each thread group's bucket an interactivity score from
++ *     how much of its time it used the CPU and how much it was blocked; a group that runs a lot (the window server
++ *     drawing a frame, SpringBoard animating) scores low and its threads are then put behind groups that sleep
++ *     more, in the same QoS bucket. For a CRITICAL group the FG and IN buckets score as fully interactive (the top
++ *     of the range, twice sched_clutch_bucket_group_interactive_pri) and DF as the middle of it, whatever the CPU
++ *     history says; UT and BG are left alone (the floor never lifts background work above anything), and so are
++ *     the fixed-priority bucket and the above-UI ones, which do not use the score. It is a floor: a higher score
++ *     stays. It does not change which bucket a thread is in or its priority, only how its group ranks in the bucket.
++ *
++ *  2. A group that has waited is aged out: while a group has runnable threads waiting, every
++ *     "pending interval" they wait counts as one point of interactivity (sched_clutch_bucket_group_pending_ageout).
++ *     Stock restarts the wait whenever one of the group's threads leaves the queue, even if it leaves because it
++ *     was stolen or pulled by another cluster and not because it ran, so a group with many threads, one of them
++ *     leaving every few milliseconds, never ages. Here a thread that leaves the queue without being dispatched
++ *     (sched_clutch_thread_remove_internal(..., dispatched = false)) does not restart the wait of the threads that
++ *     are still there.
++ *
++ *  3. The interval itself is bounded: stock makes it pending_delta + bucket_load * quantum, and the bucket load
++ *     (runnable threads of the bucket on the whole system) is not bounded by the number of cores, so a few dozen
++ *     runnable daemons make the interval so long that nothing ever ages. Here the load counts up to twice the
++ *     number of available processors. The number of intervals waited was kept in a uint8_t after a division of
++ *     64-bit values: a long wait truncated to a small number (or zero), so it is clamped to 255 instead.
++ *
++ * Risk, measured nowhere yet: the floor lets a CRITICAL group take cores from a group that is as busy, and the
++ * only groups flagged are the UI's. The E cluster is not touched: work that amp_ui sends there is DF/UT/BG of
++ * other groups, which the floor does not reorder among themselves.
++ */
++TUNABLE(uint32_t, hk_ui_critical, "ui_critical", 1);
++
++static inline uint8_t
++sched_clutch_ui_critical_interactivity_floor(
++	uint32_t tg_flags,
++	sched_bucket_t bucket,
++	uint8_t score)
++{
++	if (!hk_ui_critical || (tg_flags & THREAD_GROUP_FLAGS_CRITICAL) == 0u || bucket > TH_BUCKET_SHARE_DF) {
++		return score;
++	}
++	uint8_t floor = score;
++	if (bucket == TH_BUCKET_SHARE_FG || bucket == TH_BUCKET_SHARE_IN) {
++		const uint32_t max_score = (uint32_t)sched_clutch_bucket_group_interactive_pri * 2u;
++		floor = max_score > UINT8_MAX ? UINT8_MAX : (uint8_t)max_score;
++	} else if (bucket == TH_BUCKET_SHARE_DF) {
++		floor = sched_clutch_bucket_group_interactive_pri;
++	}
++	return score < floor ? floor : score;
++}
++
++/* The interval of a pending ageout: stock's, or (ui_critical=1) with the bucket load capped at twice the processors. */
++static inline uint64_t
++sched_clutch_pending_interactivity_delta(
++	uint64_t base_delta,
++	uint64_t thread_quantum,
++	int bucket_load)
++{
++	if (!hk_ui_critical) {
++		return base_delta + (bucket_load * thread_quantum);
++	}
++	const int max_load = processor_avail_count > 0 ? (int)processor_avail_count * 2 : 2;
++	const int effective_load = bucket_load > max_load ? max_load : bucket_load;
++	return base_delta + ((uint64_t)effective_load * thread_quantum);
++}
++
++/*
++ * How many intervals the wait is worth, from the quotient pending_delta / interactivity_delta: stock's uint8_t of it
++ * (which wraps), or (ui_critical=1) at most 255.
++ */
++static inline uint8_t
++sched_clutch_pending_intervals(uint64_t shifts)
++{
++	if (!hk_ui_critical) {
++		return (uint8_t)shifts;
++	}
++	return shifts > UINT8_MAX ? UINT8_MAX : (uint8_t)shifts;
++}
++
+ /*
+  * sched_clutch_bucket_group_cpu_pending_adjust()
+  *
+@@ -2508,7 +2615,8 @@ sched_clutch_bucket_group_thr_count_inc(
+ static void
+ sched_clutch_bucket_group_thr_count_dec(
+ 	sched_clutch_bucket_group_t clutch_bucket_group,
+-	uint64_t timestamp)
++	uint64_t timestamp,
++	bool advance_pending_ts)
+ {
+ 	sched_clutch_counter_time_t old_pending_data;
+ 	sched_clutch_counter_time_t new_pending_data;
+@@ -2516,8 +2624,11 @@ sched_clutch_bucket_group_thr_count_dec(
+ 		new_pending_data.scct_count = old_pending_data.scct_count - 1;
+ 		if (new_pending_data.scct_count == 0) {
+ 		        new_pending_data.scct_timestamp = SCHED_CLUTCH_BUCKET_GROUP_PENDING_INVALID;
+-		} else {
++		} else if (advance_pending_ts || !hk_ui_critical) {
+ 		        new_pending_data.scct_timestamp = timestamp;
++		} else {
++		        /* ui_critical=1: a thread that left without being dispatched does not restart the wait of those that remain */
++		        new_pending_data.scct_timestamp = old_pending_data.scct_timestamp;
+ 		}
+ 	});
+ }
+@@ -2549,12 +2660,16 @@ sched_clutch_bucket_group_pending_ageout(
+ 		 * this clutch bucket group's interactivity score, at least when the entire root
+ 		 * bucket is getting a large enough share of CPU.
+ 		 */
+-		uint64_t interactivity_delta = sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket] + (bucket_load * sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket]);
++		uint64_t interactivity_delta = sched_clutch_pending_interactivity_delta(
++		    sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket],
++		    sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket], bucket_load);
+ 		if (pending_delta < interactivity_delta) {
+ 		        os_atomic_rmw_loop_give_up();
+ 		}
+-		cpu_usage_shift = (pending_delta / interactivity_delta);
+-		new_pending_data.scct_timestamp = old_pending_ts + (cpu_usage_shift * interactivity_delta);
++		uint64_t shifts = pending_delta / interactivity_delta;
++		cpu_usage_shift = sched_clutch_pending_intervals(shifts);
++		/* (the whole number of intervals is used up, not the 8 bits of it that stock keeps: ui_critical=1) */
++		new_pending_data.scct_timestamp = old_pending_ts + ((hk_ui_critical ? shifts : cpu_usage_shift) * interactivity_delta);
+ 		new_pending_data.scct_count = old_pending_data.scct_count;
+ 	});
+ 	return cpu_usage_shift;
+@@ -2603,13 +2718,14 @@ sched_clutch_bucket_group_thr_count_inc(
+ static void
+ sched_clutch_bucket_group_thr_count_dec(
+ 	sched_clutch_bucket_group_t clutch_bucket_group,
+-	uint64_t timestamp)
++	uint64_t timestamp,
++	bool advance_pending_ts)
+ {
+ 	sched_clutch_hierarchy_locked_assert(&sched_boot_pset->pset_clutch_root);
+ 	clutch_bucket_group->scbg_pending_data.scct_count--;
+ 	if (clutch_bucket_group->scbg_pending_data.scct_count == 0) {
+ 		clutch_bucket_group->scbg_pending_data.scct_timestamp = SCHED_CLUTCH_BUCKET_GROUP_PENDING_INVALID;
+-	} else {
++	} else if (advance_pending_ts || !hk_ui_critical) {
+ 		clutch_bucket_group->scbg_pending_data.scct_timestamp = timestamp;
+ 	}
+ }
+@@ -2634,12 +2750,15 @@ sched_clutch_bucket_group_pending_ageout(
+ 	 * this clutch bucket group's interactivity score, at least when the entire root
+ 	 * bucket is getting a large enough share of CPU.
+ 	 */
+-	uint64_t interactivity_delta = sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket] + (bucket_load * sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket]);
++	uint64_t interactivity_delta = sched_clutch_pending_interactivity_delta(
++	    sched_clutch_bucket_group_pending_delta[clutch_bucket_group->scbg_bucket],
++	    sched_clutch_thread_quantum[clutch_bucket_group->scbg_bucket], bucket_load);
+ 	if (pending_delta < interactivity_delta) {
+ 		return 0;
+ 	}
+-	uint8_t cpu_usage_shift = (pending_delta / interactivity_delta);
+-	clutch_bucket_group->scbg_pending_data.scct_timestamp = old_pending_ts + (cpu_usage_shift * interactivity_delta);
++	uint64_t shifts = pending_delta / interactivity_delta;
++	uint8_t cpu_usage_shift = sched_clutch_pending_intervals(shifts);
++	clutch_bucket_group->scbg_pending_data.scct_timestamp = old_pending_ts + ((hk_ui_critical ? shifts : cpu_usage_shift) * interactivity_delta);
+ 	return cpu_usage_shift;
+ }
+ 
+@@ -2663,6 +2782,13 @@ sched_clutch_bucket_group_interactivity_score_calculate(
+ 	/* Adjust CPU stats based on the calculated shift and to make sure only recent behavior is used */
+ 	sched_clutch_bucket_group_cpu_adjust(clutch_bucket_group, pending_intervals);
+ 	uint8_t interactivity_score = sched_clutch_interactivity_from_cpu_data(clutch_bucket_group);
++	/* ui_critical=1: the floor of a CRITICAL group (the UI's), see sched_clutch_ui_critical_interactivity_floor() */
++	uint32_t tg_flags = 0;
++	if (hk_ui_critical) {
++		struct thread_group *tg = clutch_bucket_group->scbg_clutch != NULL ? clutch_bucket_group->scbg_clutch->sc_tg : NULL;
++		tg_flags = tg != NULL ? thread_group_get_flags(tg) : 0;
++		interactivity_score = sched_clutch_ui_critical_interactivity_floor(tg_flags, clutch_bucket_group->scbg_bucket, interactivity_score);
++	}
+ 	/* Write back any interactivity score update */
+ #if CONFIG_SCHED_EDGE
+ 	sched_clutch_counter_time_t old_interactivity_data;
+@@ -2677,14 +2803,14 @@ sched_clutch_bucket_group_interactivity_score_calculate(
+ 		        new_interactivity_data.scct_count = interactivity_score;
+ 		}
+ 	});
+-	return (uint8_t)new_interactivity_data.scct_count;
++	return sched_clutch_ui_critical_interactivity_floor(tg_flags, clutch_bucket_group->scbg_bucket, (uint8_t)new_interactivity_data.scct_count);
+ #else /* !CONFIG_SCHED_EDGE */
+ 	sched_clutch_hierarchy_locked_assert(&sched_boot_pset->pset_clutch_root);
+ 	if (timestamp > clutch_bucket_group->scbg_interactivity_data.scct_timestamp) {
+ 		clutch_bucket_group->scbg_interactivity_data.scct_count = interactivity_score;
+ 		clutch_bucket_group->scbg_interactivity_data.scct_timestamp = timestamp;
+ 	}
+-	return (uint8_t)clutch_bucket_group->scbg_interactivity_data.scct_count;
++	return sched_clutch_ui_critical_interactivity_floor(tg_flags, clutch_bucket_group->scbg_bucket, (uint8_t)clutch_bucket_group->scbg_interactivity_data.scct_count);
+ #endif /* !CONFIG_SCHED_EDGE */
+ }
+ 
+@@ -2862,6 +2988,21 @@ sched_clutch_thread_remove(
+ 	thread_t thread,
+ 	uint64_t current_timestamp,
+ 	sched_clutch_bucket_options_t options)
++{
++	sched_clutch_thread_remove_internal(root_clutch, thread, current_timestamp, options, true);
++}
++
++/*
++ * dispatched is true when the thread leaves the queue to run, false when it is taken away (a processor's queue
++ * removed it, the Edge scheduler pulled it to another cluster or drained its bucket): see ui_critical above.
++ */
++static void
++sched_clutch_thread_remove_internal(
++	sched_clutch_root_t root_clutch,
++	thread_t thread,
++	uint64_t current_timestamp,
++	sched_clutch_bucket_options_t options,
++	bool dispatched)
+ {
+ 	sched_clutch_hierarchy_locked_assert(root_clutch);
+ #if CONFIG_SCHED_EDGE
+@@ -2897,7 +3038,7 @@ sched_clutch_thread_remove(
+ 
+ 	/* Update counts at various levels of the hierarchy */
+ 	os_atomic_dec(&clutch->sc_thr_count, relaxed);
+-	sched_clutch_bucket_group_thr_count_dec(clutch_bucket->scb_group, current_timestamp);
++	sched_clutch_bucket_group_thr_count_dec(clutch_bucket->scb_group, current_timestamp, dispatched);
+ 	sched_clutch_thr_count_dec(&root_clutch->scr_thr_count);
+ 	sched_clutch_thr_count_dec(&clutch_bucket->scb_thr_count);
+ 
+@@ -3543,7 +3684,7 @@ sched_clutch_processor_queue_remove(
+ 		 */
+ 		if (SCHED_CLUTCH_THREAD_ELIGIBLE(thread)) {
+ 			sched_clutch_root_t pset_clutch_root = sched_clutch_processor_root_clutch(processor);
+-			sched_clutch_thread_remove(pset_clutch_root, thread, mach_absolute_time(), SCHED_CLUTCH_BUCKET_OPTIONS_NONE);
++			sched_clutch_thread_remove_internal(pset_clutch_root, thread, mach_absolute_time(), SCHED_CLUTCH_BUCKET_OPTIONS_NONE, false);
+ 		} else {
+ 			run_queue_t rq = sched_clutch_thread_bound_runq(processor, thread);
+ 			run_queue_remove(rq, thread);
+@@ -4237,9 +4378,211 @@ sched_edge_init(void)
  	assert3s(sched_num_psets, <=, (int)MAX_PSETS);
  }
  
@@ -959,7 +1215,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  	uint32_t pset_id = pset->pset_id;
  
  	/* Set the edge weight and properties for the pset itself */
-@@ -4267,10 +4491,90 @@ sched_edge_processor_queue_empty(processor_t processor)
+@@ -4267,10 +4610,90 @@ sched_edge_processor_queue_empty(processor_t processor)
  	       (sched_clutch_bound_runq(processor)->count == 0);
  }
  
@@ -1050,7 +1306,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  }
  
  __options_decl(sched_edge_thread_yield_reason_t, uint32_t, {
-@@ -4562,6 +4866,8 @@ sched_edge_update_pset_avg_execution_time(processor_set_t pset, uint64_t executi
+@@ -4562,6 +4985,8 @@ sched_edge_update_pset_avg_execution_time(processor_set_t pset, uint64_t executi
   * - 0: If there are idle CPUs in the pset or an empty runqueue; this allows threads
   *   to be spread across the platform quickly for ncpu wide workloads.
   */
@@ -1059,7 +1315,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  static uint32_t
  sched_edge_pset_load_metric(processor_set_t pset, sched_bucket_t sched_bucket)
  {
-@@ -4718,8 +5024,10 @@ sched_edge_pset_steal_thread(
+@@ -4718,8 +5143,10 @@ sched_edge_pset_steal_thread(
  	processor_set_t steal_from_pset,
  	processor_set_t idle_pset,
  	bitmap_t silos_filter,
@@ -1071,7 +1327,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  	bitmap_t populated_silos =
  	    os_atomic_load(steal_from_pset->pset_clutch_root.scr_populated_steal_silos, relaxed);
  	bitmap_t silos_to_search = populated_silos & silos_filter;
-@@ -4732,6 +5040,29 @@ sched_edge_pset_steal_thread(
+@@ -4732,6 +5159,29 @@ sched_edge_pset_steal_thread(
  		    sched_edge_steal_silo_from_pset_id(silo_id, &steal_from_pset->pset_clutch_root);
  		bitmap_t populated_queues = os_atomic_load(steal_silo->sess_populated_steal_queues, relaxed);
  		for (int bucket = lsb_first(populated_queues); bucket >= 0; bucket = lsb_next(populated_queues, bucket)) {
@@ -1101,7 +1357,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  			sched_clutch_edge silo_edge = sched_edge_config_get(silo_id, idle_pset->pset_id, bucket);
  			if ((silo_edge.sce_steal_allowed == false) && (silo_id != idle_pset->pset_id)) {
  				/*
-@@ -4742,7 +5073,8 @@ sched_edge_pset_steal_thread(
+@@ -4742,7 +5192,8 @@ sched_edge_pset_steal_thread(
  				 */
  				break;
  			}
@@ -1111,7 +1367,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  				if (silo_edge.sce_migration_weight != 0) {
  					uint32_t candidate_runq_depth = os_atomic_load(&steal_from_pset->pset_runnable_depth[bucket], relaxed);
  					if (candidate_runq_depth <= pset_available_cpu_count(steal_from_pset)) {
-@@ -4771,11 +5103,15 @@ sched_edge_pset_steal_thread(
+@@ -4771,11 +5222,15 @@ sched_edge_pset_steal_thread(
  			/* Bias ties in favor of psets earlier in the search order */
  			if ((highest_pri_thread == THREAD_NULL) || (thread->sched_pri > highest_pri_thread->sched_pri)) {
  				highest_pri_thread = thread;
@@ -1127,7 +1383,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  	return highest_pri_thread;
  }
  
-@@ -4810,7 +5146,7 @@ sched_edge_foreign_runnable_thread_remove(processor_set_t idle_pset, uint64_t ct
+@@ -4810,7 +5265,7 @@ sched_edge_foreign_runnable_thread_remove(processor_set_t idle_pset, uint64_t ct
  		 */
  		pset_lock(target_pset);
  		thread = sched_edge_pset_steal_thread(target_pset, idle_pset, dst_node->pset_map,
@@ -1136,7 +1392,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  		if (thread != THREAD_NULL) {
  			sched_clutch_thread_remove(&target_pset->pset_clutch_root, thread, ctime, SCHED_CLUTCH_BUCKET_OPTIONS_NONE);
  			SCHED(update_pset_load_average)(target_pset, ctime);
-@@ -4903,9 +5239,14 @@ sched_edge_steal_thread(processor_set_t idle_pset, uint64_t candidate_pset_bitma
+@@ -4903,9 +5358,14 @@ sched_edge_steal_thread(processor_set_t idle_pset, uint64_t candidate_pset_bitma
  #if CONFIG_SCHED_PERF_ISLANDS
  		steal_options |= SCHED_EDGE_STEAL_OPTIONS_EDGE_THRESHOLD;
  #endif /* CONFIG_SCHED_PERF_ISLANDS */
@@ -1152,7 +1408,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  			uint64_t current_timestamp = mach_absolute_time();
  			sched_clutch_thread_remove(&steal_from_pset->pset_clutch_root, stolen_thread, current_timestamp, SCHED_CLUTCH_BUCKET_OPTIONS_NONE);
  			SCHED(update_pset_load_average)(steal_from_pset, current_timestamp);
-@@ -5038,9 +5379,11 @@ __enum_decl(sched_edge_stp_state_t, uint8_t, {
+@@ -5038,9 +5498,11 @@ __enum_decl(sched_edge_stp_state_t, uint8_t, {
  static_assert(SCHED_EDGE_STP_MAX <= bits_mask(SESTP_BITS_PER_CORE),
      "Per-core stir-the-pot request state must fit in per-core bits");
  
@@ -1167,7 +1423,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  
  static cpumap_t sched_edge_p_core_map = 0ULL;
  static cpumap_t sched_edge_non_p_core_map = 0ULL;
-@@ -5934,6 +6277,7 @@ sched_edge_switch_pset_lock(processor_set_t selected_pset, processor_set_t locke
+@@ -5934,6 +6396,7 @@ sched_edge_switch_pset_lock(processor_set_t selected_pset, processor_set_t locke
  	}
  }
  
@@ -1175,7 +1431,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  /*
   * sched_edge_migrate_candidate()
   *
-@@ -6000,6 +6344,24 @@ sched_edge_migrate_candidate(processor_set_t _Nullable preferred_pset, thread_t
+@@ -6000,6 +6463,24 @@ sched_edge_migrate_candidate(processor_set_t _Nullable preferred_pset, thread_t
  		goto migrate_candidate_available_check;
  	}
  
@@ -1200,7 +1456,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  	uint32_t preferred_pset_load = shared_rsrc_thread ? (uint32_t)sched_edge_pset_cluster_shared_rsrc_load(preferred_pset, shared_rsrc_type) : sched_edge_pset_load_metric(preferred_pset, thread->th_sched_bucket);
  	if (preferred_pset_load == 0) {
  		goto migrate_candidate_available_check;
-@@ -6027,6 +6389,10 @@ sched_edge_migrate_candidate(processor_set_t _Nullable preferred_pset, thread_t
+@@ -6027,6 +6508,10 @@ sched_edge_migrate_candidate(processor_set_t _Nullable preferred_pset, thread_t
  		}
  	}
  
@@ -1211,7 +1467,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  	/* Look at edge weights to decide the most ideal migration candidate for this thread */
  	selected_pset = sched_edge_migrate_edges_evaluate(preferred_pset, preferred_pset_load, thread);
  
-@@ -6040,6 +6406,10 @@ migrate_candidate_available_check:
+@@ -6040,6 +6525,10 @@ migrate_candidate_available_check:
  	locked_pset = sched_edge_switch_pset_lock(selected_pset, locked_pset, switch_pset_locks);
  	if (pset_is_recommended(selected_pset) == true) {
  		/* Committing to the pset */
@@ -1222,7 +1478,16 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  		if (stirring_the_pot) {
  			*options_inout |= SCHED_STIR_POT;
  		}
-@@ -6353,6 +6723,44 @@ sched_edge_cpu_init_completed(void)
+@@ -6100,7 +6589,7 @@ sched_edge_clutch_bucket_threads_drain(sched_clutch_bucket_t clutch_bucket, sche
+ 	thread_t thread = THREAD_NULL;
+ 	uint64_t current_timestamp = mach_approximate_time();
+ 	qe_foreach_element_safe(thread, &clutch_bucket->scb_thread_timeshare_queue, th_clutch_timeshare_link) {
+-		sched_clutch_thread_remove(root_clutch, thread, current_timestamp, SCHED_CLUTCH_BUCKET_OPTIONS_NONE);
++		sched_clutch_thread_remove_internal(root_clutch, thread, current_timestamp, SCHED_CLUTCH_BUCKET_OPTIONS_NONE, false);
+ 		pulled_thread_queue_enqueue(threadq, thread);
+ 	}
+ }
+@@ -6353,6 +6842,44 @@ sched_edge_cpu_init_completed(void)
  	sched_clutch_edge free_spill = (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 1, .sce_steal_allowed = 1};
  	sched_clutch_edge no_spill = (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 0, .sce_steal_allowed = 0};
  	sched_clutch_edge weighted_spill = (sched_clutch_edge){.sce_migration_weight = 64, .sce_migration_allowed = 1, .sce_steal_allowed = 1};
@@ -1267,7 +1532,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  	/* P -> P */
  	edge_config_defaults[PSET_AMP_P][PSET_AMP_P] = free_spill;
  	/* E -> E */
-@@ -6444,6 +6852,10 @@ sched_edge_cpu_init_completed(void)
+@@ -6444,6 +6971,10 @@ sched_edge_cpu_init_completed(void)
  				 * values when deciding to enforce performance islands for certain buckets.
  				 */
  #endif /* CONFIG_SCHED_PERF_ISLANDS */
@@ -1278,7 +1543,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  				sched_edge_config_set(src_pset_id, dst_pset_id, bucket, edge_config);
  				if (edge_config.sce_migration_allowed) {
  					src_pset->max_parallel_cores[bucket] += dst_pset->cpu_set_count;
-@@ -6464,6 +6876,32 @@ sched_edge_cpu_init_completed(void)
+@@ -6464,6 +6995,32 @@ sched_edge_cpu_init_completed(void)
  	splx(s);
  }
  
@@ -1749,6 +2014,64 @@ diff --git a/osfmk/kern/thread.h b/osfmk/kern/thread.h
  	uint64_t                computation_epoch;
  	uint64_t                computation_interrupt_epoch;
  	uint64_t                safe_release;           /* when to release fail-safe */
+diff --git a/osfmk/kern/thread_group.c b/osfmk/kern/thread_group.c
+--- a/osfmk/kern/thread_group.c
++++ b/osfmk/kern/thread_group.c
+@@ -341,6 +341,43 @@ thread_group_set_name(__unused struct thread_group *tg, __unused const char *nam
+ 	thread_group_release(tg);
+ }
+ 
++/*
++ * hakios: flag a thread group as the UI's (boot-arg ui_critical, see sched_clutch.c and hakios_amp.c, which calls this
++ * for the groups of the processes named by amp_ui_names): THREAD_GROUP_FLAGS_CRITICAL, which the clutch scheduler
++ * answers with a floor on the group's interactivity, and THREAD_GROUP_FLAGS_STRICT_TIMERS, which timer_call answers by
++ * not coalescing or delaying the group's timers (a frame timer that fires a few ms late is a dropped frame).
++ *
++ * thread_group_set_flags() cannot do it: CRITICAL is one of the exclusive flags, which stock sets only when the group
++ * is created (the one exception is DEFAULT -> APPLICATION), and our groups are created before we know whose they are
++ * (backboardd's threads join work-interval groups made by the render server, long after the task exists). So here,
++ * under the same flags lock, a group that has no exclusive flag yet (DEFAULT) is given CRITICAL; one that has any
++ * (EFFICIENT, APPLICATION, BEST_EFFORT: somebody decided what it is) is left as it is and only gets STRICT_TIMERS,
++ * which is a shared flag. The system group (kernel and launchd's, and where a process starts before its own group
++ * exists) is never touched. Calling it again on a marked group does nothing. Nothing is ever cleared: a group that
++ * was the UI's stays so until it is destroyed, which costs nothing as the policy only flags what it names.
++ */
++void
++thread_group_mark_ui_critical(struct thread_group *tg)
++{
++	if (tg == NULL || tg == tg_system) {
++		return;
++	}
++	thread_group_flags_update_lock();
++	uint32_t add = THREAD_GROUP_FLAGS_STRICT_TIMERS;
++	if ((tg->tg_flags & THREAD_GROUP_EXCLUSIVE_FLAGS_MASK) == THREAD_GROUP_FLAGS_DEFAULT) {
++		add |= THREAD_GROUP_FLAGS_CRITICAL;
++	}
++	if ((tg->tg_flags & add) != add) {
++		__kdebug_only uint64_t old_flags = tg->tg_flags;
++		tg->tg_flags |= add;
++		assert(thread_group_valid_flags(tg->tg_flags));
++		machine_thread_group_flags_update(tg, tg->tg_flags);
++		KDBG(MACHDBG_CODE(DBG_MACH_THREAD_GROUP, MACH_THREAD_GROUP_FLAGS),
++		    tg->tg_id, tg->tg_flags, old_flags);
++	}
++	thread_group_flags_update_unlock();
++}
++
+ void
+ thread_group_set_flags(struct thread_group *tg, uint32_t flags)
+ {
+diff --git a/osfmk/kern/thread_group.h b/osfmk/kern/thread_group.h
+--- a/osfmk/kern/thread_group.h
++++ b/osfmk/kern/thread_group.h
+@@ -123,6 +123,7 @@ void            thread_group_resync(boolean_t create);
+ struct thread_group *thread_group_create_and_retain(uint32_t flags);
+ void            thread_group_init_thread(thread_t t, task_t task);
+ void            thread_group_set_name(struct thread_group *tg, const char *name);
++void            thread_group_mark_ui_critical(struct thread_group *tg);
+ void            thread_group_flags_update_lock(void);
+ void            thread_group_flags_update_unlock(void);
+ void            thread_group_set_flags(struct thread_group *tg, uint32_t flags);
 diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
 --- a/osfmk/kern/work_interval.c
 +++ b/osfmk/kern/work_interval.c

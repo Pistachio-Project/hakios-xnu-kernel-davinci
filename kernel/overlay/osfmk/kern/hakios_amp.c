@@ -39,6 +39,7 @@ extern _Atomic uint64_t hakios_amp_time[2][TH_BUCKET_SCHED_MAX];
 extern uint64_t hakios_amp_keep_abs[TH_BUCKET_SCHED_MAX];
 extern _Atomic uint64_t hakios_amp_budget_steals[3], hakios_amp_budget_armed, hakios_amp_budget_timers, hakios_amp_budget_idle_timers;
 extern uint32_t hakios_amp_ui_spill;
+extern uint32_t hk_ui_critical;         /* boot-arg ui_critical (sched_clutch.c), see ui_policy_apply() */
 extern _Atomic uint64_t hakios_amp_ui_displace, hakios_amp_ui_spill_n;
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 extern void loader_log_line(const char *line);
@@ -406,7 +407,7 @@ static uint32_t ui_demoted;     /* thread groups with their DF at E at the last 
 static void
 ui_policy_apply(void)
 {
-	static struct { struct thread_group *tg; bool ui; } tgs[AMP_TGS + AMP_TGS_SPARE];
+	static struct { struct thread_group *tg; bool ui; bool named; } tgs[AMP_TGS + AMP_TGS_SPARE];
 	unsigned int dropped = 0;
 	unsigned int n = 0;
 	pset_id_t e_pset = PSET_ID_INVALID, p_pset = PSET_ID_INVALID;
@@ -428,6 +429,8 @@ ui_policy_apply(void)
 	lck_mtx_lock(&tasks_threads_lock);
 	queue_iterate(&tasks, t, task_t, tasks) {
 		bool ui = task_is_ui(t);
+		/* by name only (backboardd, SpringBoard, the other amp_ui_names), not the foreground app or a boosted receiver: those are UI for placement, not "critical" */
+		bool named = hk_ui_critical && ui_name_match(task_best_name(t));
 		thread_t th;
 
 		task_lock(t);
@@ -458,9 +461,11 @@ ui_policy_apply(void)
 			} else {
 				tgs[n].tg = tg;
 				tgs[n].ui = false;
+				tgs[n].named = false;
 				n++;
 			}
 			tgs[i].ui |= ui || i >= AMP_TGS;
+			tgs[i].named |= named && i < AMP_TGS;
 		}
 		task_unlock(t);
 	}
@@ -477,6 +482,18 @@ ui_policy_apply(void)
 		    (hakios_amp_ui_spill && !tgs[i].ui && (b == TH_BUCKET_SHARE_FG || b == TH_BUCKET_SHARE_IN))) ? e_pset : p_pset;
 		}
 		ui_demoted += !tgs[i].ui;
+		/*
+		 * Boot-arg ui_critical=1 (default; 0 off): the groups of the processes named by amp_ui_names (backboardd, the
+		 * window server's work-interval groups its threads have joined, SpringBoard) are flagged CRITICAL and
+		 * STRICT_TIMERS, and sched_clutch.c's interactivity floor then keeps them ahead of other groups of their QoS.
+		 * Done here, with no task or tasks_threads lock held (the flags lock is taken), once the group is seen on the
+		 * look: a group made after it (a new work interval) is flagged at the next one, at most 500 ms (250 with
+		 * amp_ui_spill) later. A group that is shared with another process is flagged with it, as it is UI for the
+		 * placement above. Reading the flags first: a group already flagged costs no lock.
+		 */
+		if (tgs[i].named && (thread_group_get_flags(tgs[i].tg) & THREAD_GROUP_FLAGS_STRICT_TIMERS) == 0) {
+			thread_group_mark_ui_critical(tgs[i].tg);
+		}
 		/* With amp_ui_spill the threads of a group moved to E that run on P now are told to go (the stock option: an AST or IPI each), not left to look "foreign" until they block */
 		sched_edge_tg_preferred_pset_change(tgs[i].tg, want, hakios_amp_ui_spill ? SCHED_PERFCONTROL_PREFERRED_PSET_MIGRATE_RUNNING : 0);
 		thread_group_release(tgs[i].tg);
