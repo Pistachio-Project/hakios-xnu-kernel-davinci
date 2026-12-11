@@ -165,7 +165,7 @@ static TUNABLE(uint32_t, gDiff, "fb_diff", 0);
  */
 static TUNABLE(uint32_t, gFilter, "fb_filter", 1);
 static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
-static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 0);
+static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 1);   /* (default on since 2026-12-11: 56.2 vs 56.1 fps, 1% low within noise, frames by hand smoother; fb_beat=0 at once) */
 /*
  * Boot-arg fb_double=1: the frame is scaled into a copy in ordinary memory first and copied to the
  * panel's memory afterwards. Without a tearing-effect signal or a page flip that hides no tear, and on
@@ -224,6 +224,13 @@ static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
  * 100 us) for the frames it has in flight before it lets the next update draw, so the window server stays off a surface the panel still
  * fetches. (The type-7 RelbufInfo notification is only frame timing for it: wait_for_relbuf_info.) Waits 20 ms at most, then says done.
  */
+/* boot-arg flip_settle (default 1; BoardGPU.cpp reads the same one): the waits of a swap and of a submission that race a frame in flight
+ * poll in 200 us steps rather than IOSleep(1)'s whole millisecond, which on this kernel's 1 kHz tick is 1 to 2 ms each time: a
+ * surface the GPU names a little late (show(), the stale-surface wait below) is seen at the next 200 us, not the next tick, and the swap
+ * goes on that much sooner. flip_settle=0: exactly the old waits, so one kernel can be measured both ways. (Upstream's
+ * pollFlipSettle, which settles a pending flip from the submit path, has no equivalent here: this driver holds shownReading only
+ * while it draws, and the scan-out flip settles through hakios_display_scanout_settle.) */
+static TUNABLE(uint32_t, gFlipSettle, "flip_settle", 1);
 static TUNABLE(uint32_t, gSwapWait, "fb_swapwait", 0);
 #define SWAPWAIT_MS     20
 static inline unsigned
@@ -2589,9 +2596,19 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		if (slot < SHOWN_SLOTS && fShown[slot].drawn == s->drawn && s->drawn != 0) {
 			uint64_t waited = 0;
 
-			while (s->drawn == fShown[slot].drawn && waited < SWAP_NEW_MS) {
-				IOSleep(1);
-				waited++;
+			if (gFlipSettle != 0) {
+				/* flip_settle: polled every 200 us, for the same SWAP_NEW_MS in all */
+				uint64_t waitedUs = 0;
+
+				while (s->drawn == fShown[slot].drawn && waitedUs < SWAP_NEW_MS * 1000) {
+					delay_for_interval(200, NSEC_PER_USEC);
+					waitedUs += 200;
+				}
+			} else {
+				while (s->drawn == fShown[slot].drawn && waited < SWAP_NEW_MS) {
+					IOSleep(1);
+					waited++;
+				}
 			}
 			fStatStale++;
 			if (s->drawn == fShown[slot].drawn) {

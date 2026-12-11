@@ -1011,6 +1011,9 @@ struct gpu_kept {
 static inline uint32_t gpuKeptMax(void) { return gGPUPool2 != 0 ? GPU_KEPT : 48; }
 static inline uint64_t gpuKeptBytes(void) { return gGPUPool2 != 0 ? GPU_KEPT_BYTES : (160ull << 20); }
 static inline uint32_t gpuKeepFrom(void) { return gGPUPool2 != 0 ? GPU_KEEP_FROM : (256u << 10); }
+/* boot-arg flip_settle (default 1; MiniIOMobileFramebuffer.cpp reads the same one): the wait for the display's copy of a surface
+ * (submit() below) looks again at once before its first 100 us sleep, the copy often being done by then; flip_settle=0: sleeps first, as before */
+static TUNABLE(uint32_t, gGPUFlipSettle, "flip_settle", 1);
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
 
 class HakiosGPUUserClient : public IOUserClient
@@ -2030,11 +2033,16 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			break;
 		}
 		if (waited == 0) {
-			gGPUStat.shownWaits++;
 			shownBegan = mach_absolute_time();
 		}
+		/* (flip_settle: a wait is counted once the first look again still finds the copy going on) */
+		if (gGPUFlipSettle != 0 ? waited == 1 : waited == 0) {
+			gGPUStat.shownWaits++;
+		}
 		stallUnlock(heldFrom, fProcName);
-		delay_for_interval(100, NSEC_PER_USEC);
+		if (gGPUFlipSettle == 0 || waited != 0) {
+			delay_for_interval(100, NSEC_PER_USEC);
+		}
 		stallLock(&heldFrom, fProcName);
 	}
 	if (shownBegan != 0) {
