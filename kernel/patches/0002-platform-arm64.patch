@@ -290,6 +290,29 @@ diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
  #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
  
  	*commpage_bits |= bits;
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -607,6 +607,9 @@ cpu_has_SIGPdebug_pending(void)
+ 	return cpu_data_ptr->cpu_signal & SIGPdebug;
+ }
+ 
++extern uint32_t hk_wake_trace;
++extern uint64_t hk_wt_ipi_at[];
++
+ void
+ cpu_signal_handler_internal(boolean_t disable_signal)
+ {
+@@ -614,6 +617,9 @@ cpu_signal_handler_internal(boolean_t disable_signal)
+ 
+ 	cpu_data_ptr->cpu_stat.ipi_cnt++;
+ 	cpu_data_ptr->cpu_stat.ipi_cnt_wake++;
++	if (__improbable(hk_wake_trace)) {
++		hk_wt_ipi_at[cpu_data_ptr->cpu_number] = mach_absolute_time();
++	}
+ 	SCHED_STATS_INC(ipi_count);
+ 
+ 	/*
 diff --git a/osfmk/arm/machine_cpuid.c b/osfmk/arm/machine_cpuid.c
 --- a/osfmk/arm/machine_cpuid.c
 +++ b/osfmk/arm/machine_cpuid.c

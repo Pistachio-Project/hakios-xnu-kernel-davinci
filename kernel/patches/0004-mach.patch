@@ -218,6 +218,38 @@ diff --git a/osfmk/ipc/mach_port.c b/osfmk/ipc/mach_port.c
  	/* Port is locked and active */
  	service_port_sblabel = label.iol_service->ispl_sblabel;
  	if (service_port_sblabel) {
+diff --git a/osfmk/kern/ast.c b/osfmk/kern/ast.c
+--- a/osfmk/kern/ast.c
++++ b/osfmk/kern/ast.c
+@@ -55,6 +55,8 @@
+  */
+ 
+ #include <kern/ast.h>
++extern uint32_t hk_wake_trace;
++extern uint64_t hk_wt_ast_at[];
+ #include <kern/counter.h>
+ #include <kern/misc_protos.h>
+ #include <kern/queue.h>
+@@ -118,6 +120,9 @@ thread_preempted_in_kernel(ast_t urgent_reason)
+ void
+ ast_taken_kernel(void)
+ {
++	if (__improbable(hk_wake_trace)) {
++		hk_wt_ast_at[cpu_number()] = mach_absolute_time();
++	}
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+ 
+ 	thread_t thread = current_thread();
+@@ -164,6 +169,9 @@ ast_taken_kernel(void)
+ void
+ ast_taken_user(void)
+ {
++	if (__improbable(hk_wake_trace)) {
++		hk_wt_ast_at[cpu_number()] = mach_absolute_time();
++	}
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+ 
+ 	thread_t thread = current_thread();
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
@@ -331,6 +363,333 @@ diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
  
  	exception_info_t info = {
  		/*
+diff --git a/osfmk/kern/mk_timer.c b/osfmk/kern/mk_timer.c
+--- a/osfmk/kern/mk_timer.c
++++ b/osfmk/kern/mk_timer.c
+@@ -46,12 +46,195 @@
+ 
+ #include <kern/lock_group.h>
+ #include <kern/thread_call.h>
++#include <kern/task.h>
++#include <kern/thread.h>
++#include <kern/clock.h>
++#include <kern/cpu_number.h>
++#include <kern/timer_call.h>
++#include <kern/timer_queue.h>
++#include <pexpert/pexpert.h>
++#include <os/atomic_private.h>
++#include <string.h>
++
++extern void loader_log_line(const char *line);
++
++/*
++ * Boot-arg mkt_trace=NAME: trace the mk_timers (CoreAnimation's display timer) created by the process
++ * called NAME. Every 5 s one summary line and, for each late fire (> 2 ms) and each arm more than 20 ms
++ * ahead (boot-arg mkt_arms=1 only), an event line (MKT_MAX_EVENTS late-fire lines and as many arm lines per boot):
++ *
++ *   mkt: NAME arms N, fired F, cancelled C, deadline ahead avg/max ms A/M, lateness avg/p99/max us A/P/M,
++ *        leeway avg us L, slop avg us S, arms over 20 ms ahead K,
++ *        arms never F, timer_call late max us I, worker wake max us W
++ *   (I: the timer_call fired at the hard deadline, I = that - the user's deadline = slop + interrupt latency;
++ *    W: from the timer_call moving the thread call to the pending queue until the worker ran it)
++ *   mkt: NAME tid T arm at UPTIME s for +X ms (leeway L us, slop S us)
++ *   mkt: NAME tid T fired at UPTIME s, X us late (armed +A ms by tid T cpu C; timer_call I us, worker wake W us on cpu C tid T pri P)
++ *
++ * Lateness is now - the deadline the user asked for (mk_timer_expire runs in a thread-call thread, so it
++ * includes the hardware timer's coalescing slop, the interrupt and the thread-call thread's wake-up).
++ * "slop" is the coalescing leeway the kernel adds on top of the user's (timer_call_slop).
++ * Boot-arg mkt_noleeway=1: those timers get urgency SYS_CRITICAL and no leeway, so no slop at all.
++ */
++#define MKT_MAX_EVENTS  300
++#define MKT_SAMPLES     2048
++#define MKT_LATE_US     4000
++#define MKT_FAR_US      3600000000ULL   /* ahead more than an hour: "never", left out of the averages */
++#define MKT_AHEAD_US    20000
++
++static char mkt_name[32];
++static uint32_t mkt_noleeway;
++static int mkt_inited;
++static decl_simple_lock_data(static, mkt_lock);
++static thread_call_t mkt_report_call;
++static uint64_t mkt_arms, mkt_fires, mkt_cancels, mkt_over20;
++static uint64_t mkt_ahead_sum, mkt_ahead_max, mkt_lee_sum, mkt_slop_sum;
++static uint64_t mkt_late_sum, mkt_late_max;
++static uint32_t mkt_late_n, mkt_late[MKT_SAMPLES];
++static uint32_t mkt_ev_late, mkt_ev_arm;
++static uint32_t mkt_arms_log;   /* boot-arg mkt_arms=1: log the arms over 20 ms ahead as well */
++static uint64_t mkt_far, mkt_irq_max, mkt_wake_max;   /* the window's: arms "never", timer_call lateness, worker wake-up */
++
++static uint64_t
++mkt_us(uint64_t abs)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(abs, &ns);
++	return ns / 1000;
++}
++
++static void
++mkt_say(const char *line)
++{
++	loader_log_line(line);
++	printf("%s", line);
++}
++
++static void
++mkt_report(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	char line[256];
++	uint64_t arms, fires, cancels, over20, ahead_sum, ahead_max, lee_sum, slop_sum, late_sum, late_max, p99 = 0;
++	uint64_t far, irq_max, wake_max;
++	uint32_t n;
++	static uint32_t tmp[MKT_SAMPLES];
++
++	simple_lock(&mkt_lock, LCK_GRP_NULL);
++	arms = mkt_arms; fires = mkt_fires; cancels = mkt_cancels; over20 = mkt_over20;
++	ahead_sum = mkt_ahead_sum; ahead_max = mkt_ahead_max; lee_sum = mkt_lee_sum; slop_sum = mkt_slop_sum;
++	late_sum = mkt_late_sum; late_max = mkt_late_max;
++	far = mkt_far; irq_max = mkt_irq_max; wake_max = mkt_wake_max;
++	mkt_far = mkt_irq_max = mkt_wake_max = 0;
++	n = mkt_late_n;
++	memcpy(tmp, mkt_late, n * sizeof(tmp[0]));
++	mkt_arms = mkt_fires = mkt_cancels = mkt_over20 = 0;
++	mkt_ahead_sum = mkt_ahead_max = mkt_lee_sum = mkt_slop_sum = 0;
++	mkt_late_sum = mkt_late_max = 0;
++	mkt_late_n = 0;
++	simple_unlock(&mkt_lock);
++
++	if (n > 0) {
++		/* insertion sort of the (at most 2048) samples; once per 5 s */
++		for (uint32_t i = 1; i < n; i++) {
++			uint32_t v = tmp[i], j = i;
++			while (j > 0 && tmp[j - 1] > v) {
++				tmp[j] = tmp[j - 1];
++				j--;
++			}
++			tmp[j] = v;
++		}
++		p99 = tmp[(n * 99) / 100 >= n ? n - 1 : (n * 99) / 100];
++	}
++	snprintf(line, sizeof(line),
++	    "mkt: %s arms %llu, fired %llu, cancelled %llu, deadline ahead avg/max ms %llu.%03llu/%llu.%03llu, "
++	    "lateness avg/p99/max us %llu/%llu/%llu, leeway avg us %llu (slop avg us %llu), arms over 20 ms ahead %llu, arms never %llu, timer_call late max us %llu, worker wake max us %llu\n",
++	    mkt_name, arms, fires, cancels,
++	    arms ? ahead_sum / arms / 1000 : 0, arms ? ahead_sum / arms % 1000 : 0, ahead_max / 1000, ahead_max % 1000,
++	    fires ? late_sum / fires : 0, p99, late_max,
++	    arms ? lee_sum / arms : 0, arms ? slop_sum / arms : 0, over20, far, irq_max, wake_max);
++	mkt_say(line);
++
++	uint64_t d;
++	nanoseconds_to_absolutetime(5 * NSEC_PER_SEC, &d);
++	thread_call_enter_delayed(mkt_report_call, mach_absolute_time() + d);
++}
++
++static void
++mkt_event(const char *fmt, uint64_t tid, uint64_t abs_now, uint64_t a, uint64_t b, uint64_t c)
++{
++	char line[160];
++	uint64_t us = mkt_us(abs_now);
++
++	snprintf(line, sizeof(line), fmt, mkt_name, tid, us / 1000000, us / 1000 % 1000, a, b, c);
++	mkt_say(line);
++}
++
++static void
++mkt_late_event(uint64_t abs_now, uint64_t late, uint64_t ahead_us, uint64_t arm_tid, uint32_t arm_cpu, uint64_t irq, uint64_t wake)
++{
++	char line[256];
++	uint64_t us = mkt_us(abs_now);
++	thread_t self = current_thread();
++
++	snprintf(line, sizeof(line),
++	    "mkt: %s tid %llu fired at %llu.%03llu s, %llu us late (armed +%llu.%03llu ms by tid %llu cpu %u; "
++	    "timer_call %llu us, worker wake %llu us on cpu %d tid %llu pri %d)\n",
++	    mkt_name, arm_tid, us / 1000000, us / 1000 % 1000, late, ahead_us / 1000, ahead_us % 1000, arm_tid, arm_cpu,
++	    irq, wake, cpu_number(), thread_tid(self), self->sched_pri);
++	mkt_say(line);
++}
++
++/* is the creating process the traced one? (decided once per timer, at creation) */
++static bool
++mkt_match_current(void)
++{
++	if (os_atomic_load(&mkt_inited, acquire) == 0) {
++		return false;
++	}
++	if (mkt_name[0] == 0) {
++		return false;
++	}
++	return strncmp(task_best_name(current_task()), mkt_name, sizeof(mkt_name) - 1) == 0;
++}
++
++static void
++mkt_init_once(void)
++{
++	static int state; /* 0 not started, 1 in progress, 2 done */
++
++	if (os_atomic_load(&state, acquire) == 2) {
++		return;
++	}
++	if (!os_atomic_cmpxchg(&state, 0, 1, acq_rel)) {
++		return;
++	}
++	simple_lock_init(&mkt_lock, 0);
++	PE_parse_boot_argn("mkt_trace", mkt_name, sizeof(mkt_name));
++	PE_parse_boot_argn("mkt_arms", &mkt_arms_log, sizeof(mkt_arms_log));
++	PE_parse_boot_argn("mkt_noleeway", &mkt_noleeway, sizeof(mkt_noleeway));
++	if (mkt_name[0]) {
++		mkt_report_call = thread_call_allocate(mkt_report, NULL);
++		uint64_t d;
++		nanoseconds_to_absolutetime(5 * NSEC_PER_SEC, &d);
++		thread_call_enter_delayed(mkt_report_call, mach_absolute_time() + d);
++		printf("mkt: tracing mk_timers of '%s' (noleeway %u)\n", mkt_name, mkt_noleeway);
++	}
++	os_atomic_store(&mkt_inited, 1, release);
++	os_atomic_store(&state, 2, release);
++}
+ 
+ struct mk_timer {
+ 	decl_simple_lock_data(, lock);
+ 	thread_call_data_t      mkt_thread_call;
+ 	bool                    is_dead;
+ 	bool                    is_armed;
++	bool                    trace;          /* created by the process of boot-arg mkt_trace */
++	bool                    trace_cont;
++	uint64_t                trace_deadline; /* what the user asked for */
++	uint64_t                trace_tid;
++	uint64_t                trace_ahead_us;
++	uint32_t                trace_cpu;
+ 	int                     active;
+ 	ipc_port_t XNU_PTRAUTH_SIGNED_PTR("mk_timer.port") port;
+ 	ipc_kmsg_t XNU_PTRAUTH_SIGNED_PTR("mk_timer.prealloc") prealloc;
+@@ -79,6 +262,8 @@ mk_timer_create_trap(
+ 	timer = zalloc_flags(mk_timer_zone, Z_ZERO | Z_WAITOK | Z_NOFAIL);
+ 	simple_lock_init(&timer->lock, 0);
+ 	thread_call_setup(&timer->mkt_thread_call, mk_timer_expire, timer);
++	mkt_init_once();
++	timer->trace = mkt_match_current();
+ 
+ 	/* Pre-allocate a kmsg for the timer messages */
+ 	kmsg = ipc_kmsg_alloc(sizeof(mk_timer_expire_msg_t), 0, 0,
+@@ -148,6 +333,43 @@ mk_timer_expire(
+ 
+ 	simple_lock(&timer->lock, LCK_GRP_NULL);
+ 
++	if (timer->trace && timer->is_armed) {
++		uint64_t now = timer->trace_cont ? mach_continuous_time() : mach_absolute_time();
++		uint64_t late = now > timer->trace_deadline ? mkt_us(now - timer->trace_deadline) : 0;
++		uint64_t tid = timer->trace_tid, ahead = timer->trace_ahead_us;
++		uint32_t acpu = timer->trace_cpu;
++		uint64_t irq = 0, wake = 0, pend = timer->mkt_thread_call.tc_pending_timestamp;
++		bool ev = false;
++
++		if (!timer->trace_cont && pend >= timer->trace_deadline && now >= pend) {
++			irq = mkt_us(pend - timer->trace_deadline);
++			wake = mkt_us(now - pend);
++		}
++		simple_lock(&mkt_lock, LCK_GRP_NULL);
++		mkt_fires++;
++		mkt_late_sum += late;
++		if (late > mkt_late_max) {
++			mkt_late_max = late;
++		}
++		if (irq > mkt_irq_max) {
++			mkt_irq_max = irq;
++		}
++		if (wake > mkt_wake_max) {
++			mkt_wake_max = wake;
++		}
++		if (mkt_late_n < MKT_SAMPLES) {
++			mkt_late[mkt_late_n++] = (uint32_t)MIN(late, UINT32_MAX);
++		}
++		if (late > MKT_LATE_US && mkt_ev_late < MKT_MAX_EVENTS) {
++			mkt_ev_late++;
++			ev = true;
++		}
++		simple_unlock(&mkt_lock);
++		if (ev) {
++			mkt_late_event(mach_absolute_time(), late, ahead, tid, acpu, irq, wake);
++		}
++	}
++
+ 	port = timer->port;
+ 	kmsg = timer->prealloc;
+ 	assert(port != IP_NULL);
+@@ -281,6 +503,48 @@ mk_timer_arm_trap_internal(mach_port_name_t name, uint64_t expire_time, uint64_t
+ 				now = mach_absolute_time();
+ 			}
+ 
++			if (timer->trace) {
++				uint64_t ahead = expire_time > now ? mkt_us(expire_time - now) : 0;
++				bool never = ahead > MKT_FAR_US;
++				uint64_t lee = mkt_us(mk_leeway);
++				boolean_t rl = FALSE;
++				uint64_t slop = mkt_noleeway ? 0 : mkt_us(timer_call_slop(expire_time, now,
++				    (mk_timer_flags & MK_TIMER_CRITICAL) ? THREAD_CALL_DELAY_USER_CRITICAL : THREAD_CALL_DELAY_USER_NORMAL,
++				    current_thread(), &rl));
++				uint64_t tid = thread_tid(current_thread());
++				bool ev = false;
++
++				timer->trace_cont = (mk_timer_flags & MK_TIMER_CONTINUOUS) != 0;
++				timer->trace_deadline = expire_time;
++				timer->trace_tid = tid;
++				timer->trace_ahead_us = ahead;
++				timer->trace_cpu = cpu_number();
++				simple_lock(&mkt_lock, LCK_GRP_NULL);
++				mkt_arms++;
++				if (never) {
++					mkt_far++;
++					ahead = 0;
++				}
++				mkt_ahead_sum += ahead;
++				if (ahead > mkt_ahead_max) {
++					mkt_ahead_max = ahead;
++				}
++				mkt_lee_sum += lee;
++				mkt_slop_sum += slop;
++				if (ahead > MKT_AHEAD_US) {
++					mkt_over20++;
++					if (mkt_arms_log && mkt_ev_arm < MKT_MAX_EVENTS) {
++						mkt_ev_arm++;
++						ev = true;
++					}
++				}
++				simple_unlock(&mkt_lock);
++				if (ev) {
++					mkt_event("mkt: %s tid %llu arm at %llu.%03llu s for +%llu ms (leeway %llu us, slop %llu us)\n",
++					    tid, mach_absolute_time(), ahead / 1000, lee, slop);
++				}
++			}
++
+ 			if (expire_time > now) {
+ 				uint32_t tcflags = THREAD_CALL_DELAY_USER_NORMAL;
+ 
+@@ -296,6 +560,13 @@ mk_timer_arm_trap_internal(mach_port_name_t name, uint64_t expire_time, uint64_t
+ 					tcflags |= THREAD_CALL_DELAY_LEEWAY;
+ 				}
+ 
++				if (timer->trace && mkt_noleeway) {
++					/* no leeway, and urgency SYS_CRITICAL: timer_call_slop adds no coalescing slop */
++					tcflags &= ~(THREAD_CALL_DELAY_LEEWAY | THREAD_CALL_DELAY_URGENCY_MASK);
++					tcflags |= THREAD_CALL_DELAY_SYS_CRITICAL;
++					mk_leeway = 0;
++				}
++
+ 				if (!thread_call_enter_delayed_with_leeway(
+ 					    &timer->mkt_thread_call, NULL,
+ 					    expire_time, mk_leeway, tcflags)) {
+@@ -377,6 +648,11 @@ mk_timer_cancel_trap(
+ 			armed_time = thread_call_get_armed_deadline(&timer->mkt_thread_call);
+ 			if (thread_call_cancel(&timer->mkt_thread_call)) {
+ 				timer->active--;
++				if (timer->trace) {
++					simple_lock(&mkt_lock, LCK_GRP_NULL);
++					mkt_cancels++;
++					simple_unlock(&mkt_lock);
++				}
+ 			}
+ 			timer->is_armed = false;
+ 		}
 diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
 --- a/osfmk/kern/sched.h
 +++ b/osfmk/kern/sched.h
@@ -970,7 +1329,29 @@ diff --git a/osfmk/kern/sched_common.c b/osfmk/kern/sched_common.c
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -2109,6 +2109,7 @@ sched_vm_group_maintenance(void)
+@@ -786,6 +786,7 @@ load_shift_init(void)
+ 	}
+ }
+ 
++extern uint32_t hk_wake_fix;
+ static void
+ preempt_pri_init(void)
+ {
+@@ -798,6 +799,13 @@ preempt_pri_init(void)
+ 	for (int i = BASEPRI_PREEMPT; i <= MAXPRI; ++i) {
+ 		bitmap_set(p, i);
+ 	}
++
++	if (hk_wake_fix) {
++		/* hakios, wake_fix=1: kernel priorities 80..91 preempt a running lower thread at once, as 47..79 and 92+ do */
++		for (int i = MINPRI_KERNEL; i < BASEPRI_PREEMPT; ++i) {
++			bitmap_set(p, i);
++		}
++	}
+ }
+ 
+ #endif /* CONFIG_SCHED_TIMESHARE_CORE */
+@@ -2109,6 +2117,7 @@ sched_vm_group_maintenance(void)
  #define SCHED_AVOID_CPU0 0
  #endif
  
@@ -978,7 +1359,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  int sched_avoid_cpu0 = SCHED_AVOID_CPU0;
  int sched_backup_cpu_timeout_count = 5; /* The maximum number of 10us delays to wait before using a backup cpu */
  int sched_rt_n_backup_processors = SCHED_DEFAULT_BACKUP_PROCESSORS;
-@@ -2150,6 +2151,7 @@ bool
+@@ -2150,6 +2159,7 @@ bool
  sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
  {
  	processor_t ast_processor = NULL;
@@ -986,7 +1367,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  
  #if (DEVELOPMENT || DEBUG)
  	if (__improbable(sched_smt_balance == 0)) {
-@@ -2158,7 +2160,39 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
+@@ -2158,7 +2168,39 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
  #endif
  
  	assert(cprocessor == current_processor());
@@ -1027,7 +1408,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  		goto smt_balance_exit;
  	}
  
-@@ -2173,7 +2207,6 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
+@@ -2173,7 +2215,6 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
  
  	processor_t sprocessor;
  
@@ -1035,7 +1416,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  	uint64_t running_secondary_map = (cpset->cpu_state_map[PROCESSOR_RUNNING] &
  	    ~cpset->primary_map);
  	for (int cpuid = lsb_first(running_secondary_map); cpuid >= 0; cpuid = lsb_next(running_secondary_map, cpuid)) {
-@@ -2578,6 +2611,10 @@ thread_select(thread_t          thread,
+@@ -2578,6 +2619,10 @@ thread_select(thread_t          thread,
  
  #if CONFIG_SCHED_SMT
  		bool needs_smt_rebalance = !is_yielding && thread->sched_pri < BASEPRI_RTQUEUES && processor->processor_primary != processor;
@@ -1046,7 +1427,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  #endif /* CONFIG_SCHED_SMT */
  
  		bool affinity_mismatch   = thread->affinity_set != AFFINITY_SET_NULL && thread->affinity_set->aset_pset != pset;
-@@ -2727,7 +2764,7 @@ pick_new_rt_thread:
+@@ -2727,7 +2772,7 @@ pick_new_rt_thread:
  				clear_pending_AST_bits(pset, processor, select_outcome);
  
  #if CONFIG_SCHED_SMT
@@ -1055,7 +1436,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  					processor_t sprocessor = processor->processor_secondary;
  					if ((sprocessor->state == PROCESSOR_RUNNING) || (sprocessor->state == PROCESSOR_DISPATCHING)) {
  						ipi_type = sched_ipi_action(sprocessor, NULL, SCHED_IPI_EVENT_SMT_REBAL);
-@@ -2800,7 +2837,8 @@ send_followup_ipi_before_idle:
+@@ -2800,7 +2845,8 @@ send_followup_ipi_before_idle:
  			}
  
  #if CONFIG_SCHED_SMT
@@ -1065,7 +1446,146 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  				/* secondary can only run realtime thread */
  				if (select_outcome == IDLE_NONE) {
  					select_outcome = IDLE_SMT_PAIR_REALTIME;
-@@ -3428,6 +3466,24 @@ thread_csw_callout(
+@@ -2981,6 +3027,127 @@ send_followup_ipi_before_idle:
+ 	return processor->idle_thread;
+ }
+ 
++/*
++ * hakios, boot-arg wake_trace=1: a thread of sched_pri >= 80 that was made runnable and waited more than 2 ms for a
++ * processor is logged once (cap 300 lines): processor_setrun() leaves a note (hashed by thread) with what ran on the
++ * processor it chose, whether an IPI went, the setrun options, and thread_invoke() prints it when the thread finally runs,
++ * with when the target's cpu_signal_handler() and ast_taken_*() last ran after the wake (hk_wt_ipi_at/hk_wt_ast_at).
++ *
++ * Boot-arg wake_fix=1 (default on; wake_fix=0 off): the kernel priorities 80-91 (BASEPRI_KERNEL up to just below BASEPRI_PREEMPT) are
++ * "urgent" like stock's 47-79 and 92+. Stock leaves them non-urgent: a woken kernel thread of pri 81 raises only a
++ * non-urgent AST_PREEMPT on the cpu running a lower thread, which a user thread in the kernel, or one under a lock, takes
++ * only at its return to user or at the 50 us non-urgent timer, so it waits milliseconds. See preempt_pri_init().
++ */
++#define HK_WT_MIN_PRI   80
++#define HK_WT_MIN_US    2000
++#define HK_WT_MAX_LINES 300
++#define HK_WT_NOTES     256
++extern void loader_log_line(const char *line);
++TUNABLE(uint32_t, hk_wake_trace, "wake_trace", 0);
++TUNABLE(uint32_t, hk_wake_fix, "wake_fix", 1);
++uint64_t hk_wt_ipi_at[MAX_CPUS];        /* the last SGI handled on the cpu (hk_wake_trace only) */
++uint64_t hk_wt_ast_at[MAX_CPUS];        /* the last ast_taken_user/kernel on the cpu */
++static _Atomic uint32_t hk_wt_lines;
++static struct hk_wt_note {
++	thread_t        thread;         /* the thread this note is about (compared, never dereferenced) */
++	uint64_t        when;           /* mach_absolute_time() at processor_setrun */
++	uint64_t        run_tid;
++	char            run_name[20];
++	int             run_pri;
++	int             run_pcnt;       /* preemption count of the running thread */
++	int             pstate;         /* processor->state */
++	int             ipi;            /* sched_ipi_type_t */
++	int             action;         /* 0: eExitIdle, 1: eInterruptRunning, 2: eDoNothing */
++	int             preempt;        /* preempt ASTs asked for */
++	int             options;        /* sched_options_t of the setrun */
++	int             local;          /* the processor is the one that woke it */
++	int             from_cpu;
++	int             target;         /* the cpu chosen */
++	int             urgent_pending; /* pset pending_AST_URGENT bit for it, after the IPI decision */
++} hk_wt_notes[HK_WT_NOTES];
++
++static inline struct hk_wt_note *
++hk_wt_slot(thread_t thread)
++{
++	return &hk_wt_notes[((uintptr_t)thread >> 6) % HK_WT_NOTES];
++}
++
++static void
++hk_wt_note_setrun(processor_t processor, thread_t thread, int action, int ipi_type, int preempt, int options)
++{
++	struct hk_wt_note *n = hk_wt_slot(thread);
++	thread_t run = processor->active_thread;
++
++	n->thread = thread;
++	n->when = mach_absolute_time();
++	n->run_tid = run ? thread_tid(run) : 0;
++	n->run_pri = processor->current_pri;
++	n->run_pcnt = run ? (int)run->machine.preemption_count : -1;
++	strlcpy(n->run_name, (run && get_threadtask(run)) ? task_best_name(get_threadtask(run)) : "?", sizeof(n->run_name));
++	n->pstate = processor->state;
++	n->ipi = ipi_type;
++	n->action = action;
++	n->preempt = preempt;
++	n->options = options;
++	n->local = (processor == current_processor());
++	n->from_cpu = cpu_number();
++	n->target = processor->cpu_id;
++	n->urgent_pending = bit_test(processor->processor_set->pending_AST_URGENT_cpu_mask, processor->cpu_id);
++}
++
++/* microseconds from the wake to t on a cpu, or -1 if t is not after the wake */
++static int64_t
++hk_wt_after(uint64_t woke, uint64_t t)
++{
++	uint64_t ns;
++
++	if (t < woke) {
++		return -1;
++	}
++	absolutetime_to_nanoseconds(t - woke, &ns);
++	return (int64_t)(ns / 1000);
++}
++
++static void
++hk_wt_check_run(thread_t thread, uint64_t ctime)
++{
++	struct hk_wt_note *n = hk_wt_slot(thread);
++	bool have = (n->thread == thread && n->when <= ctime);
++	uint64_t woke = have ? n->when : thread->last_made_runnable_time;
++	uint64_t waited_us;
++	char line[400];
++
++	if (woke == 0 || woke > ctime) {
++		return;
++	}
++	absolutetime_to_nanoseconds(ctime - woke, &waited_us);
++	waited_us /= 1000;
++	if (waited_us < HK_WT_MIN_US || os_atomic_load(&hk_wt_lines, relaxed) >= HK_WT_MAX_LINES ||
++	    os_atomic_inc_orig(&hk_wt_lines, relaxed) >= HK_WT_MAX_LINES) {
++		return;
++	}
++	if (have) {
++		snprintf(line, sizeof(line),
++		    "wake: tid %llu (%s base %d mode %d) pri %d waited %llu us on cpu %d (running %s tid %llu pri %d; ipi %s (%d); "
++		    "target cpu %d, was state %d, woken by cpu %d%s, action %d, preempt 0x%x, options 0x%x, running preempt count %d, "
++		    "urgent pending %d; target cpu: IPI handled +%lld us, AST taken +%lld us)\n",
++		    thread_tid(thread), get_threadtask(thread) ? task_best_name(get_threadtask(thread)) : "?", thread->base_pri,
++		    thread->sched_mode, thread->sched_pri, waited_us, cpu_number(), n->run_name, n->run_tid, n->run_pri,
++		    n->ipi != SCHED_IPI_NONE ? "Y" : "N", n->ipi, n->target, n->pstate, n->from_cpu,
++		    n->local ? " (local)" : "", n->action, n->preempt, n->options, n->run_pcnt, n->urgent_pending,
++		    hk_wt_after(woke, hk_wt_ipi_at[n->target]), hk_wt_after(woke, hk_wt_ast_at[n->target]));
++	} else {
++		processor_t chosen = thread->chosen_processor;
++		snprintf(line, sizeof(line),
++		    "wake: tid %llu (%s base %d mode %d) pri %d waited %llu us on cpu %d (no setrun note: queued by another path, handoff "
++		    "or note overwritten; chosen cpu %d, bound %d)\n",
++		    thread_tid(thread), get_threadtask(thread) ? task_best_name(get_threadtask(thread)) : "?", thread->base_pri,
++		    thread->sched_mode, thread->sched_pri, waited_us, cpu_number(), chosen != PROCESSOR_NULL ? (int)chosen->cpu_id : -1,
++		    thread->bound_processor != PROCESSOR_NULL ? (int)thread->bound_processor->cpu_id : -1);
++	}
++	loader_log_line(line);
++}
++
+ /*
+  * thread_invoke
+  *
+@@ -3021,6 +3188,10 @@ thread_invoke(
+ 	commpage_update_mach_approximate_time(ctime);
+ #endif
+ 
++	if (__improbable(hk_wake_trace) && thread->sched_pri >= HK_WT_MIN_PRI && !(thread->state & TH_IDLE)) {
++		hk_wt_check_run(thread, ctime);
++	}
++
+ 	if (ctime < thread->last_made_runnable_time) {
+ 		panic("Non-monotonic time: invoke at 0x%llx, runnable at 0x%llx",
+ 		    ctime, thread->last_made_runnable_time);
+@@ -3428,6 +3599,24 @@ thread_csw_callout(
  }
  
  
@@ -1090,7 +1610,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  /*
   *	thread_dispatch:
   *
-@@ -3632,6 +3688,7 @@ thread_dispatch(
+@@ -3632,6 +3821,7 @@ thread_dispatch(
  			}
  
  			thread->computation_metered += (processor->last_dispatch - thread->computation_epoch);
@@ -1098,6 +1618,17 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  
  			if (!(thread->state & TH_WAIT)) {
  				/*
+@@ -4634,6 +4824,10 @@ processor_setrun(
+ 		}
+ 	}
+ 
++	if (__improbable(hk_wake_trace) && thread->sched_pri >= HK_WT_MIN_PRI) {
++		hk_wt_note_setrun(processor, thread, (int)ipi_action, (int)ipi_type, (int)preempt, (int)options);
++	}
++
+ 	pset_unlock(pset);
+ 	sched_ipi_perform(processor, ipi_type);
+ 
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
