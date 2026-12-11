@@ -227,12 +227,18 @@ spare_from_watchdog(id self, SEL selector, id watchdog, id process, id reason)
 }
 
 static bool
-software_metal(void)
+boot_arg(const char *word)
 {
 	char args[1024] = "";
 	size_t size = sizeof(args) - 1;
 
-	return sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "rwa_software=1") != NULL;
+	return sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, word) != NULL;
+}
+
+static bool
+software_metal(void)
+{
+	return boot_arg("rwa_software=1");
 }
 
 /* the classes FrontBoard makes a watchdog's delegate, looked at first: asking the runtime for every class
@@ -636,6 +642,13 @@ poster_init(void)
 		    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
 		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), later, NULL, watchdogs_off_later);
 		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), later, NULL, watchdogs_off_later);
+	}
+
+	/* boot-arg poster_hero=1: the hero poster as on an iPhone (Mercury, drawn with Metal: give MercuryPoster the device with
+	 * metal_procs). It is chosen only when the lock screen is set up for the first time (a new /private/var). */
+	if (boot_arg("poster_hero=1")) {
+		say("hakios: PosterBoard: poster_hero=1, the hero poster left as iOS chooses it\n");
+		return;
 	}
 
 	Method initial = method_of("PBFInitialPosterHelper", true, "initialPosterConfigurationsWithModelCoordinatorProvider:role:", "@@:@@");
