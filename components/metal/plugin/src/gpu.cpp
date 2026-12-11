@@ -365,7 +365,7 @@ uint64_t poolBytes() {
 std::chrono::seconds poolSeconds() {
     static const long v = [] {
         const char* e = getenv("HAKIOS_METAL_TEXPOOL_SECONDS");
-        return e != nullptr && e[0] != 0 ? strtol(e, nullptr, 0) : (windowServerProcess() ? 30L : 4L);   // (the window server: Control Center's backdrops come back every few seconds)
+        return e != nullptr && e[0] != 0 ? strtol(e, nullptr, 0) : 4L;   // (30 s in the window server, 2026-12-11: smoother in ui_bench, but by hand the widget extensions were killed 3x as often and home swipes stuttered)
     }();
     return std::chrono::seconds(v);
 }
