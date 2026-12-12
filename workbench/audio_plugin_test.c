@@ -156,6 +156,34 @@ CFStringGetCStringPtr(CFStringRef string, UInt32 encoding)
 	return (const char *)string;
 }
 
+static Boolean
+CFStringGetCString(CFStringRef string, char *buffer, long size, UInt32 encoding)
+{
+	(void)encoding;
+	if (size <= 0) {
+		return 0;
+	}
+	snprintf(buffer, (size_t)size, "%s", (const char *)string);
+	return 1;
+}
+
+/* the kernel's boot-args (kern.bootargs), as the scenario sets them */
+static char test_boot_args[256];
+
+static int
+sysctlbyname(const char *name, void *old, size_t *old_size, void *new_value, size_t new_size)
+{
+	(void)new_value;
+	(void)new_size;
+	if (strcmp(name, "kern.bootargs") != 0 || *old_size < strlen(test_boot_args) + 1) {
+		errno = ENOENT;
+		return -1;
+	}
+	memcpy(old, test_boot_args, strlen(test_boot_args) + 1);
+	*old_size = strlen(test_boot_args) + 1;
+	return 0;
+}
+
 /* the Mach clock: Apple's arm64 timebase (24 MHz: 125/3 ns a tick), at whatever the scenario says */
 typedef struct {
 	uint32_t numer, denom;
@@ -388,12 +416,180 @@ scenario_speaker_and_actuator(void)
 	CHECK(times_said("hakios: audio: playing\n") == 1, "said to play %u times", times_said("hakios: audio: playing\n"));
 }
 
+/*
+ * Who runs I/O: a client the HAL has added is named at its device's start and stop by its bundle identifier, each device
+ * once for however many clients share its I/O, and its cycles are counted once a cycle however many streams the cycle has
+ * (the speaker's output and input). With audio_report=0 none of it is said, and the speaker still says it plays.
+ */
+static void
+scenario_io_told(void)
+{
+	AudioServerPlugInDriverRef d = plugin();
+	AudioServerPlugInClientInfo app = { .mClientID = 7, .mBundleID = CFSTR("com.apple.Preferences") };
+	AudioServerPlugInIOCycleInfo cycle;
+	static int16_t samples[2 * 256];
+
+	memset(&cycle, 0, sizeof(cycle));
+	CHECK((*d)->AddDeviceClient(d, OBJECT_HAWKING, &app) == 0, "a client added");
+	CHECK((*d)->StartIO(d, OBJECT_HAWKING, 7) == 0, "Hawking starts");
+	CHECK((*d)->StartIO(d, OBJECT_HAWKING, 8) == 0, "Hawking starts again, for another client");
+	for (int i = 0; i < 4; i++) {
+		cycle.mIOCycleCounter = (UInt64)i;
+		now_ticks += 256 * 500;
+		CHECK((*d)->DoIOOperation(d, OBJECT_HAWKING, OBJECT_HAWKING_INPUT, 7, kAudioServerPlugInIOOperationReadInput, 256, &cycle,
+		    samples, NULL) == 0, "Hawking's input");
+	}
+	for (int i = 0; i < 3; i++) {
+		cycle.mIOCycleCounter = (UInt64)i;
+		CHECK((*d)->DoIOOperation(d, OBJECT_SPEAKER, OBJECT_SPEAKER_INPUT, 7, kAudioServerPlugInIOOperationReadInput, 256, &cycle,
+		    samples, NULL) == 0, "the speaker's input");
+		CHECK((*d)->DoIOOperation(d, OBJECT_SPEAKER, OBJECT_SPEAKER_OUTPUT, 7, kAudioServerPlugInIOOperationWriteMix, 256, &cycle,
+		    samples, NULL) == 0, "the speaker's mix");
+	}
+	CHECK(devices[1].cycles == 4 && devices[1].frames == 256, "Hawking: %llu cycles of %u frames",
+	    (unsigned long long)devices[1].cycles, devices[1].frames);
+	CHECK(devices[0].cycles == 3, "the speaker: %llu cycles (its input and output are one cycle)",
+	    (unsigned long long)devices[0].cycles);
+	CHECK((*d)->StopIO(d, OBJECT_HAWKING, 8) == 0, "one client stops");
+	CHECK((*d)->StopIO(d, OBJECT_HAWKING, 7) == 0, "the other stops");
+	CHECK((*d)->RemoveDeviceClient(d, OBJECT_HAWKING, &app) == 0, "the client removed");
+	CHECK(times_said("hakios: audio: Hawking I/O starts (com.apple.Preferences)\n") == 1, "the start told once, named");
+	CHECK(strstr(said_text, "hakios: audio: Hawking I/O stops after 0.02 s, 4 cycles of 256 frames (com.apple.Preferences)\n") !=
+	    NULL, "the stop told, named, with its cycles");
+	CHECK(times_said(" I/O stops after ") == 1, "one stop told: %u", times_said(" I/O stops after "));
+}
+
+/*
+ * The five-second report, from its own thread: a window with I/O in it is one line with each running device's cycles,
+ * and the thread goes back to sleep when the last device stops (one more line for that window, none after it).
+ */
+static void
+scenario_io_report(void)
+{
+	AudioServerPlugInDriverRef d = plugin();
+	static int16_t samples[2 * 512];
+	unsigned lines;
+
+	CHECK((*d)->StartIO(d, OBJECT_ACTUATOR, 3) == 0, "the actuator starts");
+	for (int i = 0; i < 50; i++) {
+		CHECK((*d)->DoIOOperation(d, OBJECT_ACTUATOR, OBJECT_ACTUATOR_OUTPUT, 3, kAudioServerPlugInIOOperationWriteMix, 512, NULL,
+		    samples, NULL) == 0, "the actuator's mix");
+	}
+	usleep(5300 * 1000);
+	pthread_mutex_lock(&report_lock);
+	lines = times_said("hakios: audio: in ");
+	pthread_mutex_unlock(&report_lock);
+	CHECK(lines == 1, "%u report lines after 5.3 s", lines);
+	CHECK(strstr(said_text, " Actuator 50 cycles of 512 frames, the audio server's CPU ") != NULL, "the report's counts");
+	CHECK((*d)->StopIO(d, OBJECT_ACTUATOR, 3) == 0, "the actuator stops");
+	usleep(5300 * 1000);
+	pthread_mutex_lock(&report_lock);
+	lines = times_said("hakios: audio: in ");
+	pthread_mutex_unlock(&report_lock);
+	CHECK(lines == 1, "%u report lines after a window without cycles", lines);
+}
+
+static void
+scenario_io_not_told(void)
+{
+	AudioServerPlugInDriverRef d = plugin();
+
+	strcpy(test_boot_args, "debug=0x8 audio_report=0 cpus=8");
+	CHECK((*d)->StartIO(d, OBJECT_SPEAKER, 1) == 0, "the speaker starts");
+	CHECK((*d)->StartIO(d, OBJECT_HAWKING, 1) == 0, "Hawking starts");
+	CHECK((*d)->StopIO(d, OBJECT_HAWKING, 1) == 0, "Hawking stops");
+	CHECK((*d)->StopIO(d, OBJECT_SPEAKER, 1) == 0, "the speaker stops");
+	CHECK(strstr(said_text, " I/O st") == NULL, "nothing told with audio_report=0");
+	CHECK(times_said("hakios: audio: playing\n") == 1, "the speaker still says it plays");
+}
+
+/* CanBeDefaultDevice answers for the scope asked (audio_defscope=0: the old answer, the output's, for either scope) */
+static UInt32
+can_default(AudioServerPlugInDriverRef d, AudioObjectID object, UInt32 scope)
+{
+	AudioObjectPropertyAddress a = { kAudioDevicePropertyDeviceCanBeDefaultDevice, scope, 0 };
+	UInt32 value = 99, size = 0;
+
+	if ((*d)->GetPropertyData(d, object, 0, &a, 0, NULL, sizeof(value), &size, &value) != 0 || size != sizeof(value)) {
+		return 99;
+	}
+	return value;
+}
+
+static void
+scenario_default_scope(void)
+{
+	AudioServerPlugInDriverRef d;
+
+	strcpy(test_boot_args, "debug=0x8 audio_calls=0");
+	d = plugin();
+	CHECK(can_default(d, OBJECT_SPEAKER, kAudioObjectPropertyScopeOutput) == 1, "the speaker can be the default output");
+	CHECK(can_default(d, OBJECT_SPEAKER, kAudioObjectPropertyScopeInput) == 0, "the speaker's dummy input is no default input");
+	CHECK(can_default(d, OBJECT_HAWKING, kAudioObjectPropertyScopeInput) == 0, "Hawking's silent input is no default input");
+	CHECK(can_default(d, OBJECT_SPEAKER, kAudioObjectPropertyScopeGlobal) == 1, "the global scope: the old answer");
+	CHECK(can_default(d, OBJECT_HAWKING, kAudioObjectPropertyScopeOutput) == 0, "Hawking has no output to default");
+	CHECK(can_default(d, OBJECT_CODEC, kAudioObjectPropertyScopeInput) == 1, "the codec can be a default input");
+}
+
+static void
+scenario_default_scope_off(void)
+{
+	AudioServerPlugInDriverRef d;
+
+	strcpy(test_boot_args, "debug=0x8 audio_calls=0 audio_defscope=0");
+	d = plugin();
+	CHECK(can_default(d, OBJECT_SPEAKER, kAudioObjectPropertyScopeInput) == 1, "audio_defscope=0: the old answer (output's)");
+	CHECK(can_default(d, OBJECT_HAWKING, kAudioObjectPropertyScopeInput) == 0, "audio_defscope=0: Hawking, the old answer");
+	CHECK(can_default(d, OBJECT_CODEC, kAudioObjectPropertyScopeInput) == 0, "audio_defscope=0: the codec, the old answer");
+}
+
+/*
+ * The calls report: a busy window of property calls is one line from the counting thread, the counts first, the busiest
+ * property named, the whole line ended even when the top list is long (8 selectors asked, 6 told); a quiet one says nothing.
+ */
+static void
+scenario_calls(void)
+{
+	AudioServerPlugInDriverRef d = plugin();
+	unsigned lines;
+	const char *line, *end;
+
+	for (int i = 0; i < 300; i++) {
+		CHECK(can_default(d, OBJECT_SPEAKER, kAudioObjectPropertyScopeOutput) == 1, "the speaker can be the default output");
+	}
+	for (UInt32 k = 0; k < 8; k++) {
+		AudioObjectPropertyAddress a = { kAudioDevicePropertyDeviceCanBeDefaultDevice, 'sco0' + k, 0 };
+
+		(void)(*d)->HasProperty(d, OBJECT_CODEC, 0, &a);
+	}
+	usleep(5300 * 1000);
+	pthread_mutex_lock(&calls_lock);
+	lines = times_said("hakios: audio: calls in 5 s: ");
+	line = strstr(said_text, "hakios: audio: calls in 5 s: zts 0 will-do 0 start 0 stop 0, 608 property (top: obj 2 'dflt' scope 'outp' ");
+	end = line != NULL ? strchr(line, '\n') : NULL;
+	pthread_mutex_unlock(&calls_lock);
+	CHECK(lines == 1, "%u calls lines after a busy window", lines);
+	CHECK(line != NULL, "the calls line, the counts first: %s", said_text);
+	CHECK(end != NULL && end[-1] == ')', "the calls line ended");
+	usleep(5300 * 1000);
+	pthread_mutex_lock(&calls_lock);
+	lines = times_said("hakios: audio: calls in 5 s: ");
+	pthread_mutex_unlock(&calls_lock);
+	CHECK(lines == 1, "%u calls lines after a quiet window", lines);
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "volume", scenario_volume },
 		{ "speaker_and_actuator", scenario_speaker_and_actuator },
+		{ "io_told", scenario_io_told },
+		{ "io_not_told", scenario_io_not_told },
+		{ "io_report", scenario_io_report },
+		{ "default_scope", scenario_default_scope },
+		{ "default_scope_off", scenario_default_scope_off },
+		{ "calls", scenario_calls },
 	};
 
 	if (argc < 2) {

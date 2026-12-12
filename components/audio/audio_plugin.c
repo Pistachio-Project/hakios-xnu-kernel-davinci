@@ -214,6 +214,15 @@ struct device {
 	/* its clock, running while anybody does I/O */
 	unsigned running;               /* how many clients have started I/O */
 	UInt64 anchor;                  /* mach_absolute_time() when the first of them did (read and written atomically) */
+	/*
+	 * What its I/O has done, for the lines at its start and stop and the five-second report (see io_reporter()):
+	 * written by the HAL's real-time thread for this device only, read elsewhere with relaxed atomics -- a count a
+	 * cycle late is of no matter there, and the real-time thread takes no lock for it.
+	 */
+	UInt64 cycles;                  /* I/O cycles since the plug-in was loaded */
+	UInt64 last_cycle;              /* the HAL's own counter of the cycle last counted, plus one (0: none yet) */
+	UInt32 frames;                  /* the frames of the last cycle: the I/O buffer the HAL chose for this device */
+	UInt64 cycles_at_start;         /* `cycles' when the first client started (for the line at the stop) */
 };
 
 #define MIC_SOURCE              'imic'
@@ -383,6 +392,10 @@ release(__unused void *driver)
 	return 1;
 }
 
+static void calls_start(void);
+static bool default_scoped(void);
+static UInt64 call_zts, call_will_do, call_start, call_stop;    /* relaxed atomics */
+
 static OSStatus
 initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef the_host)
 {
@@ -393,6 +406,7 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / HAKIOS_AUDIO_RATE;
 	sink = open(HAKIOS_AUDIO_DEVICE, O_WRONLY);
 	say("hakios: audio: the speaker is with the HAL (%s: %s)\n", HAKIOS_AUDIO_DEVICE, sink < 0 ? strerror(errno) : "open");
+	calls_start();
 	return 0;
 }
 
@@ -409,34 +423,159 @@ destroy_device(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectI
 	return kAudioHardwareUnsupportedOperationError;
 }
 
+/* The kernel's boot-args, read once (kern.bootargs: what the loader gave the kernel). */
+static char boot_args_text[700];
+static pthread_once_t boot_args_once = PTHREAD_ONCE_INIT;
+
+static void
+boot_args_read(void)
+{
+	size_t size = sizeof(boot_args_text) - 1;
+
+	if (sysctlbyname("kern.bootargs", boot_args_text, &size, NULL, 0) != 0) {
+		boot_args_text[0] = '\0';
+	}
+	boot_args_text[sizeof(boot_args_text) - 1] = '\0';
+}
+
+static const char *
+boot_args(void)
+{
+	pthread_once(&boot_args_once, boot_args_read);
+	return boot_args_text;
+}
+
 static int haptic_trace = -1;    /* haptic_trace=1 in the boot-args: the hops' times, in microseconds of mach time as the kernel's now_us() */
 
 static bool
 trace_on(void)
 {
 	if (haptic_trace < 0) {
-		char args[700] = "";
-		size_t size = sizeof(args) - 1;
+		const char *args = boot_args();
 
-		haptic_trace = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "haptic_trace=1") != NULL;
+		haptic_trace = strstr(args, "haptic_trace=1") != NULL;
 	}
 	return haptic_trace > 0;
 }
 
-/* (haptic_trace=1: which process opens the actuator or the speaker: who plays what) */
-static OSStatus
-device_client(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, const AudioServerPlugInClientInfo *client)
-{
-	if ((object == OBJECT_ACTUATOR || object == OBJECT_SPEAKER) && client != NULL && trace_on()) {
-		char bundle[96] = "?";
+/*
+ * Who does I/O on which device, and what it costs the audio server. On the Mi 9T (logs/012634, a hands-on run) the audio
+ * server (audiomxd, which this plug-in lives in) took 1.3 to 2.3 s of a big core's time every 5 s at real-time ("FIX")
+ * priority for minutes, crashed on a watchdog of its own (a CoreMedia FigXPC server that did not answer), and did the same
+ * again after its restart -- and nothing in the log said which device's I/O was running: only the speaker's start ("playing"),
+ * the microphone's and the actuator's first sound were ever said, and the device "Hawking" (the iPhone's flicker sensor
+ * input, which the camera's flicker detector records from: H10ISP FlickerDetector in the shared cache) says nothing at all.
+ * A run before (logs/235754) gives the price of a running speaker and actuator: about 1 ms of the server's time per I/O
+ * cycle of 256 frames -- some 190 cycles a second, 20% of a big core --, nearly all of it in Darwin's own processing chains
+ * (the iPhone's speaker and actuator tunings), not here: what this plug-in does in a cycle is a copy and, for the speaker, one
+ * write() that never waits.
+ *
+ * So, unless the boot-args turn it off (below; and nothing of this is said when no I/O runs, as in the scripted runs):
+ *   - each device's I/O start and stop is a line, with the client that started it named by its bundle identifier (the HAL
+ *     tells us the clients as they come, AddDeviceClient(); the pid it gives is its own proxy's) and, at the stop, how
+ *     long it ran, how many cycles and of how many frames -- at most START_LINES of them, then a line that says the rest is
+ *     not told (a keyboard's clicks start and stop the speaker once a key)
+ *   - while any device's I/O runs, a line every 5 s from a thread of its own (not the real-time one, which no longer
+ *     writes to the log at all): each device's cycles and frames a cycle in those 5 s, the audio server's CPU time in
+ *     them (getrusage) and how much of it was spent in this plug-in's I/O calls -- which is the part this file could
+ *     make cheaper. That line replaces the actuator's "io cycles" line, which the real-time thread wrote itself.
+ * audio_report=0: none of these lines, and the five-second thread is not started (the old "io cycles" line, which the actuator's
+ * real-time thread wrote, is gone either way).
+ */
+static int report_on = -1;
 
-		if (client->mBundleID != NULL) {
-			(void)CFStringGetCString(client->mBundleID, bundle, sizeof(bundle), kCFStringEncodingUTF8);
-		}
-		/* (the pid is the audio server's own proxy's, 0: the bundle identifier is what names the program) */
-		say("hakios: audio: trace: %s client %s pid %d id %u (add or remove)\n", object == OBJECT_ACTUATOR ? "actuator" : "speaker",
-		    bundle, (int)client->mProcessID, (unsigned)client->mClientID);
+static bool
+reporting(void)
+{
+	if (report_on < 0) {
+		const char *args = boot_args();
+
+		report_on = strstr(args, "audio_report=0") == NULL;
 	}
+	return report_on > 0;
+}
+
+/* The HAL's clients, as it adds and removes them: their numbers and the bundle identifiers that name them. */
+#define CLIENTS                 48
+static struct {
+	UInt32 id;                      /* 0: a free place */
+	AudioObjectID device;
+	char bundle[64];
+} clients[CLIENTS];
+static pthread_mutex_t clients_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+client_name(UInt32 id, AudioObjectID device, char *name, size_t size)
+{
+	snprintf(name, size, "client %u", (unsigned)id);
+	pthread_mutex_lock(&clients_lock);
+	for (unsigned i = 0; i < CLIENTS; i++) {
+		if (clients[i].id == id && clients[i].device == device) {
+			snprintf(name, size, "%s", clients[i].bundle);
+			break;
+		}
+	}
+	pthread_mutex_unlock(&clients_lock);
+}
+
+/* (haptic_trace=1: which process opens the actuator or the speaker: who plays what) */
+static void
+client_trace(AudioObjectID object, const AudioServerPlugInClientInfo *client, const char *bundle, bool added)
+{
+	if ((object == OBJECT_ACTUATOR || object == OBJECT_SPEAKER) && trace_on()) {
+		/* (the pid is the audio server's own proxy's, 0: the bundle identifier is what names the program) */
+		say("hakios: audio: trace: %s client %s pid %d id %u (%s)\n", object == OBJECT_ACTUATOR ? "actuator" : "speaker",
+		    bundle, (int)client->mProcessID, (unsigned)client->mClientID, added ? "add" : "remove");
+	}
+}
+
+static OSStatus
+add_device_client(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, const AudioServerPlugInClientInfo *client)
+{
+	char bundle[64] = "?";
+
+	if (client == NULL) {
+		return 0;
+	}
+	if (client->mBundleID != NULL) {
+		(void)CFStringGetCString(client->mBundleID, bundle, sizeof(bundle), kCFStringEncodingUTF8);
+	}
+	pthread_mutex_lock(&clients_lock);
+	for (unsigned i = 0; i < CLIENTS; i++) {
+		/* the same client again takes its own place; a new one the first free (none free: not named, only numbered) */
+		if (clients[i].id == client->mClientID && clients[i].device == object) {
+			break;
+		}
+		if (clients[i].id == 0) {
+			clients[i].id = client->mClientID;
+			clients[i].device = object;
+			snprintf(clients[i].bundle, sizeof(clients[i].bundle), "%s", bundle);
+			break;
+		}
+	}
+	pthread_mutex_unlock(&clients_lock);
+	client_trace(object, client, bundle, true);
+	return 0;
+}
+
+static OSStatus
+remove_device_client(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, const AudioServerPlugInClientInfo *client)
+{
+	char bundle[64] = "?";
+
+	if (client == NULL) {
+		return 0;
+	}
+	pthread_mutex_lock(&clients_lock);
+	for (unsigned i = 0; i < CLIENTS; i++) {
+		if (clients[i].id == client->mClientID && clients[i].device == object) {
+			snprintf(bundle, sizeof(bundle), "%s", clients[i].bundle);
+			clients[i].id = 0;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&clients_lock);
+	client_trace(object, client, bundle, false);
 	return 0;
 }
 
@@ -630,7 +769,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			break;
 		case kAudioDevicePropertyDeviceCanBeDefaultDevice:
 		case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
-			WORD(d->output != 0);
+			WORD(default_scoped() && scope == kAudioObjectPropertyScopeInput ? d->object == OBJECT_CODEC : d->output != 0);
 			break;
 		case kAudioDevicePropertyDeviceIsRunning:
 			WORD(d->running != 0);
@@ -754,6 +893,186 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 }
 
 /*
+ * audio_defscope=0: the old answer to 'dflt'/'sflt' (CanBeDefaultDevice): whatever the scope, "yes" for a device that has an
+ * output stream -- so the only default-input candidate was the speaker's silent dummy input, and the codec (the real
+ * microphone) and Hawking said "no". The new one (default) answers for the scope asked: in the input scope only the codec,
+ * the one real input (the speaker's input and Hawking's are silent dummies), so nothing records from silence by default; the
+ * output and global scopes are as before. (One of the suspects of audiomxd's real-time "FIX" burn with no I/O line in the
+ * log: logs/145752, 142825, 153014. Watch for an unexpected "the microphone is listened to" line: a recorder that now starts
+ * the codec by default.)
+ */
+static int defscope_on = -1;
+
+static bool
+default_scoped(void)
+{
+	if (defscope_on < 0) {
+		const char *args = boot_args();
+
+		defscope_on = strstr(args, "audio_defscope=0") == NULL;
+	}
+	return defscope_on > 0;
+}
+
+/*
+ * audio_calls=0: no call counting and no thread for it. Otherwise (default) every HAL call into this plug-in is counted
+ * (property has/size/get/set per object, selector and scope; GetZeroTimeStamp; StartIO/StopIO; WillDoIOOperation) and
+ * a thread of its own wakes every CALLS_SECONDS and says
+ *   hakios: audio: calls in 5 s: N property (top: object 'sel' scope 'sco' kind xN, ...), zts N, will-do N, start N stop N
+ * only when a window is busy: more than CALLS_PROPS property calls, or CALLS_IO of the others, so that a quiet audio server
+ * says nothing. (The property lines "asked of object" are told once each: they never showed how often.)
+ * The counts take a mutex only in the property calls, which are not real-time; the real-time calls use relaxed atomics.
+ */
+#define CALLS_SECONDS           5
+#define CALLS_PROPS             200
+#define CALLS_IO                3000
+#define CALLS_SLOTS             128
+#define CALLS_TOP               6
+enum { CALL_HAS, CALL_SIZE, CALL_GET, CALL_SET };
+static const char *const call_kinds[] = { "has", "size", "get", "set" };
+static struct { UInt32 object, selector, scope, kind; UInt64 count; } call_slots[CALLS_SLOTS];
+static unsigned call_used;
+static UInt64 call_overflow;
+static pthread_mutex_t calls_lock = PTHREAD_MUTEX_INITIALIZER;
+static int calls_on = -1;
+
+static bool
+calling(void)
+{
+	if (calls_on < 0) {
+		const char *args = boot_args();
+
+		calls_on = strstr(args, "audio_calls=0") == NULL;
+	}
+	return calls_on > 0;
+}
+
+static void
+call_note(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32 kind)
+{
+	if (address == NULL || !calling()) {
+		return;
+	}
+	pthread_mutex_lock(&calls_lock);
+	for (unsigned i = 0; i <= call_used; i++) {
+		if (i == call_used) {
+			if (i < CALLS_SLOTS) {
+				call_slots[i].object = object;
+				call_slots[i].selector = address->mSelector;
+				call_slots[i].scope = address->mScope;
+				call_slots[i].kind = kind;
+				call_slots[i].count = 1;
+				call_used++;
+			} else {
+				call_overflow++;
+			}
+			break;
+		}
+		if (call_slots[i].object == object && call_slots[i].selector == address->mSelector &&
+		    call_slots[i].scope == address->mScope && call_slots[i].kind == kind) {
+			call_slots[i].count++;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&calls_lock);
+}
+
+static void *
+calls_reporter(__unused void *unused)
+{
+	static UInt64 before[CALLS_SLOTS];
+	UInt64 zts0 = 0, will0 = 0, start0 = 0, stop0 = 0, over0 = 0;
+
+	for (;;) {
+		struct timespec t = { CALLS_SECONDS, 0 };
+		UInt64 delta[CALLS_SLOTS], props = 0, zts, will, start, stop, over;
+		unsigned used;
+		char line[400];
+		int n;
+
+		while (nanosleep(&t, &t) != 0 && errno == EINTR) {
+		}
+		if (!calling()) {
+			return NULL;
+		}
+		pthread_mutex_lock(&calls_lock);
+		used = call_used;
+		for (unsigned i = 0; i < used; i++) {
+			delta[i] = call_slots[i].count - before[i];
+			before[i] = call_slots[i].count;
+			props += delta[i];
+		}
+		over = call_overflow - over0;
+		over0 = call_overflow;
+		props += over;
+		zts = __atomic_load_n(&call_zts, __ATOMIC_RELAXED);
+		will = __atomic_load_n(&call_will_do, __ATOMIC_RELAXED);
+		start = __atomic_load_n(&call_start, __ATOMIC_RELAXED);
+		stop = __atomic_load_n(&call_stop, __ATOMIC_RELAXED);
+		if (props > CALLS_PROPS || zts - zts0 > CALLS_IO || will - will0 > CALLS_IO || start - start0 > 20 ||
+		    stop - stop0 > 20) {
+			/* (the counts first: a line too long for the buffer loses the end of its top list, never the counts) */
+			n = snprintf(line, sizeof(line), "hakios: audio: calls in %d s: zts %llu will-do %llu start %llu stop %llu, "
+			    "%llu property (top:", CALLS_SECONDS, (unsigned long long)(zts - zts0), (unsigned long long)(will - will0),
+			    (unsigned long long)(start - start0), (unsigned long long)(stop - stop0), (unsigned long long)props);
+			for (unsigned k = 0; k < CALLS_TOP && n > 0 && n < (int)sizeof(line); k++) {
+				unsigned best = used;
+
+				for (unsigned i = 0; i < used; i++) {
+					if (delta[i] != 0 && (best == used || delta[i] > delta[best])) {
+						best = i;
+					}
+				}
+				if (best == used) {
+					break;
+				}
+				n += snprintf(line + n, sizeof(line) - (size_t)n, "%s obj %u '%c%c%c%c' scope '%c%c%c%c' %s x%llu",
+				    k != 0 ? "," : "", (unsigned)call_slots[best].object, (int)(call_slots[best].selector >> 24 & 0xff),
+				    (int)(call_slots[best].selector >> 16 & 0xff), (int)(call_slots[best].selector >> 8 & 0xff),
+				    (int)(call_slots[best].selector & 0xff), (int)(call_slots[best].scope >> 24 & 0xff),
+				    (int)(call_slots[best].scope >> 16 & 0xff), (int)(call_slots[best].scope >> 8 & 0xff),
+				    (int)(call_slots[best].scope & 0xff), call_kinds[call_slots[best].kind & 3],
+				    (unsigned long long)delta[best]);
+				delta[best] = 0;
+			}
+			if (n < 0) {
+				n = 0;
+			}
+			if (n > (int)sizeof(line) - 3) {
+				n = (int)sizeof(line) - 3;
+			}
+			memcpy(line + n, ")\n", 3);
+			n += 2;
+		} else {
+			n = -1;
+		}
+		pthread_mutex_unlock(&calls_lock);
+		/* (said with no lock held: a property call never waits behind the log) */
+		if (n > 0) {
+			(void)write(2, line, (size_t)n);      /* (not say(): its buffer is shorter than this line) */
+		}
+		zts0 = zts;
+		will0 = will;
+		start0 = start;
+		stop0 = stop;
+	}
+	return NULL;
+}
+
+static void
+calls_start(void)
+{
+	pthread_t thread;
+	pthread_attr_t attr;
+
+	/* (the boot-args are read by the thread, after its first sleep: Initialize() must not be the first to read them) */
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	pthread_create(&thread, &attr, calls_reporter, NULL);
+	pthread_attr_destroy(&attr);
+}
+
+/*
  * What the HAL (or the virtual audio device through it) asks of an object that it does not have,
  * the first times for each object, selector and scope: what a device it will not take may lack.
  */
@@ -803,6 +1122,7 @@ has_property(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, _
 	if (address == NULL) {
 		return false;
 	}
+	call_note(object, address, CALL_HAS);
 	v = property(object, address, 0, NULL);
 	if (v.size == 0 && !v.empty) {
 		unknown(object, address);
@@ -843,6 +1163,7 @@ get_property_data_size(AudioServerPlugInDriverRef driver, AudioObjectID object, 
 	if (address == NULL || size == NULL || !has_property(driver, object, client, address)) {
 		return object < OBJECT_PLUGIN || object > OBJECT_LAST ? kAudioHardwareBadObjectError : kAudioHardwareUnknownPropertyError;
 	}
+	call_note(object, address, CALL_SIZE);
 	*size = property(object, address, qualifier_size, qualifier).size;
 	return 0;
 }
@@ -868,6 +1189,7 @@ get_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		*size = sizeof(Float32);
 		return 0;
 	}
+	call_note(object, address, CALL_GET);
 	pthread_mutex_lock(&lock);
 	v = property(object, address, qualifier_size, qualifier);
 	pthread_mutex_unlock(&lock);
@@ -893,6 +1215,8 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
     const void *data)
 {
 	Boolean settable = false;
+
+	call_note(object, address, CALL_SET);
 
 	if (address == NULL || data == NULL || is_property_settable(driver, object, client, address, &settable) != 0) {
 		return kAudioHardwareUnknownPropertyError;
@@ -1058,13 +1382,167 @@ codec_read(int16_t *samples, UInt32 frames)
 
 static void haptic_open(void);
 static void haptic_stopped(void);
+static uint64_t mach_us(uint64_t t);
+
+/* ---- who runs I/O, and what it costs (see reporting()) ---------------------------------------------- */
+
+#define START_LINES             300     /* the I/O starts and stops told, in all, before they are only counted */
+#define REPORT_SECONDS          5
+static unsigned start_lines;            /* with io_lock held */
+static pthread_mutex_t report_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t report_wake = PTHREAD_COND_INITIALIZER;
+static unsigned devices_running;        /* with report_lock held: devices whose I/O runs */
+static bool reporter_started;           /* with report_lock held */
+static UInt64 own_ticks;                /* mach time spent in do_io_operation(), all devices (relaxed atomics) */
+
+static uint64_t
+cpu_us(void)
+{
+	struct rusage ru;
+
+	if (getrusage(RUSAGE_SELF, &ru) != 0) {
+		return 0;
+	}
+	return (uint64_t)(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000000 + (uint64_t)(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec);
+}
+
+static const char *
+device_name(const struct device *d)
+{
+	return d->object == OBJECT_SPEAKER ? "Speaker" : d->object == OBJECT_HAWKING ? "Hawking" :
+	       d->object == OBJECT_ACTUATOR ? "Actuator" : "Codec";
+}
+
+/*
+ * The five-second report: asleep on report_wake while no device's I/O runs, a line every REPORT_SECONDS while one does
+ * (and one more for the window in which the last stopped). Its own cost: a wake every 5 s while audio plays, nothing
+ * otherwise. Where a window's counts start from is set by the start that ends an idle stretch (io_told()), so that the
+ * cycles run before this thread is first scheduled are in its first line.
+ */
+static bool report_idle = true;         /* with report_lock held: no window open */
+static UInt64 report_cycles[DEVICES], report_own;      /* with report_lock held: the counts at the window's start */
+static uint64_t report_cpu, report_at;
+
+static void
+report_window_open(void)
+{
+	for (unsigned i = 0; i < DEVICES; i++) {
+		report_cycles[i] = __atomic_load_n(&devices[i].cycles, __ATOMIC_RELAXED);
+	}
+	report_own = __atomic_load_n(&own_ticks, __ATOMIC_RELAXED);
+	report_cpu = cpu_us();
+	report_at = mach_absolute_time();
+	report_idle = false;
+}
+
+static void *
+io_reporter(__unused void *unused)
+{
+	pthread_mutex_lock(&report_lock);
+	for (;;) {
+		struct timeval tv;
+		struct timespec until;
+		char line[320];
+		int n;
+		uint64_t now, cpu, own, cpu_before, at;
+		UInt64 before[DEVICES];
+		bool any = false;
+
+		while (report_idle) {
+			pthread_cond_wait(&report_wake, &report_lock);
+		}
+		gettimeofday(&tv, NULL);
+		until.tv_sec = tv.tv_sec + REPORT_SECONDS;
+		until.tv_nsec = (long)tv.tv_usec * 1000;
+		while (pthread_cond_timedwait(&report_wake, &report_lock, &until) == 0) {
+			/* (woken by a start or a stop: the window is still five seconds; any error ends the wait) */
+		}
+		memcpy(before, report_cycles, sizeof(before));
+		own = report_own;
+		cpu_before = report_cpu;
+		at = report_at;
+		report_window_open();
+		report_idle = devices_running == 0;
+		pthread_mutex_unlock(&report_lock);
+
+		now = report_at;
+		cpu = report_cpu;
+		own = report_own - own;
+		n = snprintf(line, sizeof(line), "hakios: audio: in %llu ms:", (unsigned long long)(mach_us(now - at) / 1000));
+		for (unsigned i = 0; i < DEVICES && n > 0 && n < (int)sizeof(line); i++) {
+			UInt64 c = report_cycles[i] - before[i];
+
+			if (c != 0) {
+				any = true;
+				n += snprintf(line + n, sizeof(line) - (size_t)n, " %s %llu cycles of %u frames,", device_name(&devices[i]),
+				    (unsigned long long)c, (unsigned)__atomic_load_n(&devices[i].frames, __ATOMIC_RELAXED));
+			}
+		}
+		if (any && n > 0 && n < (int)sizeof(line)) {
+			n += snprintf(line + n, sizeof(line) - (size_t)n, " the audio server's CPU %llu ms, %llu us of it in this plug-in's I/O\n",
+			    (unsigned long long)((cpu - cpu_before) / 1000), (unsigned long long)mach_us(own));
+			if (n > (int)sizeof(line) - 1) {
+				n = (int)sizeof(line) - 1;
+				line[n - 1] = '\n';
+			}
+			(void)write(2, line, (size_t)n);      /* (not say(): its buffer is shorter than this line) */
+		}
+		pthread_mutex_lock(&report_lock);
+	}
+	return NULL;
+}
+
+/* A device's I/O has started or stopped (with io_lock held): the line, and the report woken or started. */
+static void
+io_told(struct device *d, bool started, UInt32 client)
+{
+	char name[64];
+
+	if (!reporting()) {
+		return;
+	}
+	if (start_lines < START_LINES) {
+		client_name(client, d->object, name, sizeof(name));
+		if (started) {
+			say("hakios: audio: %s I/O starts (%s)\n", device_name(d), name);
+		} else {
+			UInt64 cycles = __atomic_load_n(&d->cycles, __ATOMIC_RELAXED) - d->cycles_at_start;
+			uint64_t ran = mach_us(mach_absolute_time() - __atomic_load_n(&d->anchor, __ATOMIC_ACQUIRE));
+
+			say("hakios: audio: %s I/O stops after %llu.%02llu s, %llu cycles of %u frames (%s)\n", device_name(d),
+			    (unsigned long long)(ran / 1000000), (unsigned long long)(ran % 1000000 / 10000), (unsigned long long)cycles,
+			    (unsigned)__atomic_load_n(&d->frames, __ATOMIC_RELAXED), name);
+		}
+	} else if (start_lines == START_LINES) {
+		say("hakios: audio: %u I/O starts and stops told: the rest are not (the five-second lines go on)\n", START_LINES);
+	}
+	start_lines += start_lines <= START_LINES;
+
+	pthread_mutex_lock(&report_lock);
+	devices_running = started ? devices_running + 1 : devices_running - (devices_running > 0);
+	if (started && report_idle) {
+		report_window_open();
+	}
+	if (!reporter_started) {
+		pthread_t thread;
+		pthread_attr_t attr;
+
+		pthread_attr_init(&attr);
+		pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+		reporter_started = pthread_create(&thread, &attr, io_reporter, NULL) == 0;
+		pthread_attr_destroy(&attr);
+	}
+	pthread_cond_broadcast(&report_wake);
+	pthread_mutex_unlock(&report_lock);
+}
 
 static OSStatus
-start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client)
+start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, UInt32 client)
 {
 	struct device *d = device_of(object);
 	bool first;
 
+	__atomic_fetch_add(&call_start, 1, __ATOMIC_RELAXED);
 	if (d == NULL || object != d->object) {
 		return kAudioHardwareBadObjectError;
 	}
@@ -1073,12 +1551,14 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 	first = d->running++ == 0;
 	if (first) {
 		__atomic_store_n(&d->anchor, mach_absolute_time(), __ATOMIC_RELEASE);
+		d->cycles_at_start = __atomic_load_n(&d->cycles, __ATOMIC_RELAXED);
 		if (d->object == OBJECT_SPEAKER) {
 			written = refused = 0;
 		}
 	}
 	pthread_mutex_unlock(&lock);
 	if (first) {
+		io_told(d, true, client);
 		/* (the speaker's: the actuator has an output too, and starting it is no reason to count the speaker's afresh) */
 		if (d->object == OBJECT_SPEAKER) {
 			say("hakios: audio: playing\n");
@@ -1095,11 +1575,12 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 }
 
 static OSStatus
-stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client)
+stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, UInt32 client)
 {
 	struct device *d = device_of(object);
 	bool last;
 
+	__atomic_fetch_add(&call_stop, 1, __ATOMIC_RELAXED);
 	if (d == NULL || object != d->object) {
 		return kAudioHardwareBadObjectError;
 	}
@@ -1108,6 +1589,7 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unus
 	last = d->running != 0 && --d->running == 0;
 	pthread_mutex_unlock(&lock);
 	if (last) {
+		io_told(d, false, client);
 		if (d->object == OBJECT_CODEC) {
 			codec_close();
 		} else if (d->object == OBJECT_ACTUATOR) {
@@ -1135,6 +1617,7 @@ get_zero_time_stamp(__unused AudioServerPlugInDriverRef driver, AudioObjectID ob
 	UInt64 now = mach_absolute_time(), anchor, periods;
 	struct device *d = device_of(object);
 
+	__atomic_fetch_add(&call_zts, 1, __ATOMIC_RELAXED);
 	if (d == NULL) {
 		return kAudioHardwareBadObjectError;
 	}
@@ -1157,6 +1640,7 @@ static OSStatus
 will_do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID object, __unused UInt32 client,
     UInt32 operation, Boolean *will_do, Boolean *in_place)
 {
+	__atomic_fetch_add(&call_will_do, 1, __ATOMIC_RELAXED);
 	*will_do = operation == kAudioServerPlugInIOOperationReadInput || operation == kAudioServerPlugInIOOperationWriteMix;
 	*in_place = true;
 	return 0;
@@ -1218,30 +1702,6 @@ haptic_stopped(void)
 	    __atomic_load_n(&haptic, __ATOMIC_ACQUIRE) >= 0 ? "" : " (no /dev/hakios-haptic: not felt)");
 }
 
-static unsigned long io_cycles, io_silent, io_speaker, io_codec;
-static uint64_t io_said;
-
-/* every 5 s while the actuator runs: its cycles and the audio server's CPU time (this plug-in is in it), from the I/O thread but for one line */
-static void
-io_report(void)
-{
-	uint64_t now = mach_absolute_time();
-	struct rusage ru;
-
-	if (io_said == 0) {
-		io_said = now;
-	}
-	if (mach_us(now - io_said) < 5000000) {
-		return;
-	}
-	io_said = now;
-	getrusage(RUSAGE_SELF, &ru);
-	say("hakios: audio: io cycles %lu (silent %lu), speaker %lu, codec %lu, cpu %llu ms\n", io_cycles, io_silent, io_speaker,
-	    io_codec,
-	    (unsigned long long)(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000 +
-	    (unsigned long long)(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1000);
-}
-
 static void
 actuator_write(const int16_t *samples, UInt32 frames, const AudioServerPlugInIOCycleInfo *cycle)
 {
@@ -1257,9 +1717,6 @@ actuator_write(const int16_t *samples, UInt32 frames, const AudioServerPlugInIOC
 	if (fd >= 0 && peak > 0) {
 		(void)write(fd, samples, (size_t)frames * 2);
 	}
-	io_cycles++;
-	io_report();
-	io_silent += peak == 0;
 	if (haptic_trace > 0 && peak > 256) {
 		uint64_t now = mach_absolute_time();
 
@@ -1285,18 +1742,36 @@ actuator_write(const int16_t *samples, UInt32 frames, const AudioServerPlugInIOC
 	}
 }
 
+/*
+ * A cycle of a device's I/O, counted once however many of its streams the cycle has (the speaker's output and input are
+ * two calls of one cycle): by the HAL's own counter of the cycle where it gives one. Only this device's real-time thread
+ * writes these; the report reads them.
+ */
+static void
+count_cycle(struct device *d, UInt32 frames, const AudioServerPlugInIOCycleInfo *cycle)
+{
+	UInt64 counter = cycle != NULL ? cycle->mIOCycleCounter + 1 : 0;
+
+	if (counter == 0 || counter != d->last_cycle) {
+		d->last_cycle = counter;
+		__atomic_store_n(&d->cycles, __atomic_load_n(&d->cycles, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+		__atomic_store_n(&d->frames, frames, __ATOMIC_RELAXED);
+	}
+}
+
 static OSStatus
 do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID object, AudioObjectID stream,
     __unused UInt32 client, UInt32 operation, UInt32 frames, const AudioServerPlugInIOCycleInfo *cycle, void *buffer,
     __unused void *secondary)
 {
-	const struct device *d = device_of(stream);
+	struct device *d = device_of(stream);
+	UInt64 began = mach_absolute_time();
 
 	if (d == NULL) {
 		return kAudioHardwareBadObjectError;
 	}
+	count_cycle(d, frames, cycle);
 	if (operation == kAudioServerPlugInIOOperationReadInput && stream == OBJECT_CODEC_INPUT) {
-		io_codec++;
 		codec_read(buffer, frames);
 	} else if (operation == kAudioServerPlugInIOOperationReadInput) {
 		/* the speaker's and Hawking's inputs: silence */
@@ -1304,18 +1779,19 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_ACTUATOR_OUTPUT) {
 		actuator_write(buffer, frames, cycle);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
-		io_speaker++;
 		/* the kernel takes it all or leaves it: this thread must not wait */
 		if (sink < 0 || write(sink, buffer, (size_t)frames * HAKIOS_AUDIO_FRAME) < 0) {
 			refused += frames;
 		}
 		written += frames;
 	}
+	(void)__atomic_fetch_add(&own_ticks, mach_absolute_time() - began, __ATOMIC_RELAXED);
 	return 0;
 }
 
 static AudioServerPlugInDriverInterface interface = {
-	NULL, query_interface, add_ref, release, initialize, create_device, destroy_device, device_client, device_client,
+	NULL, query_interface, add_ref, release, initialize, create_device, destroy_device, add_device_client,
+	remove_device_client,
 	configuration_change, configuration_change, has_property, is_property_settable, get_property_data_size,
 	get_property_data, set_property_data, start_io, stop_io, get_zero_time_stamp, will_do_io_operation,
 	begin_end_io_operation, do_io_operation, begin_end_io_operation,
