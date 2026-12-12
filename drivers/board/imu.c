@@ -84,6 +84,26 @@
  * all three axes for GYRO_STUCK reads in a row it is held stuck: hw.sensors.gyro goes back to 0, the samples carry no
  * rates any more, and the gyroscope is powered down for the rest of the run.
  *
+ * Another source for the same state: the DSP's sensors (board/adsp.c, adsp_see=2; board/sensors_see_hid.h). Many Snapdragon
+ * phones, the Mi 9T among them, have the motion chip on the sensor DSP's bus, which this file's chip cannot reach; the DSP's own
+ * sensor engine answers a client of QMI service 400 with accelerometer and gyroscope events (about 50 a second each), and
+ * adsp.c gives them here, already on Darwin's axes and in milli-g and milli-rad/s (hakios_motion_push()). Everything above is
+ * then as for a chip -- hw.sensors.orientation, .accel, .sample, .hid, .motion, .gyro, and backboardd's library gives them to
+ * Darwin as it does for a chip -- except that this file reads nothing and drives no pin. On by default
+ * where adsp.c's adsp_see is (the davinci: both 2, hakios_adsp_see_default()); elsewhere off unless a boot-arg asks for it,
+ * and adsp_see=0 or adsp_see_hid=0 turn it off:
+ *
+ *   adsp_see_hid=N  N is how far Darwin is given what the DSP's sensors say, and needs adsp_see=2 (the DSP's sensors streamed):
+ *              1 the orientation, the samples and the gyroscope's rates through backboardd's HID services (hw.sensors.hid,
+ *              .motion, .gyro 1 from the start of the run, so that backboardd's library, which waits for hw.sensors.hid
+ *              only ORIENTATION_WAIT_S after it starts, finds them; no sample is put out before the DSP's first);
+ *              2 ... and hw.sensors.direct 1: the library also puts each new orientation straight into backboardd's
+ *              BKOrientationManager (userland/userland/src/hid_rotate.h), because on Darwin 27 the orientation that
+ *              rotates the screen comes from CoreMotion, i.e. locationd, which takes it from the iPhone's motion
+ *              coprocessor and from nowhere a HID service reaches. orientation_hid=0, motion_hid=0 and gyro_hid=0 keep
+ *              their meaning (the gyroscope there is the DSP's: it is simply not given).
+ *              Not with sensors=N on a board that has the chip on the AP's own pins: that source is then the only one.
+ *
  * Limits, whatever asks: another chip's identity, a byte nobody acknowledges, a write that does not read
  * back or a bus that is not at rest, and nothing more is done for the rest of the run, with a line that
  * says why. At the run's end (and on a panic's way out) the reading stops and the accelerometer is
@@ -115,6 +135,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include <sys/board/motion.h>
 
 #include "kernel.h"
 #include "board.h"
@@ -797,6 +818,15 @@ SYSCTL_INT(_hw_sensors, OID_AUTO, motion, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLAT
  */
 SYSCTL_INT(_hw_sensors, OID_AUTO, gyro, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &gyro_for_darwin), 0,
     "1 while hw.sensors.motion is 1 and the samples carry the gyroscope's rates (boot-arg gyro_hid=0: never)");
+/*
+ * Whether backboardd's library is also to put each orientation straight into backboardd's orientation manager
+ * (userland/userland/src/hid_rotate.h): 1 from the start of a run with adsp_see_hid=2 until its end, never otherwise. It
+ * is the way the screen turns on Darwin 27, whose backboardd takes the device orientation from CoreMotion only; a
+ * library of before this file said it ignores the name.
+ */
+static volatile int32_t direct_for_darwin;
+SYSCTL_INT(_hw_sensors, OID_AUTO, direct, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &direct_for_darwin), 0,
+    "1 while backboardd's library is to put the orientation straight into backboardd's orientation manager (adsp_see_hid=2)");
 
 /* The bus is the thread's from here until it calls done(); false when the run's end has it already. */
 static bool
@@ -936,8 +966,8 @@ imu_thread(__unused void *parameter, __unused wait_result_t result)
 	thread_terminate(current_thread());
 }
 
-void
-hakios_imu_init(void)
+static void
+imu_chip_init(void)
 {
 	const struct hakios_board *b;
 	thread_t thread;
@@ -1011,6 +1041,138 @@ hakios_imu_init(void)
 	}
 }
 
+/* ---- the DSP's sensors as the source (adsp_see_hid; this file's head) ------------------------------------ */
+
+static uint32_t ext_level;                      /* boot-arg adsp_see_hid, if it is taken: 1 HID services, 2 and directly */
+static bool ext_is_open;                        /* hw.sensors.hid and the rest say 1 for this source */
+static bool ext_gyro;                           /* ... and its samples may carry rates */
+static uint32_t ext_pushed, ext_published;
+
+static void
+ext_flags(bool on)
+{
+	if (on) {
+		/* (the motion first: the library looks at it once hw.sensors.hid says 1; the direct one last, for the orientation's thread) */
+		__atomic_store_n(&motion_for_darwin, give_motion ? 1 : 0, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&followed_for_darwin, 1, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&direct_for_darwin, ext_level >= 2 ? 1 : 0, __ATOMIC_SEQ_CST);
+	} else {
+		/* (as the chip's thread lets go of them: the gyroscope's first, the motion's last) */
+		__atomic_store_n(&gyro_for_darwin, 0, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&direct_for_darwin, 0, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&followed_for_darwin, 0, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&motion_for_darwin, 0, __ATOMIC_SEQ_CST);
+	}
+}
+
+/* From hakios_imu_init(), once the chip's side has decided (level 0: there is no chip followed): the flags up, nothing read. */
+static void
+motion_source_init(void)
+{
+	uint32_t see = hakios_adsp_see_default(), stream = 3;   /* adsp.c's defaults (board/motion.h); stream: the mask streamed, bit 0 is needed */
+
+	PE_parse_boot_argn("adsp_see", &see, sizeof(see));
+	PE_parse_boot_argn("adsp_see_stream", &stream, sizeof(stream));
+	/* (as adsp.c reads it: by default 2 where adsp_see is 2 by default and streams the accelerometer, and then no line if it is not taken) */
+	ext_level = see >= 2 && (stream & 1) != 0 ? hakios_adsp_see_default() : 0;
+	PE_parse_boot_argn("adsp_see_hid", &ext_level, sizeof(ext_level));
+	if (ext_level == 0) {
+		return;
+	}
+	if (ext_level > 2) {
+		ext_level = 2;
+	}
+	if (see < 2 || (stream & 1) == 0) {     /* (adsp.c refuses it the same way: no flags up for samples that never come) */
+		say("imu: adsp_see_hid=%u is not taken: the DSP's accelerometer is not streamed (adsp_see=2, adsp_see_stream bit 0)\n",
+		    ext_level);
+		ext_level = 0;
+		return;
+	}
+	if (level != 0) {
+		say("imu: adsp_see_hid=%u is not taken: the board's own chip is followed (sensors=%u)\n", ext_level, level);
+		ext_level = 0;
+		return;
+	}
+	PE_parse_boot_argn("orientation_hid", &give_darwin, sizeof(give_darwin));
+	PE_parse_boot_argn("motion_hid", &give_motion, sizeof(give_motion));
+	PE_parse_boot_argn("gyro_hid", &give_gyro, sizeof(give_gyro));
+	sensors_accel_reset(&accel);
+	if (!give_darwin) {
+		say("imu: the DSP's sensors are followed, Darwin is not given them (orientation_hid=0)\n");
+		ext_is_open = true;             /* (the orientation is followed and said, nothing more) */
+		return;
+	}
+	ext_gyro = give_motion && give_gyro;
+	ext_is_open = true;
+	ext_flags(true);
+	say("imu: the DSP's sensors are the source (adsp_see_hid=%u): Darwin is given the orientation (hw.sensors.hid 1)%s%s%s\n", ext_level,
+	    give_motion ? ", its motion stack the samples (hw.sensors.motion 1)" : " (not the samples: motion_hid=0)",
+	    ext_gyro ? ", with the gyroscope's rates (hw.sensors.gyro once they come)" : "",
+	    ext_level >= 2 ? ", and backboardd's orientation manager the orientation directly (hw.sensors.direct 1)" : "");
+}
+
+/*
+ * One sample from the DSP's sensors, on Darwin's axes and in milli-g (MG), with the gyroscope's rates (RATE, milli-rad/s) if it
+ * has them. Every sample goes into the orientation detector; PUBLISH says whether it is also put out (hw.sensors.sample, .accel)
+ * -- the caller's own rate, below what the DSP streams, which is what Darwin's side can take. From the link's thread: only
+ * stores under the spin lock, and never a wait.
+ */
+void
+hakios_motion_push(const int32_t mg[3], const int32_t rate[3], bool publish)
+{
+	int before, now;
+	bool rates_given = false;
+
+	if (!__atomic_load_n(&ext_is_open, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	lck_spin_lock(&shown_lock);
+	before = shown_orientation;
+	now = orient_update(&accel.orient, mg[0], mg[1], mg[2]);
+	shown_orientation = now;
+	ext_pushed++;
+	if (publish) {
+		for (unsigned i = 0; i < 3; i++) {
+			shown_mg[i] = mg[i];
+			shown_rate[i] = rate != NULL ? rate[i] : 0;
+		}
+		shown_rate_ok = rate != NULL && ext_gyro;
+		rates_given = shown_rate_ok;
+		shown_time = mach_absolute_time();
+		shown_number = ++samples;
+		ext_published++;
+	}
+	lck_spin_unlock(&shown_lock);
+	if (now != before) {
+		changes++;
+		say("imu: %s (%d %d %d milli-g, from the DSP's sensors)\n", orientation_names[now], mg[0], mg[1], mg[2]);
+	}
+	if (rates_given && !__atomic_load_n(&gyro_for_darwin, __ATOMIC_SEQ_CST) && __atomic_load_n(&ext_is_open, __ATOMIC_SEQ_CST)) {
+		say("imu: the DSP's gyroscope answers (%d %d %d milli-rad/s): its rates are given to Darwin's motion stack (hw.sensors.gyro 1)\n",
+		    rate[0], rate[1], rate[2]);
+		__atomic_store_n(&gyro_for_darwin, 1, __ATOMIC_SEQ_CST);
+	}
+}
+
+/* The run's end (and a panic's way out): the flags down, as the chip's thread does; what was said last stands. Said once. */
+void
+hakios_motion_close(void)
+{
+	if (!__atomic_exchange_n(&ext_is_open, false, __ATOMIC_SEQ_CST)) {
+		return;
+	}
+	ext_flags(false);
+	say("imu: the DSP's sensors are no longer followed: %u samples taken, %u put out, the orientation changed %u times\n", ext_pushed,
+	    ext_published, changes);
+}
+
+void
+hakios_imu_init(void)
+{
+	imu_chip_init();
+	motion_source_init();
+}
+
 /*
  * At the run's end and on a panic's way out: the reading stopped, the bus at rest, the gyroscope and the accelerometer
  * powered down if they were switched on, the pins as they were found.
@@ -1021,6 +1183,7 @@ hakios_imu_quiesce(void)
 	unsigned clocks = 0;
 	bool off, came_back;
 
+	hakios_motion_close();          /* (the DSP's sensors as the source, if they were: nothing to power down) */
 	if (level == 0 || tlmm == 0 || chip == NULL) {
 		return;
 	}

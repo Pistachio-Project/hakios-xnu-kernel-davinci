@@ -161,13 +161,13 @@ orientation_send(IOHIDServiceClientRef service, int orientation, uint64_t stamp)
 	return true;
 }
 
-/* One look at the kernel's orientation at NOW_MS, and what it calls for sent through SERVICE. */
+/* One look at the kernel's orientation (KERNEL: what hw.sensors.orientation said, -1: nothing) at NOW_MS, and what it calls for sent through SERVICE. */
 static void
-orientation_look(IOHIDServiceClientRef service, struct orientation_feed *f, uint64_t now_ms)
+orientation_look(IOHIDServiceClientRef service, struct orientation_feed *f, int kernel, uint64_t now_ms)
 {
 	static const char *const names[] = { "not known", "portrait", "portrait upside down", "landscape left", "landscape right",
 		                             "face up", "face down" };
-	int before = f->sent, now = orientation_feed_next(f, orientation_kernel_number("hw.sensors.orientation"), now_ms);
+	int before = f->sent, now = orientation_feed_next(f, kernel, now_ms);
 
 	if (now == 0) {
 		return;
@@ -200,6 +200,8 @@ orientation_service_make(IOHIDEventSystemClientRef client)
 	return service;
 }
 
+#include "hid_rotate.h"
+
 /*
  * The orientation's own thread: waits for the kernel to say it follows the orientation for Darwin, makes the service,
  * then looks every ORIENTATION_LOOK_MS until the kernel says it no longer does.
@@ -208,6 +210,7 @@ static void *
 orientation_thread(void *client)
 {
 	struct orientation_feed feed = { 0 };
+	static struct rotate_state rotate;
 	IOHIDServiceClientRef service;
 	int waited = 0;
 
@@ -224,7 +227,10 @@ orientation_thread(void *client)
 		return NULL;
 	}
 	while (orientation_kernel_number("hw.sensors.hid") == 1) {
-		orientation_look(service, &feed, orientation_now_ms());
+		int kernel = orientation_kernel_number("hw.sensors.orientation");
+
+		orientation_look(service, &feed, kernel, orientation_now_ms());
+		rotate_look(&rotate, kernel, orientation_kernel_number("hw.sensors.direct"));
 		usleep(ORIENTATION_LOOK_MS * 1000);
 	}
 	say("hakios: orientation: the kernel no longer follows the orientation: what was said last stands\n");

@@ -151,7 +151,8 @@ struct number_script {
 	unsigned count, next, asked;
 };
 static struct number_script kernel_hid = { .name = "hw.sensors.hid" }, kernel_orientation = { .name = "hw.sensors.orientation" },
-	kernel_motion = { .name = "hw.sensors.motion" }, kernel_gyro = { .name = "hw.sensors.gyro" };
+	kernel_motion = { .name = "hw.sensors.motion" }, kernel_gyro = { .name = "hw.sensors.gyro" },
+	kernel_direct = { .name = "hw.sensors.direct" };
 static struct {
 	const char *texts[64];          /* NULL: a read that fails */
 	long long asked_before[64];     /* before the look that reads this text, a client sets the "ReportInterval" ... */
@@ -165,7 +166,7 @@ sysctlbyname(const char *n, void *o, size_t *s, void *i, size_t is)
 {
 	struct number_script *script = strcmp(n, kernel_hid.name) == 0 ? &kernel_hid :
 	    strcmp(n, kernel_orientation.name) == 0 ? &kernel_orientation : strcmp(n, kernel_motion.name) == 0 ? &kernel_motion :
-	    strcmp(n, kernel_gyro.name) == 0 ? &kernel_gyro : NULL;
+	    strcmp(n, kernel_gyro.name) == 0 ? &kernel_gyro : strcmp(n, kernel_direct.name) == 0 ? &kernel_direct : NULL;
 	int value;
 
 	(void)i; (void)is;
@@ -208,6 +209,35 @@ static bool accelerometer_call_missing;        /* IOHIDEventCreateAccelerometerE
 static bool gyro_call_missing;                 /* IOHIDEventCreateGyroEvent alone */
 static void *test_dlsym(void *handle, const char *name);
 #define dlsym   test_dlsym
+
+/* backboardd's orientation manager and the objc runtime's calls that reach it (hid_rotate.h): a manager that records what it is given */
+static bool rotate_runtime_missing, rotate_class_missing, rotate_selector_missing, rotate_shared_missing, rotate_no_instance;
+static struct { long orientation[16]; long source[16]; unsigned count; unsigned lookups; } manager;
+static char manager_object, manager_class, manager_meta, selector_shared, selector_update;
+static void *test_objc_get_class(const char *name) { return strcmp(name, "BKOrientationManager") == 0 && !rotate_class_missing ? &manager_class : NULL; }
+static void *test_sel_register(const char *name)
+{
+	return strcmp(name, "sharedInstance") == 0 ? &selector_shared : strcmp(name, "updateDeviceOrientation:changeSource:") == 0 ? &selector_update : NULL;
+}
+static bool test_class_responds(void *cls, void *sel)
+{
+	return (cls == &manager_class && sel == &selector_update && !rotate_selector_missing) ||
+	       (cls == &manager_meta && sel == &selector_shared && !rotate_shared_missing);
+}
+static void *test_object_get_class(void *object) { return object == &manager_class ? &manager_meta : NULL; }
+/* objc_msgSend, called as the two methods' types say: +sharedInstance (class, selector), -updateDeviceOrientation:changeSource: (+ 2 numbers) */
+static void *test_objc_msg_send(void *receiver, void *sel, long a, long b)
+{
+	if (receiver == &manager_class && sel == &selector_shared) {
+		manager.lookups++;
+		return rotate_no_instance ? NULL : &manager_object;
+	}
+	if (receiver == &manager_object && sel == &selector_update && manager.count < 16) {
+		manager.orientation[manager.count] = a;
+		manager.source[manager.count++] = b;
+	}
+	return NULL;
+}
 
 #define pthread_setname_np(name) ((void)(name))
 
@@ -595,6 +625,13 @@ static void *
 test_dlsym(void *handle, const char *name)
 {
 	(void)handle;
+	if (strcmp(name, "objc_getClass") == 0 || strcmp(name, "sel_registerName") == 0 || strcmp(name, "class_respondsToSelector") == 0 ||
+	    strcmp(name, "objc_msgSend") == 0 || strcmp(name, "object_getClass") == 0) {
+		return rotate_runtime_missing ? NULL : strcmp(name, "objc_getClass") == 0 ? (void *)test_objc_get_class :
+		    strcmp(name, "object_getClass") == 0 ? (void *)test_object_get_class :
+		    strcmp(name, "sel_registerName") == 0 ? (void *)test_sel_register : strcmp(name, "class_respondsToSelector") == 0 ?
+		    (void *)test_class_responds : (void *)test_objc_msg_send;
+	}
 	if (hid_calls_missing) {
 		return NULL;
 	}
@@ -1360,6 +1397,131 @@ scenario_gyro_without_the_call(void)
 	    service_count, sent_count, kernel_sample.asked);
 }
 
+/*
+ * hw.sensors.direct 1 (adsp_see_hid=2): each change to portrait, portrait upside down, landscape left or right is given once to
+ * backboardd's orientation manager as updateDeviceOrientation:O changeSource:1, O the UIDeviceOrientation; face up and
+ * face down, "not known" and a read that failed give nothing and are not changes; the orientation service goes on as before.
+ */
+static void
+scenario_rotate_followed(void)
+{
+	static const int hid[] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0 };
+	static const int orientation[] = { 0, 1, 1, 5, 1, 3, -99, 6, 3, 4, 2, 2, 5 };
+	static const int direct[] = { 1 };
+
+	kernel_says(&kernel_hid, 14, hid);
+	kernel_says(&kernel_orientation, 13, orientation);
+	kernel_says(&kernel_direct, 1, direct);
+	orientation_thread(&the_client);
+	CHECK(manager.count == 4, "%u given, not 4 (portrait, landscape left, landscape right, upside down)", manager.count);
+	CHECK(manager.count >= 4 && manager.orientation[0] == 1 && manager.orientation[1] == 3 && manager.orientation[2] == 4 &&
+	    manager.orientation[3] == 2, "in order: %ld %ld %ld %ld", manager.orientation[0], manager.orientation[1], manager.orientation[2],
+	    manager.orientation[3]);
+	for (unsigned i = 0; i < manager.count; i++) {
+		CHECK(manager.source[i] == 1, "change %u: source %ld, not 1", i, manager.source[i]);
+	}
+	CHECK(manager.lookups == 1, "the manager asked for %u times, not once", manager.lookups);
+}
+
+/* a change of portrait to portrait through face up is no change at all; and portrait, face up, landscape is one each */
+static void
+scenario_rotate_face_up_between(void)
+{
+	static const int hid[] = { 1, 1, 1, 1, 1, 1, 1, 0 };
+	static const int orientation[] = { 1, 5, 1, 6, 1, 3 };
+	static const int direct[] = { 1 };
+
+	kernel_says(&kernel_hid, 8, hid);
+	kernel_says(&kernel_orientation, 6, orientation);
+	kernel_says(&kernel_direct, 1, direct);
+	orientation_thread(&the_client);
+	CHECK(manager.count == 2 && manager.orientation[0] == 1 && manager.orientation[1] == 3, "%u given: %ld %ld", manager.count,
+	    manager.orientation[0], manager.orientation[1]);
+}
+
+/* the pure part: nothing without direct 1 (0, 2, a read that failed), nothing for what is not 1..4 */
+static void
+scenario_rotate_feed(void)
+{
+	struct rotate_feed f = { 0 };
+
+	CHECK(rotate_feed_next(&f, 1, 0) == 0 && rotate_feed_next(&f, 1, -1) == 0 && rotate_feed_next(&f, 1, 2) == 0 && f.sent == 0,
+	    "given without hw.sensors.direct 1");
+	for (int bad = -2; bad <= 8; bad++) {
+		if (bad >= 1 && bad <= 4) {
+			continue;
+		}
+		CHECK(rotate_feed_next(&f, bad, 1) == 0 && f.sent == 0, "%d given", bad);
+	}
+	for (int o = 1; o <= 4; o++) {
+		CHECK(rotate_feed_next(&f, o, 1) == o && rotate_feed_next(&f, o, 1) == 0, "%d: once", o);
+	}
+	CHECK(rotate_feed_next(&f, 1, 1) == 1, "portrait again after the others");
+}
+
+/* without hw.sensors.direct (a kernel from before it, or adsp_see_hid=1): the objc runtime is not even asked */
+static void
+scenario_rotate_not_without_direct(void)
+{
+	static const int hid[] = { 1, 1, 1, 0 };
+	static const int orientation[] = { 1, 3, 4 };
+
+	kernel_says(&kernel_hid, 4, hid);
+	kernel_says(&kernel_orientation, 3, orientation);
+	orientation_thread(&the_client);
+	CHECK(manager.count == 0 && manager.lookups == 0, "%u given, the manager asked for %u times", manager.count, manager.lookups);
+	CHECK(service_count == 1 && orientation_event(0) != NULL, "the orientation service goes on as it was");
+}
+
+/* the runtime, the class or the selector missing, or no instance yet: nothing given, nothing crashes; an instance that comes later gets the current one */
+static void
+scenario_rotate_missing_pieces(void)
+{
+	static const int hid[] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 0 };
+	static const int orientation[] = { 3 };
+	static const int direct[] = { 1 };
+
+	kernel_says(&kernel_hid, 10, hid);
+	kernel_says(&kernel_orientation, 1, orientation);
+	kernel_says(&kernel_direct, 1, direct);
+	for (unsigned k = 0; k < 5; k++) {
+		memset(&manager, 0, sizeof(manager));
+		rotate_runtime_missing = k == 0;
+		rotate_class_missing = k == 1;
+		rotate_selector_missing = k == 2;
+		rotate_no_instance = k == 3;
+		rotate_shared_missing = k == 4;         /* (no +sharedInstance: never sent, so nothing raises) */
+		kernel_hid.next = kernel_orientation.next = 0;
+		orientation_thread(&the_client);
+		CHECK(manager.count == 0 && (k != 4 || manager.lookups == 0), "case %u: %u given, %u asked", k, manager.count, manager.lookups);
+	}
+	rotate_shared_missing = false;
+	/* no instance at first, then there is one: given then (once) */
+	memset(&manager, 0, sizeof(manager));
+	rotate_runtime_missing = rotate_class_missing = rotate_selector_missing = false;
+	rotate_no_instance = true;
+	{
+		struct rotate_state r = { { 0 }, { 0 }, false, 0, false, false };
+
+		rotate_look(&r, 3, 1);
+		rotate_look(&r, 3, 1);
+		CHECK(manager.count == 0 && manager.lookups == 2 && !r.given_up, "no instance: asked again, not given up: %u %u", manager.count,
+		    manager.lookups);
+		rotate_no_instance = false;
+		rotate_look(&r, 3, 1);
+		rotate_look(&r, 3, 1);
+		CHECK(manager.count == 1 && manager.orientation[0] == 3, "given once, when there is one: %u", manager.count);
+		/* and given up after ROTATE_RETRY misses */
+		memset(&r, 0, sizeof(r));
+		rotate_no_instance = true;
+		for (unsigned i = 0; i < ROTATE_RETRY + 5; i++) {
+			rotate_look(&r, 4, 1);
+		}
+		CHECK(r.given_up && manager.lookups == 2 + 1 + ROTATE_RETRY, "given up after %d: %u lookups", ROTATE_RETRY, manager.lookups);
+	}
+	rotate_no_instance = false;
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -1385,6 +1547,11 @@ static const struct {
 	{ "gyro_kept_from_darwin", scenario_gyro_kept_from_darwin },
 	{ "gyro_waits_for_the_kernel", scenario_gyro_waits_for_the_kernel },
 	{ "gyro_without_the_call", scenario_gyro_without_the_call },
+	{ "rotate_followed", scenario_rotate_followed },
+	{ "rotate_face_up_between", scenario_rotate_face_up_between },
+	{ "rotate_feed", scenario_rotate_feed },
+	{ "rotate_not_without_direct", scenario_rotate_not_without_direct },
+	{ "rotate_missing_pieces", scenario_rotate_missing_pieces },
 };
 
 int

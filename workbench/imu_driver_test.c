@@ -244,6 +244,14 @@ void hakios_imu_quiesce(void);
 #include "board/board.c"
 #include "board/imu.c"
 
+/* adsp.c's (board/motion.h): what adsp_see and adsp_see_hid are without boot-args -- 2 on the davinci, 0 on any other board; a scenario says */
+static uint32_t adsp_see_default_is;
+uint32_t
+hakios_adsp_see_default(void)
+{
+	return adsp_see_default_is;
+}
+
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
 	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
@@ -1662,10 +1670,251 @@ not_listed(void)
 	CHECK(model.writes == 0, "nor at the run's end");
 }
 
+/* ---- the DSP's sensors as the source (adsp_see_hid; board/imu.c's head) ------------------------------------ */
+
+/* sensors=N and adsp_see_hid unset: the second source is not there; what is pushed (nothing should be) is let go of */
+static void
+dsp_source_off_by_default(void)
+{
+	const int32_t face_up[3] = { 0, 0, -1000 };
+
+	boot_args = "adsp_see=2";
+	hakios_imu_init();
+	hakios_motion_push(face_up, NULL, true);
+	CHECK(get("hid") == 0 && get("motion") == 0 && get("direct") == 0 && get("gyro") == 0, "no flag: %u %u %u %u", get("hid"), get("motion"),
+	    get("direct"), get("gyro"));
+	CHECK(get("samples") == 0 && get("orientation") == 0 && !logged("imu:"), "nothing taken, nothing said: %s", log_text);
+	hakios_imu_quiesce();
+}
+
+/*
+ * adsp_see_hid=2 with adsp_see=2: the flags are up from the start (before any sample: backboardd's library waits for them only
+ * a minute), Darwin gets the orientation from every sample and the samples at the caller's pace; the gyroscope's flag comes with its
+ * first rates; the run's end puts the flags down and what comes after is let go of.
+ */
+static void
+dsp_source_given(void)
+{
+	const int32_t face_up[3] = { 0, 0, -1000 }, portrait[3] = { 0, -1000, 0 }, rates[3] = { 100, -200, 300 };
+	unsigned number = 0;
+	unsigned long long time = 0;
+	int mg[3], rate[3];
+	uint64_t before;
+
+	boot_args = "adsp_see=2 adsp_see_hid=2";
+	hakios_imu_init();
+	CHECK(get("hid") == 1 && get("motion") == 1 && get("direct") == 1 && get("gyro") == 0, "the flags are up, the gyroscope's not yet: %u %u %u %u",
+	    get("hid"), get("motion"), get("direct"), get("gyro"));
+	CHECK(get("orientation") == 0 && get("samples") == 0 && strcmp(get_string("sample"), "0 0 0 0 0") == 0, "nothing known yet");
+	CHECK(logged("the DSP's sensors are the source (adsp_see_hid=2)") && logged("hw.sensors.direct 1"), "said: %s", log_text);
+	before = mach_absolute_time();
+	for (unsigned i = 0; i < 20; i++) {
+		hakios_motion_push(face_up, NULL, i == 0);
+	}
+	CHECK(get("orientation") == 5 && get("samples") == 1, "face up (5) from every sample, one put out: %u, %u samples", get("orientation"),
+	    get("samples"));
+	CHECK(logged("face up (0 0 -1000 milli-g, from the DSP's sensors)"), "the change is said: %s", log_text);
+	CHECK(sscanf(get_string("sample"), "%u %llu %d %d %d %d %d %d", &number, &time, &mg[0], &mg[1], &mg[2], &rate[0], &rate[1], &rate[2]) == 5 &&
+	    number == 1 && time > before && mg[2] == -1000, "five numbers, the first sample: %s", get_string("sample"));
+	CHECK(strcmp(get_string("accel"), "0 0 -1000") == 0, "hw.sensors.accel: %s", get_string("accel"));
+	/* the rates come with a sample put out: the gyroscope's flag goes up with the first */
+	hakios_motion_push(face_up, rates, true);
+	CHECK(get("gyro") == 1 && logged("the DSP's gyroscope answers (100 -200 300 milli-rad/s)"), "gyro 1: %u: %s", get("gyro"), log_text);
+	CHECK(sscanf(get_string("sample"), "%u %llu %d %d %d %d %d %d", &number, &time, &mg[0], &mg[1], &mg[2], &rate[0], &rate[1], &rate[2]) == 8 &&
+	    number == 2 && rate[0] == 100 && rate[1] == -200 && rate[2] == 300, "eight numbers: %s", get_string("sample"));
+	/* a turn to portrait: the detector follows at the caller's pace, the sample is not put out */
+	for (unsigned i = 0; i < 40; i++) {
+		hakios_motion_push(portrait, NULL, false);
+	}
+	CHECK(get("orientation") == 1 && get("samples") == 2, "portrait (1) without a sample put out: %u, %u", get("orientation"), get("samples"));
+	CHECK(logged("portrait (0 -1000 0 milli-g, from the DSP's sensors)"), "said: %s", log_text);
+	/* the run's end */
+	hakios_motion_close();
+	CHECK(get("hid") == 0 && get("motion") == 0 && get("direct") == 0 && get("gyro") == 0, "the flags are down: %u %u %u %u", get("hid"),
+	    get("motion"), get("direct"), get("gyro"));
+	CHECK(logged("the DSP's sensors are no longer followed: 61 samples taken, 2 put out"), "the summary: %s", log_text);
+	hakios_motion_push(face_up, NULL, true);
+	CHECK(get("samples") == 2 && get("orientation") == 1, "nothing after it: %u samples, orientation %u", get("samples"), get("orientation"));
+	hakios_motion_close();
+	hakios_imu_quiesce();
+	CHECK(get("hid") == 0, "and quiet at the quiesce too");
+}
+
+/* adsp_see_hid=1: no direct flag; the three keep-from-Darwin boot-args keep their meanings */
+static void
+dsp_source_variants(void)
+{
+	boot_args = "adsp_see=2 adsp_see_hid=1";
+	hakios_imu_init();
+	CHECK(get("hid") == 1 && get("motion") == 1 && get("direct") == 0, "level 1: hid and motion, not direct: %u %u %u", get("hid"), get("motion"),
+	    get("direct"));
+	hakios_motion_close();
+}
+static void
+dsp_source_orientation_hid_off(void)
+{
+	const int32_t face_up[3] = { 0, 0, -1000 };
+
+	boot_args = "adsp_see=2 adsp_see_hid=2 orientation_hid=0";
+	hakios_imu_init();
+	CHECK(get("hid") == 0 && get("motion") == 0 && get("direct") == 0, "Darwin is given nothing: %u %u %u", get("hid"), get("motion"), get("direct"));
+	for (unsigned i = 0; i < 20; i++) {
+		hakios_motion_push(face_up, NULL, true);
+	}
+	CHECK(get("orientation") == 5 && logged("Darwin is not given them (orientation_hid=0)"), "followed and said all the same: %u: %s",
+	    get("orientation"), log_text);
+	hakios_imu_quiesce();
+}
+static void
+dsp_source_motion_hid_off(void)
+{
+	const int32_t face_up[3] = { 0, 0, -1000 }, rates[3] = { 1, 2, 3 };
+
+	boot_args = "adsp_see=2 adsp_see_hid=1 motion_hid=0";
+	hakios_imu_init();
+	CHECK(get("hid") == 1 && get("motion") == 0, "the orientation but not the samples: %u %u", get("hid"), get("motion"));
+	hakios_motion_push(face_up, rates, true);
+	CHECK(get("gyro") == 0 && strchr(get_string("sample"), ' ') != NULL, "and no gyroscope: %u", get("gyro"));
+	{
+		int fields = 0;
+		unsigned n; unsigned long long t; int a, b, c, d, e, f;
+
+		fields = sscanf(get_string("sample"), "%u %llu %d %d %d %d %d %d", &n, &t, &a, &b, &c, &d, &e, &f);
+		CHECK(fields == 5, "five numbers, no rates: %s", get_string("sample"));
+	}
+	hakios_imu_quiesce();
+}
+static void
+dsp_source_gyro_hid_off(void)
+{
+	const int32_t face_up[3] = { 0, 0, -1000 }, rates[3] = { 1, 2, 3 };
+	unsigned n; unsigned long long t; int a, b, c, d, e, f;
+
+	boot_args = "adsp_see=2 adsp_see_hid=1 gyro_hid=0";
+	hakios_imu_init();
+	hakios_motion_push(face_up, rates, true);
+	CHECK(get("gyro") == 0 && sscanf(get_string("sample"), "%u %llu %d %d %d %d %d %d", &n, &t, &a, &b, &c, &d, &e, &f) == 5,
+	    "gyro_hid=0: no rates, no flag: %s", get_string("sample"));
+	hakios_imu_quiesce();
+}
+
+/*
+ * The davinci's defaults (hakios_adsp_see_default() 2): no boot-arg at all, and the flags are up, the orientation direct to backboardd;
+ * adsp_see=0 or adsp_see_hid=0 turn it off, adsp_see_hid=1 keeps the direct flag down, and adsp_see=1 (the sensors only looked at)
+ * leaves the default hid off without a line about it.
+ */
+static void
+dsp_source_default_on(void)
+{
+	const int32_t face_up[3] = { 0, 0, -1000 };
+
+	adsp_see_default_is = 2;
+	boot_args = "";
+	hakios_imu_init();
+	CHECK(get("hid") == 1 && get("motion") == 1 && get("direct") == 1, "the flags are up without a boot-arg: %u %u %u", get("hid"),
+	    get("motion"), get("direct"));
+	CHECK(logged("the DSP's sensors are the source (adsp_see_hid=2)") && logged("hw.sensors.direct 1"), "said: %s", log_text);
+	hakios_motion_push(face_up, NULL, true);
+	CHECK(get("samples") == 1, "and the samples are taken: %u", get("samples"));
+	hakios_imu_quiesce();
+	CHECK(get("hid") == 0 && get("direct") == 0, "down at the end");
+}
+
+static void
+dsp_source_default_turned_off(void)
+{
+	const char *off[] = { "adsp_see_hid=0", "adsp_see=0", "adsp_see=1", "adsp_see_stream=2", "adsp_see=0 adsp_see_hid=0" };
+
+	adsp_see_default_is = 2;
+	for (unsigned i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
+		boot_args = off[i];
+		hakios_imu_init();
+		CHECK(get("hid") == 0 && get("motion") == 0 && get("direct") == 0, "%s: no flag: %u %u %u", off[i], get("hid"), get("motion"),
+		    get("direct"));
+		CHECK(!logged("imu:"), "%s: and no line about a default not taken: %s", off[i], log_text);
+		hakios_imu_quiesce();
+	}
+	/* (given by hand, it is still refused with its line: the user asked) */
+	boot_args = "adsp_see=1 adsp_see_hid=2";
+	hakios_imu_init();
+	CHECK(get("hid") == 0 && logged("adsp_see_hid=2 is not taken"), "asked and not taken: %s", log_text);
+}
+
+static void
+dsp_source_default_level_one(void)
+{
+	adsp_see_default_is = 2;
+	boot_args = "adsp_see_hid=1";
+	hakios_imu_init();
+	CHECK(get("hid") == 1 && get("direct") == 0, "adsp_see_hid=1 given: no direct flag: %u %u", get("hid"), get("direct"));
+	hakios_imu_quiesce();
+	/* the board's own chip follows then, as ever (sensors=2 wins over the default) */
+	phone("phone-video", 0x6c);
+	chip_reads(-8192, 0, 0);
+	boot_args = "sensors=2";
+	hakios_imu_init();
+	WAIT_FOR(logged("the orientation is followed from here on") && get("samples") >= 2, 10000);
+	CHECK(logged("the board's own chip is followed (sensors=2)") && get("direct") == 0, "chip first: %s", log_text);
+	hakios_imu_quiesce();
+}
+
+/* not taken: adsp_see below 2, and a board whose own chip is followed (that source is then the only one) */
+static void
+dsp_source_not_taken(void)
+{
+	const int32_t face_up[3] = { 0, 0, -1000 };
+
+	boot_args = "adsp_see=1 adsp_see_hid=1";
+	hakios_imu_init();
+	CHECK(get("hid") == 0 && logged("adsp_see_hid=1 is not taken: the DSP's accelerometer is not streamed (adsp_see=2, adsp_see_stream bit 0)"),
+	    "not streamed: %s", log_text);
+	hakios_motion_push(face_up, NULL, true);
+	CHECK(get("samples") == 0, "and what is pushed is let go of");
+	/* adsp_see=2 with only the gyroscope streamed: adsp.c refuses it too, so no flags up for samples that never come */
+	boot_args = "adsp_see=2 adsp_see_stream=2 adsp_see_hid=2";
+	hakios_imu_init();
+	CHECK(get("hid") == 0 && get("direct") == 0 && logged("adsp_see_hid=2 is not taken: the DSP's accelerometer is not streamed"),
+	    "no accelerometer streamed: %s", log_text);
+}
+static void
+dsp_source_chip_wins(void)
+{
+	const int32_t face_up[3] = { 0, 0, -1000 };
+
+	phone("phone-video", 0x6c);
+	chip_reads(-8192, 0, 0);
+	boot_args = "sensors=2 adsp_see=2 adsp_see_hid=1";
+	hakios_imu_init();
+	WAIT_FOR(logged("the orientation is followed from here on") && get("samples") >= 2, 10000);
+	CHECK(logged("adsp_see_hid=1 is not taken: the board's own chip is followed (sensors=2)"), "chip first: %s", log_text);
+	hakios_motion_push(face_up, NULL, true);
+	CHECK(get("orientation") == 1 && get("direct") == 0, "the chip's portrait stands: %u", get("orientation"));
+	hakios_imu_quiesce();
+}
+
+/* the run's end through the loader's quiesce alone (a panic's way out): the flags come down all the same */
+static void
+dsp_source_quiesce(void)
+{
+	boot_args = "adsp_see=2 adsp_see_hid=2";
+	hakios_imu_init();
+	CHECK(get("hid") == 1, "up");
+	hakios_imu_quiesce();
+	CHECK(get("hid") == 0 && get("motion") == 0 && get("direct") == 0 && logged("no longer followed"), "down: %u %u %u", get("hid"), get("motion"),
+	    get("direct"));
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "dsp_source_off_by_default", dsp_source_off_by_default }, { "dsp_source_given", dsp_source_given },
+		{ "dsp_source_variants", dsp_source_variants }, { "dsp_source_orientation_hid_off", dsp_source_orientation_hid_off },
+		{ "dsp_source_motion_hid_off", dsp_source_motion_hid_off }, { "dsp_source_gyro_hid_off", dsp_source_gyro_hid_off },
+		{ "dsp_source_not_taken", dsp_source_not_taken }, { "dsp_source_chip_wins", dsp_source_chip_wins },
+		{ "dsp_source_quiesce", dsp_source_quiesce }, { "dsp_source_default_on", dsp_source_default_on },
+		{ "dsp_source_default_turned_off", dsp_source_default_turned_off },
+		{ "dsp_source_default_level_one", dsp_source_default_level_one },
 		{ "off_by_default", off_by_default }, { "look_only", look_only }, { "look_at_another_chip", look_at_another_chip },
 		{ "another_chip_refused", another_chip_refused }, { "nobody_there", nobody_there }, { "bus_not_at_rest", bus_not_at_rest },
 		{ "configured", configured }, { "orientation_through_the_mounting", orientation_through_the_mounting },

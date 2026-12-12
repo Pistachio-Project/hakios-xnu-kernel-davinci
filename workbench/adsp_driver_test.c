@@ -122,6 +122,26 @@ void hakios_sound_dsp_down(void) { }
 void hakios_sound_quiesce(void) { }
 void hakios_mic_dsp_up(void) { }
 void hakios_mic_dsp_down(void) { }
+/* board/imu.c's motion state, as adsp_see_hid=N feeds it: what was given (board/sensors_see_hid.h is tested for what it makes) */
+struct test_motion {
+	unsigned pushed, published, with_rates, closed;
+	int32_t mg[3], rate[3];         /* the latest published sample */
+};
+static struct test_motion test_motion;
+void
+hakios_motion_push(const int32_t mg[3], const int32_t rate[3], bool publish)
+{
+	test_motion.pushed++;
+	if (publish) {
+		test_motion.published++;
+		test_motion.with_rates += rate != NULL;
+		for (unsigned i = 0; i < 3; i++) {
+			test_motion.mg[i] = mg[i];
+			test_motion.rate[i] = rate != NULL ? rate[i] : 0;
+		}
+	}
+}
+void hakios_motion_close(void) { test_motion.closed++; }
 /*
  * FastRPC's memory (board/sound.c's, behind the SMMU): a piece of the host's, 64 KB at a made-up address the test maps back from
  * (the DSP's view of it is test_dsp_address; what a "DSP" in a scenario reads and writes it by). A scenario sets how many
@@ -161,6 +181,20 @@ void loader_return(void) { }
 #define KERNEL 1
 #define HAKIOS_MMIO_TEST 1
 #include "board/board.c"
+/*
+ * Which audio DSP the board has: none of the test boards is the davinci (the SM7150's, adsp.c's sm7150_default() and with it the
+ * defaults of adsp_see and adsp_see_hid), so a scenario says whether this one is (test_sm7150)
+ */
+static bool test_sm7150;
+static bool
+adsp_test_has(uint32_t feature)
+{
+	if (feature == HAKIOS_HAS_ADSP_SM7150 && test_sm7150) {
+		return true;
+	}
+	return hakios_board_has(feature);
+}
+#define hakios_board_has adsp_test_has
 #define get adsp_get
 #include "board/adsp.c"
 #undef get

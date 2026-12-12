@@ -110,6 +110,7 @@
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
 #include <sys/board/audio.h>
 #include <sys/board/input.h>
+#include <sys/board/motion.h>
 #include "kernel.h"
 #include "scm.h"
 #include "cache.h"
@@ -255,13 +256,43 @@ option(const char *name)
  *                   reaches through the audio context of the SMMU, on the stream Android's adsprpc has (0x1b23), and every
  *                   message both ways is in the log
  *   adsp_fastrpc_error=N  the answer to each request of the DSP's at level 3 (the error code as the DSP knows it; default 2, AEE_EFAILED)
+ *   adsp_see=N      be a client of the DSP's sensors (the QMI service 400, "SNS_CLIENT", of the sensor domain: the sensors section of
+ *                   this file, and board/sensors_see.h for the messages), 2 on the davinci (a board with "adsp-sm7150", while adsp is not 0:
+ *                   sm7150_default()) and OFF elsewhere unless set; adsp_see=0 turns it off -- N is how far it goes: 1 asks the
+ *                   SUID sensor for the SUID of every data type of adsp_see_types and writes them to the log (no sensor is
+ *                   switched on), 2 ... and configures the sensors of adsp_see_stream (accel and gyro unless said otherwise) to
+ *                   stream at adsp_see_rate, and write their first events, then statistics, to the log. Nothing is sent
+ *                   to the iOS side unless adsp_see_hid (below) says so (it does, by default, where adsp_see is 2 by default), and no rail, pin or register of ours is touched: the
+ *                   DSP's own drivers switch the chips on when a stream is configured, and the end of the run (or of the
+ *                   link) tells it the client has gone
+ *   adsp_see_rate=N      the sample rate of the streams, whole Hz, 1 to 400 (default 50)
+ *   adsp_see_types=MASK  the data types looked up at level 1 (a bit each, from bit 0: accel gyro mag ambient_light proximity
+ *                   device_orient gravity rotv game_rv geomag_rv ori pickup tilt sig_motion pedometer sensor_temperature;
+ *                   default 0xffff, all)
+ *   adsp_see_stream=MASK the data types streamed at level 2 (the same bits; default 3, accel and gyro; always looked up too)
+ *   adsp_see_log=N       how many of each sensor's first events are written to the log in full (default 8)
+ *   adsp_see_stats=N     how many one-second statistics lines of the streams are written to the log, at most (default 20)
+ *   adsp_see_hid=N       give what the DSP's accelerometer and gyroscope say to Darwin (needs adsp_see=2 with accel, and gyro for
+ *                   its rates, streamed): 2 where adsp_see is 2 by default (the davinci), OFF elsewhere unless set; adsp_see_hid=0
+ *                   turns it off (the screen then does not rotate). The samples are turned onto an iPhone's axes and into g (a phone face up
+ *                   on a table reads z = -1000 milli-g; board/sensors_see_hid.h has the whole conversion) and given to board/imu.c's
+ *                   state: 1 the orientation, the samples and the rates through backboardd's HID services, 2 ... and the orientation
+ *                   straight into backboardd's orientation manager (imu.c's head says why, and which sysctls). orientation_hid=0,
+ *                   motion_hid=0 and gyro_hid=0 keep their meaning
+ *   adsp_see_hid_ms=N    the least time between two samples put out for Darwin, in milliseconds, 20 to 1000 (default 100: 10 a
+ *                   second, which is what backboardd's library takes); every sample, 50 a second, still feeds the orientation
+ *   adsp_see_hid_flip=MASK  turn the sign of one of the accelerometer's axes back, a bit each (1 x, 2 y, 4 z), if a tilt on the phone
+ *                   shows the DSP's axes are not the phone's the way board/sensors_see_hid.h has them (default 0, none)
  *   adsp_restart=N  the fallback, when none of that is enough: a DSP that has given up is shut down and started again, up to N
  *                   times (100, say), the sound and the microphones started afresh with it: audio then works in
  *                   windows of about 40 s with a gap of some seconds
  */
+static void fixes_read_see_hid(void);
 static struct {
 	bool chan, qmi, tftp, smp2p;
 	uint32_t tftp_instance, restart, fastrpc, fastrpc_error;
+	uint32_t see, see_rate, see_types, see_stream, see_log, see_stats;      /* the sensors' client (adsp_see) */
+	uint32_t see_hid, see_hid_ms, see_hid_flip;                             /* ... and what Darwin is given of it (adsp_see_hid) */
 } fix;
 
 /*
@@ -279,6 +310,13 @@ sm7150_default(void)
 	}
 	PE_parse_boot_argn("adsp", &on, sizeof(on));
 	return on == 1;
+}
+
+/* board/motion.h: what adsp_see and adsp_see_hid are when the boot-args do not say (imu.c asks too) */
+uint32_t
+hakios_adsp_see_default(void)
+{
+	return sm7150_default() ? 2 : 0;
 }
 
 static void
@@ -319,6 +357,24 @@ fixes_read(void)
 	PE_parse_boot_argn("adsp_tftp_instance", &fix.tftp_instance, sizeof(fix.tftp_instance));
 	fix.restart = 0;
 	PE_parse_boot_argn("adsp_restart", &fix.restart, sizeof(fix.restart));
+	fix.see = hakios_adsp_see_default();
+	PE_parse_boot_argn("adsp_see", &fix.see, sizeof(fix.see));
+	fix.see = fix.see > 2 ? 2 : fix.see;
+	fix.see_rate = 50;
+	PE_parse_boot_argn("adsp_see_rate", &fix.see_rate, sizeof(fix.see_rate));
+	fix.see_types = 0xffff;
+	PE_parse_boot_argn("adsp_see_types", &fix.see_types, sizeof(fix.see_types));
+	fix.see_stream = 3;
+	PE_parse_boot_argn("adsp_see_stream", &fix.see_stream, sizeof(fix.see_stream));
+	fix.see_log = 8;
+	PE_parse_boot_argn("adsp_see_log", &fix.see_log, sizeof(fix.see_log));
+	fix.see_stats = 20;
+	PE_parse_boot_argn("adsp_see_stats", &fix.see_stats, sizeof(fix.see_stats));
+	if (fix.see != 0) {
+		printf("adsp: the sensors' client is ON (adsp_see=%u): types looked up %#x, streamed %#x at %u Hz; its lines begin \"adsp: see:\"\n",
+		    fix.see, fix.see_types, fix.see >= 2 ? fix.see_stream : 0, fix.see_rate);
+	}
+	fixes_read_see_hid();
 	if (fix.chan || fix.qmi || fix.tftp || fix.smp2p || fix.restart || fix.fastrpc) {
 		printf("adsp: for the sensors' domain: channels %s, locator %s, TFTP %s (instance %u), SMP2P entries %s; restarts allowed: %u\n",
 		    fix.chan ? "ANSWERED" : "not", fix.qmi ? "OFFERED" : "not", fix.tftp ? "OFFERED" : "not", fix.tftp_instance,
@@ -2775,12 +2831,175 @@ tftp_input(const struct qrtr_header *header, const uint8_t *data, uint32_t lengt
 	}
 }
 
+/* ---- the DSP's sensors: a client of QMI service 400 (boot-arg adsp_see) ----------------------------------- */
+
+/*
+ * What the sensors' domain of the DSP (its "SEE", the sensor engine) offers a client on the phone's side: the QMI service
+ * 400, which carries protobuf messages to its sensors by their SUID (board/sensors_see.h says what is on the wire, and the
+ * client itself -- what it asks, what it does with the answers -- is there, apart from the link, and tested on the host). This
+ * section is the link's side of it: a port of ours (0x102), the service found by its NEW_SERVER, the datagrams in and out.
+ *
+ * Event driven on the link's thread, like the locator, with no timer and no wait of its own: a request is sent from the
+ * NEW_SERVER or the SUID event that calls for it (glink_send's own wait, five seconds at most, is the only one), and every
+ * datagram that comes in is looked at once and let go of. Off unless the boot-arg adsp_see is given. The end of the run tells the DSP the
+ * client has gone (QRTR's DEL_CLIENT), which makes it stop the streams; the DSP is shut down right after that anyway.
+ */
+#include "sensors_see.h"
+#include "sensors_see_hid.h"
+#include <sys/board/motion.h>
+
+#define QRTR_PORT_SEE   0x102u
+
+/* adsp_see_hid and its two (what Darwin is given of the sensors' client, below), read after adsp_see's own; from fixes_read() */
+static void
+fixes_read_see_hid(void)
+{
+	/* (by default as far as hakios_adsp_see_default() says, and only where the sensors are streamed: no line for a default not taken) */
+	fix.see_hid = fix.see >= 2 && (fix.see_stream & SEE_ACCEL) != 0 ? hakios_adsp_see_default() : 0;
+	PE_parse_boot_argn("adsp_see_hid", &fix.see_hid, sizeof(fix.see_hid));
+	fix.see_hid = fix.see_hid > 2 ? 2 : fix.see_hid;
+	fix.see_hid_ms = SEE_HID_MS_DEFAULT;
+	PE_parse_boot_argn("adsp_see_hid_ms", &fix.see_hid_ms, sizeof(fix.see_hid_ms));
+	fix.see_hid_flip = 0;
+	PE_parse_boot_argn("adsp_see_hid_flip", &fix.see_hid_flip, sizeof(fix.see_hid_flip));
+	if (fix.see_hid != 0 && (fix.see < 2 || (fix.see_stream & SEE_ACCEL) == 0)) {
+		printf("adsp: see: adsp_see_hid=%u is not taken: it needs adsp_see=2 with the accelerometer streamed (adsp_see_stream bit 0)\n",
+		    fix.see_hid);
+		fix.see_hid = 0;
+	}
+	if (fix.see_hid != 0) {
+		printf("adsp: the sensors' samples are given to Darwin (adsp_see_hid=%u): at most every %u ms, flip mask %#x%s\n", fix.see_hid,
+		    fix.see_hid_ms, fix.see_hid_flip & 7, fix.see_hid >= 2 ? ", and the orientation straight to backboardd" : "");
+	}
+}
+
+
+static struct see_client see;
+static LCK_MTX_DECLARE(see_lock, &adsp_lock_group);     /* the link's thread (the datagrams) against the run's end */
+static uint32_t see_seen;                               /* datagrams of the service, the first 20 in hex */
+static struct see_hid see_hid;                          /* what Darwin is given of them (adsp_see_hid), under see_lock */
+static bool see_hid_told;                               /* the first sample given is in the log */
+
+/* (the motion state's: a spin lock's stores; the link's thread never waits for Darwin's side) */
+static void
+see_hid_push(__unused void *context, const int32_t mg[3], const int32_t *rate, bool publish)
+{
+	hakios_motion_push(mg, rate, publish);
+}
+
+/* Every sensor event that parses, from the link's thread with see_lock held. */
+static void
+see_sink(__unused void *context, unsigned slot, const struct see_sample *sample, __unused uint64_t timestamp)
+{
+	see_hid_sample(&see_hid, slot, sample, now_us());
+	if (!see_hid_told && see_hid.put_out != 0) {
+		see_hid_told = true;
+		printf("adsp: see: the first sample is given to Darwin (adsp_see_hid=%u); its orientation, samples and rates are in imu.c's "
+		    "lines, \"imu: ...\"\n", fix.see_hid);
+	}
+}
+
+static int
+see_out(__unused void *context, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
+{
+	return qrtr_out_packet(QRTR_DATA, QRTR_PORT_SEE, node, port, data, length);
+}
+
+/* (the link is taken up: a client with nothing known, waiting for the service) */
+static void
+adsp_see_prepare(void)
+{
+	if (fix.see == 0) {
+		return;
+	}
+	lck_mtx_lock(&see_lock);
+	see_init(&see, fix.see, fix.see_rate, fix.see_types, fix.see_stream, fix.see_log, fix.see_stats, see_out, NULL);
+	see_seen = 0;
+	if (fix.see_hid != 0) {
+		see_hid_init(&see_hid, fix.see_hid_ms, fix.see_hid_flip & 7, see_hid_push, NULL);
+		see_set_sink(&see, see_sink, NULL);
+	}
+	lck_mtx_unlock(&see_lock);
+}
+
+/* The service has come (NEW_SERVER) or gone (DEL_SERVER, BYE). */
+static void
+adsp_see_service(uint32_t node, uint32_t port, bool up)
+{
+	if (fix.see == 0) {
+		return;
+	}
+	lck_mtx_lock(&see_lock);
+	if (up) {
+		see_server_up(&see, node, port, now_us());
+	} else if (see.state == SEE_RUNNING && node == see.node && (port == 0 || port == see.port)) {     /* (port 0: the node's BYE) */
+		see_server_down(&see);
+	}
+	lck_mtx_unlock(&see_lock);
+}
+
+static void
+adsp_see_datagram(const struct qrtr_header *header, const uint8_t *data, uint32_t length)
+{
+	char line[100];
+
+	lck_mtx_lock(&see_lock);
+	if (see_seen++ < 20) {
+		hex_line(line, sizeof(line), data, length);
+		printf("adsp: see: a datagram of %u bytes from node %u port %u: %s\n", length, header->from_node, header->from_port, line);
+	}
+	if (header->from_node == see.node) {          /* (the node of the service: its replies come from its own port) */
+		see_input(&see, now_us(), data, length);
+	} else if (see.state == SEE_RUNNING && see_seen < 40) {
+		printf("adsp: see: that datagram is not from the service's node (%u): from node %u port %u, let go of\n", see.node,
+		    header->from_node, header->from_port);
+	}
+	lck_mtx_unlock(&see_lock);
+}
+
+/*
+ * The end of the client: the summary, and (if a sensor was configured and the link still carries) the DSP told the client has
+ * gone. From the run's end (hakios_adsp_stop, while the DSP still listens) and from the link's end (link_stop).
+ */
+static void
+adsp_see_end(bool tell_dsp)
+{
+	bool streaming;
+	uint32_t node;
+	int error = 0;
+
+	if (fix.see == 0) {
+		return;
+	}
+	lck_mtx_lock(&see_lock);
+	node = see.node;
+	streaming = see_stop(&see);
+	if (fix.see_hid != 0 && see_hid.accel_events != 0) {
+		printf("adsp: see: for Darwin: %u accelerometer events, %u put out (%u with the gyroscope's rates), %u gyroscope events, %u "
+		    "refused as absurd\n", see_hid.accel_events, see_hid.put_out, see_hid.rates_attached, see_hid.gyro_events, see_hid.rejected);
+	}
+	lck_mtx_unlock(&see_lock);
+	if (tell_dsp && fix.see_hid != 0) {
+		hakios_motion_close();          /* (the run's end: Darwin is given nothing more; what it was told last stands) */
+	}
+	if (streaming && tell_dsp) {
+		struct qrtr_control gone = { .command = QRTR_DEL_CLIENT, .words = { QRTR_US, QRTR_PORT_SEE } };
+
+		error = qrtr_out_packet(QRTR_DEL_CLIENT, QRTR_PORT_SEE, node, QRTR_CONTROL, &gone, sizeof(gone));
+		printf("adsp: see: the DSP is told the client has gone (DEL_CLIENT): %s\n", error == 0 ? "SENT" : "NOT SENT");
+	}
+}
+
 /* A datagram to one of our ports; true if one is. From the link's thread. */
 static bool
 qrtr_ours_input(const struct qrtr_header *header, const uint8_t *data, uint32_t length)
 {
 	char line[100];
 
+	if (header->type == QRTR_DATA && header->to_port == QRTR_PORT_SEE && fix.see != 0) {
+		adsp_see_datagram(header, data, length);
+		return true;
+	}
 	if (header->type != QRTR_DATA ||
 	    ((header->to_port != QRTR_PORT_LOCATOR || !fix.qmi) && (header->to_port != QRTR_PORT_TFTP || !fix.tftp))) {
 		return false;
@@ -4216,6 +4435,9 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		}
 		printf("adsp: qrtr: a service: %u (%#x), version %u, instance %u, at node %u port %u\n", control->words[0],
 		    control->words[0], control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
+		if (control->words[0] == SEE_SERVICE) {
+			adsp_see_service(control->words[2], control->words[3], true);
+		}
 		break;
 	case QRTR_DEL_SERVER:
 		printf("adsp: qrtr: service %u at node %u port %u has gone\n", control->words[0], control->words[2], control->words[3]);
@@ -4223,6 +4445,9 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			if (qrtr_servers[i].there && qrtr_servers[i].node == control->words[2] && qrtr_servers[i].port == control->words[3]) {
 				qrtr_servers[i].there = false;
 			}
+		}
+		if (control->words[0] == SEE_SERVICE) {
+			adsp_see_service(control->words[2], control->words[3], false);
 		}
 		break;
 	case QRTR_NEW_LOOKUP:
@@ -4239,6 +4464,7 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 	case QRTR_BYE:
 		printf("adsp: qrtr: BYE from node %u\n", header->from_node);
 		bzero(qrtr_servers, sizeof(qrtr_servers));
+		adsp_see_service(header->from_node, 0, false);
 		break;
 	default:
 		break;
@@ -4861,6 +5087,7 @@ link_stop(void)
 	lck_mtx_unlock(&glink_lock);
 	bzero(qrtr_servers, sizeof(qrtr_servers));
 	qrtr_peer = 0;
+	adsp_see_end(false);            /* (the link is down: nothing can be told; its summary, if the run's end has not written it) */
 }
 
 /* ---- step 8: GLINK's queues, looked at -------------------------------------------------------------- */
@@ -4938,6 +5165,7 @@ step_link(void)
 	glink.trace = 60;
 	glink.up = true;
 	qrtr_hellos = qrtr_in = qrtr_out = qrtr_lookups = qrtr_hello_answered = qrtr_ours_seen = 0;
+	adsp_see_prepare();             /* (adsp_see=N: a client, waiting for the service's NEW_SERVER) */
 	doorbell.since = began = now_us();
 	glink_say(GLINK_VERSION, GLINK_VERSION_1, glink.features, NULL, 0);
 	lck_mtx_unlock(&glink_lock);
@@ -5070,6 +5298,7 @@ hakios_adsp_stop(void)
 	battmgr_stop();
 	hakios_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
 	hakios_mic_dsp_down();                 /* ... and the microphones' path: its stream, its votes and clocks, the codec */
+	adsp_see_end(true);                    /* (adsp_see=N: the sensors' streams, while the DSP still listens) */
 	lck_mtx_lock(&dsp_lock);
 	if (dsp_started) {
 		unsigned services = 0;
