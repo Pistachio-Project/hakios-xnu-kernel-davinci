@@ -293,9 +293,16 @@ PY
 # airplayd: the audio server starts it to look for AirPlay routes, and it dies at once (SIGSEGV), every 5 s.
 # PerfPowerServices is refused by the kernel (its busy loop does not work here). Do not leave its
 # Mach services advertised: PLClientLogger's synchronous permission request otherwise waits forever.
-for job in com.apple.ScreenTimeAgent com.apple.airplayd com.apple.PerfPowerServices; do
+# AIRPLAYD=1 keeps airplayd: with no job holding com.apple.coremedia.endpointmanager.xpc, audiomxd's route
+# discovery queue (pri 60, MediaExperience's DiscoveryManagerSerializationQueue) retries the look-up in a loop --
+# the audiomxd burn, sampled in logs/174142-run.log (episode 2: 2.6 s of CPU in 5 s).
+dropped="com.apple.ScreenTimeAgent com.apple.PerfPowerServices"
+[ "${AIRPLAYD:-0}" = 1 ] || dropped="$dropped com.apple.airplayd"
+for job in $dropped; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
+# A copy in this image too, for boot-arg image_jobs=1 (init/init.c): jobs changed without the system volume rewritten.
+rm -rf "$T/jobs" && cp -r "$J" "$T/jobs"
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
 # and ran DataMigrator, a progress bar on the screen in place of the lock screen. It is this build's own.
 #

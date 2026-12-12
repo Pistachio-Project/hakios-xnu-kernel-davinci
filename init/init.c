@@ -219,6 +219,17 @@ flash_root(const char *dev)
 		if (ok) {
 			chdir("/");
 			check(bind_dir("/private/preboot/hakios", "/hakios"), "this image back on /hakios");
+			/*
+			 * image_jobs=1: this image's job list (/hakios/jobs, root26-darwin.sh writes it from the same
+			 * mkjobs.py run as the system image's) in place of the one the system image was made with, so a
+			 * change of jobs needs this small image only and not the system volume written again.
+			 */
+			const char *jobs = boot_arg("image_jobs");
+			struct stat jobs_st;
+
+			if (jobs && strcmp(jobs, "1") == 0 && stat("/hakios/jobs", &jobs_st) == 0) {
+				check(bind_dir("/hakios/jobs", "/System/Library/LaunchDaemons"), "image_jobs=1: this image's launchd jobs");
+			}
 		}
 		return;
 	}
