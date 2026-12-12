@@ -51,12 +51,17 @@ void hakios_tl(const char *format, ...) __printflike(1, 2);
 void
 hakios_tl(const char *format, ...)
 {
-	char line[192];
+	/* (192 cut the frame statistics' 5 s line -- and its newline, gluing the next line to it -- in 21 of 56 windows of run
+	 * 223150, and every one once its pause fields came: a line longer than this is still cut, at least with its newline) */
+	char line[384];
 	va_list list;
 
 	va_start(list, format);
-	vsnprintf(line, sizeof(line), format, list);
+	int n = vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
+	if (n >= (int)sizeof(line) && format[0] != 0 && format[strlen(format) - 1] == '\n') {
+		line[sizeof(line) - 2] = '\n';
+	}
 	loader_log_line(line);
 }
 
@@ -128,6 +133,54 @@ count_fingers(uint32_t type, uint32_t finger)
 	}
 }
 
+/*
+ * Which fingers are down, and when a finger (not a key) last sent a sample, for the frame statistics' freeze
+ * lines (MiniIOMobileFramebuffer.cpp, hakios_touch_fingers): written with touch_lock held, read by atomic
+ * loads without it, so the presenter's thread never waits on the touch queue. Samples from a driver and
+ * those a program writes (rwtouch) both count: a freeze while the screen is touched is the same freeze.
+ */
+static volatile uint32_t finger_mask;
+static volatile uint64_t finger_last;
+static volatile uint64_t finger_first;   /* the first finger sample since the presenter last took it (hakios_touch_first_take); 0: none */
+
+uint32_t
+hakios_touch_fingers(uint64_t *last)
+{
+	*last = __atomic_load_n(&finger_last, __ATOMIC_RELAXED);
+	return __atomic_load_n(&finger_mask, __ATOMIC_RELAXED);
+}
+
+/*
+ * The time of the first finger sample since the previous call, and 0 for the next interval: the presenter (MiniIOMobileFramebuffer's
+ * frame statistics) calls it once a frame, so the value is the touch that ended the pause before this frame -- its freeze lines
+ * split a pause into the idle time before that touch and the response from it to the frame. (The last sample, finger_last, is
+ * not that: a finger that kept moving through a freeze, or a touch that ended a long idle, has its last sample at the pause's end.)
+ */
+uint64_t
+hakios_touch_first_take(void)
+{
+	return __atomic_exchange_n(&finger_first, 0, __ATOMIC_RELAXED);
+}
+
+/* With touch_lock held. */
+static void
+note_finger(uint32_t type, uint32_t finger, uint64_t now)
+{
+	uint32_t mask = finger_mask;
+
+	if (type != HAKIOS_TOUCH_DOWN && type != HAKIOS_TOUCH_MOVE && type != HAKIOS_TOUCH_UP) {
+		return;
+	}
+	if (finger < 32) {
+		mask = type == HAKIOS_TOUCH_UP ? mask & ~(1u << finger) : mask | (1u << finger);
+		__atomic_store_n(&finger_mask, mask, __ATOMIC_RELAXED);
+	}
+	__atomic_store_n(&finger_last, now, __ATOMIC_RELAXED);
+	if (__atomic_load_n(&finger_first, __ATOMIC_RELAXED) == 0) {
+		__atomic_store_n(&finger_first, now != 0 ? now : 1, __ATOMIC_RELAXED);
+	}
+}
+
 static void
 touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
 {
@@ -139,6 +192,7 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 	}
 	t = &touch_queue[touch_tail++ % TOUCH_QUEUE];
 	t->time = mach_absolute_time();
+	note_finger(type, finger, t->time);
 	if (latency_lines()) {
 		uint64_t ns;
 

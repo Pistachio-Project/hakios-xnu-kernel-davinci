@@ -40,6 +40,8 @@ _Static_assert(sizeof(struct hakios_touch) == 24, "a touch sample is 24 bytes");
 #ifdef KERNEL
 /* For drivers; not from interrupt context. */
 void hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
+uint64_t hakios_touch_first_take(void);   /* the time of the first finger sample since the last call (0: none), and the next call starts afresh: the frame statistics' touch that ended a pause */
+uint32_t hakios_touch_fingers(uint64_t *last);   /* fingers down (a bit each) and when a finger last sent a sample, without a lock: the frame statistics' freeze lines */
 void hakios_drivers_init(void);         /* every driver started, in order: bsd_init() calls it (bsd/dev/board/drivers.c) */
 void hakios_input_init(void);          /* /dev/hakios-touch */
 void hakios_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */

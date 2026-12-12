@@ -105,6 +105,60 @@ in_order(void)
 	CHECK(take(got, 1) == 1 && got[0].x == 65535 && got[0].y == 65535, "past the edge: %u, %u", got[0].x, got[0].y);
 }
 
+/* the fingers down and the last finger sample, read without a lock (the framebuffer's "freeze:" lines) */
+static void
+fingers_seen(void)
+{
+	uint64_t last, before;
+	uint32_t down;
+
+	hakios_input_init();
+	down = hakios_touch_fingers(&last);
+	CHECK(down == 0 && last == 0, "nothing touched yet: %x, %llu", down, (unsigned long long) last);
+	before = mach_absolute_time();
+	hakios_touch_post(HAKIOS_TOUCH_DOWN, 2, 1, 1);
+	hakios_touch_post(HAKIOS_TOUCH_DOWN, 0, 1, 1);
+	down = hakios_touch_fingers(&last);
+	CHECK(down == 5 && last >= before, "two fingers down: %x", down);
+	hakios_touch_post(HAKIOS_TOUCH_UP, 2, 1, 1);
+	down = hakios_touch_fingers(&last);
+	CHECK(down == 1, "one lifted: %x", down);
+	/* a key is no finger: the time stands, and a finger past 31 sets no bit but is a touch all the same */
+	before = last;
+	hakios_touch_post(HAKIOS_BUTTON_DOWN, HAKIOS_BUTTON_LOCK, 0, 0);
+	down = hakios_touch_fingers(&last);
+	CHECK(down == 1 && last == before, "a key changes nothing: %x", down);
+	usleep(2000);
+	hakios_touch_post(HAKIOS_TOUCH_MOVE, 40, 1, 1);
+	down = hakios_touch_fingers(&last);
+	CHECK(down == 1 && last > before, "a finger past 31: no bit, the time moves: %x", down);
+	hakios_touch_post(HAKIOS_TOUCH_UP, 0, 1, 1);
+	CHECK(hakios_touch_fingers(&last) == 0, "all lifted");
+}
+
+/* the first finger sample since the last take (the framebuffer's idle/response split of a pause) */
+static void
+first_touch(void)
+{
+	uint64_t first, second, last;
+
+	hakios_input_init();
+	(void) hakios_touch_first_take();                       /* (what earlier tests left) */
+	CHECK(hakios_touch_first_take() == 0, "no sample since the last take: none");
+	hakios_touch_post(HAKIOS_TOUCH_DOWN, 0, 1, 1);
+	usleep(2000);
+	hakios_touch_post(HAKIOS_TOUCH_MOVE, 0, 2, 2);
+	(void) hakios_touch_fingers(&last);
+	first = hakios_touch_first_take();
+	CHECK(first != 0 && first < last, "the first of two samples, not the last: %llu < %llu", (unsigned long long) first, (unsigned long long) last);
+	CHECK(hakios_touch_first_take() == 0, "taken: the next interval starts afresh");
+	hakios_touch_post(HAKIOS_BUTTON_DOWN, HAKIOS_BUTTON_LOCK, 0, 0);
+	CHECK(hakios_touch_first_take() == 0, "a key is no finger sample");
+	hakios_touch_post(HAKIOS_TOUCH_UP, 0, 2, 2);
+	second = hakios_touch_first_take();
+	CHECK(second > first, "the next interval's first sample is a later one");
+}
+
 /* nobody reads: the queue keeps the newest 512, and a reader that comes later gets those */
 static void
 nobody_reads(void)
@@ -330,7 +384,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "in_order", in_order }, { "nobody_reads", nobody_reads }, { "written_samples", written_samples },
+		{ "in_order", in_order }, { "fingers_seen", fingers_seen }, { "first_touch", first_touch }, { "nobody_reads", nobody_reads }, { "written_samples", written_samples },
 		{ "five_fingers_end_the_run", five_fingers_end_the_run }, { "lifted_in_time", lifted_in_time },
 		{ "written_fingers_do_not_count", written_fingers_do_not_count }, { "latency_lines_on", latency_lines_on },
 		{ "a_sixth_finger_changes_nothing", a_sixth_finger_changes_nothing }, { "a_fault_halfway", a_fault_halfway },

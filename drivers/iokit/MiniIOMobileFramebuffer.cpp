@@ -41,6 +41,8 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include "MiniIOSurface.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
+extern "C" uint64_t hakios_touch_first_take(void);      /* board/input.c: the first finger sample since the last call (0: none) */
+extern "C" uint32_t hakios_touch_fingers(uint64_t * last);      /* board/input.c: the fingers down (a bit each), and when one last sent a sample */
 extern "C" void hakios_cpufreq_hint(void);      /* board/cpufreq.c: a frame shown (gov_thermal=1; else nothing) */
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
 #define IOLog(...) hakios_tl(__VA_ARGS__)
@@ -91,6 +93,8 @@ static uint32_t gNotifyRefused;                         /* notification ports / 
 
 #define FRAME_TIMES             64                      /* milliseconds told apart between two frames */
 #define FRAME_PAUSE             90                      /* from so many on, nothing was moving: not a slow frame */
+#define FRAME_TOUCH_MS          500                     /* a pause that began while a finger was down or this soon after one touched: the user saw it */
+#define FRAME_FREEZE            250                     /* ... and the response (from the touch that ended the pause to the frame) from so many on a line of its own ("freeze:") */
 #define SWAP_GPU_MS             500                     /* a frame the GPU has not drawn by then is shown as it is */
 #define SWAP_NEW_MS             33                      /* ... and one not yet given to the GPU at all is waited for this long (show()) */
 #define SHOWN_SLOTS             8                       /* the surfaces whose last shown submission is kept (fShown) */
@@ -825,6 +829,8 @@ public:
 	/* ... and how evenly: the time from each frame to the next, counted by the millisecond (the last count: longer) */
 	uint64_t        fLastFrame;
 	uint32_t        fFrameTimes[FRAME_TIMES + 1], fFramePauses, fFrameLongest;
+	uint32_t        fFramePauseLongest, fFrameTouched, fFrameTouchedLongest, fFrameFreezes, fFrameDown;       /* pauses: the longest, and those while touching */
+	uint32_t        fFrameIdleMs, fFrameRespLongest;        /* of the touched pauses: the idle time before the touch that ended each, summed; the longest response after it */
 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
 	bool            fDiff;
 	uint64_t        fDiffPixels;
@@ -2059,13 +2065,26 @@ IOMobileFramebuffer::reportFrameTimes(void)
 			most = ms + 1;
 		}
 	}
-	if (total != 0) {
+	/*
+	 * (the pauses after "pauses": the longest of them, and those that began while a finger was down or within
+	 * 500 ms of a touch -- the user saw those -- the longest of these, how many had a RESPONSE over 250 ms (each has
+	 * its "freeze:" line) and how many with a finger down. The response is the time from the first touch sample in the
+	 * pause to the frame that ended it; the time before that touch is idle (the screen was still, nothing was asked of
+	 * it) and is not a freeze: "idle N ms, longest response M ms" after the parenthesis tell the touched pauses' idle
+	 * time summed and the longest response. A window of pauses alone is told too.)
+	 */
+	if (total != 0 || fFramePauses != 0) {
 		IOLog("MiniIOMobileFramebuffer: from one frame to the next: %u times under 10 ms, %u under 18, %u under 26, %u under 35, "
-		    "%u longer (the longest %u ms); half under %u ms, 95 in 100 under %u ms; %u pauses\n", within[0], within[1],
-		    within[2], within[3], within[4], fFrameLongest, half, most, fFramePauses);
+		    "%u longer (the longest %u ms); half under %u ms, 95 in 100 under %u ms; %u pauses; longest pause %u ms; "
+		    "%u pauses while touching (longest %u ms, %u freezes over %u ms, %u with a finger down); "
+		    "touched pauses: idle before the touch %u ms in all, longest response %u ms\n", within[0], within[1],
+		    within[2], within[3], within[4], fFrameLongest, half, most, fFramePauses, fFramePauseLongest, fFrameTouched,
+		    fFrameTouchedLongest, fFrameFreezes, FRAME_FREEZE, fFrameDown, fFrameIdleMs, fFrameRespLongest);
 	}
 	bzero(fFrameTimes, sizeof(fFrameTimes));
 	fFramePauses = fFrameLongest = 0;
+	fFramePauseLongest = fFrameTouched = fFrameTouchedLongest = fFrameFreezes = fFrameDown = 0;
+	fFrameIdleMs = fFrameRespLongest = 0;
 }
 
 /* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
@@ -2694,7 +2713,7 @@ void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
-	uint64_t began = mach_absolute_time(), nanos, ready, shown, composed, drawn;
+	uint64_t began = mach_absolute_time(), nanos, ready, shown, composed, drawn, firstTouch;
 	uint32_t layers = 0;
 	MiniIOSurface * recorded = NULL;
 	bool report;
@@ -2820,11 +2839,55 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	IOLockLock(fLock);
+	firstTouch = hakios_touch_first_take();   /* (every frame, so that the next pause starts afresh) */
 	if (fLastFrame != 0) {
 		absolutetime_to_nanoseconds(began - fLastFrame, &nanos);
 		nanos /= NSEC_PER_MSEC;
 		if (nanos >= FRAME_PAUSE) {
+			uint64_t lastTouch, window;
+			uint32_t fingers = hakios_touch_fingers(&lastTouch);
+
 			fFramePauses++;
+			fFramePauseLongest = nanos > fFramePauseLongest ? (uint32_t) nanos : fFramePauseLongest;
+			/* (touching: a finger is down, or one sent a sample after this pause began or within a moment before) */
+			nanoseconds_to_absolutetime(FRAME_TOUCH_MS * NSEC_PER_MSEC, &window);
+			if (fingers != 0 || (lastTouch != 0 && lastTouch + window >= fLastFrame)) {
+				fFrameTouched++;
+				fFrameDown += fingers != 0;
+				fFrameTouchedLongest = nanos > fFrameTouchedLongest ? (uint32_t) nanos : fFrameTouchedLongest;
+				/*
+				 * The pause is IDLE up to the touch that ended it (the first finger sample since the last frame) and the
+				 * RESPONSE from that touch to this frame: only the response is a freeze (the screen was asked for
+				 * something and did not answer). Judged by the last sample at the pause's end, a 19 s idle that ended in
+				 * a touch was a "19309 ms freeze, last touch 19308 ms after it began" (logs/015157-run.log: 45.6 of
+				 * the 65.4 s the freeze lines added up to). A pause with no finger sample in it (a finger held still
+				 * from before, or one that lifted just before it began) has no response: the screen was not asked.
+				 */
+				{
+					uint64_t idle = nanos, resp = 0;
+
+					if (firstTouch != 0 && firstTouch >= fLastFrame && firstTouch <= began) {
+						uint64_t idleNs, respNs;
+
+						absolutetime_to_nanoseconds(firstTouch - fLastFrame, &idleNs);
+						absolutetime_to_nanoseconds(began - firstTouch, &respNs);
+						idle = idleNs / NSEC_PER_MSEC;
+						resp = respNs / NSEC_PER_MSEC;
+					}
+					fFrameIdleMs += (uint32_t) idle;
+					fFrameRespLongest = resp > fFrameRespLongest ? (uint32_t) resp : fFrameRespLongest;
+					if (resp >= FRAME_FREEZE) {
+						uint64_t at;
+
+						fFrameFreezes++;
+						absolutetime_to_nanoseconds(firstTouch, &at);
+						/* (IOLog here is hakios_tl: the line goes into the loader's log whole, under its own short lock; "N ms" is the
+						 * response and "at" the touch's time, the start of the freeze; tools/abrep.py reads the line's first part) */
+						IOLog("MiniIOMobileFramebuffer: freeze: %llu ms at %llu.%03llu s, %s (response from the first touch; idle before it %llu ms, pause %llu ms)\n",
+						    resp, at / NSEC_PER_SEC, at / NSEC_PER_MSEC % 1000, fingers != 0 ? "finger down" : "finger up", idle, nanos);
+					}
+				}
+			}
 		} else {
 			fFrameTimes[nanos < FRAME_TIMES ? nanos : FRAME_TIMES]++;
 			fFrameLongest = nanos > fFrameLongest ? (uint32_t) nanos : fFrameLongest;
