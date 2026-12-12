@@ -27,7 +27,9 @@
  * two registers 60 times a second, and a key has changed when two looks in a row say so. A key
  * that reads as held before it has ever been seen released is not believed (a pin that is not
  * what it was taken for must not become a volume key held down for the whole session).
- * No interrupt is used; what one would take is said at the end of this file.
+ * By default no interrupt is used and the keys are looked at 60 times a second. Boot-arg buttons_irq=1 (default 0, see
+ * "Interrupts" at the end of this file for why it is not yet on) takes the PMIC's interrupt instead: the thread sleeps up
+ * to 100 ms and is woken by the arbiter's line (GIC SPI 481), with the 16 ms look kept while a key is changing or held.
  *
  * The mapping: the phone has what the iPhone X has, whose user space runs here -- a side button
  * and two volume keys, no home button. Power is the side button (HAKIOS_BUTTON_LOCK).
@@ -51,6 +53,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -447,14 +450,224 @@ pin_input(void)
 	volume_up.last = !(status & GPIO_LEVEL);
 }
 
+/* ---- interrupts (boot-arg buttons_irq=1) --------------------------------------------------------- */
+
+/*
+ * Why this is believed to work, from Android's own device tree for this SoC (kernel_xiaomi_sm6150, sm6150.dtsi and
+ * pm6150.dtsi) and Linux drivers/spmi/spmi-pmic-arb.c, version 5:
+ *   - the arbiter's one interrupt ("periph_irq") is `interrupts = <GIC_SPI 481 IRQ_TYPE_NONE>' of the spmi node itself: a
+ *     direct GIC line, no PDC pin in between (the TLMM's own summary line is also a plain SPI, which is proven by the touch
+ *     screen's interrupt); it is a level line, high while any enabled peripheral has something latched. Which system gets
+ *     it is qcom,ee = 0, this one, and step 2's log says "which also gets its interrupts" for both channels.
+ *   - the keys are PON interrupts 0 (kpdpwr) and 1 (resin) <0x0 0x8 0x0/0x1>, the GPIO's is its own bit 0.
+ *   - per peripheral (this system's write channel, 0x10000 a channel in the "chnls" block): ACC_ENABLE 0x100 bit 0 lets the
+ *     peripheral raise the line, IRQ_STATUS 0x104 says it has, IRQ_CLEAR 0x108 clears it (a write of the bits to clear).
+ *   - in the peripheral: INT_SET_TYPE 0x11 (1 = edge), INT_POLARITY_HIGH 0x12 and _LOW 0x13 (both set = both edges, as
+ *     a key needs: pressed and released), INT_LATCHED_CLR 0x14, INT_EN_SET 0x15, INT_EN_CLR 0x16.
+ * What is NOT proven without the phone: that the firmware leaves the arbiter's line routed to this system (the DT says so; a
+ * hypervisor or TrustZone that does not would never raise it), and that the writes are accepted (channel owner: checked here).
+ * The thread therefore keeps a 100 ms safety look; if a change of a key is found by a safety look and not by an interrupt
+ * three times, or any setup write fails, the interrupt is given up (peripherals' interrupts disabled again, the line
+ * masked) and the 16 ms looking resumes. A device run with buttons_irq=1 must show "buttons: irq: ... enabled" and, on a
+ * press of power, "irq N" counting up with the PRESSED line within some milliseconds, and never "given up".
+ *
+ * The handler only masks the (level) line and wakes the thread: the bus is used by the thread alone (its transfers busy-wait
+ * under a spin lock, which an interrupt must not take). The thread clears the peripheral's latch and the arbiter's status
+ * BEFORE it reads the status register, so that an edge during the read raises the line again once it is unmasked.
+ */
+#define ARB_IRQ_SPI             481
+#define ARB_IRQ_INTID           (ARB_IRQ_SPI + 32)
+#define ARB_ACC_ENABLE          0x100
+#define ARB_IRQ_CLEAR           0x108
+#define REG_INT_LATCHED_CLR     0x14
+#define REG_INT_EN_SET          0x15
+#define REG_INT_EN_CLR          0x16
+#define IRQ_SAFETY_MS           100
+#define IRQ_MISSES_MAX          3
+#define IRQ_EMPTY_MAX           200     /* wakes by the interrupt in a row with no key change: a storm, given up */
+
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_unmask(uint32_t intid);
+
+static uint32_t irq_want = 0;           /* boot-arg buttons_irq */
+static bool irq_on, irq_attached;
+static vm_offset_t pon_chan, pin_chan;  /* this system's write channels of the two peripherals */
+static uint8_t pon_mask, pin_mask;      /* the interrupt bits of each that are ours */
+static uint32_t irq_flag, irq_event;
+static uint64_t irq_count;
+
+static void
+irq_handler(__unused void *context, __unused uint32_t intid)
+{
+	gic_v3_spi_mask(ARB_IRQ_INTID);         /* (level: the thread unmasks it after it has cleared the sources) */
+	__atomic_fetch_add(&irq_count, 1, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&irq_flag, 1, __ATOMIC_SEQ_CST);
+	thread_wakeup((event_t)&irq_event);
+}
+
+static const char *
+spmi_write(vm_offset_t chan, uint8_t reg, uint8_t value)
+{
+	const char *problem;
+
+	hakios_spmi_lock();
+	problem = hakios_spmi_write(chan, reg, value);
+	hakios_spmi_unlock();
+	return problem;
+}
+
+/* the peripheral's interrupt bits `mask' set to both edges and enabled, and the arbiter let it through; NULL or what failed */
+static const char *
+irq_periph_on(const struct peripheral *p, vm_offset_t chan, uint8_t mask)
+{
+	uint8_t t[3];
+	const char *problem = spmi_read(p, REG_INT_SET_TYPE, t, 3);
+
+	if (problem != NULL) {
+		return problem;
+	}
+	/* (read, changed and written back: the other bits of these registers are somebody else's) */
+	if ((problem = spmi_write(chan, REG_INT_SET_TYPE, t[0] | mask)) != NULL ||
+	    (problem = spmi_write(chan, REG_INT_POLARITY_HIGH, t[1] | mask)) != NULL ||
+	    (problem = spmi_write(chan, REG_INT_POLARITY_LOW, t[2] | mask)) != NULL ||
+	    (problem = spmi_write(chan, REG_INT_LATCHED_CLR, mask)) != NULL ||
+	    (problem = spmi_write(chan, REG_INT_EN_SET, mask)) != NULL) {
+		return problem;
+	}
+	wr(chan + ARB_IRQ_CLEAR, mask);
+	wr(chan + ARB_ACC_ENABLE, 1);
+	return NULL;
+}
+
+/* our bits disabled again in the peripherals (the arbiter's enable is left: it only lets enabled bits through) */
+static void
+irq_off(const char *why)
+{
+	if (!irq_on && !irq_attached) {
+		return;
+	}
+	if (irq_attached) {
+		gic_v3_spi_mask(ARB_IRQ_INTID);
+	}
+	if (pon_chan != 0 && pon_mask != 0) {
+		spmi_write(pon_chan, REG_INT_EN_CLR, pon_mask);
+	}
+	if (pin_chan != 0 && pin_mask != 0) {
+		spmi_write(pin_chan, REG_INT_EN_CLR, pin_mask);
+	}
+	if (irq_on) {
+		printf("buttons: irq: given up (%s) after %llu interrupts: looking every %u ms again\n", why, irq_count, POLL_MS);
+	}
+	irq_on = false;
+}
+
+static void
+irq_start(void)
+{
+	const struct hakios_board *board = hakios_board();
+	const char *problem = NULL;
+
+	if (irq_want != 1) {
+		return;
+	}
+	if (arb.version < ARB_VERSION_5 || arb.version >= ARB_VERSION_7 || board->spmi.channels == 0) {
+		printf("buttons: irq: only for arbiter version 5 with the write channels in the SoC file (version %#x): polling\n", arb.version);
+		return;
+	}
+	if (power.usable || volume_down.usable) {
+		pon_mask = (power.usable ? pon_kpdpwr : 0) | (volume_down.usable ? pon_resin : 0);
+		pon_chan = hakios_spmi_map_write(&arb, pon.channel);
+		if (pon_chan == 0 || hakios_spmi_channel_owner(&arb, pon.channel) != arb.system) {
+			printf("buttons: irq: the power-on block's channel %u is not ours to write through: polling\n", pon.channel);
+			return;
+		}
+	}
+	if (volume_up.usable) {
+		pin_mask = 1;
+		pin_chan = hakios_spmi_map_write(&arb, pin.channel);
+		if (pin_chan == 0 || hakios_spmi_channel_owner(&arb, pin.channel) != arb.system) {
+			printf("buttons: irq: the volume key's channel %u is not ours to write through: polling\n", pin.channel);
+			pin_mask = 0;
+			pin_chan = 0;
+		}
+	}
+	if (pon_mask == 0 && pin_mask == 0) {
+		return;
+	}
+	if (gic_v3_spi_attach(ARB_IRQ_INTID, false, irq_handler, NULL) != KERN_SUCCESS) {
+		printf("buttons: irq: the arbiter's interrupt (SPI %u) could not be taken: polling\n", ARB_IRQ_SPI);
+		return;
+	}
+	irq_attached = true;
+	gic_v3_spi_mask(ARB_IRQ_INTID);         /* (nothing wanted until the sources are set up) */
+	if (pon_mask != 0) {
+		problem = irq_periph_on(&pon, pon_chan, pon_mask);
+	}
+	if (problem == NULL && pin_mask != 0) {
+		problem = irq_periph_on(&pin, pin_chan, pin_mask);
+	}
+	if (problem != NULL) {
+		printf("buttons: irq: setting the peripherals up failed: %s\n", problem);
+		irq_on = true;                  /* (so that irq_off() says and undoes it) */
+		irq_off("setup failed");
+		return;
+	}
+	irq_on = true;
+	printf("buttons: irq: the arbiter's interrupt (SPI %u) is ours; power-on block bits %#x and volume up's GPIO bit %#x raise it on both edges; "
+	    "a safety look every %u ms\n", ARB_IRQ_SPI, pon_mask, pin_mask, IRQ_SAFETY_MS);
+}
+
+/* sleep up to `ms' for the interrupt; true if it came (the source is then cleared, before the look that follows) */
+static bool
+irq_wait(uint32_t ms)
+{
+	bool woken;
+
+	gic_v3_spi_unmask(ARB_IRQ_INTID);
+	assert_wait_timeout((event_t)&irq_event, THREAD_UNINT, ms * 1000, NSEC_PER_USEC);
+	if (__atomic_load_n(&irq_flag, __ATOMIC_SEQ_CST)) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	} else {
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+	woken = __atomic_exchange_n(&irq_flag, 0, __ATOMIC_SEQ_CST) != 0;
+	if (woken) {
+		if (pon_mask != 0) {
+			spmi_write(pon_chan, REG_INT_LATCHED_CLR, pon_mask);
+			wr(pon_chan + ARB_IRQ_CLEAR, pon_mask);
+		}
+		if (pin_mask != 0) {
+			spmi_write(pin_chan, REG_INT_LATCHED_CLR, pin_mask);
+			wr(pin_chan + ARB_IRQ_CLEAR, pin_mask);
+		}
+	}
+	return woken;
+}
+
+/* the raw state of the three keys as one number, to see that a look found a change */
+static unsigned
+keys_state(void)
+{
+	return (power.last ? 1u : 0) | (volume_up.last ? 2u : 0) | (volume_down.last ? 4u : 0);
+}
+
+/* a key is changing, held, or its peripheral is not answering: the 16 ms looks are wanted, not the safety sleep */
+static bool
+keys_busy(void)
+{
+	return power.last != power.down || volume_up.last != volume_up.down || volume_down.last != volume_down.down ||
+	       power.down || volume_up.down || volume_down.down || pon.unread != 0 || pin.unread != 0;
+}
+
 static void
 say_summary(void)
 {
 	printf("buttons: so far %u presses of power, %u of volume up, %u of volume down; now%s%s%s%s; %llu reads of the bus, "
-	    "%llu us each (the longest %llu), %llu failed\n", power.presses, volume_up.presses, volume_down.presses,
+	    "%llu us each (the longest %llu), %llu failed; %llu interrupts\n", power.presses, volume_up.presses, volume_down.presses,
 	    power.down ? " power" : "", volume_up.down ? " volume-up" : "", volume_down.down ? " volume-down" : "",
 	    (power.down || volume_up.down || volume_down.down) ? " held" : " none held", bus.reads,
-	    bus.reads ? bus.total_ns / bus.reads / 1000 : 0, bus.longest_ns / 1000, bus.failed);
+	    bus.reads ? bus.total_ns / bus.reads / 1000 : 0, bus.longest_ns / 1000, bus.failed, irq_count);
 }
 
 static void
@@ -463,6 +676,9 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 	const struct hakios_board *board = hakios_board();
 	uint32_t steps = (uint32_t)(uintptr_t)parameter;
 	bool known, pon_known, pin_known;
+	bool woken = false, safety = false;     /* (the last wait was an interrupt's / a safety sleep) */
+	unsigned misses = 0, empty_wakes = 0;
+	uint64_t summary_at = 0;
 
 	printf("buttons: step 1: map the PMIC arbiter (%#x, %#x, %#x) and read its version\n", board->spmi.core, board->spmi.cnfg,
 	    board->spmi.observer);
@@ -516,11 +732,44 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 
 	printf("buttons: step 5: watching%s%s%s, every %u ms: power is the side button\n", power.usable ? " power" : "",
 	    volume_up.usable ? " volume-up" : "", volume_down.usable ? " volume-down" : "", POLL_MS);
-	for (unsigned tick = 1;; tick++) {
+	irq_start();
+	for (;;) {
+		unsigned before = keys_state();
+
 		buttons_poll();
+		if (irq_on && safety && !woken && keys_state() != before) {
+			/* a key changed and only the safety look saw it: the interrupt did not come */
+			if (++misses >= IRQ_MISSES_MAX) {
+				irq_off("changes of the keys come without an interrupt");
+			}
+		}
+		/*
+		 * The storm guard (review, 2026-12-12): the line is level and shared by every peripheral the arbiter routes to this
+		 * system, so a source that is not ours (or a latch that will not clear) would keep it high, and each irq_wait()
+		 * would return at once -- the thread would loop with no sleep, burning a core. IRQ_EMPTY_MAX wakes in a row with no
+		 * key changing (a press and its release are a change each, so a real key never gets near it) give the interrupt up:
+		 * the 16 ms looks as with buttons_irq=0.
+		 */
+		if (irq_on && woken) {
+			empty_wakes = keys_state() == before ? empty_wakes + 1 : 0;
+			if (empty_wakes >= IRQ_EMPTY_MAX) {
+				irq_off("the interrupt keeps coming with no key changing");
+			}
+		}
 		/* once early on as well: a short run is to say what the reads cost too */
-		if (tick % MINUTE_TICKS == 0 || tick == 10 * 1000 / POLL_MS) {
-			say_summary();
+		{
+			/* (by the clock, not by a count of looks: with the interrupt a look is not every 16 ms) */
+			uint64_t up_ms;
+
+			absolutetime_to_nanoseconds(mach_absolute_time(), &up_ms);
+			up_ms /= NSEC_PER_MSEC;
+			if (summary_at == 0) {
+				summary_at = up_ms + 10 * 1000;
+			}
+			if (up_ms >= summary_at) {
+				say_summary();
+				summary_at = up_ms + 60 * 1000;
+			}
 		}
 		if (bus.failed >= 1000 && bus.failed * 2 > bus.reads) {
 			printf("buttons: more than half of %llu reads have failed: giving up\n", bus.reads);
@@ -536,9 +785,23 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 			}
 			break;
 		}
-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		if (irq_on) {
+			safety = !keys_busy();
+			if (safety) {
+				woken = irq_wait(IRQ_SAFETY_MS);
+			} else {
+				woken = false;
+				delay_for_interval(POLL_MS, NSEC_PER_MSEC);     /* (a key changing: looked at again as before) */
+			}
+			if (woken) {
+				safety = false;
+			}
+		} else {
+			delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		}
 	}
 out:
+	irq_off("the watching has ended");
 	if (steps < 5) {
 		printf("buttons: stopping here (buttons_steps=%u)\n", steps);
 	}
@@ -583,6 +846,7 @@ hakios_buttons_init(void)
 		pin.name = board->buttons.volume_up_name;
 	}
 	PE_parse_boot_argn("buttons_steps", &steps, sizeof(steps));
+	PE_parse_boot_argn("buttons_irq", &irq_want, sizeof(irq_want));
 	if (steps == 0) {
 		return;
 	}
@@ -592,7 +856,7 @@ hakios_buttons_init(void)
 }
 
 /*
- * What interrupts would take, instead of looking 60 times a second:
+ * Interrupts (buttons_irq=1; the code is above, "interrupts"). What they take, instead of looking 60 times a second:
  *
  *   - The arbiter has one interrupt line for all the PMICs' peripherals ("periph_irq": through the
  *     power domain controller's pin 1 to the interrupt controller's SPI 481). This kernel has no

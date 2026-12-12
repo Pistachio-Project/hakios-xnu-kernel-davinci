@@ -38,6 +38,15 @@ vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; 
 #include "board/board.c"
 #include "board/buttons.c"
 
+/* the GIC (buttons_irq=1 only, default 0): no interrupt on the host, so attaching fails and the driver polls as before */
+kern_return_t gic_v3_spi_attach(uint32_t intid __unused, bool edge __unused, void (*handler)(void *, uint32_t) __unused,
+    void *context __unused)
+{
+	return KERN_FAILURE;
+}
+void gic_v3_spi_mask(uint32_t intid __unused) { }
+void gic_v3_spi_unmask(uint32_t intid __unused) { }
+
 /* ---- what the driver reports: the records it posts to the input queue --------------------------- */
 
 static struct { uint32_t type, button; } posted[64];

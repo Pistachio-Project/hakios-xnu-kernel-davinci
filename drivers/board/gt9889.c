@@ -736,6 +736,27 @@ static bool powered;                    /* bring-up has begun to change things: 
 #define INTR_TARGET_APPS        (3u << 5)    /* kpss_val 3 on sdmmagpie (4 is a later SoC's) */
 #define IRQ_SILENT_US           2000000
 #define IRQ_STORM               20000
+/*
+ * Boot-arg touch_irq_slow=1 (default; 0: the thread still wakes every POLL_MS = 8 ms, 125 times a second, as when the latch was
+ * polled): with the interrupt working and no finger down, the thread sleeps IRQ_SAFETY_MS (100 ms) at a time instead of 8 ms,
+ * and is woken at once by the interrupt. The sleep is only the safety net (the pin's latch is sticky, so a report whose
+ * interrupt was lost is found at the next wake, at most 100 ms late). Why it matters: each 8 ms wake costs a context switch
+ * and the timer's coalescing lateness (touch_lat showed 850 us average, 565 wakes per 5 s), about 2 to 3 ms of a core a second
+ * and a core kept out of its idle state; 100 ms is 10 wakes a second. The periodic jobs (the watchdog every 5 s, the once a
+ * second latch-less look, the minute's line) go by the clock (crossed()), not by the number of wakes. While the interrupt is in
+ * doubt (a latched edge with no interrupt seen, irq_doubt) the 8 ms sleep is kept, so that giving the interrupt up costs no
+ * latency.
+ */
+#define IRQ_SAFETY_MS           100
+static uint32_t irq_slow_want = 1;      /* boot-arg touch_irq_slow */
+static uint32_t irq_doubt;              /* a latched edge was seen without its interrupt: keep the short sleep until it is explained */
+
+/* a period of `period' ticks has gone by between the look before (tick `prev') and this one: the wake count may jump by many */
+static inline bool
+crossed(unsigned prev, unsigned tick, unsigned period)
+{
+	return prev / period != tick / period;
+}
 
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 extern void gic_v3_spi_mask(uint32_t intid);
@@ -1369,10 +1390,11 @@ poll_once(unsigned tick)
 	bool armed = __atomic_load_n(&latch_armed, __ATOMIC_SEQ_CST), edge = false, down = fingers_down() != 0, asked, got;
 	uint64_t now, started_us = lat_on ? now_us() : 0, posted_us;
 	static unsigned last_tick;
+	unsigned prev_tick = last_tick;
 	bool fresh = tick != last_tick;         /* (with a finger down the latch is looked at every FAST_POLL_US: the periodic things once a tick) */
 
 	last_tick = tick;
-	if (esd_on && fresh && tick % ESD_TICKS == 0) {
+	if (esd_on && fresh && crossed(prev_tick, tick, ESD_TICKS)) {
 		esd_tick();
 	}
 	if (armed) {
@@ -1391,11 +1413,13 @@ poll_once(unsigned tick)
 					}
 					miss_since = t;
 					miss_count = c;
+					__atomic_store_n(&irq_doubt, 1, __ATOMIC_SEQ_CST);
 				} else if (t - miss_since > IRQ_SILENT_US) {
 					irq_stop("the latch shows edges and no interrupt arrives");
 				}
 			} else {
 				miss_since = 0;
+				__atomic_store_n(&irq_doubt, 0, __ATOMIC_SEQ_CST);
 			}
 			if (irq_mode) {
 				/* the latch is the truth (it is sticky), the interrupt only wakes: either is a report to read */
@@ -1417,7 +1441,7 @@ poll_once(unsigned tick)
 		}
 		asked = edge;
 		if (!edge) {
-			if (!fresh || (tick != 1 && tick % LATCHLESS_TICKS != 0)) {
+			if (!fresh || (tick != 1 && !crossed(prev_tick, tick, LATCHLESS_TICKS))) {
 				lift_if_silent(now_us());
 				return true;
 			}
@@ -1425,7 +1449,7 @@ poll_once(unsigned tick)
 	} else {
 		/* (no latch: the line may only pulse for a report, and a board may have it wrong: asked now and then whatever it says) */
 		asked = !gpio_get(PIN_INT) || down;
-		if (!asked && (!fresh || tick % IDLE_LOOKS != 0)) {
+		if (!asked && (!fresh || !crossed(prev_tick, tick, IDLE_LOOKS))) {
 			return true;
 		}
 	}
@@ -1512,7 +1536,7 @@ poll_once(unsigned tick)
 			trouble.failures = 0;
 		}
 	}
-	if (fresh && tick % (60 * 1000 / POLL_MS) == 0) {
+	if (fresh && crossed(prev_tick, tick, 60 * 1000 / POLL_MS)) {
 		say("gt9889: so far %u reports in %u looks (%u without one, %u reads failed, %u unasked looks unanswered, %u firmware "
 		    "requests), %u finger positions; the interrupt line reads %s\n", seen.reports, seen.looks, seen.bad, seen.reads_failed,
 		    seen.idle_misses, seen.requests, seen.positions, gpio_get(PIN_INT) ? "high" : "low");
@@ -1596,12 +1620,19 @@ gt9889_thread(__unused void *parameter, __unused wait_result_t result)
 					tick_us = now_us();
 				}
 			} else {
+				uint64_t t0 = now_us(), ticks;
+
 				if (irq_mode && !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
-					irq_sleep(POLL_MS * 1000);
+					bool slow = irq_slow_want == 1 && !__atomic_load_n(&irq_doubt, __ATOMIC_SEQ_CST);
+
+					want_us = slow ? IRQ_SAFETY_MS * 1000 : POLL_MS * 1000;
+					irq_sleep((uint32_t)want_us);
 				} else {
 					wait_ms(POLL_MS);
 				}
-				tick++;
+				/* the tick counts 8 ms of the clock: a 100 ms sleep is 12 of them (an early wake counts as one, as before) */
+				ticks = (now_us() - t0) / (POLL_MS * 1000);
+				tick += ticks != 0 ? (unsigned)ticks : 1;
 				tick_us = now_us();
 			}
 			if (lat_on) {
@@ -1669,6 +1700,7 @@ hakios_gt9889_init(void)
 	PE_parse_boot_argn("gt9889_doze", &doze, sizeof(doze));
 	PE_parse_boot_argn("touch_lat", &lat_on, sizeof(lat_on));
 	PE_parse_boot_argn("touch_irq", &irq_want, sizeof(irq_want));
+	PE_parse_boot_argn("touch_irq_slow", &irq_slow_want, sizeof(irq_slow_want));
 	if (steps == 0) {
 		say("gt9889: gt9889_steps=0: nothing is done\n");
 		return;
