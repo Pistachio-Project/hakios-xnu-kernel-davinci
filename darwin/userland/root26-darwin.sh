@@ -10,6 +10,9 @@
 # Writes $IOS/root26-darwin.apfs, $IOS/jobs26, $OBJ/stage0 (the system image's /sbin/launchd) and $IOS/flashboot.apfs
 # (the RAM part of a boot whose system image is on the flash).
 # JOBS="label ..." replaces the named jobs; OSLOG as for mkjobs.py; RC_JOBS=FILE: what com.hakios.demo runs.
+# MEDIATRACE=1 (default 0): the media tracer, libhakios-mediatrace.dylib (components/media/inject_mediatrace.m), built here and
+# inserted into com.apple.WebKit.GPU, mediaplaybackd and VoiceMemos, and the os_log of the media daemons on the console (see below).
+# MEDIATRACE=2: the same, with the probe HAKIOS_MT_POLICY0=1 in Safari's GPU process (long-form routeSharingPolicy 1 -> 0).
 # SHARE=1: an image that is going to somebody else, without the Wi-Fi network and this machine's ssh keys.
 # (pipefail: mkapfs.py's output goes through tail, which would otherwise hide a failed image)
 set -eo pipefail
@@ -134,6 +137,15 @@ if [ -d "$SEED" ] && [ -n "$(ls "$SEED"/*.stage 2> /dev/null)" ]; then
 	echo "  Metal: $(ls "$SEED"/*.stage | wc -l) compiled stages from an earlier boot ($(du -sh "$SEED" | cut -f1))"
 fi
 cp "$OBJ"/*.dylib "$T/lib/"
+# MEDIATRACE=1: the media tracer, built here into the image only (no other image has it): what the audio and video calls of Safari's
+# GPU process and of mediaplaybackd return (components/media/inject_mediatrace.m; the line of etc/inject.conf is below)
+if [ "${MEDIATRACE:-0}" != 0 ]; then
+	$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-mediatrace.dylib -framework Foundation -framework AudioToolbox \
+		-framework CoreMedia -framework VideoToolbox -lobjc -o "$T/lib/libhakios-mediatrace.dylib" "$RN/../components/media/inject_mediatrace.m"
+	pac_strip "$T/lib/libhakios-mediatrace.dylib"
+	"$LDID" -S "$T/lib/libhakios-mediatrace.dylib"
+	echo "  media tracer: lib/libhakios-mediatrace.dylib"
+fi
 # (the test tweak's filter beside it: a scenario copies both into /var/jb/usr/lib/TweakInject, components/tweaks/tweak_test.c)
 cp "$RN/../components/tweaks/tweak_test.plist" "$T/lib/hakios-tweaktest.plist"
 cp "$US/rc.launchd" "$T/etc/rc"
@@ -283,6 +295,15 @@ rm -f "$ENT"
 # The audio server (audiomxd, Darwin 26's) with its output device above: volume, the slider in Control Center and the
 # sound of a timer depend on it. bluetoothd stays enabled: without it audiomxd asks for com.apple.bluetooth.xpc
 # thousands of times a second.
+# MEDIATRACE=1: and the os_log of the media daemons on the console, besides what OSLOG names (mkjobs.py: jobs named in OSLOG get
+# the variables that put os_log on standard error; OSLOG_LEVEL is not set here, the default level is what the run's log is read at)
+if [ "${MEDIATRACE:-0}" != 0 ]; then
+	for label in com.apple.chronod com.apple.audiomxd com.apple.mediaplaybackd com.apple.mediaparserd com.apple.videocodecd; do
+		case " ${OSLOG:-} " in *" $label "*) ;; *) OSLOG="${OSLOG:+$OSLOG }$label" ;; esac
+	done
+	export OSLOG
+	echo "  OSLOG: $OSLOG"
+fi
 # shellcheck disable=SC2086  # (JOBS is a list of labels)
 (cd "$US" && ALLOW="audio bluetooth ${ALLOW:-}" ./mkjobs.py --rest "$S/rootfs" "$J" $JOBS)
 for job in "$J"/*audiomxd* "$J"/*bluetoothd*; do
@@ -450,6 +471,24 @@ echo "/hakios/lib/liblocationd-silo.dylib locationd" >> $T/etc/inject.conf
 # chronod: held in its constructor until backboardd says its window server answers other processes' display
 # queries (else QuartzCore's query_displays() gives up after 5 s and abort()s; src: components/display/inject_chronod.c)
 echo "/hakios/lib/libhakios-chronod.dylib chronod" >> $T/etc/inject.conf
+# MEDIATRACE=1: the media tracer in Safari's GPU process (the appex, com.apple.WebKit.GPU), mediaplaybackd and Voice Memos: the calls
+# that start audio and video there, with their results, on the console (src: components/media/inject_mediatrace.m)
+# MEDIATRACE=2: and the probe HAKIOS_MT_POLICY0=1 (the GPU process's long-form routeSharingPolicy 1 made 0), which the tracer reads from
+# /hakios/etc/mediatrace.conf (a per-process variable would need exec_env on the boot line, which has no room; the same lines can also be
+# put in /var/hakios-mediatrace.conf on the phone, no new image). MEDIATRACE_CONF="NAME=VALUE ..." adds other switches of the tracer.
+if [ "${MEDIATRACE:-0}" != 0 ]; then
+	echo "/hakios/lib/libhakios-mediatrace.dylib com.apple.WebKit.GPU mediaplaybackd VoiceMemos" >> $T/etc/inject.conf
+	rm -f "$T/etc/mediatrace.conf"
+	if [ "${MEDIATRACE:-0}" = 2 ]; then
+		echo "HAKIOS_MT_POLICY0=1" >> "$T/etc/mediatrace.conf"
+	fi
+	for kv in ${MEDIATRACE_CONF:-}; do
+		echo "$kv" >> "$T/etc/mediatrace.conf"
+	done
+	if [ -f "$T/etc/mediatrace.conf" ]; then
+		echo "  media tracer switches: $(tr '\n' ' ' < "$T/etc/mediatrace.conf")"
+	fi
+fi
 # STOREFRONT=1: the App Store's SAP (Mescal) signature from the host's sapd, and a storefront answered, so the
 # storefront-token request is signed and amp-api returns the catalog (components/apple-id/src/inject_store.c, inject_mescal.m).
 # STORE_FROM_VAR=1 puts the store library in /var instead, with a copy of it in var.skel so it is always
