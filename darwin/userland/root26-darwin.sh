@@ -315,11 +315,12 @@ PY
 # airplayd: the audio server starts it to look for AirPlay routes, and it dies at once (SIGSEGV), every 5 s.
 # PerfPowerServices is refused by the kernel (its busy loop does not work here). Do not leave its
 # Mach services advertised: PLClientLogger's synchronous permission request otherwise waits forever.
-# AIRPLAYD=1 keeps airplayd: with no job holding com.apple.coremedia.endpointmanager.xpc, audiomxd's route
+# airplayd is kept (AIRPLAYD=0 drops it): with no job holding com.apple.coremedia.endpointmanager.xpc, audiomxd's route
 # discovery queue (pri 60, MediaExperience's DiscoveryManagerSerializationQueue) retries the look-up in a loop --
-# the audiomxd burn, sampled in logs/174142-run.log (episode 2: 2.6 s of CPU in 5 s).
+# the audiomxd burn, sampled in logs/174142-run.log (episode 2: 2.6 s of CPU in 5 s). Kept, with image_jobs, on 2026-12-12:
+# audiomxd at 127 ms of CPU in 5 s at most over 9 benchmark runs, against burns of 1.4-3 s in about one run of four before.
 dropped="com.apple.ScreenTimeAgent com.apple.PerfPowerServices"
-[ "${AIRPLAYD:-0}" = 1 ] || dropped="$dropped com.apple.airplayd"
+[ "${AIRPLAYD:-1}" = 1 ] || dropped="$dropped com.apple.airplayd"
 for job in $dropped; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
