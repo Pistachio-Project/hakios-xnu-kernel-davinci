@@ -49,7 +49,7 @@ $CC -c "$RN/../lib/libmini/start.S" -o "$OBJ/start.o"
 if [ ! -x "$DARWIN_LD" ]; then
 	LD="$LD -Wl,-no_fixup_chains"
 fi
-for prog in init stage0 child var_store; do
+for prog in init stage0 child var_store datavol_seed; do
 	$CC -I"$RN/../lib/libmini" $LD -o "$OBJ/$prog" "$RN/../init/$prog.c" "$OBJ/mini.o" "$OBJ/start.o"
 	if [ ! -x "$DARWIN_LD" ]; then
 		python3 "$RN/../kernel/host/llvm/place-kernel.py" --program "$OBJ/$prog" "$OBJ/$prog.static" > /dev/null
@@ -79,6 +79,16 @@ cp "$OBJ/child" "$T/bin/child"           # (init execs it and collects its exit 
 # /private/var between boots (init/var_store.c): init unpacks the last one with boot-arg var_store=1, and the
 # job list's first line saves it when the run ends (ufs_write=1 lets it write darwin past the system's volumes)
 cp "$OBJ/var_store" "$T/bin/var_store"
+# the writer of the first data volume (boot-args var_hfs=ufs_darwin_data var_hfs_format=1, init/datavol_seed.c) and its seed
+# (tools/mkseed.py makes one from tools/mkdatavol.py --raw): the file named by DATAVOL_SEED, else datavol.seed at the
+# top of this tree, when there is one; init looks for it as /hakios/share/hakios/datavol.seed
+cp "$OBJ/datavol_seed" "$T/bin/datavol_seed"
+DVSEED=${DATAVOL_SEED:-$RN/../datavol.seed}
+if [ -f "$DVSEED" ]; then
+	mkdir -p "$T/share/hakios"
+	cp "$DVSEED" "$T/share/hakios/datavol.seed"
+	echo "  data volume seed: $DVSEED ($(wc -c < "$DVSEED") bytes)"
+fi
 cp "$OBJ/net_test" "$T/bin/net_test"
 # cpu_bench: a core's clock, timer reads, load latency by working-set size, copy, objc_msgSend, page faults (upstream's
 # cpu_test.c; darwin/userland/cpu_bench.c), for a job list (RC_JOBS)

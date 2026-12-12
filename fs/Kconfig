@@ -9,3 +9,10 @@ config FS_RAMFS
 	def_bool y
 	help
 	  The RAM file system /private/var lives in (fs/ramfs/).
+
+config FS_HFS
+	def_bool y
+	help
+	  HFS Plus, read/write with journaling (fs/hfs/, bsd/hfs/ and fs/hfs_encodings/): Apple's hfs-627.100.6 built
+	  into the kernel, for the data volume on the phone's flash that init mounts on /private/var when the boot-arg
+	  var_hfs=NODE is given (init/init.c, Documentation/boot-args.md). Nothing mounts it without that boot-arg.

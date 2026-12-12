@@ -22,6 +22,8 @@ OVERLAY_PLACES=(
 	"crypto:osfmk/minicrypto"
 	"fs/apfs:bsd/miscfs/apfs"
 	"fs/ramfs:bsd/miscfs/ramfs"
+	"fs/hfs:bsd/hfs"
+	"fs/hfs_encodings:bsd/hfs_encodings"
 	"arch/arm64/include/pexpert:pexpert/pexpert/arm64"
 	"arch/arm64/configs/xnu:config"
 	"security/amfi:libkern/amfi"

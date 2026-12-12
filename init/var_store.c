@@ -140,6 +140,24 @@ static const char *const SKIP_LEAN[] = {
 	NULL,
 };
 
+/*
+ * Boot-arg var_store_trim (default 1; var_store_trim=0 is exactly the list before it): regenerable caches and
+ * diagnostics of the mobile user's Library that grew run after run. A saved /private/var went from 30k entries and
+ * 296 MB to 88k and 700 MB over a series of runs (wired RAM from 540 to 1070 MB: ramfs charges whole pages per file),
+ * and DiagnosticPipeline and NetworkDiagnosticsFramework grew to 4-7 MB each. All of it is made again when missing: the
+ * diagnostic pipeline's queues, the network diagnostics' reports, and the thumbnail cache. Not in it, on purpose:
+ * mobile/Library/HTTPStorages (20.5 MB, but its httpstorages.sqlite holds cookies and HSTS: sign-ins), Shortcuts (the user's shortcuts; var_store_lean's), notes, settings, MappedImageCache and the dyld caches (the
+ * launch closures, see above), and the rest of Application Support, which grew from 7k to 30k entries (55.6 -> 179 MB)
+ * in subdirectories the summary could not show (it stopped at three levels): the summary now goes five levels down
+ * under it, so the next log names them and this list can take the regenerable ones.
+ */
+static const char *const SKIP_TRIM[] = {
+	"mobile/Library/DiagnosticPipeline",
+	"mobile/Library/NetworkDiagnosticsFramework",
+	"mobile/Library/Application Support/com.apple.QuickLook.thumbnailcache",
+	NULL,
+};
+
 /* a log file bigger than this is left out (the diagnostic list's second half) */
 #define LOG_CAP         (1u << 20)
 
@@ -1070,6 +1088,17 @@ lean_on(void)
 	return lean_wanted;
 }
 
+static int trim_wanted = -1;
+
+static int
+trim_on(void)
+{
+	if (trim_wanted < 0) {
+		trim_wanted = !boot_arg_is("var_store_trim", "0");
+	}
+	return trim_wanted;
+}
+
 static int
 is_skipped(const char *relative)
 {
@@ -1085,6 +1114,11 @@ is_skipped(const char *relative)
 	}
 	for (int i = 0; lean_on() && SKIP_LEAN[i] != NULL; i++) {
 		if (strcmp(relative, SKIP_LEAN[i]) == 0) {
+			return 1;
+		}
+	}
+	for (int i = 0; trim_on() && SKIP_TRIM[i] != NULL; i++) {
+		if (strcmp(relative, SKIP_TRIM[i]) == 0) {
 			return 1;
 		}
 	}
@@ -1242,13 +1276,16 @@ account_to(const char *name, size_t n, uint64_t bytes)
 /*
  * a file or whatever of SIZE bytes under RELATIVE: counted for each of its leading directories, three levels deep
  * (mobile/Library/Caches...), five under the per-service temp and cache directories and the shared containers, where
- * the bytes of this volume have been (dirs_cleaner/1O/com.apple.audiomxd/...)
+ * the bytes of this volume have been (dirs_cleaner/1O/com.apple.audiomxd/...), and under mobile/Library/Application
+ * Support, which grew 7k -> 30k entries in subdirectories three levels could not name (a name of 80 characters or more
+ * is not counted at all, at any depth)
  */
 static void
 account(const char *relative, uint64_t size)
 {
 	size_t n = 0;
-	int level = 0, deepest = strncmp(relative, "dirs_cleaner", 12) == 0 || strncmp(relative, "containers", 10) == 0 ? 5 : 3;
+	int level = 0, deepest = strncmp(relative, "dirs_cleaner", 12) == 0 || strncmp(relative, "containers", 10) == 0 ||
+	    strncmp(relative, "mobile/Library/Application Support", 34) == 0 ? 5 : 3;
 
 	for (; relative[n] != 0; n++) {
 		if (relative[n] == '/') {
@@ -1907,6 +1944,14 @@ unpack_one(int make)
 			skipped_load++;
 		}
 	}
+	for (int i = 0; make && trim_on() && SKIP_TRIM[i] != NULL; i++) {
+		const size_t n = strlen(SKIP_TRIM[i]);
+
+		if (strncmp(relative, SKIP_TRIM[i], n) == 0 && relative[n] == '/') {
+			make = 0;
+			skipped_load++;
+		}
+	}
 	/* (nor the keychain an archive saved with var_store_keychain=1 holds, unless this boot asks for it too) */
 	if (make && strncmp(relative, KEYCHAIN "/", sizeof(KEYCHAIN)) == 0 && !keychain_kept()) {
 		make = 0;
@@ -2293,6 +2338,20 @@ save_once(void)
 	int ok;
 
 	/*
+	 * With /private/var the HFS Plus volume on the flash (init's flag file), everything it holds in memory is written out
+	 * first: the save below takes the transfer list out of the controller for the mailbox writes, and a write of HFS
+	 * Plus's meanwhile would be refused (EIO). A sync() that sticks is not waited for beyond the kernel's own bound
+	 * (at the run's end the kernel has already synced before it asks: drivers/board/ufs.c, var_hfs_sync_ms).
+	 */
+	{
+		struct stat flag_st;
+
+		if (stat("/private/var/run/.hakios_var_hfs", &flag_st) == 0) {
+			(void)mini_syscall(36 /* SYS_sync: libmini has no sync() */, 0, 0, 0, 0, 0, 0);
+		}
+	}
+
+	/*
 	 * The device is opened for the save and closed again, not held: while a write is in flight
 	 * this kernel's own transfer list is out of the controller, and it goes back in when the
 	 * device is closed (bsd/dev/board/ufs.c, ufs_cclose). A watcher that kept the device open
@@ -2577,6 +2636,23 @@ main(int argc, char **argv, char **envp)
 		if (!boot_arg_is("var_store", "1") && !boot_arg_is("var_store", "new")) {
 			printf("var_store: not asked to keep the data volume (var_store=1): nothing to watch\n");
 			return 0;
+		}
+		/*
+		 * var_store_backup=0 (default 1): with /private/var the HFS Plus volume on the flash (var_hfs=NODE: init leaves
+		 * /private/var/run/.hakios_var_hfs, a file of this boot's own that no store holds) the slots are kept as a
+		 * backup of it, saved as before (at the end of the run, and every var_store_every minutes if asked), so that a
+		 * volume that is lost can be had again from the last good slot (var_store load). var_store_backup=0 turns that
+		 * off: nothing is saved, the slots keep what they hold. It changes nothing when /private/var is the memory
+		 * filesystem: there the slots are the only copy and are always kept.
+		 */
+		if (boot_arg_is("var_store_backup", "0")) {
+			int flag = open("/private/var/run/.hakios_var_hfs", O_RDONLY, 0);
+
+			if (flag >= 0) {
+				close(flag);
+				printf("var_store: /private/var is HFS Plus on the flash and var_store_backup=0: no backup saved\n");
+				return 0;
+			}
 		}
 		/* (a boot that left parts of the store out is a look at it, not one to keep: the store stays as it was) */
 		if (load_skipped("") || load_skipped_any()) {

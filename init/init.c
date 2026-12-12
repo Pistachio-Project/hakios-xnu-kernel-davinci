@@ -2,7 +2,8 @@
  * Process 1 of the Darwin bring-up, until it hands over to the real launchd.
  *
  * It lives in the small image mounted on /hakios (see stage0.c) and
- *   - mounts a memory filesystem on /private/var and creates the directories
+ *   - mounts the data volume on /private/var -- HFS Plus on the phone's flash
+ *     (var_hfs=NODE), or else a memory filesystem -- and creates the directories
  *     a system expects there;
  *   - checks what the kernel can do for user space, one line per check;
  *   - runs the commands listed in etc/rc of its image: usually just
@@ -1025,6 +1026,235 @@ rtc_count(long *seconds)
 static long host_rtc_offset;
 static int host_rtc_offset_known;
 
+/*
+ * The data volume on the phone's flash (boot-arg var_hfs=NODE, NODE a node of /dev: ufs_darwin_data, the data window of
+ * darwin, past the Darwin volume and the cryptexes, relative blocks 3145728..6291450): the HFS Plus the kernel has
+ * built in (fs/hfs, Apple's hfs-627.100.6), mounted read-write on /private/var instead of the memory filesystem, so
+ * that what Darwin keeps there is there at the next boot and its room is the window's ~12 GiB, not a share of the RAM.
+ * Journaled: a reset in the middle of a write finds the volume whole at the next mount (the journal is replayed by
+ * hfs_mount). Default: not set, nothing changes -- the memory filesystem and var_store as before.
+ *
+ * It never takes the boot down: if the mount fails for any reason (no such node, the node is read only or not there
+ * because ufs_data_node=0, no volume on it yet, a volume the kernel cannot make sense of) the reason is logged and
+ * /private/var is the memory filesystem, filled from var_store as it always was. A volume that mounted is trusted;
+ * the kernel's driver only ever writes inside the data window (ufs_native_write=2, bsd/dev/board/ufshc.c).
+ *
+ * var_kept: /private/var is the volume on the flash, what is in it stays. var_kept_fresh: there was nothing of ours
+ * in it when it was mounted (no /private/var/mobile: the template below makes it), the only time the store of
+ * var_store may be unpacked into it. VAR_MIGRATED: the volume's marker, ".hakios_migrated" in its root: the question
+ * "has the last memory-filesystem era's store been moved over?" was answered once, whatever the answer; it is never
+ * asked again, so that a stale store can not be unpacked over the data iOS has written since.
+ */
+static int var_kept;
+static int var_kept_fresh;
+
+#define VAR_MIGRATED    "/private/var/.hakios_migrated"
+/* every boot's own, in the volume's run directory (var_store skips it, init empties it): says "this /private/var is HFS Plus" */
+#define VAR_HFS_FLAG    "/private/var/run/.hakios_var_hfs"
+
+/*
+ * Boot-arg var_hfs_sync=SECONDS (default 5; 0 turns it off): with /private/var the HFS Plus volume on the flash, a child
+ * of init that calls sync() every SECONDS for the rest of the run, so that a forced reset (watchdog, power) loses at
+ * most that much of what was written: the journal is flushed and the volume header written by hfs_sync, and the
+ * kernel's driver makes the controller's cache durable on the journal's own flushes. It is a process of its own, so a
+ * sync that sticks (a lock, the flash) holds only it and never init's boot. It never exits and never writes anything
+ * but what sync() causes; at the run's end the kernel does a bounded sync of its own (var_hfs_sync_ms, drivers/board/ufs.c).
+ */
+static void
+start_hfs_syncer(void)
+{
+	const char *text = boot_arg("var_hfs_sync");
+	int seconds = text != NULL ? (int)parse_number(text, 10) : 5;
+	pid_t pid;
+
+	if (seconds <= 0) {
+		printf("  var_hfs_sync=0: no periodic sync of the data volume\n");
+		return;
+	}
+	pid = fork();
+	if (pid < 0) {
+		printf("  the periodic sync: fork: %s\n", strerror(errno));
+		return;
+	}
+	if (pid == 0) {
+		chdir("/");
+		for (;;) {
+			for (int i = 0; i < seconds; i++) {
+				usleep(1000000);
+			}
+			(void)mini_syscall(36 /* SYS_sync: libmini has no sync() */, 0, 0, 0, 0, 0, 0);
+		}
+	}
+	printf("  the data volume is synced every %d s (process %d; var_hfs_sync=0 turns it off)\n", seconds, pid);
+}
+
+/*
+ * Boot-arg var_hfs_format=0|1|2 (default 0: init never writes the volume's blocks, as before): with var_hfs=ufs_darwin_data
+ * set, 1 runs /hakios/bin/datavol_seed (init/datavol_seed.c) before the mount: it writes the HFS Plus volume packed in the
+ * image's /hakios/share/hakios/datavol.seed onto the data window through the kernel's native UFS write path (needs
+ * ufs_native_write=2), reads it back and compares, and does nothing when a volume is already there (the usual case from
+ * the second boot on, so the argument may stay set); 2 replaces a volume that is there, at EVERY boot that has it, so give
+ * it to one run only. Returns 1 when the mount may be tried (a volume was written, or was there), 0 when the seed failed:
+ * then the HFS mount is skipped and /private/var is the memory filesystem as when there is no volume.
+ */
+static int
+seed_data_volume(const char *node)
+{
+	const char *mode = boot_arg("var_hfs_format");
+	char tool[256], seed[256];
+	char *argv[6];
+	int status = 0, n = 0;
+	pid_t pid;
+
+	if (mode == NULL || (strcmp(mode, "1") != 0 && strcmp(mode, "2") != 0)) {
+		return 1;
+	}
+	if (strcmp(node, "ufs_darwin_data") != 0) {
+		printf("  var_hfs_format=%s: only for var_hfs=ufs_darwin_data; no seeding\n", mode);
+		return 1;
+	}
+	strcpy(tool, in_image("/bin/datavol_seed"));
+	strcpy(seed, in_image("/share/hakios/datavol.seed"));
+	argv[n++] = tool;
+	if (mode[0] == '2') {
+		argv[n++] = "--replace";
+	}
+	argv[n++] = seed;
+	argv[n] = NULL;
+	printf("  var_hfs_format=%s: seeding the data volume (%s)\n", mode, seed);
+	pid = fork();
+	if (pid < 0) {
+		printf("  datavol_seed: fork: %s; the memory filesystem instead\n", strerror(errno));
+		return 0;
+	}
+	if (pid == 0) {
+		char *envp[] = { NULL };
+
+		execve(tool, argv, envp);
+		printf("  datavol_seed: execve %s: %s\n", tool, strerror(errno));
+		_exit(127);
+	}
+	if (wait4(pid, &status, 0, NULL) != pid || !WIFEXITED(status)) {
+		printf("  datavol_seed: did not exit normally; the memory filesystem instead\n");
+		return 0;
+	}
+	if (WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == 3) {
+		return 1;       /* 0: written and read back equal; 3: a volume was there and was left alone */
+	}
+	printf("  datavol_seed: exit %d; no HFS mount, the memory filesystem instead\n", WEXITSTATUS(status));
+	return 0;
+}
+
+static int
+mount_data_volume(void)
+{
+	/*
+	 * (copied: boot_arg() hands back one static buffer, and seed_data_volume() reads var_hfs_format with it, which turned
+	 * the node's name into "1" -- the first format run on the phone tried /dev/1 and fell back to the memory filesystem)
+	 */
+	const char *arg = boot_arg("var_hfs");
+	char name_copy[64];
+	const char *name = NULL;
+	static char dev[64];
+	struct stat st;
+	/* struct hfs_mount_args (fs/hfs/hfs_mount.h; the kernel's copy has no fspec, the mount call has it first) */
+	struct {
+		const char *fspec;
+		uint32_t uid, gid;
+		uint16_t mask, pad;
+		uint32_t encoding;
+		int tz[2];
+		int flags, journal_tbuffer_size, journal_flags, journal_disable;
+	} args;
+
+	if (arg == NULL) {
+		return 0;
+	}
+	if (strlen(arg) < sizeof(name_copy)) {
+		strcpy(name_copy, arg);
+	} else {
+		name_copy[0] = 0;       /* (too long: refused just below) */
+	}
+	name = name_copy;
+	if (name[0] == 0 || strlen(arg) >= sizeof(name_copy) || strchr(name, '/') != NULL || strlen(name) + 6 > sizeof(dev)) {
+		printf("  var_hfs=%s: not a name of a node in /dev; the memory filesystem instead\n", name);
+		return 0;
+	}
+	if (!seed_data_volume(name)) {
+		return 0;
+	}
+	strcpy(dev, "/dev/");
+	strcpy(dev + 5, name);
+	memset(&args, 0, sizeof(args));
+	args.fspec = dev;               /* (flags 0 and no EXTENDED_ARGS: the volume's own journal setting decides) */
+	if (mount("hfs", "/private/var", 0, &args) != 0) {
+		printf("  HFS Plus from %s: %s; the memory filesystem instead, empty at every boot, var_store as before\n", dev,
+		    strerror(errno));
+		return 0;
+	}
+	/* (before the template below makes /private/var/mobile: a volume that has it has been used) */
+	var_kept_fresh = stat("/private/var/mobile", &st) != 0;
+	printf("  /private/var: HFS Plus from %s, kept between boots (%s)\n", dev,
+	    var_kept_fresh ? "no data on it yet" : "data on it already");
+	start_hfs_syncer();
+	return 1;
+}
+
+/* What is under PATH, gone; PATH itself stays (on a kept volume tmp, run and vm are each boot's own) */
+static void
+empty_tree(const char *path, int depth)
+{
+	char buf[4096], child[1100];
+	off_t position = 0;
+	ssize_t n;
+	struct stat st;
+	int fd = open(path, O_RDONLY | O_DIRECTORY, 0), passes = 0;
+
+	if (fd < 0 || depth > 32) {
+		if (fd >= 0) {
+			close(fd);
+		}
+		return;
+	}
+	/* what is removed moves the rest, so the directory is read again from its start until it is empty (or stuck) */
+	while (passes++ < 64 && (n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+		for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
+			const char *name = ((struct dirent *)(buf + at))->d_name;
+			size_t lp = strlen(path), ln = strlen(name);
+
+			if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || lp + ln + 2 > sizeof(child)) {
+				continue;
+			}
+			memcpy(child, path, lp);
+			child[lp] = '/';
+			memcpy(child + lp + 1, name, ln + 1);
+			if (lstat(child, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR) {
+				empty_tree(child, depth + 1);
+				rmdir(child);
+			} else {
+				unlink(child);
+			}
+		}
+		position = 0;
+		lseek(fd, 0, 0);
+	}
+	close(fd);
+}
+
+/* A small file of TEXT at PATH (made or replaced), written through to the volume; 1 if it is there */
+static int
+write_small_file(const char *path, const char *text)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644), ok;
+
+	if (fd < 0) {
+		return 0;
+	}
+	ok = write(fd, text, strlen(text)) == (ssize_t)strlen(text) && fsync(fd) == 0;
+	close(fd);
+	return ok;
+}
+
 static void
 mount_writable(void)
 {
@@ -1036,11 +1266,22 @@ mount_writable(void)
 	struct stat st;
 
 	printf("\n-- writable filesystem --\n");
-	ok = mount("ramfs", "/private/var", 0, NULL) == 0;
-	if (!ok) {
-		printf("  mount: %s\n", strerror(errno));
+	var_kept = mount_data_volume();
+	if (var_kept) {
+		static const char *const own[] = { "/private/var/tmp", "/private/var/run", "/private/var/vm" };
+
+		for (unsigned i = 0; i < sizeof(own) / sizeof(own[0]); i++) {
+			empty_tree(own[i], 0);
+		}
+		ok = 1;
+		check(ok, "mount the data volume (HFS Plus) on /private/var");
+	} else {
+		ok = mount("ramfs", "/private/var", 0, NULL) == 0;
+		if (!ok) {
+			printf("  mount: %s\n", strerror(errno));
+		}
+		check(ok, "mount a memory filesystem on /private/var");
 	}
-	check(ok, "mount a memory filesystem on /private/var");
 
 	/* the directories of the data volume, as listed in the template that ships with Darwin (darwin165/mkvarskel.py) */
 	read_whole(in_image("/etc/var.skel"), skeleton, sizeof(skeleton));
@@ -1067,12 +1308,18 @@ mount_writable(void)
 			symlink(f[1], f[2]);
 		} else if (count == 6 && f[0][0] == 'f') {
 			/* a file of ours to start with (build.sh: the var/ directory): mode, owner, group, path, source in the image */
+			/* on the kept volume only when it is not there yet: what iOS made of it since is what counts */
+			if (var_kept && lstat(f[4], &st) == 0) {
+				files++;
+				goto next_line;
+			}
 			if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8), (int)parse_number(f[2], 10),
 			    (int)parse_number(f[3], 10))) {
 				printf("  %s: %s\n", f[4], strerror(errno));
 			}
 			files++;
 		}
+next_line:
 		if (!end) {
 			break;
 		}
@@ -1089,6 +1336,9 @@ mount_writable(void)
 	}
 	printf("  %d directories, %d files\n", made, files);
 	check(ok && made > 50, "create the directories of the data volume");
+	if (var_kept && !write_small_file(VAR_HFS_FLAG, "hfs\n")) {
+		printf("  %s: %s (var_store_backup=0 will not be able to tell)\n", VAR_HFS_FLAG, strerror(errno));
+	}
 
 	/*
 	 * the wall clock: without a time of day the lock screen's wallpaper (Mercury, which follows it)
@@ -1133,6 +1383,15 @@ mount_writable(void)
 		 * application from there, and from /private/var not at all -- everything a package put in
 		 * /var/jb/Applications was "Unable to register", with nothing on the files even looked at.
 		 */
+		/* the prefix is grafted anew at every boot: on the kept volume, the last boot's goes first */
+		if (var_kept && lstat(to, &st) == 0) {
+			if ((st.st_mode & S_IFMT) == S_IFDIR) {
+				empty_tree(to, 0);
+				rmdir(to);
+			} else {
+				unlink(to);
+			}
+		}
 		if (strcmp(jb, "/private/preboot/jb") == 0 && stat("/private/preboot/jb-rw", &st) == 0) {
 			if (mount("ramfs", "/private/preboot/jb-rw", 0, NULL) == 0 &&
 			    symlink("/private/preboot/jb-rw/procursus", "/private/var/jb") == 0) {
@@ -1211,10 +1470,41 @@ restore_var(void)
 {
 	const char *wanted = boot_arg("var_store");
 	char *argv[3];
-	int status = 0;
+	int status = 0, migrating = 0;
 	pid_t pid;
+	struct stat st;
 
-	if (wanted != NULL && strcmp(wanted, "new") == 0) {
+	if (var_kept) {
+		/*
+		 * /private/var is the volume on the flash (var_hfs=): what the last boot left is in it, so nothing is
+		 * unpacked -- except once, into a volume that has no data yet, the newest good slot of var_store (what
+		 * the memory-filesystem era kept), after which the marker says it was asked. A volume that has data but no
+		 * marker was made or used by something else: the store is not unpacked over it, the marker is written.
+		 */
+		if (lstat(VAR_MIGRATED, &st) == 0) {
+			printf("\n-- the data volume: HFS Plus, kept between boots; the store of var_store is not read --\n");
+			return;
+		}
+		if (!var_kept_fresh) {
+			printf("\n-- the data volume: HFS Plus with data on it and no marker: the store of var_store is not "
+			       "unpacked over it (marker written) --\n");
+			write_small_file(VAR_MIGRATED, "adopted: the volume had data when first mounted by this init\n");
+			return;
+		}
+		if (wanted != NULL && strcmp(wanted, "new") == 0) {
+			printf("\n-- the data volume: a new HFS Plus one (var_store=new), the store not read (marker written) --\n");
+			write_small_file(VAR_MIGRATED, "new: var_store=new, nothing unpacked\n");
+			return;
+		}
+		if (wanted == NULL || strcmp(wanted, "1") != 0) {
+			printf("\n-- the data volume: HFS Plus, empty, and var_store=1 is not set: no store is unpacked into it "
+			       "(marker written: it will not be unpacked later, over what iOS writes meanwhile) --\n");
+			write_small_file(VAR_MIGRATED, "not migrated: var_store=1 was not set at the first boot\n");
+			return;
+		}
+		printf("\n-- the data volume: HFS Plus, empty: unpacking the newest good slot of var_store into it, once --\n");
+		migrating = 1;
+	} else if (wanted != NULL && strcmp(wanted, "new") == 0) {
 		/* var_store=new: begun anew, the store not read -- what another system left in it (iOS 16.5's data
 		 * volume under iOS 27 has its data migrator run instead of SpringBoard) -- and saved at the end as with 1 */
 		printf("\n-- the data volume: a new one (var_store=new), the store not read --\n");
@@ -1223,7 +1513,9 @@ restore_var(void)
 	if (wanted == NULL || strcmp(wanted, "1") != 0) {
 		return;
 	}
-	printf("\n-- the data volume of the last boot --\n");
+	if (!migrating) {
+		printf("\n-- the data volume of the last boot --\n");
+	}
 	argv[0] = (char *)in_image("/bin/var_store");
 	argv[1] = (char *)"load";
 	argv[2] = NULL;
@@ -1235,6 +1527,20 @@ restore_var(void)
 	}
 	if (pid < 0 || wait4(pid, &status, 0, NULL) != pid || !WIFEXITED(status)) {
 		printf("  var_store did not run\n");
+		if (migrating) {
+			printf("  the store was not unpacked into the HFS Plus volume and no marker is written; the volume has "
+			       "the template's directories now, so the next boot will not try again (unpack by hand: "
+			       "var_store load)\n");
+		}
+		return;
+	}
+	if (migrating) {
+		const char *note = WEXITSTATUS(status) == 0 ? "migrated: var_store load succeeded\n" :
+		    "migration tried: var_store load failed (no good slot, or an error: see the log)\n";
+
+		/* the marker either way: whatever came of it, the store is never unpacked over this volume again */
+		printf("  var_store load exited %d; %s the marker %s\n", WEXITSTATUS(status),
+		    write_small_file(VAR_MIGRATED, note) ? "wrote" : "could not write", VAR_MIGRATED);
 	}
 }
 

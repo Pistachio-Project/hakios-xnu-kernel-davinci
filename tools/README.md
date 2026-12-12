@@ -32,6 +32,8 @@ first lines; `make` lists the common ones.
 | `qupclocks.py` | The clocks of a serial engine, for `touch { }` of a board file, out of Linux's clock driver for the SoC. |
 | `recording.py` | A video of a screen recording the kernel's display driver left (`rec_secs=N`, `./bench recording`). |
 | `apfs/` | APFS on this machine, from the kernel's own sources: `mkapfs.py` makes images, `apfs-tool` reads and checks them, `mksparse.py` makes the sparse images `/dev/rsp0` stands for; their tests (`run-tests.sh`). |
+| `mkdatavol.py` | The empty journaled HFS Plus data volume for davinci (`var_hfs=`), sized to the data window of darwin, as a sparse image that writes only that window (or a raw image and its offset); needs `mkfs.hfsplus` (hfsprogs); `--selftest` needs nothing. |
+| `mkseed.py` | `datavol.seed`: the first-boot seed of the data volume (`mkdatavol.py --raw`'s volume) in the format `init/datavol_seed.c` writes (boot-arg `var_hfs_format`): every block the HFS bitmap marks used plus the last block, all-zero runs stored as zero extents (still written), sha256-checked; verified on making by expanding it onto an all-0xA5 copy and running `fsck.hfsplus -fn`; `--selftest` also runs the host build of the writer. |
 | `qemu/` | Helpers for a kernel in QEMU: `screendump.sh` (a picture of its screen), `touch.py` (a touch through QMP). |
 | `qemu-init/` | The program that is `/sbin/launchd` of `qemu-root.sh`'s root: says what the kernel says of itself, then a shell whose commands try the rest of the kernel. |
 
