@@ -1241,6 +1241,10 @@ dsp_ask_to_stop(uint32_t bound_ms)
 	}
 	if (!(state & DSP_READY) || (state & DSP_FATAL)) {
 		printf("adsp: %u: the DSP is not asked to stop first: its entry says %#x, not \"up\"\n", step, state);
+		if (state & DSP_FATAL) {
+			/* (said again here: the link's own word on it may be in the middle of a long run's log, which is lost) */
+			show_crash_reason();
+		}
 		return false;
 	}
 	need_bells();

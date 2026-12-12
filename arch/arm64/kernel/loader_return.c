@@ -786,9 +786,12 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 	}
 	if (!as_panic) {
 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
+		/* the audio DSP first: the GPU's way down (the GMU's slumber, TrustZone's zap shader) left it fatal under a
+		 * running stream, and the sound's commands to close the stream and the port then went nowhere (sound=4,
+		 * logs/174142-run.log: its entry 0x7 and every close NOT SENT) */
+		hakios_adsp_stop();            /* the audio DSP */
 		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
 		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
-		hakios_adsp_stop();            /* and the audio DSP */
 		hakios_mpss_stop();            /* and the modem */
 	}
 	/*
@@ -856,9 +859,9 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 			loader_log_putc(*c);
 		}
 		hakios_var_save_on_return();
+		hakios_adsp_stop();            /* first: as above */
 		hakios_adreno_stop();
 		hakios_wifi_stop();
-		hakios_adsp_stop();
 		hakios_mpss_stop();
 		loader_return();
 	}
