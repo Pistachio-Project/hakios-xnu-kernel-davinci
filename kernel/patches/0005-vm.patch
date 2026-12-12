@@ -1,3 +1,74 @@
+diff --git a/bsd/vm/vm_compressor_backing_file.c b/bsd/vm/vm_compressor_backing_file.c
+--- a/bsd/vm/vm_compressor_backing_file.c
++++ b/bsd/vm/vm_compressor_backing_file.c
+@@ -74,6 +74,32 @@ vm_swapfile_open(const char *path, vnode_t *vp)
+ 		return;
+ 	}
+ 
++	/*
++	 * HakiOS: a swap file lives only on the HFS+ data volume (the UFS data
++	 * window); never on ramfs (it would eat RAM) or the read-only root.
++	 */
++	{
++		struct vfsstatfs *sfs = &(*vp)->v_mount->mnt_vfsstat;
++		if (strcmp(sfs->f_fstypename, "hfs") != 0 ||
++		    strcmp(sfs->f_mntfromname, "/dev/ufs_darwin_data") != 0) {
++			printf("vm swap: refusing swap file on %s (%s)\n", sfs->f_mntonname, sfs->f_fstypename);
++			vnode_put(*vp);
++			vm_swapfile_close((uint64_t)path, *vp);
++			*vp = NULL;
++			return;
++		}
++		/* and only while 1 GiB stays free on it beyond this file: a full HFS+ volume is worse than no swap */
++		vfs_update_vfsstat((*vp)->v_mount, ctx, VFS_KERNEL_EVENT);
++		if (sfs->f_bavail * (uint64_t)sfs->f_bsize < ((1ULL << 30) + (128ULL << 20))) {
++			printf("vm swap: not enough free space on %s (%llu MiB)\n", sfs->f_mntonname,
++			    (unsigned long long)(sfs->f_bavail * (uint64_t)sfs->f_bsize >> 20));
++			vnode_put(*vp);
++			vm_swapfile_close((uint64_t)path, *vp);
++			*vp = NULL;
++			return;
++		}
++	}
++
+ 	vnode_put(*vp);
+ }
+ 
+@@ -123,10 +149,22 @@ vm_swapfile_preallocate(vnode_t vp, uint64_t *size, boolean_t *pin)
+ 
+ 	ctx = vfs_context_kernel();
+ 
+-	error = vnode_setsize(vp, *size, IO_NOZEROFILL, ctx);
++	/*
++	 * HakiOS: VSWAP goes on before the size is set (as for the hibernation
++	 * file in kern_symfile.c), else HFS+ records the new space as an invalid
++	 * range and a later fsync zero-fills the whole file through the UBC.
++	 */
++	vnode_lock_spin(vp);
++	SET(vp->v_flag, VSWAP);
++	vnode_unlock(vp);
++
++	error = vnode_setsize(vp, *size, IO_NOZEROFILL | IO_NOAUTH, ctx);
+ 
+ 	if (error) {
+ 		printf("vnode_setsize for swap files failed: %d\n", error);
++		vnode_lock_spin(vp);
++		CLR(vp->v_flag, VSWAP);
++		vnode_unlock(vp);
+ 		goto done;
+ 	}
+ 
+@@ -149,10 +187,6 @@ vm_swapfile_preallocate(vnode_t vp, uint64_t *size, boolean_t *pin)
+ 		}
+ 	}
+ 
+-	vnode_lock_spin(vp);
+-	SET(vp->v_flag, VSWAP);
+-	vnode_unlock(vp);
+-
+ #if CONFIG_FREEZE
+ 	VATTR_INIT(&va);
+ 	VATTR_SET(&va, va_dataprotect_class, PROTECTION_CLASS_C);
 diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c
@@ -22,6 +93,77 @@ diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
  				SHARED_REGION_TRACE_ERROR(
  					("shared_region: %p [%d(%s)] map(%p:'%s'): "
  					"not on process' root volume nor preboot volume\n",
+@@ -4530,3 +4542,70 @@ EXPERIMENT_FACTOR_PROC(vm_compressor_scavenger_enabled,
+     sysctl_vm_compressor_scavenger_enabled, "IU",
+     "Whether the VM compressor scavenger is enabled, allowing \"ripe\" "
+     "segments to be swapped out");
++
++/*
++ * vm.hakios_swap: read = dynamic swap to file is on; write 1 = turn it on (init does it
++ * once it has checked the data volume; needs the boot-arg swap_mb=N). One way only.
++ */
++extern int vm_num_swap_files_config;
++extern uint32_t hakios_swap_mb;
++extern bool hakios_swap_enable(void);
++
++static int
++sysctl_vm_hakios_swap SYSCTL_HANDLER_ARGS
++{
++	int value = VM_CONFIG_SWAP_IS_ACTIVE ? 1 : 0;
++	int error = sysctl_handle_int(oidp, &value, 0, req);
++
++	if (error || !req->newptr) {
++		return error;
++	}
++	if (value != 1) {
++		return EINVAL;
++	}
++	if (VM_CONFIG_SWAP_IS_ACTIVE) {
++		return EALREADY;
++	}
++	if (hakios_swap_mb == 0) {
++		return ENOTSUP;
++	}
++	/*
++	 * The same test vm_swapfile_open() makes for each file, made once here before swap is
++	 * turned on for good: /private/var/vm on the HFS+ data volume, room for a file and 1 GiB
++	 * beyond it. Swap that is on but can never get a file would leave the compressor
++	 * queueing swapouts that fail, under memory pressure, instead of plain jetsam.
++	 */
++	{
++		vfs_context_t ctx = vfs_context_kernel();
++		struct vfsstatfs *sfs;
++		vnode_t vp = NULLVP;
++		uint64_t avail;
++
++		error = vnode_lookup("/private/var/vm", 0, &vp, ctx);
++		if (error) {
++			printf("vm swap: not enabled: /private/var/vm: %d\n", error);
++			return error;
++		}
++		sfs = vfs_statfs(vnode_mount(vp));
++		if (strcmp(sfs->f_fstypename, "hfs") != 0 ||
++		    strcmp(sfs->f_mntfromname, "/dev/ufs_darwin_data") != 0) {
++			printf("vm swap: not enabled: /private/var/vm is on %s (%s)\n", sfs->f_mntfromname, sfs->f_fstypename);
++			vnode_put(vp);
++			return ENODEV;
++		}
++		vfs_update_vfsstat(vnode_mount(vp), ctx, VFS_KERNEL_EVENT);
++		avail = sfs->f_bavail * (uint64_t)sfs->f_bsize;
++		vnode_put(vp);
++		if (avail < ((1ULL << 30) + (128ULL << 20))) {
++			printf("vm swap: not enabled: %llu MiB free on the data volume\n", avail >> 20);
++			return ENOSPC;
++		}
++	}
++	if (!hakios_swap_enable()) {
++		return ENOTSUP;
++	}
++	printf("vm swap: enabled (%u MiB, %d files)\n", hakios_swap_mb, vm_num_swap_files_config);
++	return 0;
++}
++SYSCTL_PROC(_vm, OID_AUTO, hakios_swap, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_vm_hakios_swap, "I", "Turn swap to file on (needs swap_mb=N)");
 diff --git a/osfmk/mach/shared_region.h b/osfmk/mach/shared_region.h
 --- a/osfmk/mach/shared_region.h
 +++ b/osfmk/mach/shared_region.h
@@ -40,6 +182,95 @@ diff --git a/osfmk/mach/shared_region.h b/osfmk/mach/shared_region.h
  #define SHARED_REGION_NESTING_BASE_ARM64        SHARED_REGION_BASE_ARM64
  #define SHARED_REGION_NESTING_SIZE_ARM64        SHARED_REGION_SIZE_ARM64
  #define SHARED_REGION_NESTING_MIN_ARM64         ?
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -796,6 +796,7 @@ TUNABLE_DT(uint64_t, swap_vol_min_capacity, "/defaults", "kern.swap_min_capacity
+ static void
+ vm_compressor_set_size(void)
+ {
++	hakios_swap_resolve();         /* (swap_mb, or the board's default: read below and in vm_compressor_swap_init_swap_file_limit()) */
+ 	/*
+ 	 * Note that this function may be called multiple times on systems with app swap
+ 	 * because the value of vm_swap_get_max_configured_space() and memorystatus_swap_all_apps
+@@ -880,6 +881,27 @@ vm_compressor_set_size(void)
+ 
+ #endif
+ 
++	if (hakios_swap_mb != 0) {
++		/*
++		 * With swap the compressed pages may exceed RAM; the default limit
++		 * (max_mem worth of pages, swapped ones included) would call jetsam.
++		 * The segment table counts the swapped-out segments too (the subtraction is
++		 * CONFIG_FREEZE only), and c_segments_limit comes from the pool size: with
++		 * the pool at max_mem the 98% mark of segments (vm_compressor_low_on_space
++		 * -> memorystatus kill, reason 12, and no swapping then) is hit at about
++		 * 0.9 x RAM of compressor data, resident and swapped together, whatever
++		 * swap_mb says. So the pool is RAM plus the swap; the table and the buffers
++		 * are address space only (KMA_VAONLY), nothing is populated for the part
++		 * that stays unused.
++		 */
++		compressor_pool_multiplier = 3;
++		if (vm_compression_limit == 0 && compressor_pool_size < (uint64_t)max_mem + ((uint64_t)hakios_swap_mb << 20)) {
++			compressor_pool_size = (uint64_t)max_mem + ((uint64_t)hakios_swap_mb << 20);
++			if (compressor_pool_max_size < compressor_pool_size) {
++				compressor_pool_max_size = compressor_pool_size;
++			}
++		}
++	}
+ 	PE_parse_boot_argn("kern.compressor_pool_multiplier", &compressor_pool_multiplier, sizeof(compressor_pool_multiplier));
+ 	if (compressor_pool_multiplier < 1) {
+ 		compressor_pool_multiplier = 1;
+diff --git a/osfmk/vm/vm_compressor_backing_store.c b/osfmk/vm/vm_compressor_backing_store.c
+--- a/osfmk/vm/vm_compressor_backing_store.c
++++ b/osfmk/vm/vm_compressor_backing_store.c
+@@ -470,6 +470,11 @@ vm_compressor_swap_init_swap_file_limit(void)
+ 		}
+ 	}
+ #endif /* CONFIG_JETSAM */
++	if (hakios_swap_mb != 0) {
++		/* swap_mb=N: N MiB of swap in files of MAX_SWAP_FILE_SIZE */
++		uint64_t file_mb = (uint64_t)MAX_SWAP_FILE_SIZE >> 20;
++		vm_num_swap_files_config = (int)MIN(((uint64_t)hakios_swap_mb + file_mb - 1) / file_mb, 99);
++	}
+ #if DEVELOPMENT || DEBUG
+ 	typeof(vm_num_swap_files_config) parsed_vm_max_num_swap_files = 0;
+ 	if (PE_parse_boot_argn("vm_max_num_swap_files", &parsed_vm_max_num_swap_files, sizeof(parsed_vm_max_num_swap_files))) {
+@@ -1679,12 +1684,21 @@ vm_swap_create_file()
+ 			lck_mtx_unlock(&vm_swap_data_lock);
+ 
+ 			thread_wakeup((event_t) &vm_num_swap_files);
++			/* HakiOS: said for the log (nothing else tells that a swap file came) */
++			if (hakios_swap_mb != 0) {
++				printf("vm swap: file %s created, %llu MiB (%u segments, pinned %d), %d files\n", swf->swp_path,
++				    (unsigned long long)(size >> 20), swf->swp_nsegs, swap_file_pin ? 1 : 0, vm_num_swap_files);
++			}
+ 			break;
+ 		} else {
+ 			size = size / 2;
+ 		}
+ 	}
+ 	if (swap_file_created == FALSE) {
++		if (hakios_swap_mb != 0) {
++			/* (the loop halved size once more after the last failed try) */
++			printf("vm swap: no file made (%s, last size tried %llu MiB)\n", swf->swp_path, (unsigned long long)((size << 1) >> 20));
++		}
+ 		vm_swapfile_close((uint64_t)(swf->swp_path), swf->swp_vp);
+ 
+ 		swf->swp_vp = NULL;
+diff --git a/osfmk/vm/vm_compressor_internal.h b/osfmk/vm/vm_compressor_internal.h
+--- a/osfmk/vm/vm_compressor_internal.h
++++ b/osfmk/vm/vm_compressor_internal.h
+@@ -53,6 +53,9 @@ __enum_decl(vm_compressor_config_t, uint32_t, {
+ });
+ 
+ extern vm_compressor_config_t vm_compressor_mode;
++extern uint32_t hakios_swap_mb;          /* boot-arg swap_mb or the board's default, 0 = no swap */
++extern void hakios_swap_resolve(void);
++extern bool     hakios_swap_enable(void);
+ extern boolean_t        vm_compressor_is_active;
+ extern boolean_t        vm_compressor_available;
+ 
 diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
 --- a/osfmk/vm/vm_dyld_pager.c
 +++ b/osfmk/vm/vm_dyld_pager.c
@@ -140,6 +371,84 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
  	case DYLD_CHAINED_PTR_64:
  		fixupPage64(userVA, contents, link_info, segInfo, pageIndex, false);
  		break;
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -76,6 +76,7 @@
+ #include <mach/vm_param.h>
+ #include <mach/vm_statistics.h>
+ #include <mach/sdt.h>
++#include <pexpert/device_tree.h>
+ #include <mach/kern_return.h>
+ 
+ #include <kern/kern_types.h>
+@@ -354,6 +355,66 @@ struct vm_pageout_state  vm_pageout_state;
+ 
+ TUNABLE_DT(vm_compressor_config_t, vm_compressor_mode, "/defaults", "kern.vm_compressor", "vm_compressor", VM_COMPRESSOR_CONFIG_DEFAULT, TUNABLE_DT_NONE);
+ 
++/*
++ * swap_mb=N: Swap to files on the data volume, N MiB in total (2048 = 2 GiB, as
++ * 16 files of 128 MiB under /private/var/vm). 0 = no swap, the stock in-core
++ * compressor only. Absent: 2048 on the davinci (Mi 9T: its data volume on the
++ * flash; tested with 4.5 GB of pages that do not compress, every page back
++ * intact, logs/200820-run.log), none elsewhere. This only sizes the swap:
++ * nothing swaps until init has checked the data volume and written 1 to the
++ * sysctl vm.hakios_swap. It also raises kern.compressor_pool_multiplier to 3,
++ * unless that is given.
++ */
++#define HAKIOS_SWAP_NOT_GIVEN   0xffffffffu
++#define HAKIOS_SWAP_DAVINCI_MB  2048u
++TUNABLE(uint32_t, hakios_swap_mb_arg, "swap_mb", HAKIOS_SWAP_NOT_GIVEN);
++uint32_t hakios_swap_mb;        /* what is in force: the boot-arg, or the board's default (hakios_swap_resolve()) */
++
++/* Once, before the compressor is sized (vm_compressor_set_size()): the device tree says the board by then. */
++void
++hakios_swap_resolve(void)
++{
++	static bool resolved;
++	DTEntry chosen;
++	void const *prop = NULL;
++	unsigned size = 0;
++
++	if (resolved) {
++		return;
++	}
++	resolved = true;
++	if (hakios_swap_mb_arg != HAKIOS_SWAP_NOT_GIVEN) {
++		hakios_swap_mb = hakios_swap_mb_arg;
++		return;
++	}
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
++	    SecureDTGetProperty(chosen, "darwin-board", &prop, &size) == kSuccess && size >= 8 &&
++	    strncmp((const char *)prop, "davinci", 7) == 0) {
++		hakios_swap_mb = HAKIOS_SWAP_DAVINCI_MB;
++		printf("vm swap: swap_mb not given: %u MiB, the davinci's default (swap_mb=0 turns it off)\n", hakios_swap_mb);
++	}
++}
++
++/*
++ * Turn dynamic swap on at run time (once; there is no way back, swap files may
++ * be live). Every swapout decision reads VM_CONFIG_SWAP_IS_ACTIVE, so setting
++ * it later is safe; the swap files are made on the first swapout.
++ * vm_compressor_mode is NOT written: it is a TUNABLE_DT, SECURITY_READ_ONLY_LATE
++ * (__DATA_CONST, read-only since arm_vm_prot_finalize()), and a store to it from
++ * the sysctl would fault. It stays as booted (vm.compressor.mode 2, VM_PAGER_COMPRESSOR_NO_SWAP); its
++ * only reader that matters, vm_compaction_swapper_do_init(), then just skips the
++ * HDD tuning and the probe file, neither needed here.
++ */
++bool
++hakios_swap_enable(void)
++{
++	if (hakios_swap_mb == 0 || !VM_CONFIG_SWAP_IS_PRESENT || !VM_CONFIG_COMPRESSOR_IS_ACTIVE) {
++		return false;
++	}
++	vm_config.swap_is_active = TRUE;
++	return true;
++}
++
+ struct  vm_pageout_queue vm_pageout_queue_internal VM_PAGE_PACKED_ALIGNED;
+ struct  vm_pageout_queue vm_pageout_queue_external VM_PAGE_PACKED_ALIGNED;
+ #if DEVELOPMENT || DEBUG
 diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
 --- a/osfmk/vm/vm_resident.c
 +++ b/osfmk/vm/vm_resident.c

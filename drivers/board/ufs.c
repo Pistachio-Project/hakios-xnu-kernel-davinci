@@ -2011,6 +2011,13 @@ hakios_var_save_on_return(void)
 {
 	uint32_t ms = VAR_SAVE_MS, max_ms = VAR_SAVE_MAX_MS;
 	uint64_t waited = 0, quiet = 0, seen;
+	extern boolean_t compressor_store_stop_compaction;
+
+	/*
+	 * No new swap I/O (swap_mb=N) from here on, as boot() does before a shutdown: the controller goes back to the
+	 * loader soon. A no-op without swap (the flag is already off and nothing reads it but the compressor).
+	 */
+	compressor_store_stop_compaction = TRUE;
 
 	/*
 	 * First of all, and whether or not a saver registered (var_store_backup=0 leaves none): the data volume on

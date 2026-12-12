@@ -9,6 +9,9 @@
 
 #include "fakekernel.h"
 
+/* the VM compressor's "no more swap I/O" (osfmk/vm/vm_compressor_backing_store.c): board/ufs.c sets it as the run ends */
+boolean_t compressor_store_stop_compaction;
+
 /* ---- the fake kernel ---------------------------------------------------------------------------- */
 
 const char *boot_args = "";

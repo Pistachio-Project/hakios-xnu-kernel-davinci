@@ -285,11 +285,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		for (const char *m = " lowdma_mb="; *m; m++) {
 			text[k++] = *m;
 		}
-		if ((LOW_DMA_SIZE >> 20) >= 100) {
-			text[k++] = (char)('0' + (LOW_DMA_SIZE >> 20) / 100);
+		if ((low_dma_size >> 20) >= 100) {
+			text[k++] = (char)('0' + (low_dma_size >> 20) / 100);
 		}
-		text[k++] = (char)('0' + (LOW_DMA_SIZE >> 20) / 10 % 10);
-		text[k++] = (char)('0' + (LOW_DMA_SIZE >> 20) % 10);
+		text[k++] = (char)('0' + (low_dma_size >> 20) / 10 % 10);
+		text[k++] = (char)('0' + (low_dma_size >> 20) % 10);
 		text[k++] = ' ';
 		text[k] = 0;
 		for (const char *c = text; *c && n < BOOT_LINE_LENGTH - 1; c++) {

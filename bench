@@ -95,6 +95,8 @@ PY
 }
 INFO=$(board_info) || exit 1
 BOARD=$(sed -n 1p <<< "$INFO")
+# (a loader of its own when the board's package has loader.cflags: arch/arm64/boot/build.sh)
+[ -f "arch/arm64/boot/loader-$BOARD.efi" ] && L=arch/arm64/boot/loader-$BOARD.efi
 PRODUCT=$(sed -n 's/^product=//p' <<< "$INFO")
 CPUS=$(sed -n 's/^cpus=//p' <<< "$INFO")
 BOARD_ARGS=$(sed -n 's/^bootargs=//p' <<< "$INFO")

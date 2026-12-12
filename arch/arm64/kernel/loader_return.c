@@ -941,6 +941,14 @@ extern size_t zone_pages_wired;
 extern int64_t hakios_gpu_buffer_bytes(void);
 void hakios_memtop_line(char *buf, size_t len);
 
+/* The compressor and its swap, for the line (only with swap_mb=N: the counters stay 0 without) */
+extern uint32_t hakios_swap_mb;
+extern uint32_t c_segment_count, c_segments_limit, c_segments_nearing_limit;
+extern uint32_t c_regular_swapout_count, c_swapio_count, c_swappedout_count;
+extern int vm_num_swap_files;
+extern unsigned int vm_swapfile_total_segs_alloced, vm_swapfile_total_segs_used, vm_swapfile_total_segs_used_max;
+extern uint64_t vm_swap_put_failures, vm_swap_put_failures_no_swap_file;
+
 void
 hakios_memtop_line(char *buf, size_t len)
 {
@@ -962,6 +970,19 @@ hakios_memtop_line(char *buf, size_t len)
 	    named < wired ? wired - (unsigned int)named : 0,
 	    MB(VM_PAGE_COMPRESSOR_COUNT), MB(c_segment_pages_compressed), MB(counter_load(&vm_page_purgeable_count)),
 	    MB(memorystatus_available_pages), MB(memorystatus_get_idle_exit_page_shortage_threshold()));
+	if (hakios_swap_mb != 0) {
+		size_t at = strlen(buf);
+
+		if (at < len) {
+			snprintf(buf + at, len - at, "; swap: %d files, segments %u/%u (kill mark %u), waiting for swapout %u, in I/O %u, "
+			    "swapped out %u, file segments used %u of %u (max %u), pages swapped %u (%u MB), put failures %llu (no file %llu)",
+			    vm_num_swap_files, c_segment_count, c_segments_limit, c_segments_nearing_limit, c_regular_swapout_count,
+			    c_swapio_count, c_swappedout_count, vm_swapfile_total_segs_used, vm_swapfile_total_segs_alloced,
+			    vm_swapfile_total_segs_used_max, os_atomic_load(&vm_page_swapped_count, relaxed),
+			    MB(os_atomic_load(&vm_page_swapped_count, relaxed)), (unsigned long long)vm_swap_put_failures,
+			    (unsigned long long)vm_swap_put_failures_no_swap_file);
+		}
+	}
 #undef MB
 }
 

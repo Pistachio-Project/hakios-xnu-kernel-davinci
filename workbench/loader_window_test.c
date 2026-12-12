@@ -325,6 +325,126 @@ forced_base(void)
 }
 
 /*
+ * "ram_extra=" (window.c): off by default; 1 cuts the window's end at 2 MB instead of 32 MB, 2 keeps 32 MB of low memory
+ * instead of 128 MB, carved from the window's start. The map is the SM7150's with the payload where this build has it
+ * (0xf0000000): one free block under it from 0xa2000000, ending 1 MB short of it so the end is not a whole block.
+ */
+static void
+sm7150_like_map(void)
+{
+	range(EfiConventionalMemory, 0xa2000000ULL, 0xefd00000ULL);
+	range(0, 0xefd00000ULL, 0xf4000000ULL);
+	range(EfiConventionalMemory, 0xf4000000ULL, 0xf8000000ULL);
+	low_status = EFI_ERROR_BIT | 9;           /* (the firmware has nothing under 4 GB outside the window) */
+}
+
+static void
+ram_extra_off(void)
+{
+	sm7150_like_map();
+	payload.cmdline = "cpus=6 serial=3";
+	CHECK(choose() == 1 && low_dma == 0xa2000000ULL, "low memory carved: %#llx", (unsigned long long)low_dma);
+	CHECK(win_base == 0xa2000000ULL + LOW_DMA_SIZE && win_base + win_size == 0xee000000ULL, "as before: %#llx + %#llx",
+	    (unsigned long long)win_base, (unsigned long long)win_size);
+	CHECK(low_dma_size == LOW_DMA_SIZE, "128 MB");
+	CHECK(strstr(said, "ram: window") != NULL, "what the window and the gate give is said (print() here copies its format): %s", said);
+	CHECK(strstr(said, "WARNING") == NULL, "no warning for a payload in reserved memory");
+}
+
+static void
+ram_extra_tail(void)
+{
+	sm7150_like_map();
+	payload.cmdline = "cpus=6 ram_extra=1";
+	CHECK(choose() == 1 && low_dma == 0xa2000000ULL && low_dma_size == LOW_DMA_SIZE, "low memory as before: %#llx", (unsigned long long)low_dma);
+	CHECK(win_base == 0xa2000000ULL + LOW_DMA_SIZE && win_base + win_size == 0xefc00000ULL, "the end moved to 2 MB: %#llx + %#llx",
+	    (unsigned long long)win_base, (unsigned long long)win_size);
+	CHECK((win_base & (BASE_ALIGN - 1)) == 0 && (win_size & (TAIL_ALIGN_EXTRA - 1)) == 0, "the base is a whole block, the end 2 MB");
+	CHECK(claims[0].how == AllocateAddress && claims[0].at == 0xa2000000ULL && claims[0].pages == (0xefc00000ULL - 0xa2000000ULL) >> 12,
+	    "the firmware was asked for exactly the window");
+}
+
+static void
+ram_extra_lowdma(void)
+{
+	sm7150_like_map();
+	payload.cmdline = "ram_extra=2";
+	CHECK(choose() == 1 && low_dma == 0xa2000000ULL && low_dma_size == LOW_DMA_SIZE_SMALL, "32 MB carved: %#llx", (unsigned long long)low_dma);
+	CHECK(win_base == 0xa2000000ULL + 0x2000000ULL && win_base + win_size == 0xee000000ULL, "%#llx + %#llx", (unsigned long long)win_base,
+	    (unsigned long long)win_size);
+	CHECK(claim_count == 1, "the firmware is asked for the window only: %u claims", claim_count);
+	CHECK(strstr(said, "low DMA memory %x size %d MB") != NULL, "said: %s", said);
+}
+
+/* the firmware has memory under 4 GB outside the window: with ram_extra=2 it is left alone (the carve comes first) */
+static void
+ram_extra_lowdma_leaves_firmware_blocks(void)
+{
+	sm7150_like_map();
+	low_status = 0;
+	payload.cmdline = "ram_extra=2";
+	CHECK(choose() == 1 && low_dma == 0xa2000000ULL && claim_count == 1, "carved, not asked for: %#llx, %u claims", (unsigned long long)low_dma, claim_count);
+}
+
+static void
+ram_extra_both(void)
+{
+	sm7150_like_map();
+	payload.cmdline = "ram_extra=3 cpus=6";
+	CHECK(choose() == 1 && low_dma == 0xa2000000ULL && win_base == 0xa4000000ULL && win_base + win_size == 0xefc00000ULL, "%#llx + %#llx",
+	    (unsigned long long)win_base, (unsigned long long)win_size);
+	CHECK(win_size == 0xefc00000ULL - 0xa4000000ULL, "all of it: %#llx", (unsigned long long)win_size);
+}
+
+/* a window above 4 GB (no carve): the firmware's block is 32 MB asked for with ram_extra=2 */
+static void
+ram_extra_lowdma_firmware(void)
+{
+	range(EfiConventionalMemory, 0x100000000ULL, 0x1f8c00000ULL);
+	range(0, 0x1f8c00000ULL, 0x1fcc00000ULL);
+	payload.cmdline = "ram_extra=2";
+	CHECK(choose() == 1 && win_base == 0x100000000ULL && win_base + win_size == 0x1f8000000ULL, "%#llx + %#llx", (unsigned long long)win_base,
+	    (unsigned long long)win_size);
+	CHECK(claim_count == 2 && claims[1].how == AllocateMaxAddress && claims[1].pages == LOW_DMA_SIZE_SMALL >> 12 && low_dma == 0x90000000ULL,
+	    "32 MB from the firmware: %llu pages", (unsigned long long)claims[1].pages);
+}
+
+/* the argument must be a word of its own, and a number */
+static void
+ram_extra_word(void)
+{
+	CHECK(ram_extra_gate(NULL) == 0 && ram_extra_gate("") == 0, "none");
+	CHECK(ram_extra_gate("xram_extra=3") == 0 && ram_extra_gate("ram_extra=") == 0 && ram_extra_gate("ram_extra=x") == 0, "not one");
+	CHECK(ram_extra_gate("ram_extra=1") == 1 && ram_extra_gate("a ram_extra=2 b") == 2 && ram_extra_gate("ram_extra=3") == 3, "the number");
+	CHECK(ram_extra_gate("ram_extra=4") == 0 && ram_extra_gate("ram_extra=255") == 3 && ram_extra_gate("ram_extra=99999999999999") != 0xffffffffu, "only the bits known");
+	CHECK(ram_extra_gate("rd=md0 ram_extra=2") == 2, "after others");
+}
+
+/* the window is chosen once: another argument later is said, and changes nothing */
+static void
+ram_extra_late(void)
+{
+	sm7150_like_map();
+	payload.cmdline = "";
+	CHECK(choose() == 1, "chosen");
+	uint64_t base = win_base, size = win_size;
+	payload.cmdline = "ram_extra=3";
+	CHECK(choose() == 1 && win_base == base && win_size == size, "unchanged");
+	CHECK(strstr(said, "asked, but this loader session chose its window with") != NULL, "said: %s", said);
+}
+
+/* a loader built without the board's -DPAYLOAD_BASE: the payload address is in free RAM, a reserved block of its size ends the map */
+static void
+payload_base_wrong(void)
+{
+	range(EfiConventionalMemory, 0xa2000000ULL, 0x1f8c00000ULL);
+	range(0, 0x1f8c00000ULL, 0x1fcc00000ULL);
+	payload.cmdline = "";
+	CHECK(choose() == 1, "a window is found");
+	CHECK(strstr(said, "ram: WARNING: the payload address") != NULL, "said: %s", said);
+}
+
+/*
  * "getvar result": the last command's line, formatted apart from the log -- a run leaves the log full, and a line taken
  * from it came back empty ("result: "), which bench took for a run that had ended -- and at most 63 letters of it
  */
@@ -382,7 +502,10 @@ main(int argc, char **argv)
 		{ "more_than_the_kernel_takes", more_than_the_kernel_takes }, { "largest_free_range", largest_free_range },
 		{ "longer_descriptors", longer_descriptors }, { "nothing_free", nothing_free }, { "firmware_says_no", firmware_says_no },
 		{ "no_low_memory", no_low_memory }, { "window_under_4gb", window_under_4gb }, { "forced_base", forced_base }, { "up_to_the_payload", up_to_the_payload },
-		{ "payload_in_the_middle", payload_in_the_middle }, { "ends_in_the_payload", ends_in_the_payload }, { "memory_map_said", memory_map_said },
+		{ "payload_in_the_middle", payload_in_the_middle }, { "ram_extra_off", ram_extra_off }, { "ram_extra_tail", ram_extra_tail },
+		{ "ram_extra_lowdma", ram_extra_lowdma }, { "ram_extra_lowdma_leaves_firmware_blocks", ram_extra_lowdma_leaves_firmware_blocks },
+		{ "ram_extra_both", ram_extra_both }, { "ram_extra_lowdma_firmware", ram_extra_lowdma_firmware }, { "ram_extra_word", ram_extra_word },
+		{ "ram_extra_late", ram_extra_late }, { "payload_base_wrong", payload_base_wrong }, { "ends_in_the_payload", ends_in_the_payload }, { "memory_map_said", memory_map_said },
 	};
 
 	if (argc < 2) {

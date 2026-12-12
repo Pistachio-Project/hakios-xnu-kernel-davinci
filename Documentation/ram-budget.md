@@ -268,3 +268,32 @@ python3 .../loctable_trim.py            # needs $RB/rootfs26.pkl
 python3 .../prune_candidates.py         # needs $RB/rootfs26.pkl
 7z l -slt userland/userland/system.apfs > $RB/sys165.slt && python3 .../slt_summary.py $RB/sys165.slt
 ```
+
+## More RAM on the Mi 9T: `ram_extra=` (loader, default off, 2026-12-12)
+
+The kernel's `memory` line is the loader's window (`arch/arm64/boot/src/window.c`) minus 128 MB of low DMA memory
+and 1 MB of panic log. On the Mi 9T the window must be the whole free block 0xa2000000..0x1f8c00000 (5472 MB), which
+needs the loader built with `-DPAYLOAD_BASE=0x1F8C00000ULL` (`hakios-davinci/BUILDING.md`); without the flag the
+payload address defaults to 0xF0000000, splits the block and the kernel gets 4159 MB. The loader now prints
+`ram: WARNING: the payload address ...` when its payload address is in free RAM while a reserved block of the
+payload's size ends the map.
+
+`ram_extra=N` in the payload's cmdline (a bit mask, read when the window is chosen, once per loader session):
+
+| N | what | adds on the Mi 9T |
+| --- | --- | --- |
+| 1 | the window ends at a 2 MB boundary instead of 32 MB (the base stays a multiple of 32 MB; the kernel already takes a window that is not whole blocks: the last MB is the panic log) | 12 MB |
+| 2 | 32 MB of low DMA memory (`lowdma_mb=32`), carved from the window's start, instead of 128 MB; the RMTFS buffer (lowdma + 4 MB, 6 MB) is its only user | 96 MB |
+| 3 | both | 108 MB |
+
+Only the one free block the window is in is used; no firmware block or carveout is touched. The loader prints
+`ram: window <MB> at <base>, ram_extra=<N> (...)` with what each bit would add, taken or not. Restart the loader and
+send the resident image again after changing it (the resident image sits at the window's start + 128 MB).
+
+The window is chosen by the first loader command that needs it. With bench that is `oem ramdisk` (`bench ramdisk`,
+and bench's resend of the resident image after a loader restart), which comes before the run's payload is staged and
+reads the cmdline of whatever payload is in the payload area then (the previous session's, or none): a `ram_extra=`
+in the run's own cmdline is then only reported (`ram: ram_extra=N asked, but this loader session chose its window
+with ram_extra=M`). For a fixed choice, build the loader with it as the default (used when the cmdline has no
+`ram_extra=`; `ram_extra=0` in a cmdline still turns it off):
+`LOADER_CFLAGS="-DPAYLOAD_BASE=0x1F8C00000ULL -DRAM_EXTRA_DEFAULT=3" arch/arm64/boot/build.sh`.

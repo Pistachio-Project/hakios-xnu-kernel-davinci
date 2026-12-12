@@ -45,3 +45,17 @@ fi
 # /Brepro: no link time in the file, so the same sources give the same loader.efi byte for byte.
 "$LOADER_LINK" /subsystem:efi_application /entry:efi_main /nodefaultlib /base:"$LOADER_BASE" /Brepro /out:loader.efi loader.obj
 ls -la loader.efi
+# A device package with a file loader.cflags (dts/BOARD/loader.cflags: where that phone's boot shim puts the payload) gets
+# its own loader as well, loader-BOARD.efi, built with those flags after LOADER_CFLAGS; bench takes it for that board.
+# (The davinci's is at 0x1F8C00000, the 64 MB its UEFI reserves at the top of RAM: built with the default 0xF0000000
+# the loader splits the phone's 5.4 GB block in two and the kernel gets 4159 MB instead of 5343, logs/200820-run.log.)
+for f in "$HERE"/dts/*/loader.cflags; do
+	[ -f "$f" ] || continue
+	b=$(basename "$(dirname "$f")")
+	# shellcheck disable=SC2086,SC2046  # (flags, one a word)
+	"$LOADER_CC" --target="$LOADER_TARGET" -ffreestanding -fno-builtin -fno-stack-protector -fshort-wchar \
+	  -mgeneral-regs-only -O1 -Wall -Wextra -Wno-unused-parameter -I"$TOP/build/boards" $LOADER_CFLAGS $(grep -v '^#' "$f") \
+	  ${LOADER_IDENTITY:+-DLOADER_IDENTITY="\"$(realpath "$LOADER_IDENTITY")\""} -c loader.c -o "loader-$b.obj"
+	"$LOADER_LINK" /subsystem:efi_application /entry:efi_main /nodefaultlib /base:"$LOADER_BASE" /Brepro /out:"loader-$b.efi" "loader-$b.obj"
+	ls -la "loader-$b.efi"
+done

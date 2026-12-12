@@ -146,6 +146,9 @@ synthetic_dir(const char *path)
 #define EINVAL 22
 #define EEXIST 17
 #endif
+#ifndef ENOTSUP
+#define ENOTSUP 45
+#endif
 /*
  * Mount a cryptex on /private/preboot/Cryptexes/NAME: container C (",c=N") of md0, or, when md0 has
  * no such container (EINVAL: the RAM part of the boot is the boot volume alone), the same container
@@ -1493,6 +1496,50 @@ next_line:
 }
 
 /*
+ * swap_mb=N (kernel boot-arg; absent: the kernel's default, 2048 on the davinci and none elsewhere; 0 turns it off):
+ * swap to files of /private/var/vm, N MiB in all. The kernel has the
+ * swap (the VM compressor's swapout), sized by the boot-arg but off; here it is turned on, and only when the
+ * volume under /private/var is the data volume on the flash -- on the memory filesystem (the data volume did not
+ * mount) the files would be made of RAM. The kernel checks the volume again for each file (HFS Plus on
+ * /dev/ufs_darwin_data, 1 GiB free beyond it) and the files come with the first swapout, not now ("vm swap: file ...
+ * created" in the log; the 5 second mem line then ends in the swap counters). The kernel sizes the compressor's segment
+ * table for RAM plus N MiB: its segments count whether swapped out or not, and 98% of them is where jetsam kills for
+ * compressor space (reason 12) instead of swapping. A failure here is a line in the log and the boot goes on.
+ */
+static void
+enable_swap(void)
+{
+	const char *mb = boot_arg("swap_mb");
+	int one = 1, mode = 0, error;
+	size_t len = sizeof(mode);
+
+	if (mb != NULL && parse_number(mb, 10) == 0) {
+		return;
+	}
+	printf("\n-- swap: swap_mb=%s --\n", mb != NULL ? mb : "not given (the kernel's default for this board)");
+	if (!var_kept) {
+		printf("  the data volume is not mounted: no swap\n");
+		return;
+	}
+	if (mkdir("/private/var/vm", 0755) != 0 && errno != EEXIST) {
+		printf("  /private/var/vm: %s: no swap\n", strerror(errno));
+		return;
+	}
+	error = sysctlbyname("vm.hakios_swap", NULL, NULL, &one, sizeof(one));
+	if (error != 0 && mb == NULL && errno == ENOTSUP) {
+		printf("  this board has no swap by default: no swap\n");
+		return;
+	}
+	if (error != 0) {
+		printf("  vm.hakios_swap: %s: no swap\n", strerror(errno));
+		return;
+	}
+	/* (vm.compressor.mode stays as booted, 2 = VM_PAGER_COMPRESSOR_NO_SWAP: the kernel cannot change that read-only word; swap_active is what counts) */
+	sysctlbyname("vm.compressor.config.swap_active", &mode, &len, NULL, 0);
+	printf("  swap on (vm.hakios_swap=1, vm.compressor.config.swap_active=%d); the files come with the first swapout\n", mode);
+}
+
+/*
  * What the last boot left in /private/var, back out of the phone's flash (var_store=1): the
  * memory filesystem is empty at every boot, so everything Darwin writes -- the home screen's layout,
  * the applications' own data, the snapshots and the baked wallpaper -- would otherwise be new
@@ -2676,6 +2723,7 @@ main(int argc, char **argv, char **envp)
 
 	show_system();
 	mount_writable();
+	enable_swap();
 	restore_var();
 	metal_cache_parent();
 	clock_floor();
