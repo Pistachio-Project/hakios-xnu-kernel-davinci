@@ -455,6 +455,9 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			uint64_t now = now_us();
 
 			if (heard_us == 0 || quiet_us > heard_us || now - heard_us >= ACTIVE_US) {
+				/* (heard first: the thread that sees the onset sees the waveform as active, never as stale) */
+				heard_us = now;
+				__atomic_thread_fence(__ATOMIC_SEQ_CST);
 				onset_us = now;
 				if (fast) {
 					thread_wakeup((event_t)&wake_event);
@@ -485,6 +488,8 @@ serve(void)
 {
 	enum { IDLE, ON, REST } state = IDLE;
 	uint64_t since = 0, rest_until = 0, last_look = 0, handled = 0;
+	unsigned spins = 0;             /* iterations in a row that did not sleep */
+	bool spin_said = false;
 	int major = cdevsw_add(-1, &haptic_cdevsw);
 
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-haptic") == NULL) {
@@ -496,7 +501,9 @@ serve(void)
 	HakiosHapticsReady();           /* the service Darwin's haptic server waits for (iokit/Kernel/BoardHaptics.cpp) */
 	while (!broken) {
 		uint64_t now = now_us();
-		bool active = heard_us != 0 && now - heard_us < ACTIVE_US;
+		/* (signed: a write that came after `now' was taken is the newest, not the oldest) */
+		bool active = heard_us != 0 && (int64_t)(now - heard_us) < (int64_t)ACTIVE_US;
+		uint64_t onset = onset_us;
 
 		__atomic_store_n(&writing, true, __ATOMIC_SEQ_CST);
 		if (__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
@@ -505,17 +512,23 @@ serve(void)
 		switch (state) {
 		case IDLE:
 			/* a waveform of Darwin's that has begun and not been run yet (after a pause: a tap of a series is a tap of its own) */
-			if (active && onset_us != handled) {
+			if (onset != handled && !active) {
+				/* an onset that came while the motor was on or at rest and has ended since: its tap was covered by the
+				 * motor's run (or is too old to be felt now); not pending, or the thread would look again at once for ever */
+				if ((int64_t)(now_us() - onset) >= (int64_t)ACTIVE_US) {
+					handled = onset;
+				}
+			} else if (active && onset != handled) {
 				uint64_t awake = now_us(), touch = hakios_touch_down_us;
 
-				handled = onset_us;
+				handled = onset;
 				if (motor_on()) {
 					if (trace) {
 						uint64_t on = now_us();
 
 						say("haptic_ldo: trace: touch->first write %lld us, write->thread awake %llu us, awake->enable %llu us, "
 						    "enable->ready %llu us; touch->motor on %lld us; fast=%u\n",
-						    touch != 0 && onset_us >= touch && onset_us - touch < 3000000 ? (long long)(onset_us - touch) : -1ll,
+						    touch != 0 && onset >= touch && onset - touch < 3000000 ? (long long)(onset - touch) : -1ll,
 						    awake - handled, t_enable_us - awake, on - t_enable_us,
 						    touch != 0 && on >= touch && on - touch < 3000000 ? (long long)(on - touch) : -1ll, fast);
 					}
@@ -529,6 +542,9 @@ serve(void)
 			}
 			break;
 		case ON:
+			if (onset != handled) {
+				handled = onset;        /* a new onset while the motor is on: it is on for it (the run goes on while Darwin plays) */
+			}
 			if (now - since >= (uint64_t)max_ms * 1000) {
 				capped++;
 				say("haptic_ldo: on for %u ms, the limit: off, and at rest for as long\n", max_ms);
@@ -564,10 +580,19 @@ serve(void)
 			/* asleep until a waveform begins (the write wakes the thread; 100 ms, not 5, for the run's end and trouble:
 			 * 200 wakeups a second for nothing while the motor is idle) */
 			assert_wait_timeout((event_t)&wake_event, THREAD_UNINT, 100, NSEC_PER_MSEC);
-			if (onset_us != handled) {
+			/* look again at once only for a waveform that has begun and is not stale; one that is stale is dropped above
+			 * (it was a continue-loop without a sleep for as long as nothing new was written: tid 208, 3.5-4.8 s of a P core
+			 * in every 5 s), and never more than a few times in a row */
+			if (onset_us != handled && (int64_t)(now_us() - onset_us) < (int64_t)ACTIVE_US && spins < 4) {
+				spins++;
 				clear_wait(current_thread(), THREAD_AWAKENED);
 				continue;
 			}
+			if (spins >= 4 && !spin_said) {
+				spin_said = true;
+				say("haptic_ldo: the thread looked %u times in a row without sleeping: sleeping\n", spins);
+			}
+			spins = 0;
 			thread_block(THREAD_CONTINUE_NULL);
 		} else {
 			wait_ms(fast ? 1 : 5);

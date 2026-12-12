@@ -76,6 +76,9 @@ uint32_t hakios_test_rd(vm_offset_t address) { return spmi_model_rd(address); }
 void hakios_test_wr(vm_offset_t address, uint32_t value) { spmi_model_wr(address, value); }
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
 
+/* the touch screen's driver keeps when the last finger came down (haptic_trace=1 reports from it) */
+volatile uint64_t hakios_touch_down_us;
+
 /* the haptic service Darwin waits for (iokit/Kernel/BoardHaptics.cpp) */
 static unsigned published, gone;
 void HakiosHapticsReady(void);
@@ -92,6 +95,16 @@ void hakios_spmi_unlock(void) { pthread_mutex_unlock(&bus); }
 #define KERNEL 1
 #define HAKIOS_MMIO_TEST 1
 #define get ldo_get
+/* the motor's thread takes a declared wait back only to look again at once: every one is an iteration of its loop that
+ * did not sleep (the busy loop of tid 208: a waveform's onset that came while the motor was on, never handled) */
+static unsigned spins;
+static kern_return_t
+counted_clear_wait(thread_t thread, wait_result_t result)
+{
+	__atomic_add_fetch(&spins, 1, __ATOMIC_SEQ_CST);
+	return clear_wait(thread, result);
+}
+#define clear_wait(thread, result) counted_clear_wait((thread), (result))
 #include "board/board.c"
 #include "board/haptic_ldo.c"
 #undef get
@@ -284,6 +297,98 @@ a_tap(void)
 	off_at_the_end();
 }
 
+/* a new waveform begins while the motor is on (a second tap 40 ms after the first, as the series of a keyboard's):
+ * the motor goes off after it, and the thread then sleeps; it did not (it looked again at once, for ever) */
+static void
+a_tap_during_the_run_is_not_a_spin(void)
+{
+	unsigned before;
+
+	phone("phone-keys");
+	boot_args = "haptic_ldo=3";
+	hakios_haptic_ldo_init();
+	WAIT_FOR(published == 1, 5000);
+	play(20000, 64);
+	WAIT_FOR(on_now(), 1000);
+	CHECK(on_now(), "the first tap runs the motor: %s", log_text);
+	usleep(40 * 1000);              /* (a pause of more than 30 ms: the next write is an onset of its own) */
+	play(20000, 64);
+	CHECK(on_now(), "the motor is on for the second tap");
+	WAIT_FOR(!on_now(), 2000);
+	CHECK(!on_now(), "and goes off: %s", log_text);
+	usleep(50 * 1000);
+	before = __atomic_load_n(&spins, __ATOMIC_SEQ_CST);
+	usleep(500 * 1000);
+	CHECK(__atomic_load_n(&spins, __ATOMIC_SEQ_CST) - before < 20, "the thread slept for 500 ms (%u iterations without a sleep, a sleep is 100 ms)",
+	    __atomic_load_n(&spins, __ATOMIC_SEQ_CST) - before);
+	CHECK(!logged("without sleeping"), "the loop guard was not needed: %s", log_text);
+	CHECK(times_on == 1, "the second tap was the same run (%u)", times_on);
+	/* and a tap after it vibrates */
+	play(20000, 64);
+	WAIT_FOR(on_now(), 1000);
+	CHECK(on_now() && times_on == 2, "a tap after it vibrates (%u): %s", times_on, log_text);
+	WAIT_FOR(!on_now(), 2000);
+	never();
+	off_at_the_end();
+}
+
+/* an onset while the motor rests: not a spin; a waveform that is still playing when the rest ends is run, one that
+ * has ended is not (it is too old to be felt) */
+static void
+a_tap_during_the_rest(void)
+{
+	double start;
+	unsigned before;
+
+	phone("phone-keys");
+	boot_args = "haptic_ldo=3 haptic_ldo_max_ms=200";
+	hakios_haptic_ldo_init();
+	WAIT_FOR(published == 1, 5000);
+	start = seconds();
+	for (int i = 0; i < 60 && seconds() - start < 0.3; i++) {
+		play(20000, 64);
+		usleep(10 * 1000);
+	}
+	CHECK(logged("the limit: off, and at rest for as long") && !on_now() && times_on == 1, "cut at the limit and resting (%u)", times_on);
+	usleep(50 * 1000);              /* a pause: what follows is an onset, during the rest (it ends 200 ms after the cut) */
+	play(20000, 64);                /* ... a tap that ends before the rest does */
+	before = __atomic_load_n(&spins, __ATOMIC_SEQ_CST);
+	usleep(700 * 1000);
+	CHECK(times_on == 1 && !on_now(), "a tap that is over when the rest ends is not run (%u)", times_on);
+	CHECK(__atomic_load_n(&spins, __ATOMIC_SEQ_CST) - before < 20, "no busy loop after it (%u iterations without a sleep)",
+	    __atomic_load_n(&spins, __ATOMIC_SEQ_CST) - before);
+	CHECK(!logged("without sleeping"), "the loop guard was not needed: %s", log_text);
+	/* a waveform that begins in a rest and goes on past its end */
+	hakios_haptic_ldo_quiesce();
+	never();
+}
+
+static void
+a_tap_during_the_rest_that_goes_on(void)
+{
+	double start;
+
+	phone("phone-keys");
+	boot_args = "haptic_ldo=3 haptic_ldo_max_ms=200";
+	hakios_haptic_ldo_init();
+	WAIT_FOR(published == 1, 5000);
+	start = seconds();
+	for (int i = 0; i < 60 && seconds() - start < 0.3; i++) {
+		play(20000, 64);
+		usleep(10 * 1000);
+	}
+	CHECK(logged("the limit: off, and at rest for as long") && !on_now() && times_on == 1, "cut at the limit and resting (%u)", times_on);
+	usleep(50 * 1000);              /* the pause that makes the next write an onset */
+	start = seconds();
+	for (int i = 0; i < 100 && seconds() - start < 0.4 && times_on < 2; i++) {
+		play(20000, 64);
+		usleep(10 * 1000);
+	}
+	CHECK(times_on == 2, "the waveform that began in the rest and was still playing at its end is run (%u): %s", times_on, log_text);
+	never();
+	off_at_the_end();
+}
+
 /* silence is not a waveform */
 static void
 silence_is_not_played(void)
@@ -442,7 +547,10 @@ main(int argc, char **argv)
 		{ "off_by_default", off_by_default }, { "look_only", look_only }, { "once", once },
 		{ "voltage_never_above_the_boards", voltage_never_above_the_boards }, { "voltage_lower_is_taken", voltage_lower_is_taken },
 		{ "voltage_not_below_the_ldos_least", voltage_not_below_the_ldos_least },
-		{ "a_tap", a_tap }, { "silence_is_not_played", silence_is_not_played },
+		{ "a_tap", a_tap }, { "a_tap_during_the_run_is_not_a_spin", a_tap_during_the_run_is_not_a_spin },
+		{ "a_tap_during_the_rest", a_tap_during_the_rest },
+		{ "a_tap_during_the_rest_that_goes_on", a_tap_during_the_rest_that_goes_on },
+		{ "silence_is_not_played", silence_is_not_played },
 		{ "a_vibration_cut_at_the_limit", a_vibration_cut_at_the_limit }, { "run_ends_while_on", run_ends_while_on },
 		{ "never_ready_stays_off", never_ready_stays_off }, { "ready_lost_while_on", ready_lost_while_on },
 		{ "write_does_not_stick", write_does_not_stick }, { "not_ours_to_write", not_ours_to_write },
