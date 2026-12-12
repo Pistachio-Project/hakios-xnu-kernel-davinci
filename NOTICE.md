@@ -19,6 +19,12 @@
 - `fs/apfs/libdeflate/` (the tree's `bsd/miscfs/apfs/libdeflate/`), `apfs_deflate.c`: libdeflate, MIT (Eric Biggers; Google LLC)
 - `fs/apfs/libzbitmap/`, `apfs_zbitmap.c`: libzbitmap, GPL-2.0+ OR MIT, taken under MIT (Corellium LLC)
 
+- `fs/hfs/`, `fs/hfs_encodings/` (the tree's `bsd/hfs/`, `bsd/hfs_encodings/`): HFS Plus, Apple's hfs-627.100.6
+  (apple-oss-distributions/hfs, the `core/` and `hfs_encodings/` directories), Apple Public Source License 2.0
+  (`LICENSES/other/APSL-2.0`), with the three changes this port makes to it (see `fs/hfs/README.md`). Taken from the
+  Akhdaa_hakios-xiaomi-munch fork's built-in port (commit 83aceb8), whose own changes to Apple's files are the same
+  three. `fs/hfs/hfs_builtin.c` and `fs/hfs/kext-config.h` are not Apple's: they are the glue of that port.
+
 ## Linux
 
 Our drivers (`bsd/dev/board/*.c`, `BoardGPU.cpp`, ...) name the Linux drivers whose register layouts and bring-up
@@ -62,6 +68,14 @@ gyroscope events of Apple's own gyroscope service, in radians per second on the 
 `drivers/board/plug_watch_core.h`, `drivers/board/adsp.c`), and how long the charge lasts, or until the battery is
 full, said by Darwin's power source in minutes from the charge and an averaged current (its 0701;
 `drivers/board/battery_core.h`, `drivers/board/battery.c`, `drivers/iokit/BoardBattery.cpp`).
+
+## UniXNU's ShengUfs
+
+The way `drivers/board/ufshc.c` writes to the phone's UFS storage (WRITE(10) with the data cleaned out of the caches before
+the doorbell and nothing invalidated after it, SYNCHRONIZE CACHE(10) of the whole unit, the checks of an answer's
+status, residual and sense) follows UniXNU's ShengUfs (`NativeUfs.cpp`, `RootCommands.h`, `CompletionWait.h`; BSD-2-Clause,
+(c) 2026 blu-sharky, https://github.com/UniXNU/ShengUfs), written anew here around this driver's own whitelist, windows and
+GPT check; no file of it is copied.
 
 ## Excluded from this repository
 

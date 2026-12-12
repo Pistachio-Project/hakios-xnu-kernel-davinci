@@ -330,6 +330,63 @@ fake_disk_read(const char *name, uint64_t sector, void *data, size_t size, size_
 }
 
 int
+fake_disk_read_upl(const char *name, uint64_t sector, struct upl *upl, uint32_t uploffset, size_t size, size_t *resid)
+{
+	struct buf request = { .flags = B_READ | B_CLUSTER, .blkno = (int64_t)sector, .count = (uint32_t)size, .resid = (uint32_t)size,
+		               .upl = upl, .uploffset = uploffset };
+	const struct bdevsw *devsw;
+
+	if (!node_named(name, true, &request.dev)) {
+		return -1;
+	}
+	devsw = disks[major(request.dev) - CHAR_MAJORS];
+	if (devsw->d_strategy == NULL) {
+		return -1;
+	}
+	devsw->d_strategy(&request);
+	if (resid != NULL) {
+		*resid = request.resid;
+	}
+	return request.done ? request.error : -2;
+}
+
+upl_page_info_t *
+ubc_upl_pageinfo(upl_t upl)
+{
+	return upl;
+}
+
+ppnum_t
+upl_phys_page(upl_page_info_t *pl, int index)
+{
+	return index >= 0 && (uint32_t)index < pl->npages ? (ppnum_t)((uintptr_t)pl->page[index] >> PAGE_SHIFT) : 0;
+}
+
+boolean_t
+upl_device_page(upl_page_info_t *pl __unused)
+{
+	return FALSE;
+}
+
+upl_size_t
+upl_get_size(upl_t upl)
+{
+	return upl->npages * PAGE_SIZE;
+}
+
+vm_offset_t
+ml_static_ptovirt(vm_offset_t pa)
+{
+	return pa;
+}
+
+boolean_t
+pmap_valid_page(ppnum_t pn)
+{
+	return pn != 0;
+}
+
+int
 fake_disk_read_async(const char *name, uint64_t sector, void *data, size_t size, struct buf *request)
 {
 	const struct bdevsw *devsw;

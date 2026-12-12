@@ -118,6 +118,16 @@ struct loader_block {
 		volatile uint32_t list_in;
 		uint32_t switched_in, switched_out;
 		volatile uint32_t cnr_at_switch;       /* UTRLCNR when the kernel's list went in */
+		/*
+		 * The kernel sets this to 1 once it has seen take_back, sent nothing more, drained what
+		 * it had in flight and finished a SYNCHRONIZE CACHE (so that its writes are in the flash
+		 * and no command of it is left in the device). The loader clears it to 0 when it hands
+		 * the list to the kernel (the page is zeroed before every run) and waits for it, up to
+		 * 3 s, before it takes the controller back (ufs_block.c, hc_take_back). A kernel that
+		 * does not know the field never sets it; the loader then goes on after the 3 s, as it
+		 * always did.
+		 */
+		volatile uint32_t quiet;
 	} kernel_native __attribute__((aligned(128)));
 };
 

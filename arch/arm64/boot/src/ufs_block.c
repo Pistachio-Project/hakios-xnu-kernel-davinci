@@ -98,6 +98,7 @@ device_path_print(uint64_t unit, const efi_device_path *dp)
 #define HC_VER             0x08
 #define HC_IS              0x20
 #define HC_IE              0x24
+#define HC_UTRIACR         0x4c
 #define HC_HCS             0x30
 #define HC_HCE             0x34
 #define HC_UTRLBA          0x50
@@ -117,6 +118,8 @@ static int hc_requested;                /* ufs_native= on the command line */
 static int hc_known;                    /* UEFI's list address is kept here: check it, put it back */
 static uint32_t hc_uefi_lo, hc_uefi_hi;
 static int hc_refused_reads;
+static int hc_regs_saved;               /* hc_ie, hc_iacr below are UEFI's, as seen when the run was handed over */
+static uint32_t hc_ie, hc_iacr;
 
 static inline uint32_t
 hc_rd(uint32_t off)
@@ -184,6 +187,36 @@ hc_take_back(const char *when)
 	block_shared.loader_native.take_back = 1;
 	clean_dcache((uint64_t)(uintptr_t)&block_shared.loader_native,
 	    (uint64_t)(uintptr_t)&block_shared.loader_native + sizeof(block_shared.loader_native));
+	/*
+	 * A kernel that writes (ufs_native_write=) says when it is quiet: it saw take_back, sent no
+	 * more, drained and synchronized the cache (block_page.h, quiet). Wait for that, 3 s at most;
+	 * a kernel that is hung, or has not heard of it, simply does not say, and the old path below
+	 * (50 ms, 1 s for the doorbell, the forced UTRLCLR) runs as it always did.
+	 */
+	{
+		int quiet = 0;
+
+		for (t = READ_SYSREG(CNTVCT_EL0); hc_ms_since(t) < 3000;) {
+			flush_dcache((uint64_t)(uintptr_t)&block_shared.kernel_native,
+			    (uint64_t)(uintptr_t)&block_shared.kernel_native + sizeof(block_shared.kernel_native));
+			if (block_shared.kernel_native.quiet == 1) {
+				quiet = 1;
+				break;
+			}
+		}
+		print("ufs: %s: the kernel %s (path: %s)\n", when, quiet ? "says it is quiet" : "did not say it was quiet in 3 s",
+		    quiet ? "quiet: nothing in flight, cache synchronized" : "old: 50 ms, 1 s doorbell, forced UTRLCLR if need be");
+		/*
+		 * take_back = 2: not even the SYNCHRONIZE CACHE now. While take_back is 1 the kernel may
+		 * still ring that one command (to become quiet); from here on the list is about to be
+		 * swapped, and a doorbell rung a moment after UEFI's list went back would run whatever
+		 * UEFI left in that slot. The kernel looks at take_back with interrupts off right before
+		 * every doorbell, so the 50 ms below covers the last look it may already have passed.
+		 */
+		block_shared.loader_native.take_back = 2;
+		clean_dcache((uint64_t)(uintptr_t)&block_shared.loader_native,
+		    (uint64_t)(uintptr_t)&block_shared.loader_native + sizeof(block_shared.loader_native));
+	}
 	for (t = READ_SYSREG(CNTVCT_EL0); hc_ms_since(t) < 50;) {
 	}
 	for (t = READ_SYSREG(CNTVCT_EL0); (db = hc_rd(HC_UTRLDBR)) != 0 && hc_ms_since(t) < 1000;) {
@@ -217,6 +250,13 @@ hc_take_back(const char *when)
 	hc_wr(HC_UTRLBAU, hc_uefi_hi);
 	hc_wr(HC_UTRLRSR, 1);
 	for (t = READ_SYSREG(CNTVCT_EL0); hc_ms_since(t) < 50;) {
+	}
+	/* the interrupt enable and the aggregation the kernel's driver may have changed: UEFI's again */
+	if (hc_regs_saved && (hc_rd(HC_IE) != hc_ie || hc_rd(HC_UTRIACR) != hc_iacr)) {
+		print("ufs: %s: IE %x, UTRIACR %x (UEFI's: %x, %x): put back\n", when, (uint64_t)hc_rd(HC_IE),
+		    (uint64_t)hc_rd(HC_UTRIACR), (uint64_t)hc_ie, (uint64_t)hc_iacr);
+		hc_wr(HC_IE, hc_ie);
+		hc_wr(HC_UTRIACR, hc_iacr);
 	}
 	hc_print_state(when);
 	print("ufs: %s: UEFI's list %s\n", when, hc_list_is_uefis() ? "put back" : "NOT PUT BACK: the storage is not used");
@@ -262,6 +302,16 @@ hc_init(void)
 			hc_uefi_lo = lo;
 			hc_uefi_hi = hi;
 		}
+	}
+	if (hc_list_is_uefis()) {
+		/* UEFI's own settings, as they are as the run is handed over; the kernel may change them */
+		hc_ie = hc_rd(HC_IE);
+		hc_iacr = hc_rd(HC_UTRIACR);
+		hc_regs_saved = 1;
+		/* quiet is the kernel's to set after this; (block_start zeroes the page again before the run) */
+		block_shared.kernel_native.quiet = 0;
+		clean_dcache((uint64_t)(uintptr_t)&block_shared.kernel_native.quiet,
+		    (uint64_t)(uintptr_t)&block_shared.kernel_native.quiet + sizeof(uint32_t));
 	}
 	return hc_list_is_uefis();
 }

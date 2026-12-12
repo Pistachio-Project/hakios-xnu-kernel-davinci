@@ -230,7 +230,35 @@ ufshc_read(uint8_t lun __unused, uint64_t offset, uint8_t *dst, uint64_t len)
 	}
 	return 0;
 }
+/* the same, scattered over pieces (one request: counted once) */
+int
+ufshc_readv(uint8_t lun, uint64_t offset, const struct ufshc_seg *seg, uint32_t nseg, uint64_t len)
+{
+	native_reads++;
+	if (native_error != 0) {
+		return native_error;
+	}
+	native_reads--;
+	for (uint32_t i = 0; i < nseg && len > 0; i++) {
+		uint64_t n = seg[i].len < len ? seg[i].len : len;
+
+		(void)ufshc_read(lun, offset, seg[i].va, n);
+		native_reads--;
+		offset += n;
+		len -= n;
+	}
+	native_reads++;
+	return 0;
+}
 void ufshc_report(const char *when __unused) {}
+/* (no writes in this test: the gate shut, as with ufs_native_write=0, the default) */
+int ufshc_write(uint64_t lba __unused, uint32_t nblocks __unused, const void *buf __unused, bool fua __unused) { return EPERM; }
+int ufshc_sync(void) { return 0; }
+bool ufshc_write_allowed(uint64_t lba __unused, uint32_t nblocks __unused) { return false; }
+int ufshc_write_gate(void) { return 0; }
+void ufshc_keep(const char *line) { (void)line; }
+/* (the run-end sync of the data volume on HFS Plus, ufs_hfs_sync_on_return: never reached with the gate shut) */
+int sync_internal(void) { return 0; }
 
 static void
 partition(uint32_t index, const char *name, uint32_t block_size, uint64_t blocks, uint64_t start_lba, uint8_t flags)
@@ -381,6 +409,41 @@ reads_any_alignment(void)
 	CHECK(fake_disk_read("ufs_super", 33, data, 4096, &resid) == EINVAL, "past it: refused");
 	CHECK(asked_n == 1, "and only the first of those three reached the loader: %u", asked_n);
 	CHECK(n("ufs_errors") == 0 && n("ufs_requests") == 6, "counted: %llu requests", (unsigned long long)n("ufs_requests"));
+}
+
+/*
+ * A request of the cluster layer's: no address, the bytes go to pages of a UPL that are not next to each
+ * other, from an offset into it. The driver reaches them by their page numbers (the physical aperture),
+ * never by a mapping of its own (board/ufs.c, ufs_buf_segs): each page gets the bytes of its place, and
+ * the pages around the request are not touched.
+ */
+static void
+upl_pages_scattered(void)
+{
+	static _Alignas(16384) uint8_t pages[6][PAGE_SIZE];
+	uint8_t *order[4] = { pages[4], pages[1], pages[2], pages[0] };        /* 1 and 2 next to each other: one piece */
+	struct upl upl = { 4, order };
+	uint32_t at = PAGE_SIZE + 4096;                                         /* from the second page's second block */
+	size_t size = 2 * PAGE_SIZE, resid = 9;
+	bool same = true;
+
+	loader("");
+	hakios_ufs_init();
+	memset(pages, 0xa5, sizeof(pages));
+	CHECK(fake_disk_read_upl("ufs_darwin", 3, &upl, at, size, &resid) == 0 && resid == 0, "read into the UPL's pages: resid %zu", resid);
+	for (size_t i = 0; i < size; i++) {
+		uint32_t pos = at + (uint32_t)i;
+
+		if (order[pos / PAGE_SIZE][pos % PAGE_SIZE] != made_up(DARWIN, 3 * 4096 + i)) {
+			same = false;
+			break;
+		}
+	}
+	CHECK(same, "each page holds the bytes of its place in the request");
+	CHECK(pages[1][4095] == 0xa5 && pages[0][at % PAGE_SIZE] == 0xa5 && pages[3][0] == 0xa5 && pages[5][0] == 0xa5,
+	    "and nothing before or after the request, nor of pages not in it, was written");
+	upl.npages = 2;
+	CHECK(fake_disk_read_upl("ufs_darwin", 3, &upl, at, size, &resid) != 0, "a request past the UPL's pages is refused");
 }
 
 /* without ufs_write=1 nothing of the storage takes a write, whoever asks and wherever */
@@ -1083,7 +1146,7 @@ main(int argc, char **argv)
 		{ "read_ahead_by_its_threads", read_ahead_by_its_threads, 1 }, { "no_threads", no_threads, 1 },
 		{ "a_request_that_waits", a_request_that_waits, 1 }, { "reference_names", reference_names, 1 }, { "the_writes_own_checks", the_writes_own_checks, 1 },
 		{ "reads_short_of_a_block", reads_short_of_a_block, 1 }, { "reads_that_follow", reads_that_follow, 1 }, { "its_devices", its_devices, 1 },
-		{ "the_report", the_report, 1 }, { "the_report_read_only", the_report_read_only, 1 }, { "one_past_the_last", one_past_the_last, 1 },
+		{ "the_report", the_report, 1 }, { "upl_pages_scattered", upl_pages_scattered, 1 }, { "the_report_read_only", the_report_read_only, 1 }, { "one_past_the_last", one_past_the_last, 1 },
 	};
 
 	if (argc < 2) {

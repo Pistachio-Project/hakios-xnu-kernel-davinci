@@ -15,11 +15,38 @@
  * while another list is in. While this kernel's list is in, it asks the loader for nothing.
  *
  * Nothing else of the controller is changed: no reset, no link startup, no UIC command, no
- * interrupt enable, aggregation, clock or power setting; the task management list is not
+ * clock or power setting; and no interrupt enable or aggregation either, unless the boot-arg
+ * ufs_native_irq=1 is given (default 0): then, only while this kernel's list is in, IE is UTRCE and
+ * UTRIACR 0, UEFI's values saved first and written back (SPI masked before) on every way out; the task management list is not
  * touched; IS and UTRLCNR are only read. UTRLCLR is written only to clear this kernel's own
  * slots when they do not finish at the end.
  *
- * Read only by construction: a command is made in a buffer of its own, and only one that passes
+ * WRITES (ufs_native_write=0|1|2, default 0: none). The driver can also write, to two windows of
+ * LUN 0 and nowhere else: gate 1 the SCRATCH (the last 64 MiB of the darwin partition, for a test
+ * that must not hurt anything), gate 2 the DATA VOLUME (blocks 3145728.. of the partition, ~12 GiB,
+ * past the system volume, the cryptexes and var_store's blocks, and up to but NOT including the
+ * scratch: absolute 12158976..15288314, 3129339 blocks; the scratch is gate 1's alone). The gate stays 0 until the GPT has
+ * been read back through this driver after its list is in (ufshc_switch_in, first time) and its
+ * primary and backup header and table pass their CRCs and say that entry 'darwin' is exactly
+ * blocks 9013248..15304698 and overlaps no other entry; the window bounds are constants of this
+ * file, never taken from the disk. Only WRITE(10) (optionally FUA) and SYNCHRONIZE CACHE(10) of the
+ * whole of LUN 0 are added to the whitelist, only with the gate on, and a WRITE(10) only entirely
+ * inside the gate's window; the whitelist is tried on made-up writes (edges of both windows, a
+ * direction of IN, other units) at the probe, and any failure shuts the gate for good. The window is
+ * checked again on what the slot holds, with interrupts off, right before the doorbell. Never
+ * written: the GPT, any other partition or unit, the well-known units (RPMB), attributes, flags,
+ * descriptors (no query is on the list), no UNMAP, no WRITE BUFFER, no FORMAT.
+ * Data buffers of a write are cleaned (dc cvac) before the doorbell and NOT invalidated after it
+ * (what the controller reads from memory does not change: an invalidate there could throw away a
+ * line a processor wrote to the same cache line; the lesson of ShengUfs' c1ec2b5).
+ * The way commands are put together (the write and synchronize commands, the data direction, the
+ * response checks) follows UniXNU's ShengUfs (BSD-2-Clause, (c) 2026 blu-sharky; NativeUfs.cpp,
+ * RootCommands.h, CompletionWait.h), written anew here; NOTICE.md says so.
+ * The loader's hand-over: when the loader sets take_back, this kernel (hc_watch) sends nothing more,
+ * waits for what is in flight, synchronizes the cache if anything was written since the last
+ * synchronize, and then says so with quiet = 1 in the shared page; the loader waits for that.
+ *
+ * Read only by construction (with the write gate off): a command is made in a buffer of its own, and only one that passes
  * ufshc_permitted() is ever written into a slot; what the slot then holds is read back and must
  * be the same and pass again before the doorbell is rung. The whitelist checks three things of
  * every command: the SCSI operation (READ(10)/READ(16), TEST UNIT READY, REQUEST SENSE, INQUIRY,
@@ -49,6 +76,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>     /* assert_wait_timeout, thread_block, thread_wakeup, clear_wait (ufs_native_irq) */
 #include <kern/thread.h>
 #include <os/atomic_private.h>
 #include <libkern/libkern.h>
@@ -102,11 +130,15 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 #define CAP_64AS            (1u << 24)
 #define HCS_DP              (1u << 0)
 #define HCS_UTRLRDY         (1u << 1)
+#define IS_UTRCS            (1u << 0)           /* IS: a transfer request that asked for an interrupt has completed (write 1 to clear) */
+#define IE_UTRCE            (1u << 0)           /* IE: the interrupt for that */
+#define UFS_SPI_INTID       (265 + 32)          /* the host controller's SPI 265 as a GIC interrupt number */
 #define IS_FATAL            ((1u << 2) | (1u << 11) | (1u << 12) | (1u << 16) | (1u << 17))  /* UE, DFES, UTPES, HCFES, SBFES */
 
 /* the request descriptor's first word: command type, data direction */
 #define UTRD_CT_MASK        0xf0000000u
 #define UTRD_CT_UFS         (1u << 28)
+#define UTRD_INTR           (1u << 24)          /* descriptor dw0: interrupt when this request completes (ufs_native_irq=1 only) */
 #define UTRD_DD_MASK        (3u << 25)
 #define UTRD_DD_NONE        (0u << 25)
 #define UTRD_DD_OUT         (1u << 25)          /* host to device: never */
@@ -132,6 +164,32 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 
 #define TIMEOUT_MS          10000
 
+/*
+ * The windows a write may land in, in blocks of 4096 bytes from the start of LUN 0 (absolute).
+ * The darwin partition (GPT entry 33, board.dts storage { }) is 9013248..15304698. These are
+ * constants and never read from the disk; the GPT is only checked to be what they say.
+ */
+#define DARWIN_FIRST_LBA    9013248ULL
+#define DARWIN_LAST_LBA     15304698ULL
+#define WINDOW_END_LBA      (DARWIN_LAST_LBA + 1)               /* exclusive: where both windows end */
+#define DATA_FIRST_LBA      (DARWIN_FIRST_LBA + 3145728ULL)     /* partition-relative 3145728: 12158976 */
+#define SCRATCH_FIRST_LBA   (WINDOW_END_LBA - 16384ULL)         /* the last 64 MiB: 15288315 */
+_Static_assert(DATA_FIRST_LBA == 12158976ULL, "the data window starts where it was designed to");
+_Static_assert(SCRATCH_FIRST_LBA == 15288315ULL, "the scratch starts where it was designed to");
+_Static_assert(SCRATCH_FIRST_LBA >= DATA_FIRST_LBA, "the scratch is inside the data window");
+/*
+ * Gate 2 (the data volume) reaches the data window MINUS the scratch: its blocks end where the
+ * scratch begins, which is also where the data node's (board/ufs.c) 3129339 blocks end. So the
+ * scratch is writable at gate 1 only (the scratch test) and a file system on the node can never
+ * grow into it, however it is mounted or formatted.
+ */
+#define DATA_END_LBA        SCRATCH_FIRST_LBA                   /* exclusive: the last block of gate 2 is 15288314 */
+_Static_assert(DATA_END_LBA - DATA_FIRST_LBA == 3129339ULL, "the data volume is 3129339 blocks");
+
+#define GATE_OFF            0
+#define GATE_SCRATCH        1
+#define GATE_DATA           2
+
 struct hc_cmd {
 	uint8_t upiu[32];
 	uint32_t dw0;
@@ -144,6 +202,7 @@ struct hc_slot {
 	uint64_t ucd_pa;
 	uint8_t *data;                          /* this kernel's memory, cached */
 	uint64_t data_pa;
+	uint8_t status, sense_key;              /* the last answer's SCSI status and sense key (hc_complete), for a retry */
 };
 
 static uint64_t hc_at;                          /* where the controller is, as the loader said */
@@ -165,6 +224,17 @@ static bool hc_lost;                            /* this kernel's list was not se
 static uint32_t hc_slot_buffer = SLOT_BUFFER_DEFAULT;
 static uint32_t hc_lun_mask = 1;                /* the logical units reads may go to: LUN 0 */
 static bool hc_usable;
+static int hc_gate_asked;                       /* ufs_native_write=: what the boot-arg asked for */
+static int hc_gate;                             /* what is allowed: 0 until the GPT has been checked; then never above hc_gate_asked */
+static bool hc_gate_dead;                       /* a self-test or the GPT check failed: the gate stays 0 for good */
+static bool hc_gate_checked;                    /* the GPT check has been tried (once) */
+static uint32_t hc_gpt_only;                    /* ufs_native_gpt=1: the GPT check (reads only) even with no writes asked */
+static volatile uint32_t hc_dirty;              /* a write was rung or finished since the last SYNCHRONIZE CACHE */
+static uint32_t hc_hipa;                        /* ufs_native_hipa=1: the test of a buffer above 4 GiB */
+static bool hc_hipa_done;
+static uint32_t hc_watch_ms = 10;               /* ufs_native_watch_ms: how often take_back is looked at; 0 = never */
+static volatile bool hc_quiet_said;
+static uint64_t hc_wr_requests, hc_wr_blocks, hc_wr_errors, hc_wr_syncs, hc_wr_refused;
 static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
 static volatile bool hc_in, hc_closed, hc_dead;
 static uint32_t hc_is_in, hc_cnr_in;            /* IS and UTRLCNR when this kernel's list went in */
@@ -174,8 +244,51 @@ static uint32_t hc_in_flight;
 /* where the time goes: doorbell reads while waiting, waits for a free slot, taking hc_lock, how many in flight */
 static uint64_t hc_polls, hc_slot_waits, hc_slot_wait_ticks, hc_lock_ticks, hc_flight_hist[6];
 
+/* (read afresh every time: the gate only ever goes down after it was set, and a doorbell must see that) */
+static inline int
+hc_gate_now(void)
+{
+	return *(volatile int *)&hc_gate;
+}
+
 static LCK_GRP_DECLARE(hc_lck_grp, "hakios-ufshc");
 static LCK_MTX_DECLARE(hc_lock, &hc_lck_grp);
+
+/*
+ * Completion by interrupt (boot-arg ufs_native_irq=1, default 0). While this kernel's list is in, the controller's
+ * interrupt enable is UTRCE only ("a request that asked for an interrupt is done") and the SPI is on; UEFI's IE and
+ * UTRIACR are saved when that is switched on and written back, with the SPI masked first, before the list goes back
+ * (hc_put_back), before the loader is told this kernel is quiet (hc_watch_once) and at the end (the quiesce).
+ * The interrupt bit (dw0 bit 24) is put only in the descriptors this driver builds while that is on -- never in UEFI's
+ * -- and the whitelist does not look at it: it changes when a request is announced, not what it is.
+ * The handler clears UTRCS, takes the slots rung and no longer in UTRLDBR, and wakes each one's waiter. Whether a
+ * command is finished is always the doorbell bit alone: the interrupt only says "look", so a late, early or extra
+ * interrupt costs a look. With the interrupt off, or not attached, every wait polls as it did.
+ * Wait policy with it on: look at the doorbell for ufs_native_spin_us (a WFE between looks), then sleep on the slot's
+ * event, a few ms at most, after which the doorbell is looked at again (a lost interrupt costs that, never a hang).
+ */
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context)
+    __attribute__((weak));
+extern void gic_v3_spi_mask(uint32_t intid) __attribute__((weak));
+extern void gic_v3_spi_unmask(uint32_t intid) __attribute__((weak));
+#define HC_IRQ_SLEEP_US     5000                /* the longest one sleep on the interrupt lasts before the doorbell is looked at again */
+static uint32_t hc_irq_want;                    /* boot-arg ufs_native_irq: 1 asked for */
+static bool hc_irq_attached;                    /* the SPI is attached (masked unless armed) */
+static volatile bool hc_irq_armed;              /* IE and the SPI are ours right now: descriptors carry the interrupt bit */
+static bool hc_irq_disarmed_by_watch;           /* switched off to hand over to the loader (hc_watch_once): back on if it hands the list back */
+static uint32_t hc_ie_save, hc_iacr_save;       /* UEFI's, while armed */
+static volatile uint32_t hc_outstanding;        /* bit i: slot i was rung and its waiter has not collected it (atomic ops only) */
+static volatile uint32_t hc_slot_gen[SLOTS];    /* bumped by the handler for each completion it sees: what a sleeper compares */
+static uint32_t hc_spin_irq_us = 200;           /* boot-arg ufs_native_spin_us */
+static uint64_t hc_irqs, hc_irq_spurious, hc_irq_wakes;
+static uint64_t hc_c_spin, hc_c_irq, hc_c_late, hc_c_poll;      /* completions seen: while spinning, by a wake from the interrupt, by the sleep's timeout, by the poller/polling path */
+static uint64_t hc_lat_n, hc_lat_ticks, hc_lat_max;             /* ring-to-done time of every command (ticks) */
+
+static inline uint32_t
+hc_intr_bit(void)
+{
+	return __atomic_load_n(&hc_irq_armed, __ATOMIC_ACQUIRE) ? UTRD_INTR : 0;
+}
 
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_requests, CTLFLAG_RD | CTLFLAG_LOCKED, &hc_requests,
@@ -188,6 +301,12 @@ SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_wait_us, CTLFLAG_RD | CTLFLAG_LOC
     "microseconds spent waiting for the controller, summed over the reads");
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &hc_refused,
     "commands the whitelist refused (there should never be one)");
+SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_wr_blocks, CTLFLAG_RD | CTLFLAG_LOCKED, &hc_wr_blocks,
+    "blocks this kernel's own UFS driver has written (ufs_native_write=)");
+SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_wr_errors, CTLFLAG_RD | CTLFLAG_LOCKED, &hc_wr_errors,
+    "writes of this kernel's own UFS driver that failed");
+SYSCTL_INT(_kern_hakios, OID_AUTO, ufs_native_wr_gate, CTLFLAG_RD | CTLFLAG_LOCKED, &hc_gate, 0,
+    "the write gate: 0 off, 1 scratch, 2 data window");
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_most_in_flight, CTLFLAG_RD | CTLFLAG_LOCKED, &hc_most_in_flight,
     "the most reads this kernel's own UFS driver has had in flight at once");
 
@@ -196,7 +315,7 @@ SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_most_in_flight, CTLFLAG_RD | CTLF
  * run's log does not come back to the loader (the buffer wraps), so they are said again at the
  * end, into the loader's log directly (hakios_ufs_quiesce; printf is not for that moment).
  */
-#define KEPT_LINES          64
+#define KEPT_LINES          128                 /* (64 before the scratch writer's lines came here too) */
 #define LINE_BYTES          320                 /* (the longest line, the list put back, is some 260) */
 static char hc_kept[KEPT_LINES][LINE_BYTES];
 static uint32_t hc_kept_count;
@@ -213,6 +332,16 @@ hc_say(const char *format, ...)
 	vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
 	printf("%s", line);
+	strlcpy(hc_kept[hc_kept_count++ % KEPT_LINES], line, sizeof(hc_kept[0]));
+}
+
+/*
+ * A line of another file kept the same way (board/ufs.c's scratch writer: its PASS or FAIL comes early in
+ * the run and was lost with the start of the log, so a P2 run could not be judged from its log).
+ */
+void
+ufshc_keep(const char *line)
+{
 	strlcpy(hc_kept[hc_kept_count++ % KEPT_LINES], line, sizeof(hc_kept[0]));
 }
 
@@ -255,16 +384,35 @@ hc_us_since(uint64_t start)
 
 /* ---- the whitelist: the one check every command passes before it goes into a slot ---- */
 
+/* [lba, lba + blocks) entirely inside the window the gate allows: the one place the windows are tested */
+static bool
+hc_window_ok(int gate, uint64_t lba, uint64_t blocks)
+{
+	uint64_t first = gate == GATE_SCRATCH ? SCRATCH_FIRST_LBA : gate == GATE_DATA ? DATA_FIRST_LBA : ~0ULL;
+	/* gate 1 ends at the partition's end; gate 2 stops where the scratch starts (see DATA_END_LBA) */
+	uint64_t end = gate == GATE_DATA ? DATA_END_LBA : WINDOW_END_LBA;
+
+	if (blocks == 0 || lba > WINDOW_END_LBA || blocks > WINDOW_END_LBA) {
+		return false;
+	}
+	return first != ~0ULL && lba >= first && lba + blocks <= end;
+}
+
+/*
+ * gate: 0, writes and SYNCHRONIZE CACHE are refused whatever they are; 1, 2: they pass if they
+ * are exactly what this driver sends and the blocks are inside that gate's window.
+ */
 static const char *
-hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_command_type)
+hc_refusal_gate(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_command_type, int gate)
 {
 	const uint8_t *cdb = upiu + 16;
 	uint32_t dd = dw0 & UTRD_DD_MASK;
 	uint64_t expected = (uint64_t)upiu[12] << 24 | (uint64_t)upiu[13] << 16 | (uint64_t)upiu[14] << 8 | upiu[15];
 	uint8_t lun = upiu[2];
+	bool is_write = cdb[0] == 0x2a;                 /* WRITE(10): the only command that may carry data to the device */
 
-	/* the data direction: from the device, or none -- never to it */
-	if (dd == UTRD_DD_OUT || dd == UTRD_DD_MASK) {
+	/* the data direction: from the device, or none -- to it only for a WRITE(10) (checked below, with the gate) */
+	if (dd == UTRD_DD_MASK || (dd == UTRD_DD_OUT && (!is_write || (gate != GATE_SCRATCH && gate != GATE_DATA)))) {
 		return "data from host to device";
 	}
 	if (!any_command_type && (dw0 & UTRD_CT_MASK) != UTRD_CT_UFS) {
@@ -274,7 +422,7 @@ hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_comman
 	if ((upiu[0] & 0x3f) != UPIU_COMMAND) {
 		return "not a SCSI command (a query, task management, NOP, ...)";
 	}
-	if (upiu[1] & UPIU_FLAG_WRITE) {
+	if ((upiu[1] & UPIU_FLAG_WRITE) && !is_write) {
 		return "the W flag";
 	}
 	if (upiu[4] & 0x0f) {
@@ -289,6 +437,46 @@ hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_comman
 	}
 	/* the operation */
 	switch (cdb[0]) {
+	case 0x2a: {    /* WRITE(10): LUN 0, FUA the only flag, whole blocks, inside the gate's window */
+		uint64_t lba = (uint64_t)cdb[2] << 24 | (uint64_t)cdb[3] << 16 | (uint64_t)cdb[4] << 8 | cdb[5];
+		uint64_t blocks = (uint64_t)cdb[7] << 8 | cdb[8];
+
+		if (gate != GATE_SCRATCH && gate != GATE_DATA) {
+			return "a write while the write gate is off";
+		}
+		if (lun != 0) {
+			return "a write to a unit other than LUN 0";
+		}
+		if (dd != UTRD_DD_OUT || (upiu[1] & (UPIU_FLAG_WRITE | UPIU_FLAG_READ)) != UPIU_FLAG_WRITE) {
+			return "a write without data to the device (or with the R flag)";
+		}
+		if ((cdb[1] & ~0x08) != 0 || cdb[6] != 0 || cdb[9] != 0) {
+			return "a write with a flag other than FUA (protection, group, control)";
+		}
+		if (blocks == 0 || expected != blocks * BLOCK) {
+			return "a write whose length is not what the UPIU expects";
+		}
+		if (!hc_window_ok(gate, lba, blocks)) {
+			return "a write that is not entirely inside the window";
+		}
+		return NULL;
+	}
+	case 0x35:      /* SYNCHRONIZE CACHE(10) of the whole of LUN 0: no block, no IMMED, no SYNC_NV */
+		if (gate != GATE_SCRATCH && gate != GATE_DATA) {
+			return "SYNCHRONIZE CACHE while the write gate is off";
+		}
+		if (lun != 0) {
+			return "SYNCHRONIZE CACHE of a unit other than LUN 0";
+		}
+		if (dd != UTRD_DD_NONE || expected != 0 || (upiu[1] & (UPIU_FLAG_WRITE | UPIU_FLAG_READ)) != 0) {
+			return "SYNCHRONIZE CACHE with data";
+		}
+		for (int i = 1; i < 10; i++) {
+			if (cdb[i] != 0) {
+				return "SYNCHRONIZE CACHE of other than the whole unit, or with a flag";
+			}
+		}
+		return NULL;
 	case 0x28:      /* READ(10) */
 	case 0x88: {    /* READ(16) */
 		uint64_t blocks = cdb[0] == 0x28 ? ((uint64_t)cdb[7] << 8 | cdb[8]) :
@@ -316,10 +504,17 @@ hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_comman
 	}
 }
 
+/* the read-only whitelist (what UEFI's slot 0 is held to, and what the tests of this check use) */
+static const char *
+hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_command_type)
+{
+	return hc_refusal_gate(upiu, dw0, lun_mask, any_command_type, GATE_OFF);
+}
+
 static bool
 ufshc_permitted(const uint8_t *upiu, uint32_t dw0)
 {
-	const char *why = hc_refusal(upiu, dw0, hc_lun_mask, false);
+	const char *why = hc_refusal_gate(upiu, dw0, hc_lun_mask, false, hc_gate_now());
 
 	if (why == NULL) {
 		return true;
@@ -352,7 +547,43 @@ hc_make_read(struct hc_cmd *c, uint8_t lun, uint8_t tag, uint32_t lba, uint32_t 
 	c->upiu[21] = (uint8_t)lba;
 	c->upiu[23] = (uint8_t)(blocks >> 8);
 	c->upiu[24] = (uint8_t)blocks;
-	c->dw0 = UTRD_CT_UFS | UTRD_DD_IN;      /* no interrupt, no inline encryption */
+	c->dw0 = UTRD_CT_UFS | UTRD_DD_IN | hc_intr_bit();   /* the interrupt bit only with ufs_native_irq on and armed; no inline encryption */
+}
+
+static void
+hc_make_write(struct hc_cmd *c, uint8_t lun, uint8_t tag, uint32_t lba, uint32_t blocks, bool fua)
+{
+	uint32_t bytes = blocks * BLOCK;
+
+	bzero(c, sizeof(*c));
+	c->upiu[0] = UPIU_COMMAND;
+	c->upiu[1] = UPIU_FLAG_WRITE;
+	c->upiu[2] = lun;
+	c->upiu[3] = tag;
+	c->upiu[12] = (uint8_t)(bytes >> 24);
+	c->upiu[13] = (uint8_t)(bytes >> 16);
+	c->upiu[14] = (uint8_t)(bytes >> 8);
+	c->upiu[15] = (uint8_t)bytes;
+	c->upiu[16] = 0x2a;                     /* WRITE(10) */
+	c->upiu[17] = fua ? 0x08 : 0;
+	c->upiu[18] = (uint8_t)(lba >> 24);
+	c->upiu[19] = (uint8_t)(lba >> 16);
+	c->upiu[20] = (uint8_t)(lba >> 8);
+	c->upiu[21] = (uint8_t)lba;
+	c->upiu[23] = (uint8_t)(blocks >> 8);
+	c->upiu[24] = (uint8_t)blocks;
+	c->dw0 = UTRD_CT_UFS | UTRD_DD_OUT | hc_intr_bit();
+}
+
+static void
+hc_make_sync(struct hc_cmd *c, uint8_t lun, uint8_t tag)
+{
+	bzero(c, sizeof(*c));
+	c->upiu[0] = UPIU_COMMAND;
+	c->upiu[2] = lun;
+	c->upiu[3] = tag;
+	c->upiu[16] = 0x35;                     /* SYNCHRONIZE CACHE(10), LBA 0, 0 blocks: the whole unit */
+	c->dw0 = UTRD_CT_UFS | UTRD_DD_NONE | hc_intr_bit();
 }
 
 static void
@@ -363,7 +594,153 @@ hc_make_tur(struct hc_cmd *c, uint8_t lun, uint8_t tag)
 	c->upiu[2] = lun;
 	c->upiu[3] = tag;
 	c->upiu[16] = 0x00;                     /* TEST UNIT READY */
-	c->dw0 = UTRD_CT_UFS | UTRD_DD_NONE;
+	c->dw0 = UTRD_CT_UFS | UTRD_DD_NONE | hc_intr_bit();
+}
+
+/*
+ * The write side of the whitelist, tried on made-up commands: each says whether it must pass, with
+ * which gate, and with which units open to reads (0xff: the unit rule alone must refuse it).
+ */
+static bool
+hc_write_case(bool pass, const char *what, const struct hc_cmd *c, uint32_t mask, int gate)
+{
+	bool passed = hc_refusal_gate(c->upiu, c->dw0, mask, false, gate) == NULL;
+
+	if (passed != pass) {
+		hc_say("ufs: native: the write whitelist %s %s (gate %d)\n", passed ? "LETS THROUGH" : "refuses", what, gate);
+	}
+	return passed == pass;
+}
+
+static bool
+hc_write_selftest(void)
+{
+	static const uint64_t D = DATA_FIRST_LBA, E = WINDOW_END_LBA, S = SCRATCH_FIRST_LBA;
+	struct hc_cmd c, m;
+	bool right = true;
+	unsigned n = 0;
+
+#define WC(pass, what, cmd, mask, gate) do { n++; right &= hc_write_case(pass, what, cmd, mask, gate); } while (0)
+	/* inside the windows, with the right gate */
+	hc_make_write(&c, 0, 1, (uint32_t)D, 1, false);
+	WC(true, "the data window's first block", &c, 1, GATE_DATA);
+	WC(false, "the data window's first block with the gate off", &c, 1, GATE_OFF);
+	WC(false, "the data window's first block, gate scratch", &c, 1, GATE_SCRATCH);
+	WC(false, "a write with gate 3", &c, 1, 3);
+	hc_make_write(&c, 0, 1, (uint32_t)(E - 1), 1, true);
+	WC(false, "the last block of darwin (the scratch's) with FUA, gate data", &c, 1, GATE_DATA);
+	WC(true, "the last block, with FUA, gate scratch", &c, 1, GATE_SCRATCH);
+	hc_make_write(&c, 0, 1, (uint32_t)D, 256, false);
+	WC(true, "1 MiB at the window's start", &c, 1, GATE_DATA);
+	hc_make_write(&c, 0, 1, (uint32_t)(S - 256), 256, false);
+	WC(true, "the data volume's last 1 MiB (ends at the scratch's start)", &c, 1, GATE_DATA);
+	hc_make_write(&c, 0, 1, (uint32_t)(E - 16384), 16384, false);
+	WC(true, "exactly the scratch", &c, 1, GATE_SCRATCH);
+	hc_make_write(&c, 0, 1, (uint32_t)S, 1, false);
+	WC(true, "the scratch's first block", &c, 1, GATE_SCRATCH);
+	/* the edges */
+	hc_make_write(&c, 0, 1, (uint32_t)(D - 1), 1, false);
+	WC(false, "one block before the data window", &c, 1, GATE_DATA);
+	hc_make_write(&c, 0, 1, (uint32_t)E, 1, false);
+	WC(false, "one block after the data window", &c, 1, GATE_DATA);
+	hc_make_write(&c, 0, 1, (uint32_t)(D - 1), 2, false);
+	WC(false, "two blocks across the data window's start", &c, 1, GATE_DATA);
+	hc_make_write(&c, 0, 1, (uint32_t)(E - 1), 2, false);
+	WC(false, "two blocks across the data window's end", &c, 1, GATE_DATA);
+	hc_make_write(&c, 0, 1, (uint32_t)(S - 1), 1, false);
+	WC(false, "one block before the scratch", &c, 1, GATE_SCRATCH);
+	WC(true, "the block before the scratch is in the data volume", &c, 1, GATE_DATA);
+	hc_make_write(&c, 0, 1, (uint32_t)S, 1, false);
+	WC(false, "the scratch's first block, gate data", &c, 1, GATE_DATA);
+	hc_make_write(&c, 0, 1, (uint32_t)(S - 1), 2, false);
+	WC(false, "across the scratch's start", &c, 1, GATE_SCRATCH);
+	WC(false, "across the scratch's start, gate data", &c, 1, GATE_DATA);
+	hc_make_write(&c, 0, 1, (uint32_t)DARWIN_FIRST_LBA, 1, false);
+	WC(false, "the partition's first block", &c, 1, GATE_DATA);
+	hc_make_write(&c, 0, 1, 0, 1, false);
+	WC(false, "block 0 of the unit (the GPT's protective MBR)", &c, 1, GATE_DATA);
+	hc_make_write(&c, 0, 1, 1, 1, false);
+	WC(false, "block 1 of the unit (the GPT's header)", &c, 1, GATE_DATA);
+	hc_make_write(&c, 0, 1, 0xffffffffu, 2, false);
+	WC(false, "a range that wraps round 2^32", &c, 1, GATE_DATA);
+	hc_make_write(&c, 0, 1, (uint32_t)D, 0, false);
+	WC(false, "no block", &c, 1, GATE_DATA);
+	/* the command's other fields */
+	hc_make_write(&c, 0, 1, (uint32_t)D, 1, false);
+	m = c; m.dw0 = UTRD_CT_UFS | UTRD_DD_IN;
+	WC(false, "WRITE(10) with data direction IN", &m, 1, GATE_DATA);
+	m = c; m.dw0 = UTRD_CT_UFS | UTRD_DD_NONE;
+	WC(false, "WRITE(10) with no data direction", &m, 1, GATE_DATA);
+	m = c; m.dw0 = UTRD_CT_UFS | UTRD_DD_MASK;
+	WC(false, "WRITE(10) with data direction 3", &m, 1, GATE_DATA);
+	m = c; m.upiu[1] = 0;
+	WC(false, "WRITE(10) without the W flag", &m, 1, GATE_DATA);
+	m = c; m.upiu[1] = UPIU_FLAG_WRITE | UPIU_FLAG_READ;
+	WC(false, "WRITE(10) with W and R", &m, 1, GATE_DATA);
+	m = c; m.upiu[17] = 0x80;
+	WC(false, "WRITE(10) with WRPROTECT bits", &m, 1, GATE_DATA);
+	m = c; m.upiu[17] = 0x10;
+	WC(false, "WRITE(10) with DPO", &m, 1, GATE_DATA);
+	m = c; m.upiu[22] = 1;
+	WC(false, "WRITE(10) with a group number", &m, 1, GATE_DATA);
+	m = c; m.upiu[25] = 0x04;
+	WC(false, "WRITE(10) with a control byte", &m, 1, GATE_DATA);
+	m = c; m.upiu[15] = 0xff;
+	WC(false, "WRITE(10) whose UPIU expects another length", &m, 1, GATE_DATA);
+	m = c; m.upiu[16] = 0x8a;
+	WC(false, "WRITE(16)", &m, 1, GATE_DATA);
+	m = c; m.upiu[16] = 0x2e;
+	WC(false, "WRITE AND VERIFY(10)", &m, 1, GATE_DATA);
+	m = c; m.upiu[16] = 0x42;
+	WC(false, "UNMAP", &m, 1, GATE_DATA);
+	m = c; m.upiu[16] = 0x3b;
+	WC(false, "WRITE BUFFER", &m, 1, GATE_DATA);
+	m = c; m.upiu[0] = 0x16;
+	WC(false, "a query dressed as a write", &m, 1, GATE_DATA);
+	m = c; m.upiu[4] = 1;
+	WC(false, "a write of another command set", &m, 1, GATE_DATA);
+	/* the units */
+	{
+		static const uint8_t units[] = { 1, 2, 7, 0xc4, 0xb0, 0xd0, 0x81 };
+
+		for (unsigned i = 0; i < sizeof(units); i++) {
+			m = c; m.upiu[2] = units[i];
+			WC(false, "WRITE(10) of a unit other than LUN 0 (RPMB, BOOT, device, REPORT LUNS, LUN 1..)", &m, 0xff, GATE_DATA);
+		}
+	}
+	m = c;
+	WC(false, "WRITE(10) of LUN 0 while reads do not go to LUN 0", &m, 0, GATE_DATA);
+	/* SYNCHRONIZE CACHE */
+	hc_make_sync(&c, 0, 1);
+	WC(true, "SYNCHRONIZE CACHE of LUN 0, gate data", &c, 1, GATE_DATA);
+	WC(true, "SYNCHRONIZE CACHE of LUN 0, gate scratch", &c, 1, GATE_SCRATCH);
+	WC(false, "SYNCHRONIZE CACHE of LUN 0, gate off", &c, 1, GATE_OFF);
+	{
+		static const uint8_t units[] = { 1, 3, 0xc4, 0xb0, 0xd0, 0x81 };
+
+		for (unsigned i = 0; i < sizeof(units); i++) {
+			m = c; m.upiu[2] = units[i];
+			WC(false, "SYNCHRONIZE CACHE of a unit other than LUN 0", &m, 0xff, GATE_DATA);
+		}
+	}
+	m = c; m.upiu[17] = 0x02;
+	WC(false, "SYNCHRONIZE CACHE with IMMED", &m, 1, GATE_DATA);
+	m = c; m.upiu[17] = 0x04;
+	WC(false, "SYNCHRONIZE CACHE with SYNC_NV", &m, 1, GATE_DATA);
+	m = c; m.upiu[21] = 1;
+	WC(false, "SYNCHRONIZE CACHE from a block", &m, 1, GATE_DATA);
+	m = c; m.upiu[24] = 1;
+	WC(false, "SYNCHRONIZE CACHE of a number of blocks", &m, 1, GATE_DATA);
+	m = c; m.dw0 = UTRD_CT_UFS | UTRD_DD_OUT; m.upiu[1] = UPIU_FLAG_WRITE;
+	WC(false, "SYNCHRONIZE CACHE with data to the device", &m, 1, GATE_DATA);
+	/* what this file makes for reads stays a read whatever the gate is */
+	hc_make_read(&c, 0, 1, (uint32_t)D, 1);
+	WC(true, "a read in the window", &c, 1, GATE_DATA);
+	WC(true, "a read with the gate off", &c, 1, GATE_OFF);
+#undef WC
+	hc_say("ufs: native: the write whitelist is %s, tried on %u commands made up and never sent\n",
+	    right ? "as it should be" : "WRONG", n);
+	return right;
 }
 
 /*
@@ -456,9 +833,17 @@ hc_whitelist_selftest(void)
 	/* (the verdict first: a line is kept to 207 characters, and the list after it is long) */
 	hc_say("ufs: native: the whitelist is %s, tried on %u commands made up and never sent\n", right ? "as it should be" : "WRONG",
 	    (unsigned)(sizeof(cases) / sizeof(cases[0])) + 3);
+	if (!hc_write_selftest()) {
+		right = false;
+	}
+	if (!right) {
+		/* a whitelist that is not as it should be: no write goes out of this driver, now or later */
+		hc_gate_dead = true;
+		hc_gate = GATE_OFF;
+	}
 	hc_say("ufs: native:   pass: READ(10/16), TEST UNIT READY, READ CAPACITY of LUN 0; refused: WRITE(10/16), UNMAP, a READ "
 	    "with data to the device or the W flag, the RPMB/BOOT/device/REPORT LUNS units, LUN 3\n");
-	hc_say("ufs: native:   refused too: FORMAT, START STOP, SYNCHRONIZE CACHE, WRITE BUFFER, SECURITY PROTOCOL, MODE SELECT, "
+	hc_say("ufs: native:   refused too: FORMAT, START STOP, SYNCHRONIZE CACHE (with the write gate off), WRITE BUFFER, SECURITY PROTOCOL, MODE SELECT, "
 	    "query, task management, NOP\n");
 	return right;
 }
@@ -524,24 +909,67 @@ hc_place(struct hc_slot *s, const struct hc_cmd *c, uint32_t bytes)
 	return 0;
 }
 
-/* The doorbell: only while this kernel's list is the one in, running, and the loader not taking it back */
+/*
+ * What the slot holds RIGHT NOW (the command UPIU and the descriptor's first word, read from the
+ * memory the controller reads), through the whitelist with the gate as it is now: the last look,
+ * with interrupts off, before the doorbell. For a slot rung while the loader is taking the
+ * controller back (only the synchronize that hands the cache over), nothing but a SYNCHRONIZE
+ * CACHE passes. No printing (interrupts are off): the caller says it.
+ */
+static bool
+hc_slot_still_permitted(const struct hc_slot *s, bool after_take_back)
+{
+	uint32_t w[8], dw0;
+	uint8_t upiu[32];
+
+	for (int i = 0; i < 8; i++) {
+		w[i] = s->ucd[i];
+	}
+	dw0 = s->utrd[0];
+	memcpy(upiu, w, sizeof(upiu));
+	if (hc_refusal_gate(upiu, dw0, hc_lun_mask, false, hc_gate_now()) != NULL) {
+		return false;
+	}
+	return !after_take_back || upiu[16] == 0x35;
+}
+
+/*
+ * The doorbell: only while this kernel's list is the one in, running, and the loader not taking it back
+ * (after_take_back: the synchronize the loader waits for is the one exception, and only while
+ * take_back is 1: the loader sets 2 once it stops waiting for quiet, 3 s, and then swaps the list
+ * 50 ms later -- a SYNCHRONIZE rung after that could land in UEFI's list), and the slot
+ * still holding a command the whitelist passes, window and all.
+ */
 static int
-hc_ring(struct hc_slot *s)
+hc_ring(struct hc_slot *s, bool after_take_back)
 {
 	uint32_t bit = 1u << s->number;
 	boolean_t istate;
-	bool ok;
+	bool ok, changed = false;
 
 	lck_mtx_lock(&hc_lock);
 	istate = ml_set_interrupts_enabled(FALSE);
-	ok = hc_in && (hc_proven || s->number == SLOT_PROOF) && !hc_closed && !hc_dead && *hc_loader.take_back == 0 &&
+	ok = hc_in && (hc_proven || s->number == SLOT_PROOF) && !hc_closed && !hc_dead &&
+	    (*hc_loader.take_back == 0 || (after_take_back && *hc_loader.take_back == 1)) &&
 	    hc_read(UFSHC_UTRLBA) == hc_list_lo && hc_read(UFSHC_UTRLBAU) == hc_list_hi &&
 	    (hc_read(UFSHC_UTRLRSR) & 1) != 0 && (hc_read(UFSHC_UTRLDBR) & bit) == 0;
+	if (ok && !hc_slot_still_permitted(s, after_take_back)) {
+		ok = false;
+		changed = true;
+		hc_refused++;
+	}
 	if (ok) {
+		/* (marked before the doorbell: the interrupt handler only wakes slots that are marked and no longer in UTRLDBR) */
+		__atomic_fetch_or(&hc_outstanding, bit, __ATOMIC_SEQ_CST);
 		hc_write(UFSHC_UTRLDBR, bit);
 	}
 	ml_set_interrupts_enabled(istate);
 	lck_mtx_unlock(&hc_lock);
+	if (changed) {
+		hc_say("ufs: native: slot %u no longer holds a command the whitelist passes (gate %d): not rung\n", s->number,
+		    hc_gate_now());
+		return EPERM;
+	}
 	return ok ? 0 : ENXIO;
 }
 
@@ -586,8 +1014,128 @@ hc_off(void)
 	lck_mtx_unlock(&hc_lock);
 }
 
+/* ---- completion by interrupt (ufs_native_irq=1): arming, the handler, the sleep ---- */
+
 /*
- * Waiting for the controller. Its interrupt stays off (UEFI's setting), so completions are seen
+ * IE = UTRCE only, UTRIACR = 0 (no aggregation: every completion interrupts at once), UTRCS cleared, the SPI on --
+ * after UEFI's IE and UTRIACR were saved. Called with hc_lock held and interrupts off, this kernel's list in and
+ * nothing in flight (ufshc_switch_in, hc_watch_once).
+ */
+static void
+hc_irq_arm(void)
+{
+	if (hc_irq_want != 1 || !hc_irq_attached || hc_irq_armed || gic_v3_spi_unmask == NULL) {
+		return;
+	}
+	hc_ie_save = hc_read(UFSHC_IE);
+	hc_iacr_save = hc_read(UFSHC_UTRIACR);
+	hc_write(UFSHC_IS, IS_UTRCS);
+	if (hc_iacr_save != 0) {
+		hc_write(UFSHC_UTRIACR, 0);
+	}
+	hc_write(UFSHC_IE, IE_UTRCE);
+	__atomic_store_n(&hc_outstanding, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&hc_irq_armed, true, __ATOMIC_SEQ_CST);
+	gic_v3_spi_unmask(UFS_SPI_INTID);
+}
+
+/*
+ * The other way: the SPI masked FIRST, then UEFI's IE and UTRIACR written back, and UTRCS cleared unless UEFI had it set.
+ * No locks, no printing, safe with interrupts off (the put-back, the quiesce); safe to call twice (only the first acts).
+ * Every way the controller leaves this kernel goes through here: hc_put_back (switch-out, the undo, the end), the
+ * watcher's hand-over (before it says quiet), and hakios_ufs_quiesce.
+ */
+static void
+hc_irq_disarm(void)
+{
+	if (!__atomic_exchange_n(&hc_irq_armed, false, __ATOMIC_SEQ_CST)) {
+		return;
+	}
+	if (gic_v3_spi_mask != NULL) {
+		gic_v3_spi_mask(UFS_SPI_INTID);
+	}
+	hc_write(UFSHC_IE, hc_ie_save);
+	if (hc_read(UFSHC_UTRIACR) != hc_iacr_save) {
+		hc_write(UFSHC_UTRIACR, hc_iacr_save);
+	}
+	if ((hc_is_in & IS_UTRCS) == 0) {
+		hc_write(UFSHC_IS, IS_UTRCS);
+	}
+}
+
+/*
+ * The controller's interrupt (interrupt context, interrupts off, level-triggered). Not armed: not ours to take --
+ * the SPI is masked again and nothing else touched. Armed: UTRCS cleared (before the doorbell is read, so a
+ * completion after the read raises it again), and each slot that was rung, is still marked, and is no longer in
+ * UTRLDBR gets its generation bumped and its sleeper woken. Nothing is cleared here but UTRCS: the waiter that
+ * collects a slot unmarks it, so a second interrupt before it ran only wakes it twice.
+ */
+static void
+hc_irq_handler(__unused void *context, uint32_t intid)
+{
+	uint32_t is, done;
+
+	if (!__atomic_load_n(&hc_irq_armed, __ATOMIC_ACQUIRE)) {
+		if (gic_v3_spi_mask != NULL) {
+			gic_v3_spi_mask(intid);
+		}
+		__atomic_add_fetch(&hc_irq_spurious, 1, __ATOMIC_RELAXED);
+		return;
+	}
+	is = hc_read(UFSHC_IS);
+	if (is & IS_UTRCS) {
+		hc_write(UFSHC_IS, IS_UTRCS);
+	}
+	__atomic_add_fetch(&hc_irqs, 1, __ATOMIC_RELAXED);
+	done = __atomic_load_n(&hc_outstanding, __ATOMIC_ACQUIRE) & ~hc_read(UFSHC_UTRLDBR);
+	if (done == 0) {
+		__atomic_add_fetch(&hc_irq_spurious, 1, __ATOMIC_RELAXED);
+	}
+	for (; done != 0; done &= done - 1) {
+		uint32_t n = (uint32_t)__builtin_ctz(done);
+
+		__atomic_add_fetch(&hc_slot_gen[n], 1, __ATOMIC_RELEASE);
+		thread_wakeup((event_t)&hc_slot_gen[n]);
+		__atomic_add_fetch(&hc_irq_wakes, 1, __ATOMIC_RELAXED);
+	}
+}
+
+/* a pause between two looks at the doorbell: WFE (the interrupt, or the tick, ends it) */
+static inline void
+hc_wfe(void)
+{
+#ifdef __aarch64__
+	__asm__ volatile ("wfe" ::: "memory");
+#else
+	__builtin_arm_yield();
+#endif
+}
+
+/*
+ * One sleep of a slot's waiter on its event (5 ms at most). The generation is read before the wait is declared and the
+ * doorbell after, so a completion at any point either shows in one of them or finds the waiter on the event.
+ * Returns true if the handler bumped the generation (the interrupt woke it).
+ */
+static bool
+hc_irq_sleep(uint32_t n)
+{
+	uint32_t seen = __atomic_load_n(&hc_slot_gen[n], __ATOMIC_ACQUIRE);
+
+#ifdef __aarch64__
+	assert_wait_timeout((event_t)&hc_slot_gen[n], THREAD_UNINT, HC_IRQ_SLEEP_US, NSEC_PER_USEC);
+	if (__atomic_load_n(&hc_slot_gen[n], __ATOMIC_ACQUIRE) != seen || (hc_read(UFSHC_UTRLDBR) & (1u << n)) == 0) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	} else {
+		(void)thread_block(THREAD_CONTINUE_NULL);
+	}
+#else
+	IOSleep(1);                             /* (host tests: no interrupt is ever armed) */
+#endif
+	return __atomic_load_n(&hc_slot_gen[n], __ATOMIC_ACQUIRE) != seen;
+}
+
+/*
+ * Waiting for the controller. Without ufs_native_irq=1 its interrupt stays off (UEFI's setting), so completions are seen
  * by reading UTRLDBR. A waiter looks at its own bit for a short while (hc_spin_us: a small read
  * is done by then), then sleeps; one poller thread looks for all who sleep and wakes each whose
  * slot is done. So the processors are not all taken by threads spinning on the doorbell, which
@@ -636,40 +1184,78 @@ hc_poller(__unused void *arg, __unused wait_result_t wr)
 static int
 hc_complete(struct hc_slot *s, const char *what, bool tur)
 {
-	uint64_t started = mach_absolute_time(), us;
+	uint64_t started = mach_absolute_time(), us, took;
 	volatile const uint8_t *r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
 	uint32_t ocs, bit = 1u << s->number;
 
 	uint64_t polls = 1;
 
-	while ((hc_read(UFSHC_UTRLDBR) & bit) && hc_us_since(started) < hc_spin_us) {
-		polls++;
-		__builtin_arm_yield();
-	}
-	if (hc_read(UFSHC_UTRLDBR) & bit) {
-		struct timespec second = { 1, 0 };
+	if (hc_irq_armed) {
+		/*
+		 * By interrupt: look at the doorbell for hc_spin_irq_us (WFE between looks), then sleep on the slot's event. A
+		 * wait that sleeps looks again after 5 ms whatever happened (a lost interrupt costs that, never a hang);
+		 * the doorbell bit alone says done.
+		 */
+		bool slept = false, woken = false;
 
-		lck_mtx_lock(&hc_lock);
-		hc_sleeps++;
-		hc_waiting |= bit;
-		if (hc_poller_asleep) {
-			wakeup((void *)&hc_waiting);
-		}
-		while ((hc_done & bit) == 0) {
-			(void)msleep(s, &hc_lock, PRIBIO, "ufshc-io", &second);
+		while (hc_read(UFSHC_UTRLDBR) & bit) {
 			us = hc_us_since(started);
-			if ((hc_done & bit) == 0 && us > TIMEOUT_MS * 1000ULL) {
-				hc_waiting &= ~bit;
-				lck_mtx_unlock(&hc_lock);
+			polls++;
+			if (us < hc_spin_irq_us) {
+				hc_wfe();
+				continue;
+			}
+			if (us > TIMEOUT_MS * 1000ULL) {
 				hc_say("ufs: native: slot %u (%s) not done in %u s (doorbell %08x, IS %08x, HCS %08x): "
 				    "this path is off from now on\n", s->number, what, TIMEOUT_MS / 1000, hc_read(UFSHC_UTRLDBR),
 				    hc_read(UFSHC_IS), hc_read(UFSHC_HCS));
 				hc_off();
 				return ETIMEDOUT;
 			}
+			slept = true;
+			woken = hc_irq_sleep(s->number);
+			os_atomic_inc(&hc_sleeps, relaxed);
 		}
-		hc_done &= ~bit;
-		lck_mtx_unlock(&hc_lock);
+		__atomic_fetch_and(&hc_outstanding, ~bit, __ATOMIC_SEQ_CST);
+		__atomic_add_fetch(!slept ? &hc_c_spin : woken ? &hc_c_irq : &hc_c_late, 1, __ATOMIC_RELAXED);
+	} else {
+		while ((hc_read(UFSHC_UTRLDBR) & bit) && hc_us_since(started) < hc_spin_us) {
+			polls++;
+			__builtin_arm_yield();
+		}
+		if (hc_read(UFSHC_UTRLDBR) & bit) {
+			struct timespec second = { 1, 0 };
+
+			lck_mtx_lock(&hc_lock);
+			hc_sleeps++;
+			hc_waiting |= bit;
+			if (hc_poller_asleep) {
+				wakeup((void *)&hc_waiting);
+			}
+			while ((hc_done & bit) == 0) {
+				(void)msleep(s, &hc_lock, PRIBIO, "ufshc-io", &second);
+				us = hc_us_since(started);
+				if ((hc_done & bit) == 0 && us > TIMEOUT_MS * 1000ULL) {
+					hc_waiting &= ~bit;
+					lck_mtx_unlock(&hc_lock);
+					hc_say("ufs: native: slot %u (%s) not done in %u s (doorbell %08x, IS %08x, HCS %08x): "
+					    "this path is off from now on\n", s->number, what, TIMEOUT_MS / 1000, hc_read(UFSHC_UTRLDBR),
+					    hc_read(UFSHC_IS), hc_read(UFSHC_HCS));
+					hc_off();
+					return ETIMEDOUT;
+				}
+			}
+			hc_done &= ~bit;
+			lck_mtx_unlock(&hc_lock);
+		}
+		__atomic_fetch_and(&hc_outstanding, ~bit, __ATOMIC_SEQ_CST);
+		__atomic_add_fetch(&hc_c_poll, 1, __ATOMIC_RELAXED);
+	}
+	took = mach_absolute_time() - started;
+	__atomic_add_fetch(&hc_lat_n, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&hc_lat_ticks, took, __ATOMIC_RELAXED);
+	for (uint64_t m = __atomic_load_n(&hc_lat_max, __ATOMIC_RELAXED);
+	    took > m && !__atomic_compare_exchange_n(&hc_lat_max, &m, took, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);) {
 	}
 	hakios_barrier();
 	os_atomic_add(&hc_polls, polls, relaxed);
@@ -680,6 +1266,8 @@ hc_complete(struct hc_slot *s, const char *what, bool tur)
 	if (ocs != OCS_SUCCESS || (r[0] & 0x3f) != UPIU_RESPONSE || r[3] != s->number || r[6] != 0 ||
 	    (r[7] != 0 && !(tur && r[7] == 0x02))) {
 		/* sense data follows the 32 bytes of the header: its length (2), then the fixed format */
+		s->status = ocs == OCS_SUCCESS ? r[7] : 0xff;
+		s->sense_key = ocs == OCS_SUCCESS && r[7] == 0x02 ? r[34 + 2] & 0x0f : 0;
 		hc_say("ufs: native: slot %u (%s): OCS %x, response %02x tag %02x, response %02x status %02x, "
 		    "sense key %x asc %02x ascq %02x\n", s->number, what, ocs, r[0], r[3], r[6], r[7],
 		    r[34 + 2] & 0x0f, r[34 + 12], r[34 + 13]);
@@ -754,15 +1342,42 @@ hc_give(struct hc_slot *s)
  * buffer at a time, with as many slots in flight at once as are free (at least one), the wanted
  * bytes copied out of each as it is done.
  */
+/* bytes [at, at + n) of a scattered destination (ufshc_readv) filled from src */
+static void
+hc_scatter(const struct ufshc_seg *seg, uint32_t nseg, uint64_t at, const uint8_t *src, uint64_t n)
+{
+	for (uint32_t i = 0; i < nseg && n > 0; i++) {
+		if (at >= seg[i].len) {
+			at -= seg[i].len;
+			continue;
+		}
+		uint64_t c = seg[i].len - at < n ? seg[i].len - at : n;
+
+		memcpy(seg[i].va + at, src, (size_t)c);
+		src += c;
+		n -= c;
+		at = 0;
+	}
+}
+
 int
 ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
+{
+	struct ufshc_seg one = { dst, len };
+
+	return ufshc_readv(lun, offset, &one, 1, len);
+}
+
+int
+ufshc_readv(uint8_t lun, uint64_t offset, const struct ufshc_seg *seg, uint32_t nseg, uint64_t len)
 {
 	struct {
 		struct hc_slot *slot;
 		uint32_t lba, blocks, skip, take;
-		uint8_t *to;
+		uint64_t at;                            /* where its bytes go: a position in the destination */
 	} q[SLOTS];
 	uint32_t head = 0, tail = 0, per = hc_slot_buffer / BLOCK;
+	uint64_t at = 0;
 	int error = 0;
 
 	if (!hc_usable || !hc_in || hc_dead || hc_closed) {
@@ -800,7 +1415,7 @@ ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 			FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)blocks * BLOCK);
 			e = hc_place(s, &c, (uint32_t)blocks * BLOCK);
 			if (e == 0) {
-				e = hc_ring(s);
+				e = hc_ring(s, false);
 			}
 			if (e == 0 && hc_hang_after != 0 && hc_requests >= hc_hang_after &&
 			    os_atomic_cmpxchg(&hc_hanging, 0, 1, relaxed)) {
@@ -816,10 +1431,10 @@ ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 			q[tail % SLOTS].blocks = (uint32_t)blocks;
 			q[tail % SLOTS].skip = (uint32_t)skip;
 			q[tail % SLOTS].take = (uint32_t)take;
-			q[tail % SLOTS].to = dst;
+			q[tail % SLOTS].at = at;
 			tail++;
 			offset += take;
-			dst += take;
+			at += take;
 			len -= take;
 		}
 		/* the oldest one done, copied out, its slot free again */
@@ -835,7 +1450,7 @@ ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 				os_atomic_inc(&hc_requests, relaxed);
 				os_atomic_add(&hc_bytes, (uint64_t)e->blocks * BLOCK, relaxed);
 				if (error == 0) {
-					memcpy(e->to, e->slot->data + e->skip, e->take);
+					hc_scatter(seg, nseg, e->at, e->slot->data + e->skip, e->take);
 				}
 			} else if (error == 0) {
 				error = r;
@@ -847,6 +1462,612 @@ ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 		}
 	}
 	return error;
+}
+
+/* ---- writes (ufs_native_write=): the gate, the windows, SYNCHRONIZE CACHE ---- */
+
+int
+ufshc_write_gate(void)
+{
+	return hc_gate_now();
+}
+
+/* [lba, lba + nblocks) entirely inside the window the gate allows now (false with the gate off) */
+bool
+ufshc_write_allowed(uint64_t lba, uint32_t nblocks)
+{
+	return hc_gate_now() != GATE_OFF && hc_window_ok(hc_gate_now(), lba, nblocks);
+}
+
+/* an answer that is worth one more try: BUSY, or a unit attention (a reset or power-on the device announces once) */
+static bool
+hc_retryable(const struct hc_slot *s)
+{
+	return s->status == 0x08 || (s->status == 0x02 && s->sense_key == 0x06);
+}
+
+/*
+ * One SYNCHRONIZE CACHE(10) of the whole of LUN 0: what was written and has finished before this is
+ * rung is on the flash when it comes back. after_take_back: the loader is taking the controller
+ * back and waits for this (hc_watch).
+ */
+static int
+hc_sync_cmd(bool after_take_back)
+{
+	struct hc_slot *s;
+	struct hc_cmd c;
+	int e = 0;
+
+	if (hc_gate_now() == GATE_OFF) {
+		return EPERM;
+	}
+	if (!hc_usable || !hc_in || hc_dead || hc_closed) {
+		return ENXIO;
+	}
+	s = hc_take(true);
+	if (s == NULL) {
+		return ENXIO;
+	}
+	for (int attempt = 0; attempt < 2; attempt++) {
+		hc_make_sync(&c, 0, (uint8_t)s->number);
+		e = hc_place(s, &c, 0);
+		if (e == 0) {
+			e = hc_ring(s, after_take_back);
+		}
+		if (e == 0) {
+			e = hc_complete(s, "SYNCHRONIZE CACHE", false);
+		}
+		if (e == 0 || e == ETIMEDOUT || !hc_retryable(s) || attempt == 1) {
+			break;
+		}
+	}
+	if (e != ETIMEDOUT) {
+		hc_give(s);
+	}
+	if (e == 0) {
+		os_atomic_inc(&hc_wr_syncs, relaxed);
+	}
+	return e;
+}
+
+/* what was written is on the flash (nothing to do, and no command, if nothing was written since the last time) */
+int
+ufshc_sync(void)
+{
+	int e;
+
+	if (!os_atomic_cmpxchg(&hc_dirty, 1, 0, relaxed)) {
+		return 0;
+	}
+	e = hc_sync_cmd(false);
+	if (e != 0) {
+		hc_dirty = 1;                           /* (not known to be on the flash) */
+	}
+	return e;
+}
+
+/*
+ * nblocks blocks of 4096 bytes from buf (this kernel's memory, any alignment: each piece is copied
+ * into a slot's own buffer) to LUN 0 at absolute block lba -- only inside the window the gate allows,
+ * which ufshc_write_allowed says and the whitelist says again, before the doorbell. As many slots
+ * in flight as are free. fua: each write goes to the flash before it is answered (else ufshc_sync
+ * makes sure). Returns 0, or the first error; blocks before it may have been written.
+ */
+int
+ufshc_write(uint64_t lba, uint32_t nblocks, const void *buf, bool fua)
+{
+	struct {
+		struct hc_slot *slot;
+		uint64_t lba;
+		uint32_t blocks;
+	} q[SLOTS];
+	uint32_t head = 0, tail = 0, per = hc_slot_buffer / BLOCK;
+	const uint8_t *src = buf;
+	uint64_t next = lba;
+	uint32_t left = nblocks;
+	int error = 0;
+
+	if (nblocks == 0 || buf == NULL) {
+		return EINVAL;
+	}
+	if (!ufshc_write_allowed(lba, nblocks)) {
+		if (os_atomic_inc(&hc_wr_refused, relaxed) < 8) {
+			hc_say("ufs: native: a write of %u blocks at %llu is not inside the window (gate %d): refused\n", nblocks, lba,
+			    hc_gate_now());
+		}
+		return EPERM;
+	}
+	if (!hc_usable || !hc_in || hc_dead || hc_closed) {
+		return ENXIO;
+	}
+	while ((left > 0 && error == 0) || head != tail) {
+		while (left > 0 && error == 0 && tail - head < SLOTS) {
+			struct hc_slot *s = hc_take(head == tail);
+			struct hc_cmd c;
+			uint32_t chunk = left < per ? left : per;
+			int e;
+
+			if (s == NULL) {
+				if (head == tail) {
+					error = ENXIO;
+				}
+				break;
+			}
+			memcpy(s->data, src, (size_t)chunk * BLOCK);
+			/* out to memory for the controller to read; nothing is invalidated after (the controller does not change it) */
+			hakios_cache_clean((uintptr_t)s->data, (uintptr_t)s->data + (size_t)chunk * BLOCK);
+			hc_make_write(&c, 0, (uint8_t)s->number, (uint32_t)next, chunk, fua);
+			e = hc_place(s, &c, chunk * BLOCK);
+			if (e == 0) {
+				hc_dirty = 1;
+				e = hc_ring(s, false);
+			}
+			if (e != 0) {
+				hc_give(s);
+				error = e;
+				break;
+			}
+			q[tail % SLOTS].slot = s;
+			q[tail % SLOTS].lba = next;
+			q[tail % SLOTS].blocks = chunk;
+			tail++;
+			next += chunk;
+			src += (size_t)chunk * BLOCK;
+			left -= chunk;
+		}
+		if (head != tail) {
+			typeof(q[0]) *w = &q[head % SLOTS];
+			char what[56];
+			int r;
+
+			snprintf(what, sizeof(what), "WRITE LUN 0, blocks %llu..%llu", w->lba, w->lba + w->blocks - 1);
+			r = hc_complete(w->slot, what, false);
+			if (r != 0 && r != ETIMEDOUT && hc_retryable(w->slot)) {
+				/* once more, the same command from the same buffer (it is still in the slot) */
+				struct hc_cmd c;
+
+				hc_make_write(&c, 0, (uint8_t)w->slot->number, (uint32_t)w->lba, w->blocks, fua);
+				r = hc_place(w->slot, &c, w->blocks * BLOCK);
+				if (r == 0) {
+					r = hc_ring(w->slot, false);
+				}
+				if (r == 0) {
+					r = hc_complete(w->slot, what, false);
+				}
+			}
+			if (r == 0) {
+				hc_dirty = 1;
+				os_atomic_inc(&hc_wr_requests, relaxed);
+				os_atomic_add(&hc_wr_blocks, w->blocks, relaxed);
+			} else {
+				os_atomic_inc(&hc_wr_errors, relaxed);
+				if (error == 0) {
+					error = r;
+				}
+			}
+			if (r != ETIMEDOUT) {
+				hc_give(w->slot);
+			}
+			head++;
+		}
+	}
+	return error;
+}
+
+/* ---- the GPT check: the write gate opens only if the disk is what the windows were made for ---- */
+
+#define GPT_TABLE_MAX       256                 /* entries (a phone's has 128 of 128 bytes) */
+
+struct hc_gpt_scratch {
+	uint8_t block[BLOCK];
+	uint64_t first[GPT_TABLE_MAX], last[GPT_TABLE_MAX];
+};
+
+static uint32_t
+hc_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static uint64_t
+hc_le64(const uint8_t *p)
+{
+	return (uint64_t)hc_le32(p) | (uint64_t)hc_le32(p + 4) << 32;
+}
+
+/*
+ * One GPT header (at header_lba) and its table, read through this driver: signature, revision, header
+ * size, its CRC32, its own and its twin's place, the table's CRC32; then 'darwin' must be there
+ * exactly once, with the first and last block of the constants, inside the usable area and
+ * overlapping no other entry. NULL if all is right (and *alt is the header's twin, *index the
+ * darwin entry's), else what is not.
+ */
+static const char *
+hc_gpt_one(struct hc_gpt_scratch *g, uint64_t header_lba, bool backup, uint64_t *alt, uint32_t *index)
+{
+	uint8_t *h = g->block;
+	uint64_t entries_lba, first_usable, last_usable;
+	uint32_t hsize, want, count, esize, ecrc, got, crc = 0, remaining, n = 0, darwin_n = 0, darwin_at = 0;
+
+	if (ufshc_read(0, header_lba * BLOCK, h, BLOCK) != 0) {
+		return "the header could not be read";
+	}
+	if (memcmp(h, "EFI PART", 8) != 0 || hc_le32(h + 8) != 0x00010000) {
+		return "no GPT header (signature or revision)";
+	}
+	hsize = hc_le32(h + 12);
+	if (hsize < 92 || hsize > BLOCK) {
+		return "an odd header size";
+	}
+	want = hc_le32(h + 16);
+	memset(h + 16, 0, 4);
+	got = crc32(0, h, hsize);
+	if (got != want) {
+		return "the header's CRC32 is wrong";
+	}
+	if (hc_le64(h + 24) != header_lba) {
+		return "the header is not where it says it is";
+	}
+	*alt = hc_le64(h + 32);
+	if (backup ? *alt != 1 : *alt <= 1) {
+		return "the twin header is not where it should be";
+	}
+	first_usable = hc_le64(h + 40);
+	last_usable = hc_le64(h + 48);
+	entries_lba = hc_le64(h + 72);
+	count = hc_le32(h + 80);
+	esize = hc_le32(h + 84);
+	ecrc = hc_le32(h + 88);
+	if (esize != 128 || count == 0 || count > GPT_TABLE_MAX) {
+		return "a table of entries other than 128 bytes, 1 to 256 of them";
+	}
+	if (entries_lba == header_lba || entries_lba < 2 || entries_lba > 0xffffffffULL) {
+		return "a table in an odd place";
+	}
+	for (remaining = count * esize; remaining > 0;) {
+		uint32_t take = remaining < BLOCK ? remaining : BLOCK;
+
+		if (ufshc_read(0, (entries_lba + (uint64_t)((count * esize - remaining) / BLOCK)) * BLOCK, g->block, BLOCK) != 0) {
+			return "the table could not be read";
+		}
+		crc = crc32(crc, g->block, take);
+		for (uint32_t i = 0; i < take / esize; i++) {
+			const uint8_t *e = g->block + i * esize;
+			bool empty = true, named = true;
+			static const char name[] = "darwin";
+
+			for (int k = 0; k < 16; k++) {
+				if (e[k] != 0) {
+					empty = false;
+				}
+			}
+			if (empty) {
+				continue;
+			}
+			g->first[n] = hc_le64(e + 32);
+			g->last[n] = hc_le64(e + 40);
+			if (g->first[n] > g->last[n]) {
+				return "an entry that ends before it starts";
+			}
+			for (unsigned k = 0; k < sizeof(name); k++) {      /* UTF-16LE, up to the 0 after 'darwin' */
+				if (e[56 + 2 * k] != (uint8_t)name[k] || e[56 + 2 * k + 1] != 0) {
+					named = false;
+				}
+			}
+			if (named) {
+				darwin_n++;
+				darwin_at = n;
+				*index = (uint32_t)((count * esize - remaining) / esize + i + 1);       /* 1-based, as sda33 */
+			}
+			n++;
+		}
+		remaining -= take;
+	}
+	if (crc != ecrc) {
+		return "the table's CRC32 is wrong";
+	}
+	if (darwin_n != 1) {
+		return "there is not exactly one entry named darwin";
+	}
+	if (g->first[darwin_at] != DARWIN_FIRST_LBA || g->last[darwin_at] != DARWIN_LAST_LBA) {
+		return "the darwin entry is not the blocks the windows were made for";
+	}
+	if (first_usable > DARWIN_FIRST_LBA || last_usable < DARWIN_LAST_LBA) {
+		return "darwin is outside the usable area";
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		if (i != darwin_at && g->first[i] <= DARWIN_LAST_LBA && g->last[i] >= DARWIN_FIRST_LBA) {
+			return "another entry overlaps darwin";
+		}
+	}
+	return NULL;
+}
+
+/*
+ * Once, with the list in and proven (the end of the first ufshc_switch_in), if the boot-arg asked
+ * for a gate: the primary GPT, then the backup it points to; both must pass. Then, and only then,
+ * the gate is what was asked. A failure keeps it 0 for good, and says why.
+ */
+static void
+hc_gpt_verify(void)
+{
+	struct hc_gpt_scratch *g;
+	uint64_t alt = 0, alt2 = 0;
+	uint32_t index = 0, index2 = 0;
+	const char *why;
+
+	hc_gate_checked = true;
+	if ((hc_gate_asked == GATE_OFF && hc_gpt_only == 0) || (hc_gate_dead && hc_gpt_only == 0)) {
+		return;
+	}
+	g = kalloc_data(sizeof(*g), Z_WAITOK | Z_ZERO);
+	if (g == NULL) {
+		hc_gate_dead = true;
+		hc_say("ufs: native: write gate stays 0: no memory for the GPT check\n");
+		return;
+	}
+	why = hc_gpt_one(g, 1, false, &alt, &index);
+	if (why != NULL) {
+		hc_say("ufs: native: write gate stays 0: the primary GPT: %s\n", why);
+	} else if ((why = hc_gpt_one(g, alt, true, &alt2, &index2)) != NULL) {
+		hc_say("ufs: native: write gate stays 0: the backup GPT (header at block %llu): %s\n", alt, why);
+	} else if (index != index2) {
+		why = "the two tables put darwin in different places";
+		hc_say("ufs: native: write gate stays 0: %s (%u, %u)\n", why, index, index2);
+	}
+	kfree_data(g, sizeof(*g));
+	if (why != NULL) {
+		hc_gate_dead = true;
+		hc_gate = GATE_OFF;
+		return;
+	}
+	hc_say("ufs: native: GPT checked (primary at block 1, backup at %llu, CRC32s right): 'darwin' is entry %u, blocks %llu..%llu, "
+	    "alone there\n", alt, index, DARWIN_FIRST_LBA, DARWIN_LAST_LBA);
+	if (hc_gate_asked == GATE_OFF || hc_gate_dead) {
+		/* (ufs_native_gpt=1 alone: the check was all that was asked; the gate stays 0) */
+		hc_say("ufs: native: write gate 0 (ufs_native_write= not given%s): the GPT was only looked at\n",
+		    hc_gate_dead ? ", or a self-test failed" : "");
+		return;
+	}
+	hc_say("ufs: native: WRITE GATE %d (%s)\n", hc_gate_asked,
+	    hc_gate_asked == GATE_SCRATCH ? "scratch: blocks 15288315.., the last 64 MiB" : "data volume: blocks 12158976..15288314");
+	if (index != 33) {
+		hc_say("ufs: native: (note: the entry's number is %u, not the 33 the board file says; its name and blocks are what count)\n",
+		    index);
+	}
+	hc_gate = hc_gate_asked;
+}
+
+/*
+ * ufs_native_hipa=1: a buffer above 4 GiB of physical memory (a page of the kernel's, picked out of
+ * a few MB) read into by the controller must hold what a read into a low buffer holds. The PRD has
+ * a 64-bit address and the controller says it has 64-bit addressing, but nobody has shown it on
+ * this phone. Four blocks from the GPT header's place; reads only.
+ */
+static void
+hc_hipa_test(void)
+{
+	vm_offset_t va = 0;
+	vm_size_t size = 1024 * PAGE_SIZE;
+	uint32_t blocks = PAGE_SIZE / BLOCK < 4 ? (uint32_t)(PAGE_SIZE / BLOCK) : 4;
+	uint8_t *low;
+	vm_offset_t high = 0;
+	uint64_t high_pa = 0;
+
+	hc_hipa_done = true;
+	if (kmem_alloc(kernel_map, &va, size, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		hc_say("ufs: native: hipa: no memory to look for a page above 4 GiB\n");
+		return;
+	}
+	for (vm_offset_t p = va; p < va + size; p += PAGE_SIZE) {
+		uint64_t pa = kvtophys(p);
+
+		if (pa >= (1ULL << 32)) {
+			high = p;
+			high_pa = pa;
+			break;
+		}
+	}
+	low = kalloc_data(blocks * BLOCK, Z_WAITOK | Z_ZERO);
+	if (high == 0 || low == NULL) {
+		hc_say("ufs: native: hipa: %s\n", high == 0 ? "no page above 4 GiB among 1024 pages tried: nothing to test" : "no memory");
+	} else {
+		struct hc_slot *s = hc_take(true);
+		struct hc_slot saved;
+		struct hc_cmd c;
+		int e;
+
+		if (s == NULL) {
+			hc_say("ufs: native: hipa: no slot\n");
+		} else {
+			saved = *s;
+			s->data = (uint8_t *)high;
+			s->data_pa = high_pa;
+			bzero((void *)high, blocks * BLOCK);
+			FlushPoC_DcacheRegion(high, (size_t)blocks * BLOCK);
+			hc_make_read(&c, 0, (uint8_t)s->number, 1, blocks);
+			e = hc_place(s, &c, blocks * BLOCK);
+			if (e == 0) {
+				e = hc_ring(s, false);
+			}
+			if (e == 0) {
+				e = hc_complete(s, "hipa read above 4 GiB", false);
+			}
+			if (e == 0) {
+				FlushPoC_DcacheRegion(high, (size_t)blocks * BLOCK);
+			}
+			s->data = saved.data;
+			s->data_pa = saved.data_pa;
+			if (e != ETIMEDOUT) {
+				hc_give(s);
+			}
+			if (e != 0) {
+				hc_say("ufs: native: hipa: the read into the page at PA %llx FAILED (%d)\n", high_pa, e);
+			} else if (ufshc_read(0, BLOCK, low, blocks * BLOCK) != 0) {
+				hc_say("ufs: native: hipa: the comparison read into a low buffer failed\n");
+			} else {
+				bool same = memcmp(low, (void *)high, blocks * BLOCK) == 0;
+
+				hc_say("ufs: native: hipa: a read of %u blocks into the page at PA %llx (above 4 GiB) %s a read into a low buffer\n",
+				    blocks, high_pa, same ? "is the SAME as" : "DIFFERS FROM (above-4-GiB buffers do not work: keep buffers low)");
+			}
+		}
+	}
+	if (low != NULL) {
+		kfree_data(low, blocks * BLOCK);
+	}
+	kmem_free(kernel_map, va, size);
+}
+
+/* ---- handing the controller back: quiet ---- */
+
+/*
+ * The loader handed the list back to this kernel (take_back is 0 again) after a quiet hand-over that had taken the interrupt
+ * off: arm it afresh, with UEFI's IE and UTRIACR as they are now, if this list is the one in the controller and idle.
+ */
+static void
+hc_irq_rearm_after_handover(void)
+{
+	boolean_t istate;
+
+	lck_mtx_lock(&hc_lock);
+	istate = ml_set_interrupts_enabled(FALSE);
+	if (!hc_in) {
+		hc_irq_disarmed_by_watch = false;       /* (the next switch-in arms it) */
+	} else if (!hc_closed && !hc_dead && hc_read(UFSHC_UTRLBA) == hc_list_lo && hc_read(UFSHC_UTRLBAU) == hc_list_hi &&
+	    (hc_read(UFSHC_UTRLRSR) & 1) != 0 && hc_read(UFSHC_UTRLDBR) == 0) {
+		hc_is_in = hc_read(UFSHC_IS);
+		hc_irq_arm();
+		hc_irq_disarmed_by_watch = false;
+	}
+	ml_set_interrupts_enabled(istate);
+	lck_mtx_unlock(&hc_lock);
+}
+
+/*
+ * Every hc_watch_ms (ufs_native_watch_ms, default 10; 0: never) the loader's take_back is looked at.
+ * Seen: nothing more is rung (hc_ring), what is in flight is waited for (1 s at most), the cache
+ * synchronized if anything was written since the last time, and then quiet = 1 in the shared page
+ * (the loader waits 3 s for it), the line cleaned out of this kernel's cache. Not said if what is in
+ * flight does not finish or the synchronize fails: the loader's old path (UTRLCLR) takes over.
+ */
+static void
+hc_watch_once(void)
+{
+	volatile uint32_t *quiet = hc_loader.quiet;
+	uint64_t t;
+	int e = 0;
+
+	if (quiet == NULL) {
+		return;
+	}
+	if (*hc_loader.take_back == 0) {
+		hc_quiet_said = false;
+		if (hc_irq_disarmed_by_watch) {
+			hc_irq_rearm_after_handover();
+		}
+		return;
+	}
+	if (hc_quiet_said || hc_closed) {
+		return;
+	}
+	hc_quiet_said = true;
+	/*
+	 * The interrupt is taken off first of all, before what is in flight is waited for: UEFI's IE and UTRIACR are back
+	 * and the SPI is masked on every way out of here, "not quiet" included (the loader's old path then takes the
+	 * controller with UTRLCLR, and a loader built before 2026-12-12 does not put IE back itself). What is in flight
+	 * still finishes: its waiter sees the doorbell bit at the end of its next 5 ms sleep, and the synchronize below is
+	 * polled. If the loader hands the list back instead, hc_irq_rearm_after_handover() arms it again once idle.
+	 */
+	if (hc_irq_armed) {
+		hc_irq_disarmed_by_watch = true;
+		hc_irq_disarm();
+	}
+	if (hc_in) {
+		for (t = mach_absolute_time(); hc_in_flight != 0 && hc_us_since(t) < 1000000;) {
+			IOSleep(1);
+		}
+		if (hc_in_flight != 0) {
+			hc_say("ufs: native: take_back seen: %u still in flight after 1 s: not quiet\n", hc_in_flight);
+			return;
+		}
+		if (hc_dirty != 0 && hc_gate_now() != GATE_OFF && !hc_dead) {
+			if (os_atomic_cmpxchg(&hc_dirty, 1, 0, relaxed)) {
+				e = hc_sync_cmd(true);
+				if (e != 0) {
+					hc_dirty = 1;
+				}
+			}
+		}
+		if (e != 0) {
+			hc_say("ufs: native: take_back seen: the synchronize failed (%d): not quiet\n", e);
+			return;
+		}
+	}
+	/* (the loader takes the controller on as soon as it sees this: the interrupt was taken off above, before it does) */
+	*quiet = 1;
+	hakios_barrier();
+	hakios_cache_clean((uintptr_t)quiet, (uintptr_t)quiet + sizeof(*quiet));
+	hc_say("ufs: native: take_back seen: nothing in flight, cache %s: quiet\n", hc_wr_syncs != 0 ? "synchronized" : "(nothing was written)");
+}
+
+static void
+hc_watcher(__unused void *arg, __unused wait_result_t wr)
+{
+	for (;;) {
+		IOSleep(hc_watch_ms);
+		hc_watch_once();
+	}
+}
+
+/*
+ * At the very end (hakios_ufs_quiesce: the other processors stopped, no locks): written data not yet
+ * synchronized is synchronized by a command put into slot 0 and rung directly, the doorbell polled
+ * (2 s), slot 0 made a TEST UNIT READY again. The same whitelist and the same last look as any ring.
+ */
+static void
+hc_quiesce_sync(void)
+{
+	struct hc_slot *s = &hc_slots[SLOT_PROOF];
+	struct hc_cmd c;
+	uint64_t t;
+	uint32_t ocs;
+	volatile const uint8_t *r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
+
+	for (t = mach_absolute_time(); hc_read(UFSHC_UTRLDBR) != 0 && hc_us_since(t) < 1000000;) {
+		__builtin_arm_yield();
+	}
+	/* (the same conditions as hc_ring: this list in and running, the loader not taking the controller back) */
+	if (hc_read(UFSHC_UTRLDBR) != 0 || hc_gate_now() == GATE_OFF || hc_read(UFSHC_UTRLBA) != hc_list_lo ||
+	    hc_read(UFSHC_UTRLBAU) != hc_list_hi || (hc_read(UFSHC_UTRLRSR) & 1) == 0 || *hc_loader.take_back != 0 ||
+	    (hc_retired & 1)) {
+		hc_say_late("ufs: native: at the end: written data NOT synchronized (doorbell %08x, gate %d)\n",
+		    hc_read(UFSHC_UTRLDBR), hc_gate_now());
+		return;
+	}
+	hc_make_sync(&c, 0, SLOT_PROOF);
+	if (hc_place(s, &c, 0) != 0 || !hc_slot_still_permitted(s, false)) {
+		hc_say_late("ufs: native: at the end: the synchronize was not put in slot 0\n");
+		return;
+	}
+	hc_write(UFSHC_UTRLDBR, 1);
+	for (t = mach_absolute_time(); (hc_read(UFSHC_UTRLDBR) & 1) && hc_us_since(t) < 2000000;) {
+		__builtin_arm_yield();
+	}
+	hakios_barrier();
+	ocs = s->utrd[2] & 0xff;
+	if ((hc_read(UFSHC_UTRLDBR) & 1) || ocs != OCS_SUCCESS || r[7] != 0) {
+		hc_say_late("ufs: native: at the end: SYNCHRONIZE CACHE did not go well (doorbell %08x, OCS %x, status %02x)\n",
+		    hc_read(UFSHC_UTRLDBR), ocs, r[7]);
+		if (hc_read(UFSHC_UTRLDBR) & 1) {
+			hc_retired |= 1;
+		}
+	} else {
+		hc_dirty = 0;
+		hc_say_late("ufs: native: at the end: written data synchronized\n");
+	}
+	hc_make_tur(&c, (uint8_t)__builtin_ctz(hc_lun_mask), SLOT_PROOF);
+	(void)hc_place(s, &c, 0);
 }
 
 /* ---- the proof, and the switches ---- */
@@ -881,7 +2102,7 @@ hc_prove(void)
 	hc_make_tur(&c, (uint8_t)__builtin_ctz(hc_lun_mask), SLOT_PROOF);
 	e = hc_place(s, &c, 0);
 	if (e == 0) {
-		e = hc_ring(s);
+		e = hc_ring(s, false);
 	}
 	if (e == 0) {
 		e = hc_complete(s, "the proof's TEST UNIT READY", true);
@@ -917,6 +2138,7 @@ hc_put_back(struct hc_put_back_result *r)
 	uint64_t t;
 
 	bzero(r, sizeof(*r));
+	hc_irq_disarm();                        /* (SPI masked, UEFI's IE and UTRIACR back, UTRCS cleared -- before anything else) */
 	for (t = mach_absolute_time(); (r->db_before = hc_read(UFSHC_UTRLDBR)) != 0 && hc_us_since(t) < 1000000;) {
 		__builtin_arm_yield();
 	}
@@ -1040,6 +2262,7 @@ ufshc_switch_in(bool prove)
 				hc_lost = !undo.ok;
 			} else {
 				hc_in = true;
+				hc_irq_arm();           /* (ufs_native_irq=1 only: IE = UTRCE, the SPI on) */
 				hc_proven = !prove;     /* (no read is rung before the proof has come back) */
 				*hc_loader.cnr_at_switch = hc_cnr_in;
 				*hc_loader.list_in = 1;
@@ -1074,6 +2297,13 @@ ufshc_switch_in(bool prove)
 			hc_off();
 			return e;
 		}
+		/* with the list in and proven: the GPT is read back (once), and the write gate opens if it is what it should be */
+		if (!hc_gate_checked && (hc_gate_asked != GATE_OFF || hc_gpt_only != 0)) {
+			hc_gpt_verify();
+		}
+		if (hc_hipa != 0 && !hc_hipa_done) {
+			hc_hipa_test();
+		}
 	}
 	return 0;
 }
@@ -1086,6 +2316,14 @@ ufshc_switch_out(const char *why)
 	uint64_t started;
 	boolean_t istate;
 
+	/* what was written is on the flash before this kernel lets go of the controller (UEFI's driver writes next, or the loader) */
+	if (hc_in && hc_dirty != 0 && hc_gate_now() != GATE_OFF) {
+		int e = ufshc_sync();
+
+		if (e != 0) {
+			hc_say("ufs: native: the synchronize before the list goes out failed (%d)\n", e);
+		}
+	}
 	lck_mtx_lock(&hc_lock);
 	if (!hc_in) {
 		lck_mtx_unlock(&hc_lock);
@@ -1152,7 +2390,24 @@ hc_report(const char *when, bool late)
 		    hc_flight_hist[3], hc_flight_hist[4], hc_flight_hist[5]);
 		(late ? hc_say_late : hc_say)("ufs: native: %s: waiters spin %u us, then sleep: %llu slept; the poller %llu "
 		    "rounds, %llu doorbell reads\n", when, hc_spin_us, hc_sleeps, hc_poller_rounds, hc_poller_polls);
+		if (hc_irq_want == 1 || hc_lat_n != 0) {
+			uint64_t avg_ns, max_ns;
+
+			absolutetime_to_nanoseconds(hc_lat_n ? hc_lat_ticks / hc_lat_n : 0, &avg_ns);
+			absolutetime_to_nanoseconds(hc_lat_max, &max_ns);
+			(late ? hc_say_late : hc_say)("ufs: native: %s: %llu commands waited for, %llu us on average, %llu us at most; "
+			    "done while spinning %llu, by the interrupt's wake %llu, by a sleep's timeout %llu, by polling %llu; "
+			    "interrupts %llu (%llu with nothing to wake), %llu wakes; irq %s\n", when, hc_lat_n, avg_ns / 1000,
+			    max_ns / 1000, hc_c_spin, hc_c_irq, hc_c_late, hc_c_poll, hc_irqs, hc_irq_spurious, hc_irq_wakes,
+			    hc_irq_want != 1 ? "off" : hc_irq_attached ? "attached" : "not attached");
+		}
 	}
+}
+
+bool
+ufshc_irq_armed(void)
+{
+	return hc_irq_armed;
 }
 
 void
@@ -1197,6 +2452,33 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	}
 	PE_parse_boot_argn("ufs_native_leave", &hc_leave, sizeof(hc_leave));
 	PE_parse_boot_argn("ufs_native_hang", &hc_hang_after, sizeof(hc_hang_after));
+	/*
+	 * ufs_native_write=0|1|2 (default 0): 1 the scratch (the last 64 MiB of darwin), 2 the data volume
+	 * (darwin's blocks 3145728.. of the partition, up to the scratch: 3129339 blocks; the scratch itself is gate 1's only). Takes effect only once the GPT has been checked
+	 * through this driver (the first switch-in); a failed self-test (above) has already shut it.
+	 * ufs_native_hipa=1: the test of a buffer above 4 GiB. ufs_native_watch_ms=N: how often the
+	 * loader's take_back is looked at (default 10, 0 never; the watcher runs only with writes asked).
+	 */
+	{
+		uint32_t asked = 0;
+
+		PE_parse_boot_argn("ufs_native_write", &asked, sizeof(asked));
+		hc_gate_asked = asked == 1 ? GATE_SCRATCH : asked == 2 ? GATE_DATA : GATE_OFF;
+		if (asked > 2) {
+			hc_say("ufs: native: ufs_native_write=%u is not 0, 1 or 2: no writes\n", asked);
+		}
+		if (hc_gate_dead) {
+			hc_gate_asked = GATE_OFF;
+		}
+		hc_gate = GATE_OFF;                     /* (until the GPT check) */
+	}
+	PE_parse_boot_argn("ufs_native_hipa", &hc_hipa, sizeof(hc_hipa));
+	/* ufs_native_gpt=1 (default 0): the GPT check of the writes (hc_gpt_verify: reads of the two headers and tables) run with no writes asked: P0, to see it pass before any gate is opened */
+	PE_parse_boot_argn("ufs_native_gpt", &hc_gpt_only, sizeof(hc_gpt_only));
+	PE_parse_boot_argn("ufs_native_watch_ms", &hc_watch_ms, sizeof(hc_watch_ms));
+	if (hc_watch_ms > 1000) {
+		hc_watch_ms = 1000;
+	}
 	hc_at = loader->hc_pa;
 	if (loader->hc_pa == 0 || (loader->hc_pa & 0xfff) || loader->area_pa == 0 || loader->slots != SLOTS || (loader->area_pa & 0x3ff) ||
 	    loader->ucd_size < UCD_PRDT + 16 * (hc_slot_buffer / PRD_MAX + 1) || (loader->ucd_offset & 0x7f) ||
@@ -1233,6 +2515,17 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	    UFSHC_PHYS, cap, CAP_NUTRS(cap), (cap & CAP_64AS) ? "yes" : "no", ver, hc_read(UFSHC_HCDDID),
 	    hc_read(UFSHC_HCPMID));
 	hc_say("ufs: native: HCE %08x, HCS %08x, IS %08x, IE %08x, UTRIACR %08x, AHIT %08x\n", hce, hcs, is, ie, iacr, ahit);
+	/* P0, read only, said once: what the writes will run on (Qualcomm's HW_VERSION is at 0xE4: major 31:28, minor 27:16, step 15:0) */
+	{
+		static const char *const scale[] = { "1 us", "10 us", "100 us", "1 ms", "10 ms", "100 ms", "?", "?" };
+		uint32_t hw = hc_read(0xe4);
+
+		hc_say("ufs: native: P0: CAP: %u slots (NUTRS), 64-bit addressing %s; VER %u.%u; HW_VERSION %08x (%u.%u.%u)\n",
+		    CAP_NUTRS(cap), (cap & CAP_64AS) ? "yes (64AS)" : "NO", (ver >> 8) & 0xf, (ver >> 4) & 0xf, hw, hw >> 28,
+		    (hw >> 16) & 0xfff, hw & 0xffff);
+		hc_say("ufs: native: P0: AHIT %08x: auto-hibernate %s (timer %u x %s)\n", ahit, (ahit & 0x3ff) != 0 ? "on" : "off",
+		    ahit & 0x3ff, scale[(ahit >> 10) & 7]);
+	}
 	hc_say("ufs: native: transfer list %08x:%08x (the loader's note of UEFI's: %08x:%08x), doorbell %08x, run %08x, "
 	    "completion %08x; task management list %08x:%08x, doorbell %08x, run %08x\n", baseu, base, loader->uefi_hi,
 	    loader->uefi_lo, db, rsr, cnr, tm_baseu, tm_base, tm_db, tm_rsr);
@@ -1314,6 +2607,17 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 			return false;
 		}
 	}
+	/*
+	 * ufs_native_irq=0|1 (default 0): 1 takes the controller's interrupt (SPI 265, level) while this kernel's list is in,
+	 * IE = UTRCE only, UEFI's IE and UTRIACR put back before the list goes back or the loader is told this kernel is
+	 * quiet; a wait then spins ufs_native_spin_us and sleeps until the completion wakes it. 0: every wait polls.
+	 */
+	PE_parse_boot_argn("ufs_native_irq", &hc_irq_want, sizeof(hc_irq_want));
+	/* ufs_native_spin_us=US: with ufs_native_irq=1, how long a waiter looks at its slot (a WFE between looks) before it sleeps, at most 5000 (default 200) */
+	PE_parse_boot_argn("ufs_native_spin_us", &hc_spin_irq_us, sizeof(hc_spin_irq_us));
+	if (hc_spin_irq_us > 5000) {
+		hc_spin_irq_us = 5000;
+	}
 	/* boot-arg ufs_native_spin=US: how long a waiter looks at its slot before it sleeps, at most 5000 (default 40) */
 	PE_parse_boot_argn("ufs_native_spin", &hc_spin_us, sizeof(hc_spin_us));
 	if (hc_spin_us > 5000) {
@@ -1328,12 +2632,44 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		}
 		thread_deallocate(th);
 	}
+	/*
+	 * (only when writes were asked for: with no writes, the default, nothing is ever written, there
+	 * is nothing to synchronize, and the run is left exactly as it was -- no thread waking 100 times
+	 * a second; the loader then waits its 3 s for quiet only on the rare way back with this list in)
+	 */
+	if (hc_loader.quiet != NULL && hc_watch_ms != 0 && hc_gate_asked != GATE_OFF) {
+		thread_t th;
+
+		if (kernel_thread_start(hc_watcher, NULL, &th) != KERN_SUCCESS) {
+			hc_say("ufs: native: no watcher thread: the loader will not be told when this kernel is quiet\n");
+		} else {
+			thread_deallocate(th);
+		}
+	}
+	if (hc_irq_want == 1) {
+		kern_return_t kr = KERN_FAILURE;
+
+		if (gic_v3_spi_attach != NULL && gic_v3_spi_mask != NULL && gic_v3_spi_unmask != NULL) {
+			kr = gic_v3_spi_attach(UFS_SPI_INTID, false, hc_irq_handler, NULL);
+			if (kr == KERN_SUCCESS) {
+				gic_v3_spi_mask(UFS_SPI_INTID);         /* (on again only while this kernel's list is in: hc_irq_arm) */
+				hc_irq_attached = true;
+			}
+		}
+		hc_say("ufs: native: ufs_native_irq=1: SPI 265 (GIC %u) %s (%d); waits spin %u us, then sleep\n", UFS_SPI_INTID,
+		    hc_irq_attached ? "attached, on only while this kernel's list is in" : "NOT attached: every wait polls", (int)kr,
+		    hc_spin_irq_us);
+	}
 	hc_nslots = slots;
 	hc_free = (uint32_t)(((1ULL << (slots + 1)) - 1) & ~1ULL);       /* slots 1..n */
 	hc_usable = true;
 	hc_say("ufs: native: usable: a list of %u slots at %llx (the loader's), reads in %u of them, %u KB each (the logical units reads may go to are set by board/ufs.c)%s\n",
 	    SLOTS, loader->area_pa, slots, hc_slot_buffer >> 10, hc_leave ? "; ufs_native_leave=1: the list is left in "
 	    "at the end, for the loader to take back" : "");
+	hc_say("ufs: native: writes: ufs_native_write=%d asked, gate %d until the GPT is checked%s; quiet handshake %s\n",
+	    hc_gate_asked, hc_gate_now(), hc_gate_dead ? " (shut for good: a self-test failed)" : "",
+	    hc_loader.quiet != NULL && hc_watch_ms != 0 && hc_gate_asked != GATE_OFF ? "on" :
+	    "off (no writes asked, no quiet word in the page, or ufs_native_watch_ms=0)");
 	return true;
 }
 
@@ -1367,6 +2703,10 @@ hakios_ufs_quiesce(void)
 		hc_say_late("ufs: native: at the end: UEFI's list is in (doorbell %08x)\n", hc_read(UFSHC_UTRLDBR));
 		hc_report("at the end", true);
 		return;
+	}
+	hc_irq_disarm();                        /* (polled from here on: no interrupt bit in what this builds, UEFI's IE back) */
+	if (hc_dirty != 0 && hc_gate_now() != GATE_OFF && hc_in && !hc_dead) {
+		hc_quiesce_sync();
 	}
 	hc_in = false;
 	if (hc_leave) {
