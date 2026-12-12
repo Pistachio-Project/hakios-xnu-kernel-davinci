@@ -16,12 +16,13 @@
  *
  * Nothing else of the controller is changed: no reset, no link startup, no UIC command, no
  * clock or power setting; and no interrupt enable or aggregation either, unless the boot-arg
- * ufs_native_irq=1 is given (default 0): then, only while this kernel's list is in, IE is UTRCE and
+ * ufs_native_irq is 1 (the default since 2026-12-12; ufs_native_irq=0 is the old polling): then, only while this kernel's list is in, IE is UTRCE and
  * UTRIACR 0, UEFI's values saved first and written back (SPI masked before) on every way out; the task management list is not
  * touched; IS and UTRLCNR are only read. UTRLCLR is written only to clear this kernel's own
  * slots when they do not finish at the end.
  *
- * WRITES (ufs_native_write=0|1|2, default 0: none). The driver can also write, to two windows of
+ * WRITES (ufs_native_write=0|1|2, default 2 since 2026-12-12: the data volume; 0: none, the old read-only
+ * driver; the gate still opens only after the GPT check below passes, so a phone with another layout stays at 0). The driver can also write, to two windows of
  * LUN 0 and nowhere else: gate 1 the SCRATCH (the last 64 MiB of the darwin partition, for a test
  * that must not hurt anything), gate 2 the DATA VOLUME (blocks 3145728.. of the partition, ~12 GiB,
  * past the system volume, the cryptexes and var_store's blocks, and up to but NOT including the
@@ -255,7 +256,7 @@ static LCK_GRP_DECLARE(hc_lck_grp, "hakios-ufshc");
 static LCK_MTX_DECLARE(hc_lock, &hc_lck_grp);
 
 /*
- * Completion by interrupt (boot-arg ufs_native_irq=1, default 0). While this kernel's list is in, the controller's
+ * Completion by interrupt (boot-arg ufs_native_irq, default 1 since 2026-12-12; 0 = every wait polls). While this kernel's list is in, the controller's
  * interrupt enable is UTRCE only ("a request that asked for an interrupt is done") and the SPI is on; UEFI's IE and
  * UTRIACR are saved when that is switched on and written back, with the SPI masked first, before the list goes back
  * (hc_put_back), before the loader is told this kernel is quiet (hc_watch_once) and at the end (the quiesce).
@@ -266,20 +267,31 @@ static LCK_MTX_DECLARE(hc_lock, &hc_lck_grp);
  * interrupt costs a look. With the interrupt off, or not attached, every wait polls as it did.
  * Wait policy with it on: look at the doorbell for ufs_native_spin_us (a WFE between looks), then sleep on the slot's
  * event, a few ms at most, after which the doorbell is looked at again (a lost interrupt costs that, never a hang).
+ * Every command's completion goes through hc_complete(), so reads, readv, pipelined writes, SYNCHRONIZE CACHE and the
+ * proof all wait this way when armed; waiters for a free slot sleep on hc_free, which hc_give() wakes (no looking at
+ * the controller at all). Polling stays only for bring-up (nothing armed yet), hc_put_back's drain, the quiesce
+ * (hc_quiesce_sync) and the sleep after a disarm (below), always with IE already put back first.
+ * Spin default: the logs 123031 (irq, spin 200) and 123255 (polling) ran the same 135469 commands: with the spin 55% of
+ * the commands ended inside the 200 us look (74514), 45% slept (60798 woken by the interrupt, 157 by timeout), and the
+ * doorbell was read 12.1 M times against 39.5 M (7.9 M + the poller's 31.6 M) when polling; average latency 1626 us
+ * against 1478 us (+10%, the sleep and wake of a few hundred threads, not the spin). The small-read test of
+ * 122253 (412 us a command) ended only 19 of 275 in the spin. No log has the latency by spin length, so the
+ * default is cut to 50 us: past what a cache-warm small read needs, a quarter of the CPU burnt per
+ * command; ufs_native_spin_us=200 gives the old value. NEEDS a device A/B (spin 50 vs 200 vs 0).
  */
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context)
     __attribute__((weak));
 extern void gic_v3_spi_mask(uint32_t intid) __attribute__((weak));
 extern void gic_v3_spi_unmask(uint32_t intid) __attribute__((weak));
 #define HC_IRQ_SLEEP_US     5000                /* the longest one sleep on the interrupt lasts before the doorbell is looked at again */
-static uint32_t hc_irq_want;                    /* boot-arg ufs_native_irq: 1 asked for */
+static uint32_t hc_irq_want = 1;                /* boot-arg ufs_native_irq: 1 (the default) takes the interrupt, 0 polls */
 static bool hc_irq_attached;                    /* the SPI is attached (masked unless armed) */
 static volatile bool hc_irq_armed;              /* IE and the SPI are ours right now: descriptors carry the interrupt bit */
 static bool hc_irq_disarmed_by_watch;           /* switched off to hand over to the loader (hc_watch_once): back on if it hands the list back */
 static uint32_t hc_ie_save, hc_iacr_save;       /* UEFI's, while armed */
 static volatile uint32_t hc_outstanding;        /* bit i: slot i was rung and its waiter has not collected it (atomic ops only) */
 static volatile uint32_t hc_slot_gen[SLOTS];    /* bumped by the handler for each completion it sees: what a sleeper compares */
-static uint32_t hc_spin_irq_us = 200;           /* boot-arg ufs_native_spin_us */
+static uint32_t hc_spin_irq_us = 50;            /* boot-arg ufs_native_spin_us (was 200 until 2026-12-12) */
 static uint64_t hc_irqs, hc_irq_spurious, hc_irq_wakes;
 static uint64_t hc_c_spin, hc_c_irq, hc_c_late, hc_c_poll;      /* completions seen: while spinning, by a wake from the interrupt, by the sleep's timeout, by the poller/polling path */
 static uint64_t hc_lat_n, hc_lat_ticks, hc_lat_max;             /* ring-to-done time of every command (ticks) */
@@ -953,6 +965,20 @@ hc_ring(struct hc_slot *s, bool after_take_back)
 	    (*hc_loader.take_back == 0 || (after_take_back && *hc_loader.take_back == 1)) &&
 	    hc_read(UFSHC_UTRLBA) == hc_list_lo && hc_read(UFSHC_UTRLBAU) == hc_list_hi &&
 	    (hc_read(UFSHC_UTRLRSR) & 1) != 0 && (hc_read(UFSHC_UTRLDBR) & bit) == 0;
+	if (ok) {
+		/*
+		 * The interrupt bit follows the state at the doorbell, not at the time the descriptor was built: a command made
+		 * before the interrupt was armed (or after a hand-over took it off) would otherwise complete with no interrupt
+		 * and cost its waiter the 5 ms sleep. The whitelist ignores this bit (it checks only type and direction).
+		 */
+		uint32_t d0 = s->utrd[0];
+
+		d0 = hc_irq_armed ? (d0 | UTRD_INTR) : (d0 & ~UTRD_INTR);
+		if (d0 != s->utrd[0]) {
+			s->utrd[0] = d0;
+			hakios_barrier();
+		}
+	}
 	if (ok && !hc_slot_still_permitted(s, after_take_back)) {
 		ok = false;
 		changed = true;
@@ -1014,7 +1040,7 @@ hc_off(void)
 	lck_mtx_unlock(&hc_lock);
 }
 
-/* ---- completion by interrupt (ufs_native_irq=1): arming, the handler, the sleep ---- */
+/* ---- completion by interrupt (ufs_native_irq, default 1): arming, the handler, the sleep ---- */
 
 /*
  * IE = UTRCE only, UTRIACR = 0 (no aggregation: every completion interrupts at once), UTRCS cleared, the SPI on --
@@ -1122,7 +1148,8 @@ hc_irq_sleep(uint32_t n)
 	uint32_t seen = __atomic_load_n(&hc_slot_gen[n], __ATOMIC_ACQUIRE);
 
 #ifdef __aarch64__
-	assert_wait_timeout((event_t)&hc_slot_gen[n], THREAD_UNINT, HC_IRQ_SLEEP_US, NSEC_PER_USEC);
+	/* disarmed meanwhile (hand-over, switch-out): no interrupt will come, so look again after 200 us, not 5 ms */
+	assert_wait_timeout((event_t)&hc_slot_gen[n], THREAD_UNINT, hc_irq_armed ? HC_IRQ_SLEEP_US : 200, NSEC_PER_USEC);
 	if (__atomic_load_n(&hc_slot_gen[n], __ATOMIC_ACQUIRE) != seen || (hc_read(UFSHC_UTRLDBR) & (1u << n)) == 0) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
 	} else {
@@ -1825,7 +1852,7 @@ hc_gpt_verify(void)
 	    "alone there\n", alt, index, DARWIN_FIRST_LBA, DARWIN_LAST_LBA);
 	if (hc_gate_asked == GATE_OFF || hc_gate_dead) {
 		/* (ufs_native_gpt=1 alone: the check was all that was asked; the gate stays 0) */
-		hc_say("ufs: native: write gate 0 (ufs_native_write= not given%s): the GPT was only looked at\n",
+		hc_say("ufs: native: write gate 0 (ufs_native_write=0 or ufs_native_gpt only%s): the GPT was only looked at\n",
 		    hc_gate_dead ? ", or a self-test failed" : "");
 		return;
 	}
@@ -2453,14 +2480,14 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	PE_parse_boot_argn("ufs_native_leave", &hc_leave, sizeof(hc_leave));
 	PE_parse_boot_argn("ufs_native_hang", &hc_hang_after, sizeof(hc_hang_after));
 	/*
-	 * ufs_native_write=0|1|2 (default 0): 1 the scratch (the last 64 MiB of darwin), 2 the data volume
+	 * ufs_native_write=0|1|2 (default 2, since 2026-12-12; 0 = no writes, the old read-only driver): 1 the scratch (the last 64 MiB of darwin), 2 the data volume
 	 * (darwin's blocks 3145728.. of the partition, up to the scratch: 3129339 blocks; the scratch itself is gate 1's only). Takes effect only once the GPT has been checked
 	 * through this driver (the first switch-in); a failed self-test (above) has already shut it.
 	 * ufs_native_hipa=1: the test of a buffer above 4 GiB. ufs_native_watch_ms=N: how often the
 	 * loader's take_back is looked at (default 10, 0 never; the watcher runs only with writes asked).
 	 */
 	{
-		uint32_t asked = 0;
+		uint32_t asked = 2;                     /* (the default: the data volume; the gate still waits for the GPT check) */
 
 		PE_parse_boot_argn("ufs_native_write", &asked, sizeof(asked));
 		hc_gate_asked = asked == 1 ? GATE_SCRATCH : asked == 2 ? GATE_DATA : GATE_OFF;
@@ -2608,12 +2635,12 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		}
 	}
 	/*
-	 * ufs_native_irq=0|1 (default 0): 1 takes the controller's interrupt (SPI 265, level) while this kernel's list is in,
+	 * ufs_native_irq=0|1 (default 1 since 2026-12-12; 0 = polling): 1 takes the controller's interrupt (SPI 265, level) while this kernel's list is in,
 	 * IE = UTRCE only, UEFI's IE and UTRIACR put back before the list goes back or the loader is told this kernel is
 	 * quiet; a wait then spins ufs_native_spin_us and sleeps until the completion wakes it. 0: every wait polls.
 	 */
 	PE_parse_boot_argn("ufs_native_irq", &hc_irq_want, sizeof(hc_irq_want));
-	/* ufs_native_spin_us=US: with ufs_native_irq=1, how long a waiter looks at its slot (a WFE between looks) before it sleeps, at most 5000 (default 200) */
+	/* ufs_native_spin_us=US: with the interrupt on (default), how long a waiter looks at its slot (a WFE between looks) before it sleeps, at most 5000 (default 50; was 200) */
 	PE_parse_boot_argn("ufs_native_spin_us", &hc_spin_irq_us, sizeof(hc_spin_irq_us));
 	if (hc_spin_irq_us > 5000) {
 		hc_spin_irq_us = 5000;
@@ -2633,7 +2660,7 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		thread_deallocate(th);
 	}
 	/*
-	 * (only when writes were asked for: with no writes, the default, nothing is ever written, there
+	 * (only when a write gate is asked for, which is the default: with no gate, nothing is ever written, there
 	 * is nothing to synchronize, and the run is left exactly as it was -- no thread waking 100 times
 	 * a second; the loader then waits its 3 s for quiet only on the rare way back with this list in)
 	 */
@@ -2656,7 +2683,7 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 				hc_irq_attached = true;
 			}
 		}
-		hc_say("ufs: native: ufs_native_irq=1: SPI 265 (GIC %u) %s (%d); waits spin %u us, then sleep\n", UFS_SPI_INTID,
+		hc_say("ufs: native: ufs_native_irq=1 (default): SPI 265 (GIC %u) %s (%d); waits spin %u us, then sleep\n", UFS_SPI_INTID,
 		    hc_irq_attached ? "attached, on only while this kernel's list is in" : "NOT attached: every wait polls", (int)kr,
 		    hc_spin_irq_us);
 	}
@@ -2666,7 +2693,7 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	hc_say("ufs: native: usable: a list of %u slots at %llx (the loader's), reads in %u of them, %u KB each (the logical units reads may go to are set by board/ufs.c)%s\n",
 	    SLOTS, loader->area_pa, slots, hc_slot_buffer >> 10, hc_leave ? "; ufs_native_leave=1: the list is left in "
 	    "at the end, for the loader to take back" : "");
-	hc_say("ufs: native: writes: ufs_native_write=%d asked, gate %d until the GPT is checked%s; quiet handshake %s\n",
+	hc_say("ufs: native: writes: ufs_native_write=%d asked (2 is the default), gate %d until the GPT is checked%s; quiet handshake %s\n",
 	    hc_gate_asked, hc_gate_now(), hc_gate_dead ? " (shut for good: a self-test failed)" : "",
 	    hc_loader.quiet != NULL && hc_watch_ms != 0 && hc_gate_asked != GATE_OFF ? "on" :
 	    "off (no writes asked, no quiet word in the page, or ufs_native_watch_ms=0)");

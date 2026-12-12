@@ -2721,13 +2721,19 @@ hakios_ufs_init(void)
 	}
 
 	/*
-	 * ufs_native=1: through this kernel's own driver instead, its own transfer list in the
+	 * ufs_native=1 (default; 0 turns it off): through this kernel's own driver instead, its own transfer list in the
 	 * controller for the run, if all is as expected; 2: only look; 3: a dry run -- the list in and
 	 * out again, and in once more for the end of the run to take out, no command sent.
 	 */
-	check = 0;
+	/*
+	 * Default 1 (on): ufs_native=0 returns the storage wholly to the loader. If the loader did not keep UEFI's transfer
+	 * list (it does so only when ufs_native= is on the command line, arch/arm64/boot/src/run.c) or the controller is not as
+	 * expected, ufshc_probe() fails and the loader's path is used, as before: the default cannot take a boot down.
+	 */
+	check = 1;
 	memset(ufs_lun, 0xff, sizeof(ufs_lun));
-	if (PE_parse_boot_argn("ufs_native", &check, sizeof(check)) && check != 0) {
+	(void)PE_parse_boot_argn("ufs_native", &check, sizeof(check));
+	if (check != 0) {
 		struct ufshc_loader offer = {
 			.hc_pa = ufs_page->native.hc_pa, .area_pa = ufs_page->native.area_pa,
 			.area_size = ufs_page->native.area_size, .ucd_offset = ufs_page->native.ucd_offset,

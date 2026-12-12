@@ -1,6 +1,6 @@
 # Writing the phone's flash from the kernel's own UFS driver
 
-Status: design and test tools. Nothing here writes unless `ufs_native_write` is given, and its default is 0.
+Status: design and test tools. `ufs_native_write` defaults to 2 (the data volume) since 2026-12-12: the gate still opens only after the GPT identity check passes, so a phone with another layout stays at 0; `ufs_native_write=0` turns writes off. `ufs_native_write=1` (scratch) stays opt-in. Completion is by interrupt by default (`ufs_native_irq=1`; `ufs_native_irq=0` polls; `ufs_native_spin_us` default 50).
 
 Until now `board/ufshc.c` only read: its whitelist let through READ, TEST UNIT READY, SENSE, INQUIRY and READ CAPACITY of
 LUN 0 and nothing else, and every write of Darwin went to the loader's mailbox (`/dev/rufs_darwin`, `board/ufs.c`). This
@@ -60,7 +60,7 @@ Each phase ends with a run whose log goes through `davinci-data/tools/ufs-check.
 | P3 | the data volume: HFS+ (`bsd/hfs` from Apple's hfs-627.100.6, APSL-2.0, as in the munch fork) mounted at /private/var through `var_hfs=`, volume root 0:0 mode 755, WRITE_FAST and flush on DKIOCSYNCHRONIZE | yes, the DATA WINDOW | `ufs_native_write=2 var_hfs=...` |
 | P4 | the data volume as the default and the mailbox write path kept only as a fallback | yes | as P3 |
 
-The steps that write the flash are P1, P2, P3 and P4 and only with a non-zero `ufs_native_write`. P0 and P1b never do.
+The steps that write the flash are P1, P2, P3 and P4 and only with a non-zero `ufs_native_write` (the default is 2). P0 and P1b never do.
 
 ## The scratch test
 
@@ -110,7 +110,8 @@ at its first boot with gate 2:
    (durably) and replaces the volume -- at every boot that has it: one run only.
 4. Any failure (no seed, gate not 2 so the node does not open for writing, a write refused, a read-back difference)
    skips the HFS mount: /private/var is the memory filesystem with var_store as before. `var_hfs_format` absent or 0:
-   init never runs the writer. `var_hfs` absent: none of this happens.
+   init never runs the writer. Seeding a window that has no volume yet needs `var_hfs=ufs_darwin_data` given explicitly (the default below
+   only picks the window when a volume is already there, so it never reaches the writer).
 
 The first HFS boot moves the memory-filesystem era's data over once if `var_store=1` is set at that boot (init/init.c
 `restore_var`: the newest good slot is unpacked into the empty volume and the marker `.hakios_migrated` written);
@@ -140,9 +141,22 @@ What has to be true when the loader takes the controller back: no HFS Plus metad
   other processes during it get EIO; keep `var_store_every` unset with HFS, and prefer `var_store_backup=0` for runs that
   need the volume to be sound.
 
+## Defaults: the data volume is the boot setup (davinci)
+
+No boot-arg is needed any more (the kernel command line has no room): `ufs_native` defaults to 1 (drivers/board/ufs.c;
+`ufs_native=0` gives the storage back to the loader), `ufs_native_write` defaults to 2 in drivers/board/ufshc.c (the
+ufs-defaults job; if it is still 0 there, the node does not open for writing, the HFS mount fails and init falls back to
+the memory filesystem with var_store, as before), `var_hfs` defaults to `ufs_darwin_data` when that node exists and its
+block 0 holds an HFS Plus or HFSX header (`H+`/`HX` at byte 1024; init/init.c `mount_data_volume`), otherwise the memory
+filesystem and var_store as before; `var_hfs=0` or `var_hfs=none` forces the memory filesystem. `var_store_backup`
+defaults to 0 with HFS (`var_store_backup=1` keeps the old backup save into the slots). `ufs_write=1` is not needed.
+The loader (arch/arm64/boot/src/run.c) still keeps UEFI's transfer list only if `ufs_native=` is on the command line;
+without it the kernel's probe fails and the storage is read through the loader (a safe fallback, but no HFS writes).
+
 ## Rollback and what stays available
 
-- `ufs_native_write` unset: the driver is exactly the read-only driver of today.
+- `ufs_native_write=0`: the driver is exactly the read-only driver of before 2026-12-12 (writes are on by default now).
+- `ufs_native_irq=0`: every wait polls, as before the interrupt became the default.
 - The mailbox write path (`/dev/rufs_darwin`, `ufs_write=1`, the loader's own driver) is not touched by any phase and remains
   the way to write; `ufs_native=0` returns the storage to the loader wholly.
 - Fastboot and Android stay bootable: nothing here writes the boot chain, so a bad run is recovered by rebooting into
