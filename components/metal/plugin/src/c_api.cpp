@@ -32,6 +32,7 @@
 #include "hakios-metal/texture.hpp"
 
 using namespace hakios::metal;
+namespace hakios::metal { long boot_arg_number(const char* name, long dflt); std::shared_ptr<Buffer> newAppBuffer(Gpu& gpu, uint64_t length, std::string* why); }
 
 namespace {
 thread_local std::string lastError;
@@ -62,11 +63,14 @@ public:
     void post(std::shared_ptr<std::atomic<int>> pending, std::function<void()> f) {
         reapRetired();
         pending->fetch_add(1);
+        bool wake;
         {
             std::lock_guard<std::mutex> g(m_);
             q_.push_back(Job{std::move(pending), std::move(f)});
+            queued_.store(q_.size(), std::memory_order_release);
+            wake = sleeping_;   // (a worker that is spinning, or busy, finds the job by itself: no wake, no system call)
         }
-        more_.notify_one();
+        if (wake) more_.notify_one();
     }
     // until the jobs posted for one command buffer are done
     void drain(std::atomic<int>* pending) {
@@ -107,12 +111,35 @@ private:
             if (q == nullptr || q[0] != '0') pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         }
 #endif
+        /* Boot-arg metal_defer_spin_us=N (default 25; 0: sleep at once, as before): the recording thread looks for its next job for N microseconds (up to 500) before it sleeps, instead of a wake-up per draw. */
+        const long spinUs = std::max(0l, std::min(500l, boot_arg_number("metal_defer_spin_us", 25)));
         std::unique_lock<std::mutex> g(m_);
         for (;;) {
+            if (q_.empty() && !quit_ && spinUs != 0) {
+                // metal_defer_spin_us=N (default 25, 0: sleep at once, as before): the worker that has just run out of jobs looks for the
+                // next one for up to N microseconds before it sleeps. The encoding of a draw is ~30 us and CoreAnimation hands over draws
+                // 20 to 100 us apart, so the worker used to run dry after nearly every draw, sleep, and be woken by the next one: a
+                // futex-style system call and a context switch on each side, per draw (run 145024, the Control Center window: 0.45 unix
+                // system calls and 0.31 context switches per draw, 310 ms of system time per 2 s in backboardd). Spinning replaces them
+                // for the gaps shorter than N and hands the job over with no wake-up latency at all (the wake took 7 to 40 us when the
+                // core was behind other threads); a longer gap costs N microseconds of one core's time and then the sleep as before.
+                g.unlock();
+                const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(spinUs);
+                for (unsigned i = 0; queued_.load(std::memory_order_acquire) == 0; i++) {
+                    if ((i & 15) == 15 && std::chrono::steady_clock::now() >= until) break;
+#if defined(__aarch64__)
+                    __asm__ __volatile__("yield");
+#endif
+                }
+                g.lock();
+            }
+            sleeping_ = true;
             more_.wait(g, [this] { return quit_ || !q_.empty(); });
+            sleeping_ = false;
             if (q_.empty()) return;
             Job j = std::move(q_.front());
             q_.pop_front();
+            queued_.store(q_.size(), std::memory_order_release);
             busy_ = true;
             g.unlock();
             j.f();
@@ -125,7 +152,8 @@ private:
     std::mutex m_;
     std::condition_variable more_, done_;
     std::deque<Job> q_;
-    bool busy_ = false, quit_ = false;
+    bool busy_ = false, quit_ = false, sleeping_ = false;   // (sleeping_: the worker is, or is about to be, in more_.wait -- under m_)
+    std::atomic<size_t> queued_{0};                        // (q_.size(), for the worker's spin outside the lock)
     static thread_local bool worker_;
     std::thread thread_;   // last: started once the members above exist
 };
@@ -841,7 +869,7 @@ unsigned hakios_metal_kernel_threadgroup_memory(hakios_metal_kernel* k) { return
 
 hakios_metal_buffer* hakios_metal_buffer_new(hakios_metal_device* d, uint64_t length) {
     std::string why;
-    auto b = newBuffer(*d->gpu, length ? length : 1, &why);   // (Metal's buffers are given zeroed: not recycled)
+    auto b = newAppBuffer(*d->gpu, length ? length : 1, &why);   // (Metal's buffers are given zeroed: one that came back is cleared by newAppBuffer; metal_buf_recycle=0: always the kernel's)
     if (b == nullptr) {
         failed(why);
         return nullptr;

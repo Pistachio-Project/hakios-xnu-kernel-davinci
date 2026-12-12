@@ -30,6 +30,30 @@ static inline const char* hmProgname() { return getprogname(); }
 
 namespace hakios::metal {
 
+// A numeric switch of this file's group (the system-cost cuts: metal_defer_spin_us, metal_buf_recycle, metal_fault_poll, ...): the environment
+// first (HAKIOS_ plus the name in capitals, for the host tests and for the plug-in's own setenv), then boot-arg NAME=N read from
+// kern.bootargs once, then DFLT. This file's plug-in half (HakiosMetal.m) is loaded before the Core Animation hooks have run their setenv
+// calls, and these switches are read by the library itself, so it reads the boot-args itself: one sysctl for the process, ever.
+long boot_arg_number(const char* name, long dflt) {
+    char env[96] = "HAKIOS_";
+    size_t n = strlen(env);
+    for (const char* c = name; *c != 0 && n + 1 < sizeof(env); c++) env[n++] = char(*c >= 'a' && *c <= 'z' ? *c - 32 : *c);
+    env[n] = 0;
+    if (const char* e = getenv(env); e != nullptr && e[0] != 0) return strtol(e, nullptr, 0);
+#if defined(__APPLE__)
+    static const std::string args = [] {
+        char buf[1024] = "";
+        size_t size = sizeof(buf) - 1;
+        if (sysctlbyname("kern.bootargs", buf, &size, nullptr, 0) != 0) buf[0] = 0;
+        return std::string(" ") + buf;   // (a leading space: a name is found only as a whole word)
+    }();
+    const std::string key = std::string(" ") + name + "=";
+    const size_t at = args.find(key);
+    if (at != std::string::npos) return strtol(args.c_str() + at + key.size(), nullptr, 0);
+#endif
+    return dflt;
+}
+
 namespace {
 constexpr uint64_t kPage = 0x4000;  // Darwin's page; the driver rounds to its own (4 KB) inside it
 
@@ -685,7 +709,22 @@ void Gpu::trimLocked(std::chrono::steady_clock::time_point now, uint64_t room, s
     }
 }
 
+// Whether this thread's last newBoRecycled was served from the cache (memory that came back, with its old contents) rather than made by the
+// kernel (zeroed): newAppBuffer needs to know which, to clear what an application is promised zeroed only when it has to.
+thread_local bool tRecycleHit = false;
+
+// The smallest Bo the cache keeps: 16 KB (one Darwin page) when boot-arg metal_buf_recycle is on (the default), 64 KB as it was with
+// metal_buf_recycle=0. Run 145024, the Control Center window: ~80 to 160 buffers "made" a window, each a kernel allocation, a kernel
+// map and later a close and an unmap (five Mach calls) and first-touch page faults inside a frame; most are application buffers and
+// textures of a few pages, which the 64 KB floor let through to the kernel every time.
+/* Boot-arg metal_buf_recycle=0 (default 1: on): the cache keeps memory from 16 KB up, and application buffers are made from it; 0 keeps the 64 KB floor and makes each application buffer in the kernel. */
+uint64_t recycleFloor() {
+    static const uint64_t v = boot_arg_number("metal_buf_recycle", 1) != 0 ? (16u << 10) : (64u << 10);
+    return v;
+}
+
 std::unique_ptr<Bo> Gpu::newBoRecycled(uint64_t size, uint32_t flags, int* error) {
+    tRecycleHit = false;
     const uint64_t rounded = (size + kPage - 1) & ~(kPage - 1);
     if (poolBytes() != 0) {
         std::lock_guard<std::mutex> g(cacheLock_);
@@ -703,6 +742,7 @@ std::unique_ptr<Bo> Gpu::newBoRecycled(uint64_t size, uint32_t flags, int* error
                 gPrewarmServed++;
                 gPrewarmServedBytes += bo->size();
             }
+            tRecycleHit = true;
             cacheHits_++;
             gRecycleHits++;
             gRecycleCached = cachedBytes_;
@@ -736,7 +776,7 @@ void Gpu::recycleBo(std::unique_ptr<Bo> bo) {
         }
     }
     // (only what this driver made and still owns, of a size worth keeping: not a surface's memory, nor a handle another owns)
-    if (poolBytes() == 0 || memoryLow() || !bo->owned_ || !bo->counted_ || bo->cpu_ == nullptr || bo->size_ < (64u << 10) || bo->size_ > poolBytes() / 4) return;
+    if (poolBytes() == 0 || memoryLow() || !bo->owned_ || !bo->counted_ || bo->cpu_ == nullptr || bo->size_ < recycleFloor() || bo->size_ > poolBytes() / 4) return;
     const auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> g(cacheLock_);
     if (ahead) {
@@ -870,20 +910,52 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
     }
     // the command buffer is the first of the buffers; the others follow it once each, read or written
     std::vector<MsmSubmitBo> bos;
+    bos.reserve(uses.size() + 1);
     bos.push_back(MsmSubmitBo{kSubmitBoRead, commands.handle(), commands.gpuAddress()});
+    // Each use is looked up among the buffers already listed. That was a scan of the list for every use: a command buffer of a heavy
+    // window (240 draws, a slab and a few textures each) names hundreds of uses of some dozens of buffers, thousands of compares on
+    // the submitting thread, in the commit's path. A small open-addressing table of indexes (by handle) does it in one probe;
+    // the list's order and flags are exactly what the scan made. A short list is still scanned (no table to fill).
+    static thread_local std::vector<int32_t> table;
+    const bool hashed = uses.size() > 24;
+    size_t mask = 0;
+    if (hashed) {
+        size_t cap = 64;
+        while (cap < 2 * (uses.size() + 1)) cap <<= 1;
+        table.assign(cap, -1);
+        mask = cap - 1;
+        table[(uint32_t(commands.handle()) * 2654435761u >> 7) & mask] = 0;
+    }
     for (const BoUse& u : uses) {
         if (u.bo == &commands) {
             continue;
         }
+        const uint32_t handle = u.bo->handle();
+        const uint32_t flag = u.write ? kSubmitBoWrite : kSubmitBoRead;
+        if (hashed) {
+            size_t at = (handle * 2654435761u >> 7) & mask;
+            for (;; at = (at + 1) & mask) {
+                if (table[at] < 0) {
+                    table[at] = int32_t(bos.size());
+                    bos.push_back(MsmSubmitBo{flag, handle, u.bo->gpuAddress()});
+                    break;
+                }
+                if (bos[size_t(table[at])].handle == handle) {
+                    bos[size_t(table[at])].flags |= flag;
+                    break;
+                }
+            }
+            continue;
+        }
         bool seen = false;
         for (MsmSubmitBo& b : bos) {
-            if (b.handle == u.bo->handle()) {
-                b.flags |= u.write ? kSubmitBoWrite : kSubmitBoRead;
+            if (b.handle == handle) {
+                b.flags |= flag;
                 seen = true;
             }
         }
         if (!seen) {
-            bos.push_back(MsmSubmitBo{u.write ? kSubmitBoWrite : kSubmitBoRead, u.bo->handle(), u.bo->gpuAddress()});
+            bos.push_back(MsmSubmitBo{flag, handle, u.bo->gpuAddress()});
         }
     }
     std::vector<MsmSubmitCmd> cmds(runs.size());

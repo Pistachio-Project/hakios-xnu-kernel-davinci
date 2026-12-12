@@ -89,6 +89,54 @@ std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, b
     return addressed(raw);
 }
 
+extern thread_local bool tRecycleHit;   // (gpu.cpp: the last newBoRecycled on this thread came from the cache)
+long boot_arg_number(const char* name, long dflt);   // (gpu.cpp)
+
+// A buffer an application asked for (MTLDevice newBufferWithLength: and the blit staging buffers): the memory of one given back by an earlier
+// one when there is one of its size class, not a new kernel object. Boot-arg metal_buf_recycle=0 (default 1) makes each a kernel allocation
+// again, as it was. Metal promises such a buffer zeroed, so a recycled one is cleared here (the LENGTH bytes the caller can see, no
+// more; one made by the kernel is zero already and is left alone). Run 145024, backboardd in the Control Center window: 100 to 160
+// buffers "made" every 2 s (46 to 89 MB), each three Mach calls to make (allocate, ask for the address, map), two to free (close, unmap)
+// and a page fault for every 4 KB the first draw touched. Written to memory that is write-combined, clearing 280 KB costs some
+// 0.1 ms; the page faults it replaces cost about as much and the kernel calls come on top, and they were taken by the frame's own
+// thread. The size is rounded up to a class (a multiple of 16 KB to 128 KB, then steps of an eighth of the power of two) so that a
+// buffer of 100 KB finds the one of 97 KB that went before it: the cache is looked up by exact size, and an application's lengths
+// drift (about 12 % of memory at the most, kept for a few seconds -- the cache's own cap and memory-short rules apply).
+/* Boot-arg metal_buf_recycle=0 (default 1: on): an application's buffers (newBufferWithLength:, blit staging) are made from memory an earlier one gave back, cleared here; 0 asks the kernel for each, as before. */
+std::shared_ptr<Buffer> newAppBuffer(Gpu& gpu, uint64_t length, std::string* why) {
+    static const bool on = boot_arg_number("metal_buf_recycle", 1) != 0;
+    if (!on) return newBuffer(gpu, length, why);
+    uint64_t cls = (std::max<uint64_t>(length, 1) + 0x3fff) & ~uint64_t(0x3fff);
+    if (cls > (128u << 10)) {
+        uint64_t step = 1;
+        while ((step << 3) < cls) step <<= 1;   // (the power of two at or above cls/8)
+        step = std::max<uint64_t>(step >> 1, 0x4000);
+        cls = (cls + step - 1) & ~(step - 1);
+    }
+    std::string reason;
+    const bool counted = !Gpu::prewarming();
+    int error = 0;
+    std::unique_ptr<Bo> bo = gpu.newBoRecycled(cls, kBoWriteCombined, &error);
+    const bool hit = tRecycleHit;
+    if (bo == nullptr) {
+        *why = "the driver gave no buffer of " + std::to_string(length) + " bytes: " + strerror(error);
+        return nullptr;
+    }
+    if (counted && !hit) {   // (the buffers line's "made": what went to the kernel)
+        gBuffersMade++;
+        gBytesMade += cls;
+        gBuffersMadeTotal++;
+        gBytesMadeTotal += cls;
+        if (cls >= (1u << 20)) gBigMade++;
+    } else if (counted) {
+        gBuffersReused++;
+    }
+    if (hit) memset(bo->cpu(), 0, std::min<uint64_t>(length, bo->size()));
+    Buffer* raw = new Buffer(std::move(bo), length);
+    raw->setRecyclable();
+    return addressed(raw);
+}
+
 namespace {
 // One slab is 32 draw tables. Pieces are cut at 256 bytes, which is more than anything in them wants (128 for a
 // program's preload and the border colour, 64 for a texture descriptor), and a piece of a page or more starts on a
@@ -1250,7 +1298,77 @@ finished:
     prewarmLog("prewarm: queue pool: %llu MB in %u buffers in %ld ms", (unsigned long long)(total >> 20), made, ms);
 }
 
+namespace {
+// The GPU's reset count, asked of the kernel (one Mach call: kGetParam) at every commit and again at every completion, to tell a submission
+// the kernel gave up on after a reset ("given up, not run") from one that ran. Run 145024: ~80 command buffers per 2 s window, so 160
+// calls a window on the committing thread and the waiter for a number that has not moved in the whole run. With boot-arg metal_fault_poll=1
+// (default 0 since the review below: 0 asks at every commit and completion as before) the count is remembered per queue and asked again only when a reset could
+// have happened:
+//   - a wait for a fence of more than kSlowWaitNs (a reset follows a hang, and the kernel's hang check takes hundreds of milliseconds, so
+//     the hung submission's own wait is always a long one, and the ones behind it complete after it, in order, on the same waiter);
+//   - for kSlowHold after such a wait (the buffers that were behind it, and the ones committed meanwhile);
+//   - a wait that failed;
+//   - at most every kHeartbeatNs otherwise, for a reset nobody's wait showed (another process's hang).
+// A commit takes the count as last read, which can be older than the truth only by a reset that no wait has shown yet: the buffers
+// committed in that gap and completed with a count read after the reset are "given up" (more than they were committed with), the
+// conservative side.
+struct FaultState {
+    uint64_t seen = 0;
+    bool known = false;
+    int64_t readAt = 0, slowUntil = 0;
+};
+constexpr int64_t kSlowWaitNs = 20 * 1000 * 1000;
+constexpr int64_t kSlowHoldNs = 2000ll * 1000 * 1000;
+constexpr int64_t kHeartbeatNs = 250ll * 1000 * 1000;
+std::mutex gFaultLock;
+std::map<const CommandQueue*, FaultState> gFaults;
+// Default 0 (review, 2026-12-12): the saving is ~160 Mach calls per 2 s window (well under 0.1 ms a buffer), and the lazy read
+// has one window in which it is wrong -- a buffer committed after a reset that no wait has shown yet carries the old count and is
+// then reported "given up" although it ran -- and the other way, a reset no long wait shows before the 250 ms heartbeat leaves a
+// given-up buffer reported as run (stale pixels on screen). A wrong frame is worse than a slow one, so this waits for a device run
+// that forces a GPU reset (a hang test) and shows both cases handled.
+/* Boot-arg metal_fault_poll=1 (default 0: off): the GPU's reset count is asked of the kernel only after a long wait and now and then; 0 asks at every commit and completion, as before. */
+bool faultPollLazy() {
+    static const bool on = boot_arg_number("metal_fault_poll", 0) != 0;
+    return on;
+}
+}  // namespace
+
+static uint64_t readFaults(const CommandQueue* q, Gpu& gpu) {
+    const uint64_t v = gpu.faults();
+    const int64_t now = gpu.transport().nowNs();
+    std::lock_guard<std::mutex> g(gFaultLock);
+    FaultState& f = gFaults[q];
+    f.seen = v;
+    f.known = true;
+    f.readAt = now;
+    return v;
+}
+
+static uint64_t faultsAtCommit(const CommandQueue* q, Gpu& gpu) {
+    if (!faultPollLazy()) return gpu.faults();
+    {
+        std::lock_guard<std::mutex> g(gFaultLock);
+        auto it = gFaults.find(q);
+        if (it != gFaults.end() && it->second.known) return it->second.seen;
+    }
+    return readFaults(q, gpu);
+}
+
+static bool faultCheckWanted(const CommandQueue* q, Gpu& gpu, int64_t waitedNs, int e) {
+    if (!faultPollLazy() || e != 0) return true;
+    const int64_t now = gpu.transport().nowNs();
+    std::lock_guard<std::mutex> g(gFaultLock);
+    FaultState& f = gFaults[q];
+    if (waitedNs > kSlowWaitNs) f.slowUntil = now + kSlowHoldNs;
+    return !f.known || waitedNs > kSlowWaitNs || now < f.slowUntil || now - f.readAt > kHeartbeatNs;
+}
+
 CommandQueue::~CommandQueue() {
+    {
+        std::lock_guard<std::mutex> g(gFaultLock);
+        gFaults.erase(this);
+    }
     {
         std::lock_guard<std::mutex> g(warmLock_);
         warmQuit_ = true;
@@ -1500,7 +1618,7 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
 
 void CommandQueue::issue(std::shared_ptr<CommandBuffer> cb, std::unique_lock<std::mutex>& g, const std::vector<std::pair<uint32_t, uint32_t>>& runs,
                          const std::vector<std::vector<std::pair<uint32_t, uint32_t>>>& sliceRuns, bool async) {
-    cb->faultsAtCommit_ = gpu_.faults();
+    cb->faultsAtCommit_ = faultsAtCommit(this, gpu_);
     cb->submitCallAt_ = gpu_.transport().nowNs();
     int e = 0;
     // (async: the queue's lock is not held across the driver call, which is what the committing threads' other calls into the queue
@@ -1584,8 +1702,10 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
         // (the queue held while this one is finished and put away: its handlers may let go of every other reference)
         std::shared_ptr<CommandQueue> self = cb->owner_;
         g.unlock();
+        const int64_t waitFrom = gpu_.transport().nowNs();
         int e = gpu_.wait(id_, cb->fence_, kPatienceNs);
         cb->completedAt_ = gpu_.transport().nowNs();
+        const int64_t waitedNs = cb->completedAt_ - waitFrom;
         cb->prevFinishFrom_ = finishFrom_;
         cb->prevFinishTo_ = finishTo_;
         if (cb->completedAt_ - cb->committedAt_ > 50000000 && e == 0) {
@@ -1596,7 +1716,8 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
         // gives up everything the GPU had been given, the hung submission and those behind it in the ring, by setting
         // the fence word to the last submission's number -- so their waits end as if they had run (hakios_gpu_recover:
         // "submissions up to N are given up as done"). FAULTS counts the resets; one more since the commit says so.
-        uint64_t faults = gpu_.faults();
+        uint64_t faults = cb->faultsAtCommit_;
+        if (faultCheckWanted(this, gpu_, waitedNs, e)) faults = readFaults(this, gpu_);
         bool givenUp = faults > cb->faultsAtCommit_;
         if (e == 0 && givenUp) {
             cb->error_ = "given up by a reset of the GPU (it hung on this submission or on one before it): not run";

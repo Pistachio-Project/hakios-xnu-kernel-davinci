@@ -420,6 +420,19 @@ struct Clock {
 };
 }  // namespace phase
 
+// The encoder's CPU-cut switches (each default on; the plug-in's boot-arg metal_NAME=0 sets the environment variable
+// HAKIOS_METAL_NAME=0 before the first draw -- HakiosMetalCA.m's setenv lines -- and readSwitches() reads them once, from the
+// first draw, so a library user that never sets one has all on). Plain words: read on the recording thread only.
+//   bulkAppend  (metal_bulk_append)   appendStream / appendDeduped copy runs of whole command packets in one append
+//   bindScratch (metal_bind_scratch)  drawWith's null-texture / private-memory copies of the bindings reuse their memory
+//   deltaMemo   (metal_delta_memo)    GroupCache::delta's register-by-register work remembered across passes, by the two groups' words
+namespace sw {
+inline bool bulkAppend = true;
+inline bool bindScratch = true;
+inline bool deltaMemo = true;
+void readSwitches();   // (render.cpp; the first call reads the environment, later ones do nothing)
+}  // namespace sw
+
 constexpr uint32_t kTableBytes = 8192;
 constexpr uint32_t kTableTimestampsAt = 0;        // the CCU flush's and the cache flush's values: 4 words
 constexpr uint32_t kTableClearFlushAt = 12;       // ...the fourth: the CCU flush after a Clear's fill, which writes kClearFlushValue
@@ -727,6 +740,7 @@ private:
         int program = -1;              // the program key's number, -1 for a group that has none
         std::vector<uint8_t> key;      // the group's own bytes
         std::vector<uint32_t> words;   // the group's writes in order, [reg, count, values...]*
+        uint64_t wordsHash = 0;        // of WORDS (GroupCache::delta's cross-pass memo)
         std::vector<uint32_t> wire;    // ...as the packets that make them
         std::vector<Delta> deltas;
         size_t deltaCount = 0;

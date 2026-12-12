@@ -236,3 +236,36 @@ TEST(alloc_the_command_stream_of_a_pass_sequence_is_unchanged) {
         }
     }
 }
+
+// The encoder's CPU cuts (render::sw: metal_bulk_append, metal_bind_scratch, metal_delta_memo) each leave the command stream as
+// it was: the same pass sequence as above (3 passes of 30 draws over 4 programs, scissors, buffers and textures changing from
+// draw to draw, five buffers so that the cross-pass memo of GroupCache::delta is hit in the later ones) encoded with one
+// switch off, then all off, then all on, and the stream's hash and word count compared. (The golden above says the same of the
+// default; this one says it of each switch against the old path, whatever the golden becomes.)
+TEST(alloc_each_encoder_cpu_switch_leaves_the_command_stream_unchanged) {
+    namespace sw = hakios::metal::render::sw;
+    struct Flag { const char* name; bool* flag; };
+    const Flag flags[] = {{"bulk_append", &sw::bulkAppend}, {"bind_scratch", &sw::bindScratch}, {"delta_memo", &sw::deltaMemo}};
+    const bool was[3] = {sw::bulkAppend, sw::bindScratch, sw::deltaMemo};
+    for (const char* mode : {"gmem", "sys", "dual"}) {
+        for (bool syn : {false, true}) {
+            for (const Flag& f : flags) *f.flag = true;
+            const Run on = encode(mode, syn);
+            CHECK(on.words != 0);
+            for (const Flag& one : flags) {
+                *one.flag = false;
+                const Run off = encode(mode, syn);
+                std::printf("       %s%s with metal_%s=0: %llu words, as with it on: %s\n", mode, syn ? "+syn" : "", one.name, (unsigned long long)off.words,
+                            off.hash == on.hash && off.words == on.words ? "yes" : "NO");
+                CHECK_EQ(off.hash, on.hash);
+                CHECK_EQ(off.words, on.words);
+                *one.flag = true;
+            }
+            for (const Flag& f : flags) *f.flag = false;
+            const Run none = encode(mode, syn);
+            CHECK_EQ(none.hash, on.hash);
+            CHECK_EQ(none.words, on.words);
+        }
+    }
+    for (int i = 0; i < 3; i++) *flags[i].flag = was[i];
+}

@@ -2471,11 +2471,43 @@ const std::vector<uint32_t>& GroupCache::delta(G& grp, int from, int to) {
     thread_local CommandBuffer::RegShadow held;
     thread_local pm4::Stream out;   // (and its own stream, emptied here and kept: its 2 KB made anew was an allocation a miss)
     out.clear();
-    const std::vector<uint32_t>& before = grp.entries[size_t(from)].words;
+    const Entry& src = grp.entries[size_t(from)];
+    const std::vector<uint32_t>& before = src.words;
+    const std::vector<uint32_t>& now = dst.words;
+    // The packets that change the registers from one group's words to another's are a function of the two word lists and nothing
+    // else, so they are remembered across passes, by the words (a hash first, then the words compared whole: exact). A pass starts
+    // with empty entries and deltas -- its first draws find every (from, to) pair new -- yet CoreAnimation draws the same programs in
+    // pass after pass, frame after frame: in a bench of passes of 6 draws the pairs were the same in every pass, and the register
+    // by register work here (two passes over a group's 30 to 100 registers through the shadow) was the top of the profile, 40% of
+    // a draw. A hit copies the packets (a few dozen words); a miss costs the hashes (made once, as the entry is). metal_delta_memo=0:
+    // every pair worked out afresh, as before.
+    struct Memo { uint64_t from = 0, to = 0; bool used = false; std::vector<uint32_t> fromWords, toWords, wire; };
+    constexpr size_t kMemoSlots = 1024;
+    thread_local std::vector<Memo> memo;
+    Memo* slot = nullptr;
+    if (sw::deltaMemo) {
+        if (memo.empty()) memo.resize(kMemoSlots);
+        slot = &memo[size_t((src.wordsHash * 0x9e3779b97f4a7c15ull ^ dst.wordsHash) >> 54) % kMemoSlots];
+        if (slot->used && slot->from == src.wordsHash && slot->to == dst.wordsHash && slot->fromWords == before && slot->toWords == now) {
+            if (dst.deltaCount == dst.deltas.size()) dst.deltas.emplace_back();
+            Delta& d = dst.deltas[dst.deltaCount++];
+            d.from = from;
+            d.wire = slot->wire;
+            return d.wire;
+        }
+    }
+    auto remember = [&](const std::vector<uint32_t>& wire) {
+        if (slot == nullptr) return;
+        slot->from = src.wordsHash;
+        slot->to = dst.wordsHash;
+        slot->fromWords = before;
+        slot->toWords = now;
+        slot->wire = wire;
+        slot->used = true;
+    };
     for (size_t i = 0; i < before.size(); i += 2 + before[i + 1]) {
         for (uint32_t k = 0; k < before[i + 1]; k++) held.hold(before[i] + k, before[i + 2 + k]);
     }
-    const std::vector<uint32_t>& now = dst.words;
     for (size_t i = 0; i < now.size(); i += 2 + now[i + 1]) {
         uint32_t runStart = 0, runLen = 0;
         auto flush = [&] {
@@ -2498,6 +2530,7 @@ const std::vector<uint32_t>& GroupCache::delta(G& grp, int from, int to) {
     Delta& d = dst.deltas[dst.deltaCount++];
     d.from = from;
     d.wire.assign(out.words().begin(), out.words().end());
+    remember(d.wire);
     return d.wire;
 }
 
@@ -2523,6 +2556,7 @@ void GroupCache::emitOne(uint32_t g, pm4::Stream& to) {
         if (grp.count == grp.entries.size()) grp.entries.emplace_back();
         Entry& e = grp.entries[grp.count];
         e.words.assign(flat.begin(), flat.end());
+        e.wordsHash = hashBytes(e.words.data(), e.words.size() * sizeof(uint32_t));
         e.hash = newHash_[g];
         e.program = newProgram_[g];
         e.key.swap(newKey_[g]);   // (the slot's old bytes' memory goes to the next key: need() assigns into it)
@@ -3301,11 +3335,45 @@ bool condDrawsOn() {
 }
 }  // namespace
 
+namespace render::sw {
+void readSwitches() {
+    static const bool once = [] {
+        auto off = [](const char* name) { const char* e = getenv(name); return e != nullptr && e[0] == '0'; };
+        if (off("HAKIOS_METAL_BULK_APPEND")) bulkAppend = false;
+        if (off("HAKIOS_METAL_BIND_SCRATCH")) bindScratch = false;
+        if (off("HAKIOS_METAL_DELTA_MEMO")) deltaMemo = false;
+        return true;
+    }();
+    (void)once;
+}
+}  // namespace render::sw
+
 // a pass's words onto the command buffer's stream, packet by packet, behind a NOP that marks where an encoder began
 // (for whoever reads the stream back)
 void appendStream(pm4::Stream& to, const pm4::Stream& from) {
     const std::vector<uint32_t>& w = from.words();
     to.packet(pm4::kNop, nullptr, 0);
+    if (render::sw::bulkAppend) {
+        // metal_bulk_append=0 turns this off. A stream this process wrote holds packets that re-encode to the very words they
+        // came as (registers() and packet() write the headers the encoder's own way), so the packet-by-packet copy below, which
+        // decoded each header and wrote it again with a resize and a word loop a packet, put out the same words as one append.
+        // A draw's body is ~25 register packets and ~14 load packets, 359 words (tools/bench_draw.cpp): 40 copies a draw. Only
+        // a header the copy would have changed -- a register packet with more than kMaxType4Count words, which registers()
+        // splits, or a word that is no header -- keeps the old loop.
+        bool plain = true;
+        for (size_t i = 0; i < w.size();) {
+            const pm4::Header h = pm4::decodeOwn(w[i]);
+            if (h.kind == pm4::Header::kBad || (h.kind == pm4::Header::kRegisters && h.count > pm4::kMaxType4Count) || i + 1 + h.count > w.size()) {
+                plain = false;
+                break;
+            }
+            i += 1 + h.count;
+        }
+        if (plain) {
+            to.append(w.data(), w.size());
+            return;
+        }
+    }
     for (size_t i = 0; i < w.size();) {
         pm4::Header h = pm4::decodeOwn(w[i]);
         if (h.kind == pm4::Header::kRegisters) {
@@ -3328,9 +3396,21 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
     using namespace a6xx;
     const std::vector<uint32_t>& w = from.words();
     to.packet(pm4::kNop, nullptr, 0);
+    // metal_bulk_append=0 turns off the run copy: every command packet then goes through to.packet() on its own, as before.
+    // A run is the command (type-7) packets between two register packets; they are copied as they stand, in one append, where
+    // each was decoded and written again (a draw's 14 load and draw packets, ~330 of its 359 words, were 14 resizes and word
+    // loops). The words out are the same: packet() writes the header the encoder wrote, and a packet whose count a header
+    // cannot hold does not occur in a stream the encoder made. Register packets (the part the shadow decides) are as before.
+    const bool bulk = render::sw::bulkAppend;
+    size_t runFrom = 0, runTo = 0;   // (words [runFrom, runTo) of W wait to be copied)
+    auto flush = [&]() {
+        if (runTo > runFrom) to.append(&w[runFrom], runTo - runFrom);
+        runFrom = runTo = 0;
+    };
     for (size_t i = 0; i < w.size();) {
         pm4::Header h = pm4::decodeOwn(w[i]);
         if (h.kind == pm4::Header::kRegisters) {
+            flush();
             uint32_t runStart = 0, runLen = 0;
             for (uint32_t k = 0; k < h.count; k++) {
                 const uint32_t reg = h.reg + k, value = w[i + 1 + k];
@@ -3356,10 +3436,16 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
                 forgot = true;
                 break;
             }
-            to.packet(h.opcode, h.count ? &w[i + 1] : nullptr, h.count);
+            if (bulk && h.kind == pm4::Header::kCommand && i + 1 + h.count <= w.size()) {
+                if (runTo == runFrom) runFrom = i;
+                runTo = i + 1 + h.count;
+            } else {
+                to.packet(h.opcode, h.count ? &w[i + 1] : nullptr, h.count);
+            }
         }
         i += 1 + h.count;
     }
+    flush();
     return forgot;
 }
 
@@ -3386,6 +3472,7 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
     if (status_ > kEnqueued) {
         return fail("draw after commit");
     }
+    render::sw::readSwitches();   // (once)
     render::phase::Clock clk;
     // A compressed texture whose rows this processor changed since the GPU last copied them in (Texture::staging): the
     // copy first, by the 2D engine into the UBWC layout, in a pass of its own before this draw's
@@ -3393,7 +3480,15 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
     std::string why;
     // the null texture's slot is the front end's, not the application's: the queue's texture goes there, over anything
     // bound at that index (an application cannot know the index, so whatever it bound there was not meant for it)
-    Bindings vsWithNull, fsWithNull;
+    // The copies of the bindings made for a null texture or private memory below are this thread's own scratch, their vectors'
+    // memory kept from draw to draw (metal_bind_scratch=0: locals, as before). A copy assignment into a Bindings that already has
+    // room reuses it; a fresh local allocated up to three vectors (buffers, textures, samplers) and freed them a draw -- and
+    // CoreAnimation's uber shaders declare texture slots a draw leaves empty, so the copy is made for most of its draws. Used
+    // inside this call only (nothing keeps a pointer to them past drawWith's return; encodeInPass copies what it needs).
+    static thread_local Bindings scratchVs, scratchFs;
+    Bindings localVs, localFs;
+    Bindings& vsWithNull = render::sw::bindScratch ? scratchVs : localVs;
+    Bindings& fsWithNull = render::sw::bindScratch ? scratchFs : localFs;
     const Bindings* vsb = &vsBindings;
     const Bindings* fsb = &fsBindings;
     std::shared_ptr<Texture> null;

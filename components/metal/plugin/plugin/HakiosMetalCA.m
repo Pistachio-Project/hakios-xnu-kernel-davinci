@@ -120,6 +120,8 @@
 static void hm_print(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static int hm_print_null;       /* stderr is /dev/null and the console would not open: lines go to the kernel instead */
 static int hm_print_fd = -1;    /* where hm_print writes: stderr, the console, or (metal_m2v=1) a copy of stderr kept aside */
+static void hm_print_out(const char *line);
+static bool hm_print_held(const char *line);
 
 /* To stderr, as one write: a launchd job's stderr is the console (userland/userland/mkjobs.py sets StandardErrorPath) and its
  * stdout is nowhere, so the window server's lines -- the client this plug-in is for -- reached no log while they went
@@ -142,6 +144,97 @@ hm_print(const char *fmt, ...)
 		line[sizeof(line) - 2] = '\n';   /* (cut: the line still ends where a line ends) */
 	}
 	va_end(ap);
+	if (hm_print_held(line)) {
+		return;   /* (kept for hm_print_release(): a thread inside the statistics lock, see hm_print_hold()) */
+	}
+	hm_print_out(line);
+}
+
+/*
+ * boot-arg metal_print_defer=0 turns this off (default on): the lines one thread prints while it holds the statistics
+ * lock (hm_fps.lock: the completion thread's per-buffer bookkeeping and, every 2 s, the window's 40 to 60 "fps:" lines)
+ * are kept in memory and written after the lock is let go, not one write(2) each inside it. The render thread takes
+ * the same lock at every commit (hm_fps_commit, hm_fps_encoded), so every write made under it was time the window
+ * server's next frame could wait: in logs/134554-run.log a window is about 50 lines of 200-700 bytes, each a system
+ * call into the console. Only the holding thread's lines are kept (a thread-local flag); the order of its own lines is
+ * the same, they come out a few hundred microseconds later. Each kept line is still one write, as before, so the
+ * console's lines stay whole. 256 KB at most are kept; past that (or if memory cannot be had) a line is written at
+ * once, as with the switch off.
+ */
+static __thread int hm_hold_on;
+static __thread char *hm_hold_buf;
+static __thread size_t hm_hold_len, hm_hold_cap;
+
+static bool
+hm_print_defer_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+
+		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_print_defer=0") != NULL ? 0 : 1;
+	}
+	return on != 0;
+}
+
+static void
+hm_print_hold(void)
+{
+	hm_hold_on = 1;
+}
+
+/* a line kept (yes) or to be written now (no); each kept line as its length (two bytes) and its bytes */
+static bool
+hm_print_held(const char *line)
+{
+	const size_t n = strlen(line);
+
+	if (!hm_hold_on || n > 0xffff) {
+		return false;
+	}
+	if (hm_hold_len + n + 2 > hm_hold_cap) {
+		const size_t want = MAX(hm_hold_cap * 2, (size_t)16384);
+		char *grown;
+
+		if (hm_hold_len + n + 2 > want || want > 262144 || (grown = realloc(hm_hold_buf, want)) == NULL) {
+			return false;
+		}
+		hm_hold_buf = grown;
+		hm_hold_cap = want;
+	}
+	hm_hold_buf[hm_hold_len] = (char)(n & 0xff);
+	hm_hold_buf[hm_hold_len + 1] = (char)(n >> 8);
+	memcpy(hm_hold_buf + hm_hold_len + 2, line, n);
+	hm_hold_len += n + 2;
+	return true;
+}
+
+/* the kept lines written, in their order, each one write as hm_print's (called with the lock let go) */
+static void
+hm_print_release(void)
+{
+	char line[1024 + 2];
+
+	hm_hold_on = 0;
+	for (size_t at = 0; at + 2 <= hm_hold_len;) {
+		const size_t n = (size_t)(unsigned char)hm_hold_buf[at] | (size_t)(unsigned char)hm_hold_buf[at + 1] << 8;
+
+		if (at + 2 + n > hm_hold_len) break;
+		if (n < sizeof(line)) {
+			memcpy(line, hm_hold_buf + at + 2, n);
+			line[n] = 0;
+			hm_print_out(line);
+		}
+		at += 2 + n;
+	}
+	hm_hold_len = 0;
+}
+
+static void
+hm_print_out(const char *line)
+{
 	/* An application's stderr is /dev/null (a launchd job's is the log); there the line goes to the console instead, as
 	 * libhakios.sb.dylib's does in the programs it is given to, so that what this plug-in says inside Maps is read too */
 	{
@@ -2383,6 +2476,31 @@ hm_ws_qos_on(void)
 	return on != 0;
 }
 
+/*
+ * boot-arg metal_skip_empty (default 1; metal_skip_empty=0: every draw goes to the core as before). A draw that cannot change a pixel
+ * is not handed to hakios-metal at all: no vertices or no instances, a scissor rectangle with no width or height, a scissor wholly
+ * outside the colour attachment, or a viewport with no width or height. Each such draw costs what any draw costs on the render thread
+ * (logs/145024-run.log, Control Center: pre, plan, emit, dedupe and the rest, 26 us in the core and 2 us of ours) and puts a state
+ * change into the GPU's stream for nothing. CoreAnimation can issue them: a layer whose clip (its scissor) has been shrunk to
+ * nothing by an ancestor's mask is drawn all the same. How many there are is not known yet: the count is on the fps lines.
+ * Left alone, so that a wrong pixel is not possible: a pass that counts visibility (the draw's zero would be lost), an indirect draw
+ * (its arguments are consumed by the draw), and the path renderer's draws (they update the coverage map first; they are judged
+ * after it). A Clear the skipped draw would have spent stays owed: the next draw of the pass spends it, or -endEncoding does
+ * (hm_owes_clear), so the pass ends up as it would have been had CoreAnimation never made the call.
+ */
+static bool
+hm_skip_empty_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		on = hm_boot_arg_set("metal_skip_empty=0") ? 0 : 1;
+		hm_print("metal_skip_empty=%d (draws that cannot change a pixel are not encoded)\n", on);
+	}
+	return on != 0;
+}
+static unsigned hm_empty_left_out;   /* draws left out by metal_skip_empty in this fps window (atomic adds) */
+
 /* boot-arg metal_pipe_warm (default 1 since 2026-12-09; metal_pipe_warm=0: as before). A compute pipeline is compiled from its AIR at every request (no stage cache
  * behind it: iconservicesagent asked for the same three CoreImage kernels again and again, 5 to 150 ms each inside frames, the
  * "COMPILE" hitches); with this on the core keeps each compiled kernel by a hash of its bitcode and constants, makes a request
@@ -4186,6 +4304,14 @@ hm_own_cache_dir(const char *dir)
 			if (hm_memlow_hold != 0) setenv("HAKIOS_METAL_MEMLOW_HOLD", at + strlen("metal_memlow_hold="), 1);   /* (to the next space, strtol-style) */
 		}
 		if (hm_boot_arg_set("metal_cache_read=0")) setenv("HAKIOS_METAL_CACHE_READ", "0", 1);
+		/* boot-args metal_delta_memo=0 / metal_bulk_append=0 / metal_bind_scratch=0 (default 1: on): the encoder's CPU cuts of
+		 * render.cpp (render::sw, read once at the first draw, so set here before any): the register delta between two groups
+		 * remembered across passes (exact: the words are compared whole), whole runs of command packets copied in one append,
+		 * and drawWith's binding copies kept as thread scratch. Each =0 restores the old path; the command stream is the same
+		 * words either way (tests/alloc_test.cpp: alloc_each_encoder_cpu_switch_leaves_the_command_stream_unchanged) */
+		if (hm_boot_arg_set("metal_delta_memo=0")) setenv("HAKIOS_METAL_DELTA_MEMO", "0", 1);
+		if (hm_boot_arg_set("metal_bulk_append=0")) setenv("HAKIOS_METAL_BULK_APPEND", "0", 1);
+		if (hm_boot_arg_set("metal_bind_scratch=0")) setenv("HAKIOS_METAL_BIND_SCRATCH", "0", 1);
 		/* boot-arg metal_costfloor=0 / metal_spareuses=0 (default 1: on): the pass-cost floor, the buffer-use lists kept (command.cpp) */
 		if (hm_boot_arg_set("metal_costfloor=0")) setenv("HAKIOS_METAL_COSTFLOOR", "0", 1);
 		/* boot-arg metal_reorder_loads=0 (default 1: on): read-only SSBO loads marked reorderable (compiler.cpp) */
@@ -9114,16 +9240,175 @@ hm_fps_on(void)
 	return on != 0;
 }
 
+/*
+ * boot-arg metal_fps_lockfree=0 turns this off (default on): a draw call's own statistics (hm_fps_drew, hm_fps_core: its
+ * time, the draw count, the processor it ran on) are added to atomic counters, not under hm_fps.lock. The draw path took
+ * that lock twice a draw -- 17005 draws in one 2 s window of logs/134554-run.log, about 240 a frame -- and the
+ * completion thread holds the same lock for its per-buffer bookkeeping (a loop over the buffer's 44 passes) and, every
+ * 2 s, for the whole window report; a draw that met it held waited, as a futex wait and a context switch (that window:
+ * 0.31 context switches and 0.45 unix system calls per draw). The counters are folded into hm_fps at the start of each
+ * window's report, under the lock, so the "draw calls" lines read as before. =0: the old path, the lock at every draw.
+ */
+static struct {
+	uint64_t ns, coreNs, calls;   /* (plain words: the __atomic builtins work on them) */
+	uint64_t on[8], onNs[8];
+} hm_draw_atomic;
+
+static bool
+hm_fps_lockfree(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+
+		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_fps_lockfree=0") != NULL ? 0 : 1;
+	}
+	return on != 0;
+}
+
+/* (with the lock held, at a window's report) what the draws added since the last into hm_fps */
+static void
+hm_fps_fold_draws(void)
+{
+	hm_fps.drawCpu += (double)__atomic_exchange_n(&hm_draw_atomic.ns, 0, __ATOMIC_RELAXED) / 1e9;
+	hm_fps.coreCpu += (double)__atomic_exchange_n(&hm_draw_atomic.coreNs, 0, __ATOMIC_RELAXED) / 1e9;
+	hm_fps.drawCalls += (unsigned)__atomic_exchange_n(&hm_draw_atomic.calls, 0, __ATOMIC_RELAXED);
+	for (unsigned c = 0; c < 8; c++) {
+		hm_fps.drawsOn[c] += (unsigned)__atomic_exchange_n(&hm_draw_atomic.on[c], 0, __ATOMIC_RELAXED);
+		hm_fps.drawUsOn[c] += (double)__atomic_exchange_n(&hm_draw_atomic.onNs[c], 0, __ATOMIC_RELAXED) / 1e3;
+	}
+}
+
+/* the thread that committed last (its pthread_threadid_np id): the "threads by CPU" line marks it */
+static uint64_t hm_commit_tid;
+
+/*
+ * boot-arg metal_thread_cpu=0 turns this off (default on, the window server only): with each 2 s "fps:" window, the
+ * process's threads by the CPU they used in it, the eight busiest:
+ *
+ *   fps: ... threads by CPU (ms in 2.0 s, user+system, *: the last committer; ...): *NAME tid T pri P MS, ... N others MS; all MS
+ *
+ * The window's "user N ms, system N ms (all threads)" line says how much the process used, the "lf" lines how much of
+ * a slow frame the committing thread did (6-7 ms of about 16 in logs/134554); this says which threads did the rest:
+ * CoreAnimation's render thread, the plug-in's completion and pool threads, the event threads. One task_threads() and
+ * two thread_info() a thread every 2 s (about 40 threads: some 100 system calls, a fraction of a millisecond, on the
+ * completion thread and after the statistics lock is let go).
+ */
+static bool
+hm_thread_cpu_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+
+		on = hm_window_server() && !(sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_thread_cpu=0") != NULL);
+	}
+	return on != 0;
+}
+
+static void
+hm_thread_cpu_report(double span)
+{
+#define HM_TCPU 160
+	static struct { uint64_t tid, ns; } prev[HM_TCPU];
+	static unsigned nprev;
+	static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;   /* (two windows' reports never overlap; if they would, the second is left out) */
+	struct { uint64_t tid, ns, d; int pri; char name[24]; } now[HM_TCPU];
+	unsigned n = 0;
+	thread_act_array_t threads;
+	mach_msg_type_number_t count = 0;
+	uint64_t all = 0, others = 0;
+	unsigned othersN = 0;
+	const uint64_t committer = __atomic_load_n(&hm_commit_tid, __ATOMIC_RELAXED);
+	char line[900];
+	int at;
+
+	if (pthread_mutex_trylock(&one) != 0) {
+		return;
+	}
+	if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+		pthread_mutex_unlock(&one);
+		return;
+	}
+	for (mach_msg_type_number_t t = 0; t < count; t++) {
+		thread_identifier_info_data_t id;
+		thread_extended_info_data_t ext;
+		mach_msg_type_number_t idn = THREAD_IDENTIFIER_INFO_COUNT, extn = THREAD_EXTENDED_INFO_COUNT;
+
+		if (n < HM_TCPU && thread_info(threads[t], THREAD_IDENTIFIER_INFO, (thread_info_t)&id, &idn) == KERN_SUCCESS &&
+		    thread_info(threads[t], THREAD_EXTENDED_INFO, (thread_info_t)&ext, &extn) == KERN_SUCCESS) {
+			now[n].tid = id.thread_id;
+			now[n].ns = ext.pth_user_time + ext.pth_system_time;
+			now[n].pri = ext.pth_curpri;
+			strlcpy(now[n].name, ext.pth_name, sizeof(now[n].name));
+			now[n].d = now[n].ns;   /* (a thread not seen at the last window: all of its time, which is this window's or close) */
+			for (unsigned i = 0; i < nprev; i++) {
+				if (prev[i].tid == now[n].tid) {
+					now[n].d = now[n].ns >= prev[i].ns ? now[n].ns - prev[i].ns : 0;
+					break;
+				}
+			}
+			n++;
+		}
+		mach_port_deallocate(mach_task_self(), threads[t]);
+	}
+	vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_t));
+	for (unsigned i = 0; i < n; i++) {
+		prev[i].tid = now[i].tid;
+		prev[i].ns = now[i].ns;
+		all += now[i].d;
+	}
+	nprev = n;
+	pthread_mutex_unlock(&one);
+	/* the eight busiest to the front */
+	for (unsigned r = 0; r < 8 && r < n; r++) {
+		unsigned best = r;
+
+		for (unsigned k = r + 1; k < n; k++) {
+			if (now[k].d > now[best].d) best = k;
+		}
+		if (best != r) {
+			typeof(now[0]) x = now[r];
+			now[r] = now[best];
+			now[best] = x;
+		}
+	}
+	at = snprintf(line, sizeof(line), "fps: ... threads by CPU (ms in %.1f s, user+system, *: the last committer; metal_thread_cpu=0 turns this off):", span);
+	for (unsigned r = 0; r < n; r++) {
+		if (r >= 8 || now[r].d < 1000000) {
+			others += now[r].d;
+			othersN++;
+			continue;
+		}
+		if (at < (int)sizeof(line) - 96) {
+			at += snprintf(line + at, sizeof(line) - (size_t)at, " %s%s tid %llu pri %d %.0f,", now[r].tid == committer ? "*" : "",
+				       now[r].name[0] != 0 ? now[r].name : "(unnamed)", (unsigned long long)now[r].tid, now[r].pri, now[r].d / 1e6);
+		}
+	}
+	if (at < (int)sizeof(line) - 64) {
+		snprintf(line + at, sizeof(line) - (size_t)at, " %u others %.0f; all %.0f\n", othersN, others / 1e6, all / 1e6);
+	}
+	hm_print("%s", line);
+#undef HM_TCPU
+}
+
 /* one buffer done (GPU seconds, commit-to-completion seconds, what it held) or one frame presented (present set) */
 static void
 hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 {
 	const double now = hm_now();
+	const bool hold = hm_print_defer_on();
+	double windowSpan = 0;   /* (set when this call made a window's report: the thread line follows it, after the lock) */
 
 	if (!hm_fps_on()) {
 		return;
 	}
 	pthread_mutex_lock(&hm_fps.lock);
+	if (hold) hm_print_hold();
 	if (hm_fps.since == 0) {
 		hm_fps.since = now;
 	}
@@ -9438,6 +9723,9 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 	if (now - hm_fps.since >= 2.0) {
 		const double span = now - hm_fps.since;
 
+		hm_fps_fold_draws();   /* (metal_fps_lockfree: the draws' atomic counters into hm_fps; nothing with it off) */
+		windowSpan = span;
+
 		const double per = hm_fps.buffers ? (double)hm_fps.buffers : 1.0;
 
 		hm_print("fps: %.1f frames/s over %.1f s (%u presented, %u command buffers); GPU busy %.0f ms (%.0f%%), -commit on the "
@@ -9634,6 +9922,11 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				hakios_metal_async_free_report(&closes, &bytes, &qmax, &inl);
 				hm_print("fps: ... async free (made buffers only; surface buffers stay inline; closes lag the release by the queue wait, memory-short ones inline): %llu closes, %.1f MB, queue max %llu, inline fallbacks %llu\n", closes, bytes / 1048576.0, qmax, inl);
 			}
+			{
+				const unsigned empty = __atomic_exchange_n(&hm_empty_left_out, 0, __ATOMIC_RELAXED);
+
+				if (empty != 0) hm_print("fps: ... empty draws left out (metal_skip_empty=0 encodes them): %u\n", empty);
+			}
 			if (hm_paths_stat.cut + hm_paths_stat.left + hm_paths_stat.asIs + hm_paths_stat.fills != 0) {
 				hm_print("fps: ... paths: %u path_blit/path_clear cut to %u rectangles, %u left out, %u as they came; the whole mask marked "
 					 "%u times (the last by %s)\n", hm_paths_stat.cut, hm_paths_stat.rects, hm_paths_stat.left, hm_paths_stat.asIs,
@@ -9768,6 +10061,8 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 		hm_fps.drawCpu = hm_fps.coreCpu = 0;
 	}
 	pthread_mutex_unlock(&hm_fps.lock);
+	if (hold) hm_print_release();   /* (metal_print_defer: what was printed under the lock, written now) */
+	if (windowSpan > 0 && hm_thread_cpu_on()) hm_thread_cpu_report(windowSpan);
 }
 
 /* time spent copying a surface's rows into its copy (IN) or back (OUT) */
@@ -9898,6 +10193,17 @@ hm_sample_report(void)
 static void
 hm_fps_drew(double seconds, unsigned cpu)
 {
+	if (hm_fps_lockfree()) {
+		const uint64_t ns = seconds > 0 ? (uint64_t)(seconds * 1e9) : 0;
+
+		__atomic_fetch_add(&hm_draw_atomic.ns, ns, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&hm_draw_atomic.calls, 1, __ATOMIC_RELAXED);
+		if (cpu < 8) {
+			__atomic_fetch_add(&hm_draw_atomic.on[cpu], 1, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&hm_draw_atomic.onNs[cpu], ns, __ATOMIC_RELAXED);
+		}
+		return;
+	}
 	pthread_mutex_lock(&hm_fps.lock);
 	hm_fps.drawCpu += seconds;
 	hm_fps.drawCalls++;
@@ -9912,6 +10218,10 @@ hm_fps_drew(double seconds, unsigned cpu)
 static void
 hm_fps_core(double seconds)
 {
+	if (hm_fps_lockfree()) {
+		__atomic_fetch_add(&hm_draw_atomic.coreNs, seconds > 0 ? (uint64_t)(seconds * 1e9) : 0, __ATOMIC_RELAXED);
+		return;
+	}
 	pthread_mutex_lock(&hm_fps.lock);
 	hm_fps.coreCpu += seconds;
 	pthread_mutex_unlock(&hm_fps.lock);
@@ -9978,6 +10288,12 @@ hm_fps_commit(double seconds)
 {
 	if (!hm_fps_on()) {
 		return;
+	}
+	if (hm_thread_cpu_on()) {
+		uint64_t tid = 0;
+
+		pthread_threadid_np(NULL, &tid);
+		__atomic_store_n(&hm_commit_tid, tid, __ATOMIC_RELAXED);
 	}
 	pthread_mutex_lock(&hm_fps.lock);
 	hm_fps.commit += seconds;
@@ -13120,6 +13436,22 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	if (_mask.bands != 0 && !_inPathDraw && _pipeline != nil && indexBuffer == nil && _indirectArgs == nil && _refused[0] == '\0' &&
 	    [self hakiosPathDraw:primitive vertexStart:start vertexCount:count instanceCount:instances baseInstance:baseInstance]) {
 		return;
+	}
+	if (_indirectArgs == nil && _pass.visibility_mode == 0 && hm_skip_empty_on()) {
+		/* (a viewport of exactly zero width or height only: a negative or NaN one is not judged here, it goes to the core as before --
+		 * a flipped viewport must never be taken for an empty one) */
+		BOOL empty = count == 0 || instances == 0 || (_hasViewport && (_viewport.width == 0 || _viewport.height == 0));
+
+		if (!empty && _hasScissor) {
+			const uint64_t tw = _pass.color0 != NULL ? hakios_metal_texture_width(_pass.color0) : 0;
+			const uint64_t th = _pass.color0 != NULL ? hakios_metal_texture_height(_pass.color0) : 0;
+
+			empty = _scissor.width == 0 || _scissor.height == 0 || (tw != 0 && (uint64_t)_scissor.x >= tw) || (th != 0 && (uint64_t)_scissor.y >= th);
+		}
+		if (empty) {
+			__atomic_fetch_add(&hm_empty_left_out, 1, __ATOMIC_RELAXED);
+			return;
+		}
 	}
 	hakios_metal_cb *cb = [self hakiosCb];
 	int drawn;

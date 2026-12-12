@@ -2,6 +2,7 @@
 // completion, the states, and the refusals.
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <random>
 #include <set>
@@ -247,6 +248,57 @@ TEST(buffers_are_given_back) {
     CHECK_EQ(r.fake->liveBuffers(), 0u);
 }
 
+namespace hakios::metal { std::shared_ptr<Buffer> newAppBuffer(Gpu& gpu, uint64_t length, std::string* why); }
+
+// metal_buf_recycle (default on): an application's buffer comes from the memory an earlier one gave back (a size class, no kernel call),
+// and is zeroed as Metal promises; the one that is not from the cache is the kernel's, zero already
+TEST(an_application_buffer_comes_again_from_the_cache_and_is_zeroed) {
+    Rig r;
+    std::string why;
+    const uint64_t before = r.gpu->recycleStats(false).hits;
+    uint8_t* first = nullptr;
+    {
+        auto a = newAppBuffer(*r.gpu, 100000, &why);
+        CHECK(a != nullptr);
+        CHECK_EQ(a->length(), 100000ull);
+        first = static_cast<uint8_t*>(a->contents());
+        memset(first, 0xab, 100000);
+    }
+    auto b = newAppBuffer(*r.gpu, 110000, &why);   // (the same class: 112 KB)
+    CHECK(b != nullptr);
+    CHECK_EQ(b->length(), 110000ull);
+    CHECK(r.gpu->recycleStats(false).hits > before);
+    const uint8_t* p = static_cast<const uint8_t*>(b->contents());
+    bool zero = true;
+    for (uint64_t i = 0; i < 110000; i++) zero = zero && p[i] == 0;
+    CHECK(zero);
+    // a small one (one page) is kept too, and found again
+    const uint64_t hits = r.gpu->recycleStats(false).hits;
+    { auto s = newAppBuffer(*r.gpu, 100, &why); memset(s->contents(), 0x55, 100); }
+    auto t = newAppBuffer(*r.gpu, 3000, &why);
+    CHECK(r.gpu->recycleStats(false).hits > hits);
+    CHECK_EQ(static_cast<const uint8_t*>(t->contents())[0], 0);
+    CHECK_EQ(static_cast<const uint8_t*>(t->contents())[99], 0);
+}
+
+// the list of buffers a submission names is each buffer once, the command buffer first, read and write merged -- long lists too (the
+// submit builds them with a table, not a scan, past 24 uses)
+TEST(a_long_list_of_uses_names_each_buffer_once) {
+    Rig r;
+    auto cb = r.queue->commandBuffer();
+    std::vector<std::shared_ptr<Buffer>> bufs;
+    for (int i = 0; i < 80; i++) bufs.push_back(buffer(r, 4096));
+    for (int i = 0; i < 80; i++) CHECK(cb->fill(*bufs[size_t(i)], 0, 4096, uint8_t(i + 1)));
+    for (int i = 0; i < 80; i++) CHECK(cb->fill(*bufs[size_t(79 - i)], 16, 64, uint8_t(0xf0)));   // (every buffer used twice)
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    for (int i = 0; i < 80; i++) {
+        CHECK_EQ(static_cast<uint8_t*>(bufs[size_t(i)]->contents())[0], uint8_t(i + 1));
+        CHECK_EQ(static_cast<uint8_t*>(bufs[size_t(i)]->contents())[16], 0xf0);
+    }
+}
+
 TEST(a_bad_stream_is_a_hang_the_kernel_resets_the_gpu_for) {
     // a packet the real GPU hangs on, with the kernel's gpu_recover=1: the hung submission's own wait fails, FAULTS
     // counts the reset, and the GPU takes work again
@@ -282,6 +334,10 @@ TEST(a_command_buffer_behind_a_hang_is_given_up_not_run) {
     auto cb = r.queue->commandBuffer();                        // behind it
     CHECK(cb->fill(*b, 0, 4096, 0xee));
     cb->commit();
+    // (a real hang is found by the kernel's hang check after hundreds of milliseconds, so the wait of the one behind it is a long one:
+    // metal_fault_poll, on by default, asks for the reset count after a wait of more than 20 ms. The fake resets at once, so the wait
+    // is made as long here.)
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
     r.fake->resume();
     cb->waitUntilCompleted();
     CHECK(cb->status() == CommandBuffer::kError);
