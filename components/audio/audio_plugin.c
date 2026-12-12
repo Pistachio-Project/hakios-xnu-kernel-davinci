@@ -1308,6 +1308,19 @@ static int mic = -1;
 static UInt64 mic_frames, mic_heard, mic_short;
 static UInt64 mic_first;                /* the frames asked for before the first samples came (said at the stop) */
 static int mic_peak;
+/*
+ * The level of what the kernel gave (the I/O thread adds to these and says nothing; codec_close() says it): the sum of the squares
+ * of every sample heard, and of the current second of them, whose rms the loudest second keeps.
+ */
+static double mic_squares, mic_second_squares, mic_loudest_rms;
+static UInt64 mic_second_n;
+
+/* 20 log10(v / 32768): what a sample of size v is in dBFS (-99.9 for silence) */
+static double
+mic_dbfs(double v)
+{
+	return v > 0 ? 20 * log10(v / 32768.0) : -99.9;
+}
 
 static void
 codec_open(void)
@@ -1315,15 +1328,25 @@ codec_open(void)
 	mic = open("/dev/hakios-mic", O_RDONLY | O_NONBLOCK);
 	mic_frames = mic_heard = mic_short = mic_first = 0;
 	mic_peak = 0;
+	mic_squares = mic_second_squares = mic_loudest_rms = 0;
+	mic_second_n = 0;
 	say("hakios: audio: the microphone is listened to (/dev/hakios-mic: %s)\n", mic < 0 ? strerror(errno) : "open");
 }
 
 static void
 codec_close(void)
 {
-	say("hakios: audio: the microphone stops: %llu.%02llu s asked for, %llu.%02llu s of it from the kernel (peak %d of 32768), "
-	    "%llu reads short\n", mic_frames / HAKIOS_AUDIO_RATE, mic_frames % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE,
-	    mic_heard / HAKIOS_AUDIO_RATE, mic_heard % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, mic_peak, mic_short);
+	/* (rms over every sample heard, and the loudest whole second's; a recording shorter than a second has only the first) */
+	double rms = mic_heard > 0 ? sqrt(mic_squares / (double)mic_heard) : 0;
+
+	if (mic_loudest_rms == 0 && mic_second_n > 0) {
+		mic_loudest_rms = sqrt(mic_second_squares / (double)mic_second_n);
+	}
+	say("hakios: audio: the microphone stops: %llu.%02llu s asked for, %llu.%02llu s of it from the kernel (peak %d of 32768 = %.1f dBFS, "
+	    "rms %.0f = %.1f dBFS, loudest second rms %.0f = %.1f dBFS), %llu reads short\n", mic_frames / HAKIOS_AUDIO_RATE,
+	    mic_frames % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, mic_heard / HAKIOS_AUDIO_RATE,
+	    mic_heard % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, mic_peak, mic_dbfs(mic_peak), rms, mic_dbfs(rms),
+	    mic_loudest_rms, mic_dbfs(mic_loudest_rms), mic_short);
 	if (mic_heard > 0) {
 		say("hakios: audio: the microphone's first samples were %llu.%02llu s after the input started\n",
 		    mic_first / HAKIOS_AUDIO_RATE, mic_first % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE);
@@ -1348,6 +1371,15 @@ codec_read_mono(int16_t *samples, UInt32 frames)
 		int v = samples[i] < 0 ? -samples[i] : samples[i];
 
 		mic_peak = v > mic_peak ? v : mic_peak;
+		mic_squares += (double)samples[i] * samples[i];
+		mic_second_squares += (double)samples[i] * samples[i];
+		if (++mic_second_n >= HAKIOS_AUDIO_RATE) {
+			double second_rms = sqrt(mic_second_squares / (double)mic_second_n);
+
+			mic_loudest_rms = second_rms > mic_loudest_rms ? second_rms : mic_loudest_rms;
+			mic_second_squares = 0;
+			mic_second_n = 0;
+		}
 	}
 	if (have < frames) {
 		memset(samples + have, 0, (size_t)(frames - have) * 2);
