@@ -876,8 +876,10 @@ ui_policy_apply(void)
  * releasing: the threads are referenced under the task's lock, as amp_spin's are, and bound only if nothing else has bound them.
  * Why 20 and not more: the burn that this is for is 1.3-2.7 s of the 5 s (26-54% of a core), no other process that is not UI
  * has ever shown more than 110 ms of FIX in these logs (134554, 144237, 145752), and a bound thread only runs on an A55 instead.
- * Whether a TH_MODE_REALTIME thread obeys the binding is not known (the edge scheduler's real-time path may ignore it): the
- * next "amp: fixthr" lines of a bound thread show it, as P ms against E ms.
+ * Real-time threads (sched_mode TH_MODE_REALTIME, or demoted from it for now: saved_mode) are never bound: audiomxd's HAL I/O
+ * threads are real-time, and on an A55 they missed their deadlines (a speaker glitch, logs/223150-run.log:4480). The walk reads
+ * the mode under the thread's lock and leaves such a thread alone; the line then ends "; N real-time thread(s) left alone" (after
+ * "bound to E" if others were bound, or after "no thread to bind ...").
  * WHEN AUDIO PLAYS (a sink on davinci): the cap must leave the real I/O threads alone, or a speaker's real-time I/O thread
  * (about 20% of a core with Darwin's chains, logs/235754) would be moved to an A55 and glitch. Skip a task's threads while the
  * HAL's plug-in reports I/O running (its "hakios: audio: ... I/O starts" lines; there is no kernel flag for it yet: it would
@@ -977,7 +979,7 @@ rt_fix_window(void)
 		uint32_t p, e;
 		bool was_bound;
 	} rep[CAP_REPS];
-	struct { task_t task; char name[20]; int pid; uint32_t p, e; uint64_t tids[CAP_MAX]; unsigned int nt; } capped[3];
+	struct { task_t task; char name[20]; int pid; uint32_t p, e; uint64_t tids[CAP_MAX]; unsigned int nt, nrt; } capped[3];
 	thread_t bind[CAP_MAX];
 	unsigned int nct = 0, nrep = 0, ncap = 0, nbind = 0;
 	uint32_t cap_ms = (uint32_t)((uint64_t)AMP_PERIOD_MS * rt_cap_pct / 100);
@@ -1030,6 +1032,7 @@ rt_fix_window(void)
 			capped[ncap].p = ct[k].p;
 			capped[ncap].e = ct[k].e;
 			capped[ncap].nt = 0;
+			capped[ncap].nrt = 0;
 		}
 		task_lock(t);
 		for (unsigned int r = 0; r < 4; r++) {
@@ -1051,6 +1054,7 @@ rt_fix_window(void)
 					uint32_t p = (uint32_t)((uint64_t)fixthr[best].n[0] * samp_unit_us / 1000);
 					spl_t sp = splsched();
 					uint32_t bound;
+					bool rt;
 
 					thread_lock(th);
 					if (diag) {
@@ -1059,6 +1063,9 @@ rt_fix_window(void)
 						rep[nrep].mode = (int)th->sched_mode;
 					}
 					bound = th->th_bound_pset_id;
+					/* (or real-time demoted for now: failsafe, throttled, rt disallowed; saved_mode is what it returns to) */
+					rt = th->sched_mode == TH_MODE_REALTIME ||
+					    ((th->sched_flags & TH_SFLAG_DEMOTED_MASK) && th->saved_mode == TH_MODE_REALTIME);
 					thread_unlock(th);
 					splx(sp);
 					if (diag) {
@@ -1074,7 +1081,10 @@ rt_fix_window(void)
 						}
 						nrep++;
 					}
-					if (cap && p >= 100 && bound == THREAD_BOUND_PSET_NONE && th->bound_processor == PROCESSOR_NULL &&
+					if (cap && rt && p >= 100) {
+						/* a real-time thread (the HAL's I/O thread) is never bound to E: it would miss its deadlines */
+						capped[ncap].nrt++;
+					} else if (cap && p >= 100 && bound == THREAD_BOUND_PSET_NONE && th->bound_processor == PROCESSOR_NULL &&
 					    nbind < CAP_MAX && capped[ncap].nt < CAP_MAX) {
 						thread_reference(th);
 						bind[nbind++] = th;
@@ -1106,7 +1116,14 @@ rt_fix_window(void)
 		for (unsigned int k = 0; k < capped[i].nt && at < (int)sizeof(line) - 32; k++) {
 			at += snprintf(line + at, sizeof(line) - at, " %llu", (unsigned long long)capped[i].tids[k]);
 		}
-		snprintf(line + at, sizeof(line) - at, "%s\n", capped[i].nt ? " bound to E" : "");
+		at += snprintf(line + at, sizeof(line) - at, "%s", capped[i].nt ? " bound to E" : "");
+		if (capped[i].nrt && at < (int)sizeof(line) - 2) {
+			at += snprintf(line + at, sizeof(line) - at, "; %u real-time thread(s) left alone", capped[i].nrt);
+		}
+		if (at > (int)sizeof(line) - 2) {
+			at = (int)sizeof(line) - 2;     /* (snprintf says what it would have written: never past the line) */
+		}
+		snprintf(line + at, sizeof(line) - at, "\n");
 		if (cap_lines++ < CAP_LINES) {
 			amp_say(line);
 		}
