@@ -2456,6 +2456,8 @@ hm_shown(const char *name)
 	return false;
 }
 
+static unsigned hm_boot_arg_uint(const char *name);
+
 static bool
 hm_boot_arg_set(const char *what)
 {
@@ -3092,7 +3094,6 @@ static NSMutableSet *hm_fr_done;                /* keys the replay has been thro
 static NSMutableIndexSet *hm_fr_touched;        /* slots a live call used in this boot (their seq is this boot's) */
 static uint32_t hm_fr_seqno;
 static unsigned long long hm_fn_start_us;
-static unsigned hm_fn_slow_told;
 
 /* seconds since the plug-in was loaded (the process's start, near enough) */
 static double
@@ -3200,6 +3201,12 @@ hm_fr_dir(void)
 		uint32_t n = 0, kept = 0;
 		const char *why = "";
 		const char *prog = getprogname();
+		/* boot-arg metal_fn_age=N (default FN_RECIPE_MAX_AGE, 0: no ageing): the boots a recipe may go unused before it is dropped;
+		 * with 0 a recipe stays within one OS build (the file's build header makes a new build start fresh) and only a full
+		 * store (FN_RECIPE_MAX) replaces the one unused longest */
+		unsigned maxAge = FN_RECIPE_MAX_AGE;
+
+		if (hm_boot_arg_set("metal_fn_age=")) maxAge = hm_boot_arg_uint("metal_fn_age=");
 
 		ok = hm_fn_replay_on() && prog != NULL && stitch_cache_subdir(getenv("HAKIOS_METAL_CACHE"), "functions", dir, sizeof(dir)) == 0;
 		if (!ok) return;
@@ -3213,13 +3220,15 @@ hm_fr_dir(void)
 		}
 		if (fn_recipes_load(dir, hm_fr_process, hm_stitch_os_build(), &list, &n, &why) == 0) {
 			for (uint32_t i = 0; i < n; i++) {
-				if (++list[i].age >= FN_RECIPE_MAX_AGE) continue;   /* not used by a live call for FN_RECIPE_MAX_AGE boots */
+				if (list[i].age < 255) list[i].age++;   /* (saturating: the order of disuse is what the full store replaces by) */
+				if (maxAge != 0 && list[i].age >= maxAge) continue;   /* not used by a live call for metal_fn_age boots */
 				hm_fr_list[kept++] = list[i];
 				[hm_fr_keys addObject:[NSNull null]];
 			}
 			free(list);
 			hm_fr_n = kept;
-			hm_print("fn replay: %u recipes recorded by earlier boots (%u dropped as unused)\n", kept, n - kept);
+			hm_print("fn replay: %u recipes recorded by earlier boots (%u dropped as unused; %s)\n", kept, n - kept,
+				 maxAge != 0 ? "metal_fn_age" : "no ageing within this OS build");
 		} else if (strcmp(why, "nofile") != 0) {
 			hm_print("fn replay: recipes not used: %s\n", why);
 		}
@@ -3390,12 +3399,136 @@ hm_fr_why(NSData *key, NSData *recipe)
 	return why;
 }
 
-/* a live call that went to the compiler and took over 30 ms: "fn slow: NAME ms=X path=... t=SECONDS why=..." (60 a process) */
+/* The window server's frame-stall log: what the synchronous specialisation (-newFunctionWithDescriptor:error:, constants) and the
+ * pipeline builds cost in each 5 s, and on which thread. A call that blocks the render thread (or the main one) is a frame
+ * pause, and "fn slow" lines alone (the first 60 of a process) left everything after them unseen. Logging only: nothing here
+ * changes what a call does. A window opens at the first such call and is written 5 s later by a timer (a window with no
+ * call writes nothing):
+ *   HakiosMetal[backboardd N]: in 5 s: desc +X ms (n calls, max Y ms, thread main|other|main+other[ maxthr=NAME]), pipelines +Z ms
+ *   (n built, max W ms, thread ...) t=SECONDS            (values +V ms (...) too when the constants calls cost anything)
+ * Default: backboardd only; boot-arg metal_fn_win=0 turns it off, metal_fn_win=2 writes it in every process. "main" is the
+ * process's main thread (pthread_main_np), "other" any other (backboardd's render thread is one); maxthr is the name
+ * the thread of the longest call gave itself. */
+enum { HM_WIN_DESC, HM_WIN_VALUES, HM_WIN_PIPE, HM_WIN_N };
+static struct {
+	os_unfair_lock lock;
+	BOOL open;
+	unsigned long long us[HM_WIN_N], max[HM_WIN_N];
+	unsigned n[HM_WIN_N], nMain[HM_WIN_N];
+	char maxThread[HM_WIN_N][20];
+} hm_win = { .lock = OS_UNFAIR_LOCK_INIT };
+
+static int
+hm_win_mode(void)
+{
+	static int mode = -1;
+
+	if (mode < 0) mode = hm_boot_arg_set("metal_fn_win=0") ? 0 : hm_boot_arg_set("metal_fn_win=2") ? 2 : strcmp(getprogname(), "backboardd") == 0 ? 1 : 0;
+	return mode;
+}
+
+static const char *
+hm_win_thr(unsigned n, unsigned nMain)
+{
+	return nMain == 0 ? "other" : nMain == n ? "main" : "main+other";
+}
+
+static void
+hm_win_flush(void)
+{
+	unsigned long long us[HM_WIN_N], max[HM_WIN_N];
+	unsigned n[HM_WIN_N], nMain[HM_WIN_N];
+	char maxThread[HM_WIN_N][20];
+	size_t used = 0;
+
+	os_unfair_lock_lock(&hm_win.lock);
+	memcpy(us, hm_win.us, sizeof(us));
+	memcpy(max, hm_win.max, sizeof(max));
+	memcpy(n, hm_win.n, sizeof(n));
+	memcpy(nMain, hm_win.nMain, sizeof(nMain));
+	memcpy(maxThread, hm_win.maxThread, sizeof(maxThread));
+	memset(hm_win.us, 0, sizeof(hm_win.us));
+	memset(hm_win.max, 0, sizeof(hm_win.max));
+	memset(hm_win.n, 0, sizeof(hm_win.n));
+	memset(hm_win.nMain, 0, sizeof(hm_win.nMain));
+	memset(hm_win.maxThread, 0, sizeof(hm_win.maxThread));
+	hm_win.open = NO;
+	os_unfair_lock_unlock(&hm_win.lock);
+	static const char *const names[HM_WIN_N] = { "desc", "values", "pipelines" };
+	char text[600] = "", one[200];
+
+	for (int k = 0; k < HM_WIN_N; k++) {
+		if (n[k] == 0) continue;
+		snprintf(one, sizeof(one), "%s%s +%llu ms (%u %s, max %llu ms, thread %s%s%s)", used ? ", " : "", names[k], us[k] / 1000, n[k],
+			 k == HM_WIN_PIPE ? "built" : "calls", max[k] / 1000, hm_win_thr(n[k], nMain[k]), maxThread[k][0] ? " maxthr=" : "", maxThread[k]);
+		used += (size_t)snprintf(text + used, sizeof(text) - used, "%s", one);
+		if (used >= sizeof(text)) used = sizeof(text) - 1;
+	}
+	if (used != 0) hm_print("in 5 s: %s t=%.1f\n", text, hm_fn_since());
+}
+
+/* a call of KIND (HM_WIN_*) that took US, on this thread */
+static void
+hm_win_note(int kind, unsigned long long us)
+{
+	BOOL isMain, arm = NO;
+	char name[20] = "";
+
+	if (hm_win_mode() == 0) return;
+	isMain = pthread_main_np() != 0;
+	if (!isMain) pthread_getname_np(pthread_self(), name, sizeof(name));
+	os_unfair_lock_lock(&hm_win.lock);
+	if (!hm_win.open) {
+		hm_win.open = YES;
+		arm = YES;
+	}
+	hm_win.us[kind] += us;
+	hm_win.n[kind]++;
+	if (isMain) hm_win.nMain[kind]++;
+	if (us > hm_win.max[kind]) {
+		hm_win.max[kind] = us;
+		memcpy(hm_win.maxThread[kind], name, sizeof(name));
+	}
+	os_unfair_lock_unlock(&hm_win.lock);
+	if (arm) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ hm_win_flush(); });
+	}
+}
+
+/* a live call that went to the compiler and took over 30 ms: "fn slow: NAME ms=X path=... t=SECONDS why=... thread=main|other[:NAME]"
+ * (6 a 5 s window, not 60 a process: a later burst is told too; the first line after a window that held back some says how many) */
 static void
 hm_fn_slow(NSString *name, unsigned long long us, const char *path, const char *why)
 {
-	if (us < 30000 || __atomic_fetch_add(&hm_fn_slow_told, 1, __ATOMIC_RELAXED) >= 60) return;
-	hm_print("fn slow: %s ms=%llu path=%s t=%.1f why=%s\n", [name UTF8String], us / 1000, path, hm_fn_since(), why);
+	static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+	static unsigned long long windowAt;
+	static unsigned told, held;
+	unsigned long long now = hm_stitch_now_us();
+	unsigned skipped = 0;
+	char thread[40] = "main";
+
+	if (us < 30000) return;
+	os_unfair_lock_lock(&lock);
+	if (windowAt == 0 || now - windowAt >= 5000000ull) {
+		windowAt = now;
+		skipped = held;
+		told = held = 0;
+	}
+	if (told >= 6) {
+		held++;
+		os_unfair_lock_unlock(&lock);
+		return;
+	}
+	told++;
+	os_unfair_lock_unlock(&lock);
+	if (!pthread_main_np()) {
+		char tn[20] = "";
+
+		pthread_getname_np(pthread_self(), tn, sizeof(tn));
+		snprintf(thread, sizeof(thread), "other%s%s", tn[0] ? ":" : "", tn);
+	}
+	if (skipped != 0) hm_print("fn slow: %u more lines held back in the last 5 s window\n", skipped);
+	hm_print("fn slow: %s ms=%llu path=%s t=%.1f why=%s thread=%s\n", [name UTF8String], us / 1000, path, hm_fn_since(), why, thread);
 }
 
 /* The synchronous call of KIND through the memo: a hit is the function kept (mode 1), the base call CALL's answer is kept
@@ -3436,6 +3569,7 @@ hm_fn_run(id self, NSData *keyData, NSData *recipe, NSString *name, int kind, id
 	f = call();
 	us = hm_stitch_now_us() - t0;
 	hm_fn_account(kind, us);
+	hm_win_note(kind == HM_K_CONST ? HM_WIN_VALUES : HM_WIN_DESC, us);
 	if (hit == nil) hm_fn_slow(name, us, kind == HM_K_CONST ? "values" : "desc", why);
 	if (hit != nil) {   /* mode 2 */
 		__atomic_fetch_add(&hm_fn_verified, 1, __ATOMIC_RELAXED);
@@ -5604,6 +5738,7 @@ static unsigned hm_compute_pipes;
 static void
 hm_pipe_account(double ms, BOOL compute)
 {
+	hm_win_note(HM_WIN_PIPE, (unsigned long long)(ms * 1e3));
 	__atomic_fetch_add(&hm_pipe_ns, (unsigned long long)(ms * 1e6), __ATOMIC_RELAXED);
 	if (compute) __atomic_fetch_add(&hm_compute_pipes, 1, __ATOMIC_RELAXED);
 }
@@ -10260,6 +10395,77 @@ hm_rt_dump(double startSeconds, double endSeconds, const char *tag)
 	dump((uint64_t)(startSeconds * 1e9 * tb.denom / tb.numer), (uint64_t)(endSeconds * 1e9 * tb.denom / tb.numer), tag);
 }
 
+/*
+ * boot-arg waitstack=rt without metal_fps or ui_bench= (hm_rt_only_on; metal_rt=0: off): the window server's render-thread stacks of a
+ * long frame (hm_rt_dump) no longer need the fps accounting. That needs hm_fps_on(), which also turns on the per-command-buffer
+ * profiling (the GPU timestamps at hm_fps_on() in -commit and -completed) and so changes the timing under study; logs/015157-run.log
+ * had waitstack=rt and no "hakios: rt" line for that reason (no metal_fps). Here only the frame boundaries are kept, from the commit
+ * times alone (one clock read and one lock a commit, in backboardd only), by the rule hm_fps_commit uses: a new frame is a commit 3 ms
+ * or more after the last; the frames of a moving screen (three in a row of 50 ms or less) of 45 ms to 250 ms are dumped, as the "lf" and
+ * HITCH lines dump theirs (tag "N@UPTIME" ms, as theirs); a frame of 250 ms or more (a pause, or a freeze: the ring holds only the
+ * last quarter second, what the render thread did just before the frame came) is dumped as "L<ms>@UPTIME", the first 30 of them.
+ * hm_fps_on() runs this function's work itself (hm_fps_commit), so this does nothing then.
+ */
+static BOOL
+hm_rt_only_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) on = hm_window_server() && hm_boot_arg_set("waitstack=rt") && !hm_boot_arg_set("metal_rt=0") && !hm_fps_on() ? 1 : 0;
+	return on != 0;
+}
+
+static void
+hm_rt_commit(double now)
+{
+	static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+	static double lastCommit, lastFrame;
+	static unsigned runLen, longSaid;
+	static BOOL moving;
+	double start = 0, frame = 0;
+	BOOL dump = NO;
+	char prefix = 0;
+
+	os_unfair_lock_lock(&lock);
+	if (lastCommit == 0 || now - lastCommit >= 0.003) {   /* a new frame */
+		if (lastFrame != 0) {
+			frame = now - lastFrame;
+			start = lastFrame;
+			if (frame >= 0.25) {
+				moving = NO;
+				runLen = 0;
+				if (longSaid < 30) {
+					longSaid++;
+					dump = YES;
+					prefix = 'L';
+				}
+			} else {
+				if (moving && frame >= 0.045) {
+					dump = YES;
+					prefix = 'M';
+				}
+				if (frame <= 0.05) {
+					if (++runLen >= 3) moving = YES;
+				} else if (!moving) {
+					runLen = 0;
+				}
+			}
+		}
+		lastFrame = now;
+	}
+	lastCommit = now;
+	os_unfair_lock_unlock(&lock);
+	if (dump) {
+		struct timespec up;
+		char tag[48];
+
+		clock_gettime(CLOCK_MONOTONIC, &up);
+		if (prefix == 'L') snprintf(tag, sizeof(tag), "L%.0f@%ld.%03d", frame * 1e3, (long)up.tv_sec, (int)(up.tv_nsec / 1000000));
+		else snprintf(tag, sizeof(tag), "%.0f@%ld.%03d", frame * 1e3, (long)up.tv_sec, (int)(up.tv_nsec / 1000000));
+		hm_rt_dump(start, now, tag);
+	}
+}
+
 static void
 hm_fps_encoded(double seconds, BOOL held)
 {
@@ -10531,13 +10737,14 @@ hm_timeline_on(void)
 	return on != 0;
 }
 
-/* boot-arg touch_lat=1: "tl: M" lines of every command buffer */
+/* boot-arg touch_lat=1 or touch_lat=2 (inject.c reads both: 2 is 1 and the touch events' own lines): "tl: M" lines of every command
+ * buffer. (touch_lat=2 used to leave these out here, so a run with it had no made/committed/done lines.) */
 static BOOL
 hm_touch_lat_on(void)
 {
 	static int on = -1;
 
-	if (on < 0) on = hm_boot_arg_set("touch_lat=1") ? 1 : 0;
+	if (on < 0) on = (hm_boot_arg_set("touch_lat=1") || hm_boot_arg_set("touch_lat=2")) ? 1 : 0;
 	return on != 0;
 }
 
@@ -10760,6 +10967,7 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 		const BOOL later = [self hakiosCommitToCore];
 
 		if (began != 0.0) hm_fps_commit(hm_now() - began);
+		else if (hm_rt_only_on()) hm_rt_commit(hm_now());   /* (waitstack=rt without metal_fps: the frame boundaries only) */
 		if (!later) [self hakiosScheduledNow];   /* (after the timing, as before) */
 	}
 }

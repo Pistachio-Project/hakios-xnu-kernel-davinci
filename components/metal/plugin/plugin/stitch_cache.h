@@ -81,13 +81,18 @@ int stitch_cache_trim(const char *stitched_dir, unsigned max_files, uint64_t max
  *     u32 magic "HFR1", u32 format, u32 count, u32 payload bytes, u64 checksum of build and payload, char build[32], the recipes, each
  *     as its fixed part (up to the constants) and its given constants only.
  * Written whole to a temporary name and renamed; read only when it is this user's or root's, no one else may write it, the
- * OS build is the one that wrote it and the checksum holds. A recipe not used by a live call for FN_RECIPE_MAX_AGE boots goes.
+ * OS build is the one that wrote it and the checksum holds. The build is in the file's header: a file another OS build wrote is
+ * not believed (fn_recipes_load: "OS-BUILD") and the first save of the new build replaces it, so a new build starts fresh.
+ * Within one build nothing is aged out (FN_RECIPE_MAX_AGE 0: a recipe a run happened not to use for some boots is still the
+ * next run's, the workload of one hands-on run not being the next's); the store is capped at FN_RECIPE_MAX, and when full the
+ * recipe unused for the most boots (age, saturating at 255) is the one replaced. boot-arg metal_fn_age=N (N > 0) brings the old
+ * pruning back: a recipe not used by a live call for N boots goes.
  */
 #define FN_RECIPE_FORMAT 2u
 #define FN_RECIPE_MAX 1024u
 #define FN_RECIPE_CONSTS 64u            /* constants GIVEN (the others are the function's own defaults: not stored) */
 #define FN_RECIPE_NAME 120u
-#define FN_RECIPE_MAX_AGE 3u
+#define FN_RECIPE_MAX_AGE 0u            /* boots unused before a recipe goes; 0: never (within one OS build); metal_fn_age=N overrides */
 
 struct fn_recipe_const {
 	uint16_t index, type;
