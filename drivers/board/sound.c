@@ -361,10 +361,19 @@ struct afe_group_tdm {
 	uint32_t slot_mask;
 } __attribute__((packed));
 
-struct afe_i2s_cfg {            /* AFE_PARAM_ID_I2S_CONFIG v1 (Linux q6afe.c, msm-4.14's q6afe-v2.h) */
-	uint32_t version, rate;
-	uint16_t bits, channel_mode, mono_stereo, ws_source, data_format, reserved;
+/*
+ * AFE_PARAM_ID_I2S_CONFIG v1, in the order of the phone's own kernel (techpack/audio/include/dsp/apr_audio-v2.h,
+ * struct afe_param_id_i2s_cfg): version, the four 16-bit fields, THEN the rate, then format and a spare. The rate second,
+ * as this had it, put 48000's low half (0xbb80) where the DSP reads the bit width: "REFUSED: bad parameter"
+ * (logs/165926-run.log, the first davinci tone run, the amplifier never touched).
+ */
+struct afe_i2s_cfg {
+	uint32_t version;
+	uint16_t bits, channel_mode, mono_stereo, ws_source;
+	uint32_t rate;
+	uint16_t data_format, reserved;
 } __attribute__((packed));
+_Static_assert(sizeof(struct afe_i2s_cfg) == 20, "afe_param_id_i2s_cfg is 20 bytes");
 
 struct afe_group_enable {
 	uint16_t group, enable;
