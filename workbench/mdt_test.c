@@ -167,8 +167,20 @@ whole(void)
 	size = header(4, 0);
 	CHECK(!mdt_header_whole(file, 4, size, &hashes) && hashes == 0, "no block of hashes, and nothing after the table");
 	size = header(4, 200);
-	hashes_at(1, TABLE_END(4) + 8, 200);
-	CHECK(!mdt_header_whole(file, 4, size, &hashes), "hashes said to be elsewhere than after the table");
+	/*
+	 * The hashes' p_offset is their place in the unsplit ELF: on the Mi 9T's adsp.mdt 0x1000, the page after the table,
+	 * while in the .mdt they follow the table. That is taken (as Linux's qcom_mdt_read_metadata() does): the file is still
+	 * exactly the three parts. A p_offset inside the header or the table is not.
+	 */
+	hashes_at(1, 0x1000, 200);
+	CHECK(mdt_header_whole(file, 4, size, &hashes) && hashes == 200, "hashes whose p_offset is their place in the whole ELF");
+	hashes_at(1, TABLE_END(4) - 1, 200);
+	CHECK(!mdt_header_whole(file, 4, size, &hashes), "hashes said to begin inside the table");
+	hashes_at(1, 0, 200);
+	CHECK(!mdt_header_whole(file, 4, size, &hashes), "hashes said to be the ELF header");
+	hashes_at(1, 0x1000, 200);
+	CHECK(!mdt_header_whole(file, 4, size + 1, &hashes) && !mdt_header_whole(file, 4, size - 1, &hashes),
+	    "and still the file exactly the three parts, with the hashes elsewhere in the whole ELF");
 	hashes_at(1, TABLE_END(4), 200);
 	hashes_at(2, TABLE_END(4), 200);
 	CHECK(!mdt_header_whole(file, 4, size, &hashes), "two blocks of hashes");

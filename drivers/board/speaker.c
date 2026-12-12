@@ -686,9 +686,14 @@ faulty(struct amplifier *a, uint16_t *status)
 	return (*status & SYSST_FAULTS) != 0;
 }
 
+#include "tfa9874.h"        /* the Mi 9T's amplifier: what the functions below do instead on that board */
+
 bool
 hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 {
+	if (tfa_board()) {
+		return tfa_prepare(acf, size);
+	}
 	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) || hakios_board()->pins.tlmm == 0) {
 		say("speaker: not on this board: its board.dts lists no \"speaker-aw88261\", or its SoC file has no pins { }\n");
 		return false;
@@ -787,6 +792,9 @@ hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 bool
 hakios_speaker_start(void)
 {
+	if (tfa_board()) {
+		return tfa_start();
+	}
 	/*
 	 * Both prepared, before either is started. A preparing that stopped at the second (another chip there, its fuses
 	 * not read) leaves the first prepared and not broken: asked to start, the first would be powered up and unmuted,
@@ -867,6 +875,9 @@ hakios_speaker_start(void)
 bool
 hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 {
+	if (tfa_board()) {
+		return tfa_volume(below, step_ms);
+	}
 	uint16_t status;
 
 	for (unsigned i = 0; i < 2; i++) {
@@ -922,6 +933,9 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 bool
 hakios_speaker_healthy(void)
 {
+	if (tfa_board()) {
+		return tfa_healthy();
+	}
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint16_t status;
@@ -966,6 +980,9 @@ monitor_row(const struct amplifier *a, bool temperature, int value, int before)
 uint32_t
 hakios_speaker_monitor(bool tell)
 {
+	if (tfa_board()) {
+		return 0;       /* (the Mi 9T's has no monitor: no temperature or battery table, no reduction asked for) */
+	}
 	uint32_t wanted = 0;
 
 	for (unsigned i = 0; i < 2; i++) {
@@ -1012,6 +1029,10 @@ hakios_speaker_monitor(bool tell)
 void
 hakios_speaker_stop(void)
 {
+	if (tfa_board()) {
+		tfa_stop();
+		return;
+	}
 	if (broken) {
 		power_down_again();     /* (already powered down, but for one that was not read back so) */
 		return;
@@ -1048,6 +1069,10 @@ hakios_speaker_stop(void)
 void
 hakios_speaker_quiesce(void)
 {
+	if (tfa_board()) {
+		tfa_quiesce();
+		return;
+	}
 	bool any = false, interrupted;
 	struct i2c_gpio as_found;
 
@@ -1140,6 +1165,13 @@ show_power(void)
 }
 
 static void
+tfa_probe_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	tfa_probe(probe_level);
+	thread_terminate(current_thread());
+}
+
+static void
 probe_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	if (tlmm == 0) {
@@ -1163,6 +1195,14 @@ hakios_speaker_init(void)
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("speaker_probe", &probe_level, sizeof(probe_level)) || probe_level == 0) {
+		return;
+	}
+	if (tfa_board()) {
+		thread_t tfa_thread;
+
+		if (kernel_thread_start(tfa_probe_thread, NULL, &tfa_thread) == KERN_SUCCESS) {
+			thread_deallocate(tfa_thread);
+		}
 		return;
 	}
 	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {

@@ -78,8 +78,20 @@ mdt_apart(uint32_t a, uint32_t a_size, uint32_t b, uint32_t b_size)
 
 /*
  * Is the header file the ELF header, the table and the block of hashes, and nothing else: one segment of hashes
- * and only one, of some bytes, whose place in the file is right after the table, and the file ending with it?
+ * and only one, of some bytes, the file being the header, the table and then those bytes, ending with them?
  * `hashes': its size, or 0.
+ *
+ * Where the block's p_offset says it is: that is its place in the WHOLE ELF the vendor split into NAME.mdt and
+ * NAME.bNN, not in the .mdt. In the split .mdt the hashes always follow the table directly (the split tool writes
+ * them there), while p_offset keeps the whole file's layout: on the Mi 9T's adsp.mdt (28 segments, 948 bytes of
+ * header and table, 7912 of hashes, 8860 in all) the hashes' p_offset is 0x1000, the page after the table. Until
+ * 2026-12-12 this check wanted p_offset to be the table's end, which no real split image has: step 2 of adsp=1 failed
+ * with "not what TrustZone takes" (logs/160246-run.log) although every size fitted. Linux reads it the same way
+ * (qcom_mdt_read_metadata(): when header + table + hashes is the file's size, the hashes are taken from right after
+ * the table, whatever p_offset says; the 4.14 PIL hands the .mdt to TrustZone as it is). Still required here: the
+ * three parts and nothing else, exactly; and p_offset no lower than the table's end (in the whole file, too, the
+ * hashes cannot lie inside the header), so a table that points its hashes into itself is still refused. What
+ * TrustZone reads is the file as it is: the same bytes this check measured.
  */
 static inline bool
 mdt_header_whole(const uint8_t *header, uint32_t count, uint64_t size, uint32_t *hashes)
@@ -95,7 +107,7 @@ mdt_header_whole(const uint8_t *header, uint32_t count, uint64_t size, uint32_t 
 		}
 	}
 	*hashes = seen == 1 ? found.file_size : 0;
-	return seen == 1 && found.file_size != 0 && found.offset == MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count &&
+	return seen == 1 && found.file_size != 0 && found.offset >= MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count &&
 	       MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count + found.file_size == size;
 }
 

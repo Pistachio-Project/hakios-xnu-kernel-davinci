@@ -109,6 +109,9 @@ kmem_alloc(void *map __unused, vm_offset_t *address, vm_size_t size, int flags _
 
 void kmem_free(void *map __unused, vm_offset_t address __unused, vm_size_t size __unused) { }
 struct fake_lock hakios_smmu_lock = { PTHREAD_MUTEX_INITIALIZER };
+/* (board/speaker.c's, for the Mi 9T's amplifier: how far its samples are turned down; only an MI2S board asks) */
+uint32_t hakios_tfa_soft_below(void);
+uint32_t hakios_tfa_soft_below(void) { return 240; }
 
 #pragma GCC diagnostic ignored "-Wformat"
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"

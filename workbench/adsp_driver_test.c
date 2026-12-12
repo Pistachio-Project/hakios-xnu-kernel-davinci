@@ -75,9 +75,16 @@ vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; 
 vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size __unused) { return phys; }
 void ml_io_unmap(vm_offset_t address __unused, vm_size_t size __unused) { }
 
+/* the audio DSP's memory region, for a scenario that has step 5 write an image into it (else none) */
+static uint8_t *dsp_region;
+static vm_size_t dsp_region_bytes;
+
 vm_offset_t
 ml_io_map_unmappable(vm_offset_t phys __unused, vm_size_t size, unsigned int flags __unused)
 {
+	if (dsp_region != NULL && size == dsp_region_bytes) {
+		return (vm_offset_t)dsp_region;
+	}
 	return size == SMEM_BYTES ? (vm_offset_t)smem_bytes : 0;
 }
 
@@ -87,8 +94,25 @@ uint64_t kvtophys(vm_offset_t va) { return va; }
 struct fake_lock hakios_aop_mailbox_lock = { PTHREAD_MUTEX_INITIALIZER }, hakios_smem_alloc_lock = { PTHREAD_MUTEX_INITIALIZER };
 void hakios_rpmh_lock(void) { }
 void hakios_rpmh_unlock(void) { }
-const uint8_t *hakios_image_file(const char *dir __unused, const char *name __unused, uint64_t *size __unused, int *disk __unused)
+/*
+ * board/sm7150_rpmh.c's bandwidth votes, which adsp.c's scm() makes around every TrustZone call on an SM7150 (as Linux's
+ * qcom_scm_bw_enable). The test is not built with the RPMh driver, so it had no definition and failed to link ("undefined
+ * reference to hakios_rpmh_crypto_vote") since d62f52b1 added the votes. Here a vote is only counted and answered 0 (done):
+ * a scenario that reaches TrustZone on an SM7150 can check that the crypto engine's vote was made and lowered again.
+ */
+int adsp_test_crypto_votes, adsp_test_ddr_votes;
+int hakios_rpmh_crypto_vote(uint32_t vote __unused) { adsp_test_crypto_votes++; return 0; }
+int hakios_rpmh_ddr_vote(uint32_t vote __unused, bool send __unused) { adsp_test_ddr_votes++; return 0; }
+/* the small image's fw/ files a scenario puts there (step 2 looks there first), else none */
+static struct { const char *name; const uint8_t *data; uint64_t size; } image_files[32];   /* (the Mi 9T's: adsp.mdt and 26 .bNN) */
+const uint8_t *hakios_image_file(const char *dir __unused, const char *name, uint64_t *size, int *disk __unused)
 {
+	for (unsigned i = 0; i < sizeof(image_files) / sizeof(image_files[0]); i++) {
+		if (image_files[i].name != NULL && strcmp(image_files[i].name, name) == 0) {
+			*size = image_files[i].size;
+			return image_files[i].data;
+		}
+	}
 	return NULL;
 }
 struct hakios_battery_state;
@@ -127,7 +151,14 @@ phone(void)
 	fake_delay_divisor = 5;
 	aoss.phys = hakios_board()->ipc.aoss;
 	ipcc.phys = hakios_board()->ipc.ipcc;
-	need(&aoss);                            /* (as steps 3 and 7 leave them) */
+	/*
+	 * Where the shared memory is and how big, as hakios_adsp_init() sets them from the SoC file's ipc { } (d62f52b1 made
+	 * them variables for the SM7150's own map). Left 0, the driver asked ml_io_map_unmappable() for 0 bytes, got no
+	 * mapping, and every scenario failed at "the driver finds GLINK's items".
+	 */
+	smem_phys_v = hakios_board()->ipc.smem;
+	smem_size_v = SMEM_BYTES;
+	need(&aoss);                           /* (as steps 3 and 7 leave them) */
 	need(&ipcc);
 	pause_ms = 0;
 	new_from = ~0u;
@@ -565,10 +596,184 @@ intent_told_again(void)
 	CHECK(sending.error == ENOBUFS, "and not sent when the DSP refuses it: %d", sending.error);
 }
 
+/*
+ * Step 2 with an image shaped as the Mi 9T's adsp.mdt (8860 bytes: the ELF header's segment, the hashes', 26 loaded segments
+ * with flag bit 27, QCOM_MDT_RELOCATABLE, linked from 0x93c00000; its region is 0x95700000 + 0x2600000): the run of
+ * 2025-11-25 (logs/181903) stopped here because every segment lay outside the region. Three loaded segments here, the
+ * last memory only (as the phone's b27, which has no file): each is put at its distance from the lowest, and the image
+ * the region's whole size. Then the same with one segment not relocatable: it must be refused, not loaded elsewhere.
+ */
+static uint8_t relocatable_mdt[52 + 5 * 32 + 64], segment_a[0x100], segment_b[0x80];
+
+static void
+relocatable_header(uint32_t flags_b)
+{
+	const struct elf_segment table[5] = {
+		{ 0, 0, 0, 0, 52 + 5 * 32, 0, 0x07000000u, 0 },                                 /* the ELF header and table */
+		{ 0, 52 + 5 * 32, 0, 0x96200000u, 64, 0x1000, 0x02200000u, 0x1000 },              /* the hashes */
+		{ MDT_LOAD, 0x1000, 0x93c00000u, 0x93c00000u, sizeof(segment_a), 0x14000, 0x08000005u, 0x1000 },
+		{ MDT_LOAD, 0x20000, 0x93c14000u, 0x93c14000u, sizeof(segment_b), 0x18000, flags_b, 0x1000 },
+		{ MDT_LOAD, 0, 0x95ad6000u, 0x95ad6000u, 0, 0x72a000, 0x08000004u, 0x1000 },       /* memory only */
+	};
+
+	memset(relocatable_mdt, 0, sizeof(relocatable_mdt));
+	memcpy(relocatable_mdt, "\177ELF\1\1", 6);
+	relocatable_mdt[28] = 52;                       /* e_phoff */
+	relocatable_mdt[42] = 32;                       /* e_phentsize */
+	relocatable_mdt[44] = 5;                        /* e_phnum */
+	memcpy(relocatable_mdt + 52, table, sizeof(table));
+	image_files[0] = (typeof(image_files[0])){ "adsp.mdt", relocatable_mdt, sizeof(relocatable_mdt) };
+	image_files[1] = (typeof(image_files[0])){ "adsp.b02", segment_a, sizeof(segment_a) };
+	image_files[2] = (typeof(image_files[0])){ "adsp.b03", segment_b, sizeof(segment_b) };
+}
+
+static void
+relocatable_image(void)
+{
+	phone();
+	adsp_memory = 0x95700000u;
+	adsp_memory_size = 0x2600000u;
+	step = 2;
+	relocatable_header(0x08000006u);
+	CHECK(step_firmware(), "a relocatable image is taken");
+	CHECK(image_base == 0x93c00000u, "it is linked at %#x", image_base);
+	CHECK(image.segments == 3, "three segments to load: %u", image.segments);
+	CHECK(image.segment[0].at == 0 && image.segment[1].at == 0x14000 && image.segment[2].at == 0x1ed6000,
+	    "each at its distance from the lowest: %#x %#x %#x", image.segment[0].at, image.segment[1].at, image.segment[2].at);
+	CHECK(image.size == 0x2600000u, "the image is the region's whole size: %#x", image.size);
+	CHECK(logged("a relocatable image linked at 0x93c00000 is loaded at 0x95700000"), "the step says where");
+
+	relocatable_header(0x00000006u);                /* one loaded segment without the flag */
+	CHECK(!step_firmware(), "an image relocatable only in part is refused (Linux would relocate it all: not guessed here)");
+}
+
+/*
+ * Steps 2 and 5 with the Mi 9T's adsp.mdt exactly as the phone has it (firmware/davinci/fw/adsp.mdt, 8860 bytes; its table
+ * copied below, entry for entry): 28 segments, the ELF header's, the hashes' (7912 bytes, p_offset 0x1000: their place in the
+ * unsplit ELF, while in the .mdt they follow the 948 bytes of header and table) and 26 loaded ones with flag bit 27, linked
+ * from 0x93c00000, the last memory only; the region 0x95700000 + 0x2600000. The run of 2026-12-12 (logs/160246-run.log)
+ * stopped at step 2 with "not what TrustZone takes ... the header 948 and the hashes 7912": board/mdt.h wanted the hashes'
+ * p_offset to be 948. Here step 2 must take the image, all of the region, and step 5 must write it: three segments end
+ * inside a word of eight bytes (b11, b12, b22), which step 5 refused before; the bytes after them must be left as they were
+ * (nobody's), and what a segment has beyond its file must be zeroes. The segments' contents are made up (a pattern of their
+ * own each), the hashes too: what TrustZone thinks of them is for the phone.
+ */
+static const struct elf_segment mi9t_table[28] = {
+	{ 0, 0x0, 0x0, 0x0, 0x3b4, 0x0, 0x7000000, 0x0 },
+	{ 0, 0x1000, 0x96200000, 0x96200000, 0x1ee8, 0x2000, 0x2200000, 0x1000 },
+	{ 1, 0x3000, 0xf0100000, 0x93c00000, 0x13a0c, 0x14000, 0x8000005, 0x100000 },
+	{ 1, 0x17000, 0xf0114000, 0x93c14000, 0x17f04, 0x18000, 0x8000006, 0x1000 },
+	{ 1, 0x2f000, 0xf012c000, 0x93c2c000, 0x1cd7fc, 0x1ce000, 0x8000005, 0x1000 },
+	{ 1, 0x1fd000, 0xf02fa000, 0x93dfa000, 0x1a0ea4, 0x480000, 0x8000006, 0x1000 },
+	{ 1, 0x39e000, 0xf077a000, 0x9427a000, 0xb78, 0x1000, 0x8000006, 0x1000 },
+	{ 1, 0x39f000, 0xf077b000, 0x9427b000, 0x17fc, 0x2000, 0x8000004, 0x1000 },
+	{ 1, 0x3a1000, 0xf0000000, 0x9427d000, 0x6514, 0x6520, 0x8000005, 0x1000 },
+	{ 1, 0x3a7520, 0xf0006520, 0x94283520, 0x29a54, 0x29ae0, 0x8000006, 0x1000 },
+	{ 1, 0x3d1000, 0xf0030000, 0x942ad000, 0x1b55c, 0x1c000, 0x8000005, 0x1000 },
+	{ 1, 0x3ed000, 0xe3add000, 0x942c9000, 0x52, 0x52, 0x8000004, 0x1000 },
+	{ 1, 0x3ee000, 0xe3ad4000, 0x942ca000, 0x5bd5, 0x5bd5, 0x8000004, 0x1000 },
+	{ 1, 0x3f4000, 0xe3ada000, 0x942d0000, 0x2e40, 0x2e40, 0x8000004, 0x1000 },
+	{ 1, 0x3f7000, 0xe3dd3000, 0x942d3000, 0x2d000, 0x2d000, 0x8000004, 0x1000 },
+	{ 1, 0x424000, 0xb2100000, 0x94300000, 0x1c55c4, 0x1c6000, 0x8000005, 0x1000 },
+	{ 1, 0x5ea000, 0xb22c6000, 0x944c6000, 0x7004, 0x60e000, 0x8000006, 0x1000 },
+	{ 1, 0x5f2000, 0xb28d4000, 0x94ad4000, 0x364e, 0x4000, 0x8000004, 0x1000 },
+	{ 1, 0x5f6000, 0xb2000000, 0x94ad8000, 0xdd18, 0x336c0, 0x8000006, 0x1000 },
+	{ 1, 0x6046c0, 0xb20336c0, 0x94b0b6c0, 0xcfb4, 0xcfc0, 0x8000006, 0x1000 },
+	{ 1, 0x611680, 0xb2040680, 0x94b18680, 0x5e168, 0x5e980, 0x8000005, 0x1000 },
+	{ 1, 0x670000, 0xe0a77000, 0x94b77000, 0x7bc80, 0x7bc80, 0x8000004, 0x1000 },
+	{ 1, 0x6ec000, 0xe3ade000, 0x94bf3000, 0xe4, 0xe4, 0x8000004, 0x1000 },
+	{ 1, 0x6ed000, 0xb0000000, 0x94c00000, 0x9aef20, 0x9af000, 0x8000005, 0x1000 },
+	{ 1, 0x109c000, 0xb09af000, 0x955af000, 0x882a0, 0x4f9000, 0x8000006, 0x1000 },
+	{ 1, 0x1125000, 0xb0ea8000, 0x95aa8000, 0xe68, 0x1000, 0x8000006, 0x1000 },
+	{ 1, 0x1126000, 0xb0ea9000, 0x95aa9000, 0x2cc10, 0x2d000, 0x8000004, 0x1000 },
+	{ 1, 0x1153000, 0xb0ed6000, 0x95ad6000, 0x0, 0x72a000, 0x8000004, 0x1000 },
+};
+static uint8_t mi9t_mdt[52 + 28 * 32 + 0x1ee8];
+static char mi9t_names[28][16];
+
+static uint8_t
+mi9t_byte(uint32_t segment, uint32_t at)
+{
+	return (uint8_t)(segment * 37 + at * 13 + (at >> 8) + 1);
+}
+
+static void
+mi9t_image(void)
+{
+	const uint32_t base = 0x93c00000u, gap = 0xa5;
+	unsigned files = 1;
+
+	phone();
+	adsp_memory = 0x95700000u;
+	adsp_memory_size = 0x2600000u;
+	step = 2;
+	memset(mi9t_mdt, 0, sizeof(mi9t_mdt));
+	memcpy(mi9t_mdt, "\177ELF\1\1\1", 7);
+	mi9t_mdt[16] = 2;                               /* e_type: EXEC */
+	mi9t_mdt[28] = 52;                              /* e_phoff */
+	mi9t_mdt[42] = 32;                              /* e_phentsize */
+	mi9t_mdt[44] = 28;                              /* e_phnum */
+	memcpy(mi9t_mdt + 52, mi9t_table, sizeof(mi9t_table));
+	memset(mi9t_mdt + 52 + sizeof(mi9t_table), 0x5a, 0x1ee8);      /* (the hashes and certificates, made up) */
+	CHECK(sizeof(mi9t_mdt) == 8860, "the header file is the phone's size: %zu", sizeof(mi9t_mdt));
+	memset(image_files, 0, sizeof(image_files));
+	image_files[0] = (typeof(image_files[0])){ "adsp.mdt", mi9t_mdt, sizeof(mi9t_mdt) };
+	for (uint32_t i = 2; i < 28; i++) {
+		uint8_t *data;
+
+		if (mi9t_table[i].file_size == 0) {
+			continue;
+		}
+		data = malloc(mi9t_table[i].file_size);
+		for (uint32_t b = 0; b < mi9t_table[i].file_size; b++) {
+			data[b] = mi9t_byte(i, b);
+		}
+		snprintf(mi9t_names[i], sizeof(mi9t_names[i]), "adsp.b%02u", i);
+		image_files[files++] = (typeof(image_files[0])){ mi9t_names[i], data, mi9t_table[i].file_size };
+	}
+
+	CHECK(step_firmware(), "the phone's image is taken: %s", log_text);
+	CHECK(!logged("not what TrustZone takes"), "and not refused as before");
+	CHECK(image_base == base, "it is linked at %#x", image_base);
+	CHECK(image.segments == 26, "26 segments to load: %u", image.segments);
+	CHECK(image.size == 0x2600000u, "the image is the region's whole size: %#x", image.size);
+	CHECK(image.header == mi9t_mdt && image.header_size == 8860, "TrustZone is handed the whole header file, as it is");
+	for (unsigned s = 0; s < image.segments && s < 26; s++) {
+		CHECK(image.segment[s].at == mi9t_table[s + 2].paddr - base, "segment %u at its distance from the lowest: %#x", s + 2,
+		    image.segment[s].at);
+	}
+	CHECK(logged("a header of 8860 bytes (7912 of hashes), 26 segments"), "the step says so: %s", log_text);
+
+	/* step 5: the image written into a region of ours, every byte of it marked first */
+	dsp_region_bytes = adsp_memory_size;
+	dsp_region = malloc(dsp_region_bytes);
+	memset(dsp_region, gap, dsp_region_bytes);
+	step = 5;
+	CHECK(step_image(), "step 5 writes the image: %s", log_text);
+	CHECK(logged("26 segments,") && logged("read back, 0 words of eight bytes differ"), "and reads it back: %s", log_text);
+	for (uint32_t i = 2; i < 28; i++) {
+		const struct elf_segment *t = &mi9t_table[i];
+		const uint8_t *at = dsp_region + (t->paddr - base);
+		uint32_t bad = 0;
+
+		for (uint32_t b = 0; b < t->memory_size; b++) {
+			bad += at[b] != (b < t->file_size ? mi9t_byte(i, b) : 0);
+		}
+		CHECK(bad == 0, "segment %u: its file, then zeroes (%u bytes wrong)", i, bad);
+	}
+	/* the bytes after the segments that end inside a word: nobody's, left as they were */
+	CHECK(dsp_region[0x942c9000u + 0x52 - base] == gap && dsp_region[0x942c9000u + 0x57 - base] == gap, "after b11");
+	CHECK(dsp_region[0x942ca000u + 0x5bd5 - base] == gap, "after b12");
+	CHECK(dsp_region[0x94bf3000u + 0xe4 - base] == gap, "after b22");
+	dsp_region = NULL;
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
 } scenarios[] = {
+	{ "mi9t_image", mi9t_image },
+	{ "relocatable_image", relocatable_image },
 	{ "intent_answer_own_channel", intent_answer_own_channel },
 	{ "intent_told_again", intent_told_again },
 	{ "dsp_gives_up", dsp_gives_up },

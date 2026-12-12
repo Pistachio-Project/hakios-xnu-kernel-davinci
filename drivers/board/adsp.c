@@ -884,6 +884,7 @@ root_file(const char *name, uint64_t *size)
 	return data;
 }
 
+static uint32_t image_base, image_base_linked;   /* where the image is linked (its lowest segment; the region's if it is not relocatable) */
 static bool from_root;                  /* a file of the image came from the root (for the log) */
 
 /* For the sound (board/sound.c): a file of /fw on the root, read whole into memory of ours, and given back. */
@@ -1002,10 +1003,35 @@ step_firmware(void)
 	}
 	image.header = header;
 	image.header_size = size;
-	count = mdt_segment_count(header, size, MAX_SEGMENTS, PAGE_SIZE);
+	count = mdt_segment_count(header, size, MAX_SEGMENTS, 0x10000);
 	if (count == 0) {
 		printf("adsp: %u: adsp.mdt is not such a header (%llu bytes)\n", step, size);
 		goto fail;
+	}
+	/*
+	 * A relocatable image (every loaded segment has flag bit 27, QCOM_MDT_RELOCATABLE, as the SM7150's has: it is linked at
+	 * 0x93c00000, its region is at 0x95700000) is loaded at the region plus the segment's distance from the lowest one
+	 * (Linux qcom_mdt_load()), and TrustZone is told the region and the size.
+	 */
+	{
+		bool relocatable = true, any = false;
+
+		image_base = ADSP_MEMORY;
+		for (uint32_t i = 0; i < count; i++) {
+			mdt_segment(header, i, &segment);
+			if (!mdt_loaded(&segment)) {
+				continue;
+			}
+			relocatable &= (segment.flags & 0x08000000u) != 0;
+			if (!any || segment.paddr < image_base_linked) {
+				image_base_linked = segment.paddr;
+			}
+			any = true;
+		}
+		image_base = relocatable && any ? image_base_linked : ADSP_MEMORY;
+		if (image_base != ADSP_MEMORY) {
+			printf("adsp: %u: a relocatable image linked at %#x is loaded at %#x\n", step, image_base, ADSP_MEMORY);
+		}
 	}
 	for (uint32_t i = 0; i < count; i++) {
 		char name[16];
@@ -1014,19 +1040,19 @@ step_firmware(void)
 		if (!mdt_loaded(&segment)) {
 			continue;
 		}
-		if (!mdt_within(&segment, ADSP_MEMORY, ADSP_MEMORY_SIZE)) {
+		if (!mdt_within(&segment, image_base, ADSP_MEMORY_SIZE)) {
 			printf("adsp: %u: segment %u (%#x, %#x bytes) is not within the DSP's memory\n", step, i, segment.paddr,
 			    segment.memory_size);
 			goto fail;
 		}
 		for (uint32_t j = 0; j < image.segments; j++) {
-			if (!mdt_apart(segment.paddr - ADSP_MEMORY, segment.memory_size, image.segment[j].at, image.segment[j].memory_size)) {
+			if (!mdt_apart(segment.paddr - image_base, segment.memory_size, image.segment[j].at, image.segment[j].memory_size)) {
 				printf("adsp: %u: segment %u (%#x, %#x bytes) is loaded over one before it\n", step, i, segment.paddr,
 				    segment.memory_size);
 				goto fail;
 			}
 		}
-		image.segment[image.segments].at = segment.paddr - ADSP_MEMORY;
+		image.segment[image.segments].at = segment.paddr - image_base;
 		image.segment[image.segments].file_size = segment.file_size;
 		image.segment[image.segments].memory_size = segment.memory_size;
 		image.segment[image.segments].file = NULL;
@@ -1052,14 +1078,29 @@ step_firmware(void)
 		highest = segment.paddr + segment.memory_size > highest ? segment.paddr + segment.memory_size : highest;
 		image.segments++;
 	}
-	if (image.segments == 0 || lowest != ADSP_MEMORY || !mdt_header_whole(header, count, size, &hashes)) {
-		printf("adsp: %u: not what TrustZone takes: %u segments to load, the lowest at %#x; the header file has %llu bytes, "
-		    "the header %u and the hashes %u\n", step, image.segments, lowest, size, 52 + 32 * count, hashes);
-		goto fail;
+	/*
+	 * What TrustZone takes: something to load; the lowest segment where the image starts (for a relocatable image its
+	 * linked lowest, 0x93c00000 on the Mi 9T, which is put at the region's start; else the region's start itself); and
+	 * a header file that is the ELF header, the table and the hashes and nothing else (board/mdt.h, mdt_header_whole():
+	 * the hashes follow the table in the .mdt, their p_offset being their place in the unsplit ELF, 0x1000 here; that
+	 * check wanted p_offset at the table's end before 2026-12-12, and so refused the real adsp.mdt, logs/160246-run.log).
+	 * Each refusal now says which of the three it is, so a run's log tells them apart.
+	 */
+	{
+		bool whole = mdt_header_whole(header, count, size, &hashes);
+
+		if (image.segments == 0 || lowest != image_base || !whole) {
+			printf("adsp: %u: not what TrustZone takes: %u segments to load, the lowest at %#x; the header file has %llu bytes, "
+			    "the header %u and the hashes %u\n", step, image.segments, lowest, size, 52 + 32 * count, hashes);
+			printf("adsp: %u: (%s%s%s)\n", step, image.segments == 0 ? "nothing to load; " : "",
+			    lowest != image_base ? "the lowest segment is not where the image starts; " : "",
+			    !whole ? "the header file is not the ELF header, the table and one block of hashes after it, and nothing else" : "");
+			goto fail;
+		}
 	}
 	image.header = header;
 	image.header_size = size;
-	image.size = ((highest + 0xfff) & ~0xfffu) - ADSP_MEMORY;
+	image.size = ((highest + 0xfff) & ~0xfffu) - image_base;
 	printf("adsp: %u: the image is whole (%s): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, %#x "
 	    "bytes of the DSP's %#x from %#x\n", step, from_root ? "from /fw on the root" : "from the small image", size, hashes,
 	    image.segments, files, image.size, ADSP_MEMORY_SIZE, ADSP_MEMORY);
@@ -1276,10 +1317,25 @@ step_header(void)
 {
 	struct smp2p words;
 	vm_offset_t page = 0;
+	vm_size_t page_bytes;
+	uint32_t header_page = 0;
 	uint64_t answer = ~0ull;
 	int32_t result;
 
 	if (image.segments == 0) {
+		return false;
+	}
+	/*
+	 * The header's buffer is as big as the header, in one piece of physical memory (Linux's qcom_scm_pas_init_image() uses
+	 * dma_alloc_coherent() of the header's size: TrustZone reads it by its physical address, all of it). Before bbeb435b
+	 * step 2 refused an adsp.mdt bigger than a page, so one page was enough; since it takes up to 64K (the SM7150's is
+	 * 8860 bytes) a page would have been overrun by a bigger one. Boot-arg adsp_header_page=1: one page, as before
+	 * (a header bigger than that is then refused here instead of copied past the page).
+	 */
+	page_bytes = round_page(image.header_size);
+	PE_parse_boot_argn("adsp_header_page", &header_page, sizeof(header_page));
+	if (header_page != 0 && image.header_size > PAGE_SIZE) {
+		printf("adsp: %u: adsp_header_page=1 and a header of %llu bytes: more than a page\n", step, image.header_size);
 		return false;
 	}
 	if (dsp_words(&words)) {
@@ -1298,16 +1354,19 @@ step_header(void)
 	}
 
 	announce("hand the image's header to TrustZone to check its signature (image 1), in a page of ours");
-	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	if ((page_bytes <= PAGE_SIZE ? kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_IOKIT) : kmem_alloc_contig(kernel_map, &page, page_bytes, PAGE_MASK, 0, 0,
+	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT)) != KERN_SUCCESS) {
 		printf("adsp: %u: no memory\n", step);
 		return false;
 	}
+	page_bytes = page_bytes <= PAGE_SIZE ? PAGE_SIZE : page_bytes;
 	memcpy((void *)page, image.header, image.header_size);
-	hakios_cache_flush(page, page + PAGE_SIZE);
+	hakios_cache_flush(page, page + page_bytes);
 	hakios_barrier();
 	result = scm("to take the audio DSP's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_ADSP, kvtophys(page), 0, &answer);
 	/* (TrustZone has taken its copy by the time the call returns: Linux's qcom_scm_pas_init_image() frees it then too) */
-	kmem_free(kernel_map, page, PAGE_SIZE);
+	kmem_free(kernel_map, page, page_bytes);
 	if (result != 0 || answer != 0) {
 		printf("adsp: %u: TRUSTZONE DOES NOT TAKE THE HEADER: the call returns %d, its answer is %#llx\n", step, result, answer);
 		return false;
@@ -1352,26 +1411,43 @@ step_image(void)
 	    "with zeroes where a segment is longer than its file, and read them back");
 	dsp_memory = (volatile uint64_t *)ml_io_map_unmappable(ADSP_MEMORY, ADSP_MEMORY_SIZE, VM_WIMG_WCOMB);
 	snprintf(last_write, sizeof(last_write), "step %u wrote the image at %#x", step, ADSP_MEMORY);
+	/*
+	 * Each segment is written in words of eight bytes where it covers whole words, and byte by byte where it begins or ends
+	 * inside one. The Mi 9T's image has segments that do (b11: 0x52 bytes, b12: 0x5bd5, b22: 0xe4): this step refused any such
+	 * segment before 2026-12-12, so that image, once step 2 took it, would have stopped here. A word is never written past a
+	 * segment's own bytes: two segments can meet inside a word (step 2 only checks that they do not overlap), and the gap
+	 * after one belongs to nobody's file. The mapping is write-combining (normal, uncached) memory, where a single byte may be
+	 * stored. Read back the same way: `wrong' counts words that differ, and bytes at the ends that differ.
+	 */
 	for (unsigned s = 0; s < image.segments; s++) {
-		volatile uint64_t *to = dsp_memory + image.segment[s].at / 8;
+		volatile uint8_t *to = (volatile uint8_t *)dsp_memory + image.segment[s].at;
+		uint32_t size = image.segment[s].memory_size, i = 0;
 
-		if ((image.segment[s].at | image.segment[s].memory_size) & 7) {
-			printf("adsp: %u: a segment that does not begin and end at a multiple of eight bytes: not written\n", step);
-			ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
-			return false;
+		for (; i < size && ((image.segment[s].at + i) & 7) != 0; i++) {
+			to[i] = (uint8_t)segment_word(s, i);
 		}
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
-			to[i / 8] = segment_word(s, i);
+		for (; size - i >= 8; i += 8) {
+			*(volatile uint64_t *)(to + i) = segment_word(s, i);
+		}
+		for (; i < size; i++) {
+			to[i] = (uint8_t)segment_word(s, i);
 		}
 		written += image.segment[s].file_size;
 		cleared += image.segment[s].memory_size - image.segment[s].file_size;
 	}
 	hakios_barrier();
 	for (unsigned s = 0; s < image.segments; s++) {
-		volatile uint64_t *from = dsp_memory + image.segment[s].at / 8;
+		volatile uint8_t *from = (volatile uint8_t *)dsp_memory + image.segment[s].at;
+		uint32_t size = image.segment[s].memory_size, i = 0;
 
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
-			wrong += from[i / 8] != segment_word(s, i);
+		for (; i < size && ((image.segment[s].at + i) & 7) != 0; i++) {
+			wrong += from[i] != (uint8_t)segment_word(s, i);
+		}
+		for (; size - i >= 8; i += 8) {
+			wrong += *(volatile uint64_t *)(from + i) != segment_word(s, i);
+		}
+		for (; i < size; i++) {
+			wrong += from[i] != (uint8_t)segment_word(s, i);
 		}
 	}
 	printf("adsp: %u: %u segments, %llu bytes written and %llu cleared; read back, %llu words of eight bytes differ\n", step,
@@ -1389,20 +1465,30 @@ static struct block smem_lock = { "shared memory's lock", 0, 0x1000 }; /* where:
 #define LOCK_OWNER              0x000
 #define LOCK_US                 1u
 
-/* Our item made in the partition, as Linux's qcom_smem_alloc_private() makes one (board/wifi.c: our_item_make()). */
+/* GLINK's items in our partition with the audio DSP (more at the GLINK section below) */
+#define ITEM_GLINK_DESCRIPTOR   478
+#define ITEM_GLINK_OUR_QUEUE    479
+#define ITEM_GLINK_THEIR_QUEUE  480
+#define GLINK_OUR_QUEUE_BYTES   16384   /* Linux's qcom_glink_smem_register(): SZ_16K, its tx_pipe */
+
+/*
+ * An item of ours made in the partition, as Linux's qcom_smem_alloc_private() makes one (board/wifi.c: our_item_make()):
+ * ITEM with BYTES of data behind its entry, rounded up to 8 (the rest is the entry's padding_data), ZERO: its bytes
+ * zeroed before the mark moves past it (GLINK's descriptor: its heads and tails must start at 0).
+ */
 static bool
-our_item_make(uint32_t partition)
+item_make(uint32_t partition, uint32_t item, uint32_t bytes, bool zero)
 {
 	struct smem_partition header;
 	struct smem_entry entry;
-	const uint32_t item_size = (sizeof(struct smp2p) + 7) & ~7u, need_bytes = sizeof(entry) + item_size;
+	const uint32_t item_size = (bytes + 7) & ~7u, need_bytes = sizeof(entry) + item_size;
 	uint32_t owner = ~0u, at;
 	bool made = false;
 
 	lck_mtx_lock(&hakios_smem_alloc_lock);         /* (the Wi-Fi's start allocates under the same hardware lock) */
 	need(&smem_lock);
 	printf("adsp: %u: about to take the lock (%#x), write an entry for item %u with %u bytes behind it at the partition's mark, "
-	    "move the mark by %u, and release the lock\n", step, smem_lock.phys + LOCK_OWNER, ITEM_SMP2P_OURS, item_size, need_bytes);
+	    "move the mark by %u, and release the lock\n", step, smem_lock.phys + LOCK_OWNER, item, item_size, need_bytes);
 	snprintf(last_write, sizeof(last_write), "step %u took the shared memory's lock", step);
 	for (uint32_t ms = 0; ms <= 1000; ms++) {
 		wr(smem_lock.base + LOCK_OWNER, LOCK_US);
@@ -1423,7 +1509,7 @@ our_item_make(uint32_t partition)
 		goto out;
 	}
 	for (at = sizeof(header); at < header.free_uncached;) {
-		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.item == ITEM_SMP2P_OURS ||
+		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.item == item ||
 		    entry.size > header.size) {
 			break;
 		}
@@ -1438,10 +1524,15 @@ our_item_make(uint32_t partition)
 		printf("adsp: %u: no room: %u bytes wanted, %u free: nothing is written\n", step, need_bytes, header.free_cached - at);
 		goto out;
 	}
-	smem_poke(partition + at, SMEM_CANARY | ITEM_SMP2P_OURS << 16);
+	smem_poke(partition + at, SMEM_CANARY | item << 16);
 	smem_poke(partition + at + 4, item_size);
-	smem_poke(partition + at + 8, item_size - (uint32_t)sizeof(struct smp2p));
+	smem_poke(partition + at + 8, item_size - bytes);
 	smem_poke(partition + at + 12, 0);
+	if (zero) {
+		for (uint32_t word = 0; word < item_size; word += 4) {
+			smem_poke(partition + at + (uint32_t)sizeof(entry) + word, 0);
+		}
+	}
 	hakios_barrier();
 	smem_poke(partition + __offsetof(struct smem_partition, free_uncached), at + need_bytes);
 	hakios_barrier();
@@ -1451,6 +1542,12 @@ out:
 	printf("adsp: %u: the lock is released (it reads %u)\n", step, rd(smem_lock.base + LOCK_OWNER));
 	lck_mtx_unlock(&hakios_smem_alloc_lock);
 	return made;
+}
+
+static bool
+our_item_make(uint32_t partition)
+{
+	return item_make(partition, ITEM_SMP2P_OURS, (uint32_t)sizeof(struct smp2p), false);
 }
 
 static void glink_reset(void);
@@ -1482,6 +1579,35 @@ step_our_item(void)
 			return false;
 		}
 		printf("adsp: %u: item %u made, at %#lx\n", step, ITEM_SMP2P_OURS, SMEM_PHYS + our_item);
+	}
+	/*
+	 * GLINK's descriptor (478, 32 bytes: the two queues' heads and tails) and our queue (479, 16 KB) are ours to make,
+	 * as Linux's qcom_glink_smem_register() makes them with qcom_smem_alloc() at its probe, before the DSP starts; the
+	 * DSP makes only its own queue (480). On the Wi-Fi's edge the boot chain had made them, so nothing here ever did:
+	 * logs/161651-run.log, the DSP up and 478 and 480 there, then step 8 "ours 0 of 0 bytes". Made only when absent
+	 * (a kernel before this one, or the DSP, may have made them); the descriptor zeroed, as qcom_smem_alloc leaves
+	 * fresh memory and both sides start at head = tail = 0.
+	 */
+	{
+		uint32_t have = 0;
+
+		if (smem_item(ITEM_GLINK_DESCRIPTOR, &have) == 0) {
+			if (!item_make(partition, ITEM_GLINK_DESCRIPTOR, 32, true)) {
+				return false;
+			}
+			printf("adsp: %u: GLINK's descriptor (item %u) made, 32 bytes, zeroed\n", step, ITEM_GLINK_DESCRIPTOR);
+		} else {
+			printf("adsp: %u: GLINK's descriptor (item %u) is there, %u bytes\n", step, ITEM_GLINK_DESCRIPTOR, have);
+		}
+		have = 0;
+		if (smem_item(ITEM_GLINK_OUR_QUEUE, &have) == 0) {
+			if (!item_make(partition, ITEM_GLINK_OUR_QUEUE, GLINK_OUR_QUEUE_BYTES, false)) {
+				return false;
+			}
+			printf("adsp: %u: our GLINK queue (item %u) made, %u bytes\n", step, ITEM_GLINK_OUR_QUEUE, GLINK_OUR_QUEUE_BYTES);
+		} else {
+			printf("adsp: %u: our GLINK queue (item %u) is there, %u bytes\n", step, ITEM_GLINK_OUR_QUEUE, have);
+		}
 	}
 	/* zeroes; from processor 0 to 2, room for 16 entries, "master-kernel" at zero, feature bit 0; last the version */
 	snprintf(last_write, sizeof(last_write), "step %u filled in our SMP2P item", step);
@@ -1669,9 +1795,6 @@ step_start(void)
 
 /* ---- GLINK (board/wifi.c; items 478 to 480 of our partition with the audio DSP) ------------------- */
 
-#define ITEM_GLINK_DESCRIPTOR   478
-#define ITEM_GLINK_OUR_QUEUE    479
-#define ITEM_GLINK_THEIR_QUEUE  480
 #include "glink_queue.h"             /* the descriptor's words, and the arithmetic of the two queues' marks */
 
 #define GLINK_INTENT_REUSE      1u
@@ -3276,7 +3399,7 @@ hakios_adsp_init(void)
 		/* all of it, on a thread of its own, and left up */
 		last_step = STEPS;
 		keep = true;
-		quiet = true;
+		quiet = false;          /* every step line to the run log too: the phone test needed them */
 		pause_ms = 0;
 		listen_seconds = 1;
 		new_from = STEPS + 1;

@@ -177,6 +177,17 @@ static struct block tlmm = { "pin controller", 0, 0x100000 };   /* where: the So
  * Android's active state for them.
  */
 #define TDM_PINS                4
+/*
+ * The Mi 9T's (SM7150, the feature "adsp-sm7150", the amplifier a TFA9874 on board/tfa9874.h) is wired to the SoC's primary
+ * MI2S, not a TDM interface, and its board.dts has no speaker { }: its numbers are here (the phone's live device tree and
+ * pinctrl-sdmmagpie.c: gpio49 bit clock, gpio50 frame sync, gpio51 data 0 = out, gpio52 data 1 = in; all four function 1,
+ * "pri_mi2s" / "pri_mi2s_ws"; AFE port 0x1000, its bit clock Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT 0x100).
+ */
+static bool mi2s;
+static uint32_t mi2s_clock_attribute = 1;       /* MI2S_CLOCK_ATTRIBUTE, below */
+static const uint8_t mi2s_pins[TDM_PINS] = { 49, 50, 52, 51 };
+#define SOUND_PIN(i)            (mi2s ? mi2s_pins[i] : hakios_board()->speaker.sound_pin[i])
+#define SOUND_FUNCTION          (mi2s ? 1u : (uint32_t)hakios_board()->speaker.sound_function)
 static struct {
 	unsigned pin;
 	char name[32];                  /* "gpioN (bit clock)" */
@@ -195,7 +206,7 @@ static void
 pins_on(void)
 {
 	for (unsigned i = 0; i < TDM_PINS; i++) {
-		tdm_pins[i].pin = hakios_board()->speaker.sound_pin[i];
+		tdm_pins[i].pin = SOUND_PIN(i);
 		snprintf(tdm_pins[i].name, sizeof(tdm_pins[i].name), "gpio%u (%s)", tdm_pins[i].pin, tdm_pins[i].what);
 	}
 	for (unsigned i = 0; i < TDM_PINS; i++) {
@@ -205,7 +216,7 @@ pins_on(void)
 	pins_taken = true;
 	for (unsigned i = 0; i < TDM_PINS; i++) {
 		put(&tlmm, tdm_pins[i].name, GPIO_IO(tdm_pins[i].pin), tdm_pins[i].io);
-		put(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin), tdm_pins[i].cfg | (uint32_t)hakios_board()->speaker.sound_function << 2);
+		put(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin), tdm_pins[i].cfg | SOUND_FUNCTION << 2);
 	}
 }
 
@@ -298,6 +309,7 @@ command(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const
 #define AFE_PORT_CMD_SET_PARAM_V2               0x000100efu
 #define AFE_SVC_CMD_SET_PARAM                   0x000100f3u
 #define AFE_MODULE_AUDIO_DEV_INTERFACE          0x0001020cu
+#define AFE_PARAM_ID_I2S_CONFIG                 0x0001020du
 #define AFE_PARAM_ID_TDM_CONFIG                 0x0001029du
 #define AFE_MODULE_TDM                          0x0001028au
 #define AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG   0x00010297u
@@ -314,7 +326,11 @@ command(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const
  * vendor's kernel has it, the port's number + 0x100).
  */
 #define TDM                     ((uint32_t)hakios_board()->speaker.tdm)
-#define PORT                    (0x9000u + 0x10u * TDM)         /* *_TDM_RX_0 */
+#define MI2S_PORT               0x1000u         /* AFE_PORT_ID_PRIMARY_MI2S_RX */
+#define MI2S_CLOCK_IBIT         0x100u          /* Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT */
+#define MI2S_BITS               16              /* the amplifier's I2S: 16 bits, 2 channels, 48 kHz: 1.536 MHz */
+#define MI2S_CLOCK_ATTRIBUTE    1               /* ..._COUPLE_NO; sound_clk_attr=N: another attribute of the MI2S bit clock, for a try */
+#define PORT                    (mi2s ? MI2S_PORT : 0x9000u + 0x10u * TDM)         /* *_TDM_RX_0 */
 #define GROUP                   (PORT + 0x100u)                 /* *_TDM_RX */
 #define GROUP_OTHER_PORT        (PORT + 2u)                     /* *_TDM_RX_1 */
 #define PORT_INVALID            0xffff
@@ -343,6 +359,11 @@ struct afe_group_tdm {
 	uint32_t channels, rate, bits;
 	uint16_t slots, slot_bits;
 	uint32_t slot_mask;
+} __attribute__((packed));
+
+struct afe_i2s_cfg {            /* AFE_PARAM_ID_I2S_CONFIG v1 (Linux q6afe.c, msm-4.14's q6afe-v2.h) */
+	uint32_t version, rate;
+	uint16_t bits, channel_mode, mono_stereo, ws_source, data_format, reserved;
 } __attribute__((packed));
 
 struct afe_group_enable {
@@ -403,6 +424,13 @@ afe_clock(bool on)
 {
 	struct afe_clock_set clock = { 1, CLOCK_TDM_IBIT, RATE * SLOT_BITS * SLOTS, CLOCK_INVERT_COUPLE_NO, 0, on };
 
+	if (mi2s) {
+		clock.id = MI2S_CLOCK_IBIT;
+		clock.hz = RATE * MI2S_BITS * 2;
+		clock.attribute = (uint16_t)mi2s_clock_attribute;
+		return afe_service_param(on ? "the MI2S bit clock at 1.536 MHz, on" : "the MI2S bit clock, off", AFE_MODULE_CLOCK_SET,
+		           AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
+	}
 	return afe_service_param(on ? "the TDM bit clock at 3.072 MHz, on" : "the TDM bit clock, off", AFE_MODULE_CLOCK_SET,
 	           AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
 }
@@ -424,6 +452,25 @@ afe_on(void)
 		                            .offsets = { 0, 4, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff } };
 	uint16_t start[2] = { PORT, 0 };
 
+	if (mi2s) {
+		struct afe_i2s_cfg i2s = { .version = 1, .rate = RATE, .bits = MI2S_BITS, .channel_mode = 1 /* SD0 */,
+			                   .mono_stereo = 1 /* stereo */, .ws_source = 1 /* ours: the SoC is the master */,
+			                   .data_format = 0 /* linear PCM */ };
+
+		say("sound: the amplifier's MI2S interface: the primary, port %#x, its bit clock %#x, data line 0, 48 kHz, 16 bits\n",
+		    PORT, MI2S_CLOCK_IBIT);
+		announce("the DSP is asked for the MI2S interface's bit clock, the port and its start (AFE)");
+		clock_on = afe_clock(true);
+		if (!clock_on) {
+			return false;
+		}
+		if (!afe_port_param("the port: 2 channels of 16 bits at 48 kHz, I2S master, data line 0", AFE_MODULE_AUDIO_DEV_INTERFACE,
+		    AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s))) {
+			return false;
+		}
+		port_on = command("the port, started", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
+		return port_on;
+	}
 	say("sound: the amplifiers' TDM interface: %u (speaker { } tdm), its port %#x in group %#x (with %#x), its bit clock %#x\n", TDM,
 	    PORT, GROUP, GROUP_OTHER_PORT, CLOCK_TDM_IBIT);
 	announce("the DSP is asked for the TDM interface's bit clock, the group, the port and its start (AFE)");
@@ -759,7 +806,7 @@ hakios_audio_dsp_memory_put(void)
 #define ADM_PATH_PLAYBACK                       1
 #define ADM_MATRIX_AUDIO_RX                     0
 #define ADM_TOPOLOGY_NONE                       0x00010312u
-#define ADM_BITS                                24
+#define ADM_BITS                                (mi2s ? 16 : 24)
 
 #define ASM_CMD_SHARED_MEM_MAP_REGIONS          0x00010d92u
 #define ASM_CMDRSP_SHARED_MEM_MAP_REGIONS       0x00010d93u
@@ -914,6 +961,38 @@ static const int16_t tone[48] = {
 };
 static uint32_t tone_at;
 
+extern uint32_t hakios_tfa_soft_below(void);    /* board/speaker.c (tfa9874.h) */
+
+/*
+ * The Mi 9T's amplifier has no volume of ours (its script names no field): the samples are turned down instead, as far
+ * under full scale as hakios_tfa_soft_below() says -- never less than 30 dB. Whole 6 dB steps are exact shifts (30 dB is
+ * 5 of them: a gain of 1/32, -30.1 dB); inside a step 2^(-x) is taken as 1 - x/2, which is up to 0.5 dB LOUDER than the
+ * true curve (at half a step: 0.75 against 0.707) -- never louder than the 30 dB floor, since the floor is a whole step.
+ * With the tone at -20 dBFS (3277 peak) the speaker gets at most -50 dBFS (a peak of 102).
+ */
+static void
+soft_attenuate(int16_t *samples, uint32_t count)
+{
+	uint32_t eighths, gain;
+
+	if (!mi2s) {
+		return;
+	}
+	eighths = hakios_tfa_soft_below();
+	if (eighths < 240) {
+		eighths = 240;
+	}
+	if (eighths >= 8 * 90) {
+		bzero(samples, count * 4);
+		return;
+	}
+	gain = 32768u - (eighths % 48) * 32768u / 96u;          /* Q15, 1 down to 0.5 */
+	gain >>= eighths / 48;
+	for (uint32_t i = 0; i < 2 * count; i++) {
+		samples[i] = (int16_t)(((int32_t)samples[i] * (int32_t)gain) >> 15);
+	}
+}
+
 static void
 period_fill(unsigned period, bool silent)
 {
@@ -925,6 +1004,7 @@ period_fill(unsigned period, bool silent)
 		samples[2 * frame] = sample;
 		samples[2 * frame + 1] = sample;
 	}
+	soft_attenuate(samples, PERIOD_FRAMES);
 	/* the DSP reads memory, not our caches */
 	hakios_cache_clean((uintptr_t)samples, (uintptr_t)samples + PERIOD_BYTES);
 }
@@ -1142,6 +1222,7 @@ period_fill_darwin(unsigned period)
 		hakios_audio_record_fed(samples, kept);
 	}
 	guard_periods++;
+	soft_attenuate(samples, PERIOD_FRAMES);
 	hakios_cache_clean((uintptr_t)samples, (uintptr_t)samples + PERIOD_BYTES);
 }
 
@@ -1429,7 +1510,12 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		    "the port, a stream with a test tone, and the amplifiers", seconds);
 	}
 	if (level >= 3) {
-		acf = hakios_adsp_fw_file("aw882xx_acf.bin", &acf_size);
+		acf = hakios_adsp_fw_file(mi2s ? "tfa9874.seq" : "aw882xx_acf.bin", &acf_size);
+		if (acf == NULL && mi2s) {
+			say("sound: no tfa9874.seq in fw/ of the image: the TFA9874's power-up script, written from a trace of Android's "
+			    "driver (board/tfa9874.h says how): the amplifier is not started without it\n");
+			goto out;
+		}
 		if (acf == NULL) {
 			say("sound: no aw882xx_acf.bin in fw/ of the small image nor /fw of the root: put the phone's "
 			    "/vendor/firmware/aw882xx_acf.bin into firmware/BOARD/fw/ (iOS 26/27) or fw-audio/ (16.5)\n");
@@ -1534,14 +1620,33 @@ hakios_sound_dsp_up(void)
 {
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("sound", &level, sizeof(level)) || level == 0) {
+	uint32_t tone = 0;
+
+	if (PE_parse_boot_argn("audio_tone", &tone, sizeof(tone)) && tone == 1 && !PE_parse_boot_argn("sound", &level, sizeof(level))) {
+		/* audio_tone=1: the test tone through the amplifier, 2 s, at the quietest the sound_below default gives (sound=3) */
+		level = 3;
+		seconds = 2;
+		PE_parse_boot_argn("sound_secs", &seconds, sizeof(seconds));
+		/* (a short tone: the first run of an amplifier nobody has heard from this kernel is listened to, not left playing) */
+		if (seconds == 0 || seconds > 5) {
+			say("sound: audio_tone=1: sound_secs=%u is not 1 to 5: 2 s\n", seconds);
+			seconds = 2;
+		}
+		say("sound: audio_tone=1: sound=3, the 1 kHz tone, %u s\n", seconds);
+	} else if (!PE_parse_boot_argn("sound", &level, sizeof(level)) || level == 0) {
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
+	mi2s = hakios_board_has(HAKIOS_HAS_ADSP_SM7150) && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261);
+	if (!mi2s && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
 		/* what the DSP is told here is for those amplifiers and their wiring */
-		say("sound: disabled: this board's board.dts lists no \"speaker-aw88261\"\n");
+		say("sound: disabled: this board's board.dts lists no \"speaker-aw88261\" nor \"adsp-sm7150\"\n");
 		level = 0;
 		return;
+	}
+	if (mi2s) {
+		PE_parse_boot_argn("sound_clk_attr", &mi2s_clock_attribute, sizeof(mi2s_clock_attribute));
+		say("sound: the Mi 9T: the primary MI2S (AFE port %#x) to a TFA9874 (board/tfa9874.h); the amplifier is never louder than "
+		    "30 dB under its volume field's zero\n", MI2S_PORT);
 	}
 	if (hakios_board()->pins.tlmm == 0 || hakios_board()->smmu.apps == 0) {
 		say("sound: disabled: the SoC file does not say where the pins and the SMMU are (pins { }, smmu { })\n");
