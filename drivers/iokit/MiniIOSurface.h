@@ -175,6 +175,15 @@ public:
 	 */
 	uint32_t                        scanoutAddr;
 	uint8_t                         scanoutState;
+	/*
+	 * Who has had the memory (said when the surface goes with its memory still held, MiniIOSurface.cpp, and in the 5 s iokit
+	 * line): when it was made; the views clients were given of it (under gSurfaceLock); the GPU buffers made of it and the
+	 * ones given back, the times a program mapped such a buffer (clientMemoryForType), and the mappings of the GPU's client
+	 * that were still there when their buffer was given back and were let go then (BoardGPU.cpp dropUserMaps).
+	 */
+	uint64_t                        born;
+	uint32_t                        clientRefs;
+	volatile uint32_t               gpuMade, gpuClosed, gpuMapped, gpuStale;
 
 	virtual bool
 	init(void) APPLE_KEXT_OVERRIDE

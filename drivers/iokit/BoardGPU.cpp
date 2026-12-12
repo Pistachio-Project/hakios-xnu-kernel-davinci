@@ -49,6 +49,12 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
 /* every client's buffers together (the 5 s line "gpu memory"): what the GPU's clients hold in the kernel, wired and kept, against the pages left */
 static int64_t gAllBuffers, gAllBufferBytes, gAllKeptBytes;
+/*
+ * Boot-arg gpu_drop_maps=0: a buffer that is an IOSurface's memory is given back with the program's mappings of it that are still in
+ * this connection's list left alone (as before). Default 1: they are let go with the buffer -- see dropUserMaps().
+ */
+static TUNABLE(uint32_t, gGPUDropMaps, "gpu_drop_maps", 1);
+static int64_t gStaleMaps, gStaleMapBytes;      /* (memtop: such mappings let go, and their bytes) */
 static TUNABLE(uint32_t, gGPUUnwire, "gpu_unwire", 1);   /* gpu_unwire=0: a freed buffer's pages are left to the descriptor's own free (as before) */
 static int64_t gLeakResult[4] = { -1000000, -1000000, -1000000, -1000000 };   /* (leaktest: wired pages left over, kept for the 5 s line: the log's start is lost to its ring) */
 extern "C" size_t debug_iomalloc_size, debug_iomallocpageable_size, debug_container_malloc_size;
@@ -157,6 +163,8 @@ hakios_iokit_line(char * buf, size_t len)
 
 		MiniIOSurfaceSuspects(held, sizeof(held));
 		at += (size_t) snprintf(buf + at, len - at, " [surface memory still held after its surface went:%s]", held);
+		at += (size_t) snprintf(buf + at, len - at, " [stale mappings of surface buffers let go at their close: %lld (%lld MB)]", gStaleMaps,
+		    gStaleMapBytes >> 20);
 	}
 	if (gLeakResult[0] > -1000000) {
 		at += (size_t) snprintf(buf + at, len - at, " [leaktest, wired pages left over by 200 buffers: prepare %lld, +kernel map %lld, +flush %lld, prepare+complete %lld]",
@@ -1044,6 +1052,7 @@ class HakiosGPUUserClient : public IOUserClient
 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle,
 	    uint64_t shift = 0, uint64_t length = 0);
 	void freeBuffer(struct gpu_buffer * b);
+	void dropUserMaps(MiniIOSurface * s, IOMemoryDescriptor * owner);
 	void giveBack(void);
 	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags);
 	IOReturn hostBuffer(struct hakios_host * request);
@@ -1129,6 +1138,64 @@ HakiosGPUUserClient::start(IOService * provider)
 }
 
 /*
+ * A buffer that is an IOSurface's memory is given back (with the lock held): the mappings of its memory that this connection still
+ * lists (IOUserClient::mappings, which IOConnectMapMemory64 puts them in) are let go with it.
+ *
+ * Why: the program unmaps with IOConnectUnmapMemory64, and XNU finds the mapping to take away by asking this driver for the buffer's
+ * memory and making a mapping "by reference" of it in the program's task (kIOMapReference | kIOMapAnywhere): which takes the first
+ * mapping of those pages in that task that is merely compatible, not the one at the address given (IOMemoryDescriptor::makeMapping,
+ * IOMemoryMap::copyCompatible, which skips the address for kIOMapAnywhere). The surface's own view in the same program (a client's
+ * mapping of the whole memory, MiniIOSurface addRef) comes first in the list and holds the buffer's range, so it is what is found, as
+ * a mapping inside it: the program's mapping of the buffer is not the one taken out of this connection's list, and it stays there,
+ * with its hold on the memory and, being made inside the surface's view (its fSuperMap), the view's as well. When the surface and
+ * the buffer are both given back the memory is still held twice, for as long as the program keeps its connection: the window
+ * server's, for the whole run (run 223150: ~450 surfaces, 1.2 GB, backboardd's footprint 1.9 GB; the 5 s line's "still held after
+ * its surface went" always said 2 holders). The buffer is being given back: the program has no use for a mapping of it.
+ */
+void
+HakiosGPUUserClient::dropUserMaps(MiniIOSurface * s, IOMemoryDescriptor * owner)
+{
+	OSIncrementAtomic((volatile SInt32 *) &s->gpuClosed);
+	if (!gGPUDropMaps || owner == NULL) {
+		return;
+	}
+	/*
+	 * The mappings are found by the memory alone, not by the buffer: if this connection has a buffer of the same surface
+	 * again (taken anew while this one was left for the GPU to finish -- reap() -- or while freeBuffer() waited with the lock
+	 * let go), its live mapping is one of them and must stay. Then all are left to that buffer's own close, which lets them
+	 * all go. (A connection that is closing has nothing live left: no look.)
+	 */
+	if (!fClosed) {
+		for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
+			if (fBuffers[i].memory != NULL && fBuffers[i].surface == s) {
+				return;
+			}
+		}
+	}
+	for (unsigned n = 0; n < 32; n++) {
+		IOMemoryMap * map = removeMappingForDescriptor(owner);
+
+		if (map == NULL) {
+			break;
+		}
+		static uint32_t said;
+
+		OSIncrementAtomic((volatile SInt32 *) &s->gpuStale);
+		gStaleMaps++;
+		gStaleMapBytes += (int64_t) map->getLength();
+		if (said++ < 16) {
+			char procname[32] = "?";
+
+			proc_selfname(procname, sizeof(procname));
+			IOLog("HakiosGPU: %s[%d] gave back the buffer of surface %u (%ux%u, %llu bytes) with its mapping still listed (%llu bytes at %#llx): "
+			    "let go with it (%lld so far)\n", procname, proc_selfpid(), s->sid, s->info.width, s->info.height,
+			    (uint64_t) owner->getLength(), (uint64_t) map->getLength(), (uint64_t) map->getAddress(), gStaleMaps);
+		}
+		map->release();
+	}
+}
+
+/*
  * With the lock held, and the GPU done with everything it has been given (`idle`). If it is
  * not -- it has stopped answering -- the buffer's memory stays the GPU's for good: it may yet be
  * written, and must not be somebody else's by then.
@@ -1202,6 +1269,9 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 		const int64_t wireBefore = (int64_t) vm_page_wire_count;
 		const bool pageable = b->memory != NULL && !b->client && b->surface == NULL && b->map == NULL;
 
+		if (b->surface != NULL) {
+			dropUserMaps(b->surface, b->surface->client == NULL ? (IOMemoryDescriptor *) b->surface->memory : b->memory);
+		}
 		if (b->map != NULL) {
 			b->map->release();
 		}
@@ -1247,6 +1317,9 @@ HakiosGPUUserClient::reap(void)
 			} else {
 				if (left->memory != NULL) { leftStuck = true; gStuckBytes += (int64_t) left->size; left->memory->retain(); } /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
 			}
+		}
+		if (left->surface != NULL) {
+			dropUserMaps(left->surface, left->surface->client == NULL ? (IOMemoryDescriptor *) left->surface->memory : left->memory);
 		}
 		if (left->map != NULL) {
 			left->map->release();
@@ -1739,6 +1812,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		b->flushSize = size;
 		b->surface = s;
 		gGPUStat.surfaces++;
+		OSIncrementAtomic((volatile SInt32 *) &s->gpuMade);
 	}
 	gGPUStat.taking += mach_absolute_time() - began;
 	IOLockUnlock(gGPULock);
@@ -1816,6 +1890,7 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 			b->surface = s;
 			b->seed = s->snapshotSeed;
 			gGPUStat.surfaces++;
+			OSIncrementAtomic((volatile SInt32 *) &s->gpuMade);
 		}
 	} else if (gGPUClientSnapshot && s->kpixels != NULL) {
 		/*
@@ -1840,6 +1915,7 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 				b->kernel = (uint8_t *) copy->getBytesNoCopy();
 				b->surface = s;
 				gGPUStat.surfaces++;
+				OSIncrementAtomic((volatile SInt32 *) &s->gpuMade);
 			} else {
 				copy->release();
 			}
@@ -1854,6 +1930,7 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 		b->flushSize = length;
 		b->surface = s;
 		gGPUStat.surfaces++;
+		OSIncrementAtomic((volatile SInt32 *) &s->gpuMade);
 	}
 	gGPUStat.taking += mach_absolute_time() - began;
 	IOLockUnlock(gGPULock);
@@ -2543,6 +2620,9 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
 	if (b != NULL) {
 		b->memory->retain();
 		b->seen = true;
+		if (b->surface != NULL) {
+			OSIncrementAtomic((volatile SInt32 *) &b->surface->gpuMapped);
+		}
 		*memory = b->memory;
 		*options = 0;
 		ret = kIOReturnSuccess;

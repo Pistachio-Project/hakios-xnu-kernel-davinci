@@ -463,18 +463,45 @@ surfaceMemory(vm_size_t bytes, bool contiguous)
  * asks for again (a big picture made once) once stayed there for good, and then no frame's memory
  * was kept any more -- each made afresh and freed (2 to 4 ms, and 1 to 2) instead of 0.3 and 0.05.
  */
-#define SUSPECTS 64
+#define SUSPECTS 256                    /* (64 was full within minutes of a bad run, and what came after was not in sight: run 223150) */
 static struct { IOBufferMemoryDescriptor * memory; uint64_t since; uint32_t sid; } gSuspects[SUSPECTS];
 static IOLock * gSuspectLock;
-static uint32_t gSuspectsTaken;
+static uint32_t gSuspectsTaken, gSuspectsLost;
+
+/*
+ * A surface goes while others still have its memory (mappings: a client's view of it, the GPU client's mapping of its buffer):
+ * who it was, said for the first few and then for one in 32, with what the surface knows of its own life, so that a holder that
+ * never lets go is named by the run that has it and not only counted (run 223150: ~450 such surfaces, 1.2 GB, held by two
+ * mappings each; the table below stopped at 64).
+ */
+static void
+surfaceHeldSaid(IOBufferMemoryDescriptor * memory, const MiniIOSurface * s)
+{
+	static uint32_t seen;
+	uint32_t n = (uint32_t) OSIncrementAtomic((volatile SInt32 *) &seen);
+	uint64_t ns = 0;
+
+	if (n >= 24 && (n & 31) != 0) {
+		return;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - s->born, &ns);
+	IOLog("MiniIOSurface: surface %u (%ux%u, %u bytes) goes after %llu ms with its memory still held by %d others (%u such so far): "
+	    "GPU buffers made of it %u, given back %u, mapped by a program %u times, stale mappings let go at their buffer's close %u; "
+	    "views clients had of it %u\n", s->sid, s->info.width, s->info.height, s->info.allocSize, ns / NSEC_PER_MSEC,
+	    memory->getRetainCount() - 1, n + 1, s->gpuMade, s->gpuClosed, s->gpuMapped, s->gpuStale, s->clientRefs);
+}
 
 static void
-surfaceMemoryBack(IOBufferMemoryDescriptor * memory, uint32_t sid)
+surfaceMemoryBack(IOBufferMemoryDescriptor * memory, MiniIOSurface * s)
 {
 	IOBufferMemoryDescriptor * evicted = NULL;
+	const uint32_t sid = s->sid;
 
 	if (scanoutPieceBack(memory)) {
 		return;                 /* (back to the pool: never into the kept places, whose pieces anybody may take) */
+	}
+	if (memory->getCapacity() >= SURFACE_KEEP_FROM && memory->getRetainCount() != 1) {
+		surfaceHeldSaid(memory, s);
 	}
 
 	if (memory->getCapacity() >= SURFACE_KEEP_FROM && memory->getRetainCount() != 1) {
@@ -519,6 +546,8 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory, uint32_t sid)
 	if (memory->getCapacity() >= SURFACE_KEEP_FROM && gSuspectLock != NULL) {
 		/* somebody else still holds the memory of a surface that is going: kept in sight (a reference of ours) until it is the
 		 * only one left, and said in the 5 s line meanwhile, so a holder that never lets go is named by how many it is */
+		bool placed = false;
+
 		IOLockLock(gSuspectLock);
 		for (unsigned i = 0; i < SUSPECTS; i++) {
 			if (gSuspects[i].memory == NULL) {
@@ -527,8 +556,12 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory, uint32_t sid)
 				gSuspects[i].since = mach_absolute_time();
 				gSuspects[i].sid = sid;
 				gSuspectsTaken++;
+				placed = true;
 				break;
 			}
+		}
+		if (!placed && memory->getRetainCount() != 1) {
+			gSuspectsLost++;
 		}
 		IOLockUnlock(gSuspectLock);
 	}
@@ -570,7 +603,8 @@ MiniIOSurfaceSuspects(char * buf, size_t len)
 		}
 	}
 	IOLockUnlock(gSuspectLock);
-	snprintf(buf + at, len - at, " [%u let go of now, %u held, %u taken in all]", freed, live, gSuspectsTaken);
+	snprintf(buf + at, len - at, " [%u let go of now, %u held, %u taken in all, %u not kept in sight (no room)]", freed, live,
+	    gSuspectsTaken, gSuspectsLost);
 }
 
 void
@@ -609,7 +643,7 @@ MiniIOSurface::free(void)
 		OSDecrementAtomic(&gScanoutLive);
 	}
 	if (memory != NULL) {
-		surfaceMemoryBack(memory, sid);
+		surfaceMemoryBack(memory, this);
 		memory = NULL;
 	}
 	OSObject::free();
@@ -1106,6 +1140,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	}
 	s->sid = sid;
 	s->holders = 1;
+	s->born = mach_absolute_time();
 	info->sid = sid;
 	info->traceID = sid;
 	gSurfaceTable[sid] = s;                 /* the table owns the object until the last holder goes */
@@ -1708,6 +1743,7 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
 	bzero(ref, sizeof(*ref));
 	ref->surface = surface;
 	ref->map = map;
+	surface->clientRefs++;
 	if (surface->client != NULL && surface->clientTask != fTask) {
 		ref->pixelMap = surface->client->createMappingInTask(fTask, 0, kIOMapAnywhere);
 	}
