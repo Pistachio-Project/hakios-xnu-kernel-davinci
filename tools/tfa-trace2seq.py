@@ -10,6 +10,12 @@ a few times; cat /sys/kernel/tracing/trace.  A transfer is a 1-byte write [reg] 
 reply (a register read) or a 3-byte write [reg, hi, lo] (a register write, 16 bits big-endian).
 Transfers are grouped into bursts (a gap of --gap seconds between them); a burst that writes a
 value with bit 0 of register 0x00 clear is a start (the amplifier powered up), the others stops.
+
+The script also has a [setup] section (the chip's set-up after a reset: keys, tuning, the container's register lines, the
+slot size, MANSCONF; board/tfa9874.h says where it comes from). No trace holds it -- a trace of Android playing sees only
+warm starts -- so it is written by hand, not generated. When -o names a file that already has a [setup] section, that
+section is copied into the new file unchanged (between [prepare] and [check]); written to stdout or to a new file, the
+output has none and says so: merge it by hand from the committed firmware/davinci/fw/tfa9874.seq.
 """
 import argparse, re, sys
 
@@ -80,6 +86,22 @@ def before_start(burst, poll):
     return seen
 
 
+def hand_setup(path):
+    """The lines of [setup] (header included) in the file `path', if it exists and has one: kept when the file is regenerated."""
+    try:
+        lines = open(path).read().split('\n')
+    except (OSError, TypeError):
+        return []
+    if '[setup]' not in [l.strip() for l in lines]:
+        return []
+    first = [l.strip() for l in lines].index('[setup]')
+    last = next((i for i in range(first + 1, len(lines)) if lines[i].lstrip().startswith('[')), len(lines))
+    section = lines[first:last]
+    while section and not section[-1].strip():
+        section.pop()
+    return section
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('trace')
@@ -102,6 +124,12 @@ def main():
            '[prepare]', '# the powered-down state the stop sequence ends in']
     last_stop = [o for o in stop if o[1] == 'w'][-1]
     out.append('w 0x%02x 0x%04x' % (last_stop[2], last_stop[3]))
+    setup = hand_setup(args.output)
+    if setup:
+        out += [''] + setup
+    else:
+        out += ['', '# [setup] (the set-up after a reset: no trace has it) is hand-written: merge it here from the committed',
+                '# firmware/davinci/fw/tfa9874.seq, or the amplifier is not set up and [check] stops the run']
     if not args.no_check:
         out += ['', '[check]', '# read only: Android\'s set-up just before it powered the amplifier up; a difference stops here']
         out += ['expect 0x%02x 0xffff 0x%04x' % (r, v) for r, v in sorted(before_start(start, poll).items())]

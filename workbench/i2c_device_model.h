@@ -21,6 +21,7 @@
 
 static struct {
 	uint8_t reg[256], at;           /* its registers, and which is next */
+	uint8_t number;                 /* the register number the transfer named, as sent (`at' wraps for a wide register from 0x80 on) */
 	uint8_t address_b, reg_b[256];  /* a second device on the same lines, if the test gives it an address */
 	uint8_t *bank;                  /* the registers of the device that was addressed */
 	bool wide;                      /* registers of two bytes, the most significant first: register r is bytes 2r and 2r + 1 */
@@ -116,6 +117,7 @@ changed(void)
 					device.expect_register = !device.pending_read;
 					device.first = false;
 				} else if (device.expect_register) {
+					device.number = device.shift;
 					device.at = device.wide ? (uint8_t)(device.shift * 2) : device.shift;
 					device.expect_register = false;
 					device.bytes_in++;

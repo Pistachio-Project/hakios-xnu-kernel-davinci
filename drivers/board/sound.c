@@ -328,7 +328,20 @@ command(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const
 #define TDM                     ((uint32_t)hakios_board()->speaker.tdm)
 #define MI2S_PORT               0x1000u         /* AFE_PORT_ID_PRIMARY_MI2S_RX */
 #define MI2S_CLOCK_IBIT         0x100u          /* Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT */
-#define MI2S_BITS               16              /* the amplifier's I2S: 16 bits, 2 channels, 48 kHz: 1.536 MHz */
+/*
+ * The amplifier's I2S on the wire: 24-bit samples in 32-bit slots, 2 channels, 48 kHz, so a bit clock of 48000 x 2 x 32 =
+ * 3.072 MHz -- what Android has on this phone's primary MI2S, found from the amplifier's registers and from its vendor's
+ * driver (techpack/audio/asoc/codecs/tfa98xx/src/tfa_dsp.c, tfa_dev_start): for an ALSA stream of 24 or 32 bits it writes
+ * TDMNBCK=2 (64 clocks to the frame), TDMSLLN=31 (32-bit slots) and TDMSSIZE=31 (32-bit samples), for 16 bits 0, 15 and 15;
+ * Android's trace read exactly the first three (registers 0x20 = 0x2890, 0x21 = 0xc1f1, 0x22 = 0x047c), so its machine
+ * driver (sm6150.c, mixer path format S24_LE) ran the port with bit_width 24 and the bit clock at rate x 2 x 32
+ * (get_mi2s_bits_per_sample() is 32 for every format but S16_LE). AFE_PARAM_ID_I2S_CONFIG's bit_width is the slot's
+ * sample width (16 or 24: msm-dai-q6-v2.c sets nothing else), the clock is set apart by AFE_PARAM_ID_CLOCK_SET, and the
+ * amplifier's own set-up (fw/tfa9874.seq [setup]) expects this wire. The ASM stream stays 16-bit; the DSP's matrix widens
+ * it, and the samples are still turned down to at most -50 dBFS first.
+ */
+#define MI2S_BITS               24              /* AFE_PARAM_ID_I2S_CONFIG bit_width */
+#define MI2S_SLOT_BITS          32              /* bits a channel takes on the wire: the bit clock is RATE x 2 x this = 3.072 MHz */
 #define MI2S_CLOCK_ATTRIBUTE    1               /* ..._COUPLE_NO; sound_clk_attr=N: another attribute of the MI2S bit clock, for a try */
 #define PORT                    (mi2s ? MI2S_PORT : 0x9000u + 0x10u * TDM)         /* *_TDM_RX_0 */
 #define GROUP                   (PORT + 0x100u)                 /* *_TDM_RX */
@@ -374,6 +387,16 @@ struct afe_i2s_cfg {
 	uint16_t data_format, reserved;
 } __attribute__((packed));
 _Static_assert(sizeof(struct afe_i2s_cfg) == 20, "afe_param_id_i2s_cfg is 20 bytes");
+/*
+ * The MI2S wire and the amplifier's own set-up must agree, or the amplifier takes its samples from the wrong bits: fw/tfa9874.seq
+ * [setup] writes TDMNBCK=2 (64 bit clocks to the frame), TDMSLLN=31 and TDMSSIZE=31 (32-bit slots), and [check] refuses any
+ * other value in 0x20..0x22. So this side is pinned to 2 slots of 32 clocks at 48 kHz (3.072 MHz) with the sample (24 bits)
+ * that fills it as Android's did (24 bits: Qualcomm's machine driver pairs a 3.072 MHz clock only with 24 or 32-bit formats,
+ * and with 16 bits the DSP would frame the port at 32 clocks, half what the amplifier counts): a change here without the
+ * script's three lines (and [check]'s) does not compile.
+ */
+_Static_assert(MI2S_SLOT_BITS == 32 && RATE * MI2S_SLOT_BITS * 2 == 3072000, "the MI2S wire is what fw/tfa9874.seq [setup] sets the amplifier to");
+_Static_assert(MI2S_BITS == 24, "24-bit samples in the 32-bit slots, as Android's port and fw/tfa9874.seq [setup]");
 
 struct afe_group_enable {
 	uint16_t group, enable;
@@ -435,9 +458,9 @@ afe_clock(bool on)
 
 	if (mi2s) {
 		clock.id = MI2S_CLOCK_IBIT;
-		clock.hz = RATE * MI2S_BITS * 2;
+		clock.hz = RATE * MI2S_SLOT_BITS * 2;
 		clock.attribute = (uint16_t)mi2s_clock_attribute;
-		return afe_service_param(on ? "the MI2S bit clock at 1.536 MHz, on" : "the MI2S bit clock, off", AFE_MODULE_CLOCK_SET,
+		return afe_service_param(on ? "the MI2S bit clock at 3.072 MHz, on" : "the MI2S bit clock, off", AFE_MODULE_CLOCK_SET,
 		           AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
 	}
 	return afe_service_param(on ? "the TDM bit clock at 3.072 MHz, on" : "the TDM bit clock, off", AFE_MODULE_CLOCK_SET,
@@ -466,14 +489,14 @@ afe_on(void)
 			                   .mono_stereo = 1 /* stereo */, .ws_source = 1 /* ours: the SoC is the master */,
 			                   .data_format = 0 /* linear PCM */ };
 
-		say("sound: the amplifier's MI2S interface: the primary, port %#x, its bit clock %#x, data line 0, 48 kHz, 16 bits\n",
+		say("sound: the amplifier's MI2S interface: the primary, port %#x, its bit clock %#x, data line 0, 48 kHz, 24 bits in 32-bit slots\n",
 		    PORT, MI2S_CLOCK_IBIT);
 		announce("the DSP is asked for the MI2S interface's bit clock, the port and its start (AFE)");
 		clock_on = afe_clock(true);
 		if (!clock_on) {
 			return false;
 		}
-		if (!afe_port_param("the port: 2 channels of 16 bits at 48 kHz, I2S master, data line 0", AFE_MODULE_AUDIO_DEV_INTERFACE,
+		if (!afe_port_param("the port: 2 channels of 24 bits (32-bit slots) at 48 kHz, I2S master, data line 0", AFE_MODULE_AUDIO_DEV_INTERFACE,
 		    AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s))) {
 			return false;
 		}
@@ -815,7 +838,7 @@ hakios_audio_dsp_memory_put(void)
 #define ADM_PATH_PLAYBACK                       1
 #define ADM_MATRIX_AUDIO_RX                     0
 #define ADM_TOPOLOGY_NONE                       0x00010312u
-#define ADM_BITS                                (mi2s ? 16 : 24)
+#define ADM_BITS                                24      /* (the MI2S port too: MI2S_BITS) */
 
 #define ASM_CMD_SHARED_MEM_MAP_REGIONS          0x00010d92u
 #define ASM_CMDRSP_SHARED_MEM_MAP_REGIONS       0x00010d93u

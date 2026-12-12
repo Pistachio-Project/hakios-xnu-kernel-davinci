@@ -23,22 +23,33 @@
  *   id    REG MASK VALUE            the chip answers: REG & MASK == VALUE (default: 0x03 0x00ff 0x0074)
  *   vol   REG MASK SHIFT UNIT       the volume field: bits MASK of REG, a field at SHIFT, each step UNIT eighths of a dB
  *                                   of attenuation, the field's own maximum the most (muted or as quiet as it goes)
- *   [prepare] [check] [start] [stop] [ok]   the sections ([stop] is required; [check] and [ok] may only read)
+ *   [prepare] [setup] [check] [start] [stop] [ok]   the sections ([stop] is required; [check] and [ok] may only read)
  *   w REG VALUE                     write a register
- *   m REG MASK VALUE                read, change the bits of MASK to VALUE, write
+ *   m REG MASK VALUE                read, change the bits of MASK to VALUE, write ("set" is the same line: set REG MASK VALUE)
+ *   key REG_READ XOR REG_WRITE      read REG_READ, write REG_WRITE with it xor XOR: NXP's key 1 (read 0xfb, xor 0x5a, write 0xa0)
  *   wait MS
  *   expect REG MASK VALUE [MS]      read (again every ms for up to MS) until REG & MASK == VALUE, else a failure
  *
- * [check] runs right after [prepare], before anything is powered up, and holds only "expect" lines (the parser refuses a
+ * [setup] runs right after [prepare] and before [check], with the chip still powered down: the set-up the vendor's driver
+ * gives the chip on its first start after a reset, which no trace of Android playing could show (the trace was taken
+ * long after the phone's boot, with the chip already set up: it saw only the warm starts). It is the sequence of NXP's
+ * driver for a TFA2-family chip without a DSP program (tfa_dsp.c tfaRunStartup(): tfa98xx_init -> the chip-specific
+ * tfa9874_specific(), the container's device list, its profile's register lines, then MANSCONF "I2C configured" last
+ * before PWDN is cleared -- which is [start]'s first write), from the reference kernel's sources and the phone's own
+ * tfa98xx.cnt. It begins with "expect 0x03 0xffff 0x0c74": the tuning is for that one silicon revision, and on another
+ * the script stops there, before any write (the reset pin goes high: [setup] is not run on a chip nobody has looked up
+ * the tuning of). Every line is logged as the others are, and an I2C error stops it with the chip put into reset. Boot-arg
+ * tfa_setup=0 leaves [setup] out (the chip then stays in its power-on state, which [check] refuses unless it is left out as well).
+ *
+ * [check] runs right after [setup], before anything is powered up, and holds only "expect" lines (the parser refuses a
  * write there): the registers Android read just before it powered the amplifier up, with the values they had then
  * (tools/tfa-trace2seq.py takes them from the trace: 0x01 = 0x0004, 0x20..0x22 = 0x2890 0xc1f1 0x047c, 0xf0, 0xf5). Our
  * kernel boots without Android's driver ever running, so the chip is in its power-on state after our reset, and the
- * vendor container's set-up writes (the audio format, which slot is the speaker's) were not in the trace, which was taken
- * while sounds played on a phone that had started long before. If any of those registers differs from Android's, the
- * chip would be powered up with a format nobody has checked: an I2S read one bit late turns a -50 dBFS sample into
- * nearly full-scale noise. So a difference is a failure: the reset pin goes high and the log says which register read
- * what (the next script then needs those writes, from a trace of the phone's boot). Boot-arg tfa_check=0 skips [check]
- * (the old path, for a run that has decided the difference is harmless).
+ * set-up writes ([setup]: the audio format, which slot is the speaker's, the tuning) were not in the trace. After [setup]
+ * the chip must read as Android's did; if any of those registers differs, the chip would be powered up with a format
+ * nobody has checked: an I2S read one bit late turns a -50 dBFS sample into nearly full-scale noise. So a difference is a
+ * failure: the reset pin goes high and the log says which register read what. Boot-arg tfa_check=0 skips [check] (the old
+ * path, for a run that has decided the difference is harmless).
  *
  * [prepare] runs after a reset, with the chip powered down and its output muted; [start] only while the I2S clock runs
  * (it powers the amplifier up) and must leave the volume field alone; [stop] powers it down (run on any failure, best
@@ -61,12 +72,13 @@
 #define TFA_IRQ                 56
 #define TFA_REVISION            0x03
 #define TFA_MIN_BELOW           240             /* eighths of a dB: never louder than 30 dB under the volume field's zero */
-#define TFA_MAX_OPS             192
+#define TFA_MAX_OPS             256
 #define TFA_FADE_STEP           48              /* eighths of a dB a fade step (6 dB), as the Awinic's */
 
-enum tfa_kind { TFA_W, TFA_M, TFA_WAIT, TFA_EXPECT };
-enum tfa_section { TFA_NONE, TFA_PREPARE, TFA_START, TFA_STOP, TFA_OK, TFA_CHECK, TFA_SECTIONS };
+enum tfa_kind { TFA_W, TFA_M, TFA_WAIT, TFA_EXPECT, TFA_KEY };
+enum tfa_section { TFA_NONE, TFA_PREPARE, TFA_START, TFA_STOP, TFA_OK, TFA_CHECK, TFA_SETUP, TFA_SECTIONS };
 
+/* (a "key" op: reg is the register read, value what it is xor-ed with, mask the register the result is written to) */
 struct tfa_op {
 	uint8_t kind, reg;
 	uint16_t mask, value, ms;
@@ -203,7 +215,7 @@ tfa_parse(const uint8_t *data, uint64_t size)
 			continue;
 		}
 		if (w[0][0] == '[') {
-			static const char *const names[TFA_SECTIONS] = { "", "[prepare]", "[start]", "[stop]", "[ok]", "[check]" };
+			static const char *const names[TFA_SECTIONS] = { "", "[prepare]", "[start]", "[stop]", "[ok]", "[check]", "[setup]" };
 
 			now = TFA_NONE;
 			for (unsigned s = 1; s < TFA_SECTIONS; s++) {
@@ -248,11 +260,16 @@ tfa_parse(const uint8_t *data, uint64_t size)
 			op->kind = TFA_W;
 			op->reg = (uint8_t)tfa_number(w[1]);
 			op->value = (uint16_t)tfa_number(w[2]);
-		} else if (strcmp(w[0], "m") == 0 && n == 4) {
+		} else if ((strcmp(w[0], "m") == 0 || strcmp(w[0], "set") == 0) && n == 4) {
 			op->kind = TFA_M;
 			op->reg = (uint8_t)tfa_number(w[1]);
 			op->mask = (uint16_t)tfa_number(w[2]);
 			op->value = (uint16_t)tfa_number(w[3]);
+		} else if (strcmp(w[0], "key") == 0 && n == 4) {
+			op->kind = TFA_KEY;
+			op->reg = (uint8_t)tfa_number(w[1]);
+			op->value = (uint16_t)tfa_number(w[2]);
+			op->mask = (uint8_t)tfa_number(w[3]);
 		} else if (strcmp(w[0], "wait") == 0 && n == 2) {
 			op->kind = TFA_WAIT;
 			op->ms = (uint16_t)tfa_number(w[1]);
@@ -266,7 +283,7 @@ tfa_parse(const uint8_t *data, uint64_t size)
 			say("speaker: tfa9874.seq line %u: %s: not understood\n", lineno, w[0]);
 			return false;
 		}
-		if ((now == TFA_CHECK || now == TFA_OK) && (op->kind == TFA_W || op->kind == TFA_M)) {
+		if ((now == TFA_CHECK || now == TFA_OK) && (op->kind == TFA_W || op->kind == TFA_M || op->kind == TFA_KEY)) {
 			/* (these two are reads only: [check] decides whether anything may be written, [ok] is run while it plays) */
 			say("speaker: tfa9874.seq line %u: a write in [check] or [ok], which may only read\n", lineno);
 			return false;
@@ -282,8 +299,8 @@ tfa_parse(const uint8_t *data, uint64_t size)
 		say("speaker: tfa9874.seq has no [stop] section: the amplifier is not started without a way to stop it\n");
 		return false;
 	}
-	say("speaker: tfa9874.seq: %u lines (prepare %u, check %u, start %u, stop %u, ok %u), volume field %s\n", tfa.count,
-	    tfa.section[TFA_PREPARE].count, tfa.section[TFA_CHECK].count, tfa.section[TFA_START].count, tfa.section[TFA_STOP].count,
+	say("speaker: tfa9874.seq: %u lines (prepare %u, setup %u, check %u, start %u, stop %u, ok %u), volume field %s\n", tfa.count,
+	    tfa.section[TFA_PREPARE].count, tfa.section[TFA_SETUP].count, tfa.section[TFA_CHECK].count, tfa.section[TFA_START].count, tfa.section[TFA_STOP].count,
 	    tfa.section[TFA_OK].count,
 	    tfa.have_vol ? "given" : "NOT GIVEN (the amplifier then runs at the level the script leaves)");
 	return true;
@@ -309,6 +326,11 @@ tfa_run(enum tfa_section s, bool all)
 			good = tfa_get(op->reg, &value) && tfa_put(op->reg, (uint16_t)((value & ~op->mask) | (op->value & op->mask)));
 			say("speaker: tfa9874: change 0x%02x (was 0x%04x) bits 0x%04x to 0x%04x%s\n", op->reg, value, op->mask, op->value,
 			    good ? "" : ": NOBODY ANSWERED");
+			break;
+		case TFA_KEY:
+			good = tfa_get(op->reg, &value) && tfa_put((uint8_t)op->mask, (uint16_t)(value ^ op->value));
+			say("speaker: tfa9874: key: register 0x%02x reads 0x%04x, write 0x%02x = 0x%04x%s\n", op->reg, value, (uint8_t)op->mask,
+			    (uint16_t)(value ^ op->value), good ? "" : ": NOBODY ANSWERED");
 			break;
 		case TFA_WAIT:
 			wait_ms(op->ms);
@@ -397,6 +419,23 @@ tfa_prepare(const uint8_t *script, uint64_t size)
 	    !tfa_field_write((uint32_t)tfa.vol_mask >> tfa.vol_shift)) {
 		tfa_down("[prepare] failed");
 		return false;
+	}
+	{
+		uint32_t setup = 1;
+
+		PE_parse_boot_argn("tfa_setup", &setup, sizeof(setup));
+		if (setup == 0) {
+			say("speaker: tfa_setup=0: [setup] (%u lines) left out: the chip stays as the reset left it\n",
+			    tfa.section[TFA_SETUP].count);
+		} else if (tfa.section[TFA_SETUP].count == 0) {
+			say("speaker: the script has no [setup]: the chip stays as the reset left it\n");
+		} else if (!tfa_run(TFA_SETUP, false)) {
+			/* (stopped at the first line that failed: an I2C error, or the revision not the one the tuning is for) */
+			tfa_down("[setup] failed: the chip is not set up, or is not the revision the set-up is for");
+			return false;
+		} else {
+			say("speaker: [setup] done (%u lines): the chip is configured, still powered down\n", tfa.section[TFA_SETUP].count);
+		}
 	}
 	{
 		uint32_t check = 1;

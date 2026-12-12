@@ -45,7 +45,7 @@ T:	workbench/mic_driver_test.c
 T:	workbench/adsp_driver_test.c
 T:	workbench/guard_test.c
 D:	Documentation/drivers.md
-K:	speaker-aw88261, mic-wcd938x, adsp, adsp-sm7150; sound=, adsp=, audio_tone=, tfa_check=
+K:	speaker-aw88261, mic-wcd938x, adsp, adsp-sm7150; sound=, adsp=, audio_tone=, tfa_check=, tfa_setup=
 
 BACKLIGHT AND BRIGHTNESS
 F:	drivers/board/backlight.c
