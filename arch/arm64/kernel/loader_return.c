@@ -31,7 +31,10 @@
 /*
  * The console log handed back to the loader. A long session writes more than fits, and both
  * ends matter: the start of the boot is kept as it is, and of everything after it the most
- * recent part (a ring: 768 KB, about ten seconds of a session); room is left for what is appended on the way out (the wait profiler's
+ * recent part (a ring: 768 KB; the stock daemons' chatter fills it in a few minutes of a hands-on session, the boot's
+ * in under 90 s). The loader stages 2 MB for the host and no more, so a long run is kept whole on the HOST: ./bench fetches
+ * the log every BENCH_FOLLOW seconds and tools/logmerge.py joins the snapshots (and the final log) by their overlap; this
+ * ring has to outlast the gap between two fetches, nothing else. Room is left for what is appended on the way out (the wait profiler's
  * own lines, the kept lines, the kernel message buffer, a panic's text). loader_log_linearize() puts the pieces in order before returning.
  */
 /* (the loader stages 2 MB: its own log, at most 32 KB, and this one) */

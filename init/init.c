@@ -366,17 +366,27 @@ mode_string(unsigned mode, char *out)
 	out[10] = 0;
 }
 
-/* ls -lR; returns the number of entries seen, or -1 */
+/*
+ * ls -lR; returns the number of entries seen, or -1. Directories, links and devices are listed; the regular files are
+ * counted, one line a directory, because the list of this image was 600 lines, 40 KB of the log's first 256 KB.
+ * image_ls=1 lists every regular file (as it did before).
+ */
 static int
 list_tree(const char *path, int depth)
 {
 	static char buf[8192];          /* one directory at a time: the contents are copied out before recursing */
+	static int list_files = -1;
 	char names[32][64];
-	int count = 0, subdirs = 0, total = 0;
+	int count = 0, subdirs = 0, total = 0, quiet_files = 0;
 	off_t position = 0;
 	ssize_t n;
 	int fd = open(path, O_RDONLY | O_DIRECTORY, 0);
 
+	if (list_files < 0) {
+		const char *all = boot_arg("image_ls");
+
+		list_files = all != NULL && strcmp(all, "0") != 0;
+	}
 	if (fd < 0) {
 		printf("  %s: %s\n", path, strerror(errno));
 		return -1;
@@ -409,6 +419,11 @@ list_tree(const char *path, int depth)
 				return -1;
 			}
 			mode_string(st.st_mode, mode);
+			if (!list_files && (st.st_mode & S_IFMT) == S_IFREG) {
+				quiet_files++;
+				count++;
+				continue;
+			}
 			printf("  %s %2u %8lld %s", mode, st.st_nlink, st.st_size, full);
 			if ((st.st_mode & S_IFMT) == S_IFLNK) {
 				ssize_t t = readlink(full, target, sizeof(target) - 1);
@@ -426,6 +441,9 @@ list_tree(const char *path, int depth)
 	close(fd);
 	if (n < 0) {
 		return -1;
+	}
+	if (quiet_files > 0) {
+		printf("  %s: %d regular files (image_ls=1 lists them)\n", path, quiet_files);
 	}
 	total = count;
 	for (int i = 0; i < subdirs; i++) {

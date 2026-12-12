@@ -151,6 +151,8 @@ static uint32_t g_events_second;
 
 static uint32_t g_ev_dump;       /* boot-arg mpss_dump=N: the event ring every N seconds */
 static uint32_t g_ev_log;        /* boot-arg mpss_log=1: every event in the kernel's log as well */
+static uint32_t g_glink_trace;   /* boot-arg glink_trace=1: a line for every data packet of the modem's link and every QRTR packet in it (default: the first 16 packets, then a count) */
+static uint32_t g_glink_data_seen;
 static uint32_t g_wifi_ps = 1;   /* boot-arg wifi_ps=0: the station's power save stays off (as before 2026-11-20) */
 
 static void
@@ -1261,7 +1263,14 @@ rmtfs_read_partition_file(const char *name, off_t offset, void *buffer, int leng
 	snprintf(path, sizeof(path), RMTFS_DIRECTORY "%s", name);
 	error = vnode_open(path, FREAD, 0, 0, &vnode, context);
 	if (error != 0) {
-		hakios_say("SWEET RMTFS: cannot open '%s' (error %d)\n", path, error);
+		/* (said once for a file in a row: a 2 MB read of one that is not there came here for each of its 512 chunks of 4 KB,
+		 * 31 KB of the log's first 256 KB; rmtfs_rw's one line at the end of the read counts them) */
+		static char said_path[64];
+
+		if (strcmp(said_path, path) != 0) {
+			strlcpy(said_path, path, sizeof(said_path));
+			hakios_say("SWEET RMTFS: cannot open '%s' (error %d)\n", path, error);
+		}
 		return error;
 	}
 	error = vn_rdwr(UIO_READ, vnode, (caddr_t)buffer, length, offset, UIO_SYSSPACE, 0,
@@ -1479,13 +1488,17 @@ sweet_rmtfs_handle_qmi(struct sweet_glink_channel *ch, const struct qrtr_hdr_v1 
 				uint32_t left = nbytes;
 				uint32_t cur_boff = buf_off;
 				off_t cur_foff = foff;
+				uint32_t failed_chunks = 0, first_error = 0;
+				off_t first_failed_foff = 0;
 				while (left > 0 && cur_boff < RMTFS_BUFF_SIZE) {
 					uint32_t chunk = MIN(left, (uint32_t)sizeof(temp));
 					chunk = MIN(chunk, (uint32_t)(RMTFS_BUFF_SIZE - cur_boff));
 					int r = rmtfs_read_partition_file(fname, cur_foff, temp, chunk);
 					if (r != 0) {
-						hakios_say("SWEET RMTFS: ERROR reading %s at foff %#llx (err %d)\n", fname, cur_foff, r);
-						note("[RMTFS ERR %s r%d]", fname, r);
+						if (failed_chunks++ == 0) {
+							first_failed_foff = cur_foff;
+							first_error = (uint32_t)r;
+						}
 						memset(temp, 0, chunk);
 					} else if (cur_foff == 0) {
 						uint32_t w0 = *(uint32_t *)temp;
@@ -1498,6 +1511,12 @@ sweet_rmtfs_handle_qmi(struct sweet_glink_channel *ch, const struct qrtr_hdr_v1 
 					left -= chunk;
 					cur_foff += chunk;
 					cur_boff += chunk;
+				}
+				if (failed_chunks != 0) {
+					/* one line for the entry, not one for each 4 KB chunk (514 lines, 30 KB, for a missing fsg.img) */
+					hakios_say("SWEET RMTFS: ERROR reading %s: %u chunks of 4 KB failed, read as zeros, the first at foff %#llx (err %d)\n",
+					    fname, failed_chunks, first_failed_foff, (int)first_error);
+					note("[RMTFS ERR %s x%u r%d]", fname, failed_chunks, (int)first_error);
 				}
 			}
 			__asm__ volatile ("dsb sy" ::: "memory");
@@ -8031,8 +8050,16 @@ sweet_glink_poll(void)
 			struct sweet_glink_channel *ch = sweet_glink_find_by_lcid(&g_glink, tdata.lcid);
 			if (ch) ch->rx_count++;
 
-			hakios_say("SWEET GLINK RX DATA: lcid %u, riid %u, chunk %u, left %u\n",
-			    tdata.lcid, tdata.riid, tdata.chunk_size, tdata.left_size);
+			/* a line for each of the first 16 packets, then one in 256 (a count); glink_trace=1: all of them */
+			uint32_t seen = g_glink_data_seen++;
+			bool trace = g_glink_trace != 0 || seen < 16;
+
+			if (trace) {
+				hakios_say("SWEET GLINK RX DATA: lcid %u, riid %u, chunk %u, left %u\n",
+				    tdata.lcid, tdata.riid, tdata.chunk_size, tdata.left_size);
+			} else if (seen % 256 == 0) {
+				hakios_say("SWEET GLINK RX DATA: %u packets so far, a line for each with glink_trace=1\n", seen);
+			}
 			note("[GLINK DATA l%u sz %u]", tdata.lcid, tdata.chunk_size);
 			sweet_glink_rx_advance(&g_glink, data_pkt_sz);
 
@@ -8050,9 +8077,11 @@ sweet_glink_poll(void)
 				uint32_t qtype = qhdr->type;
 				uint32_t *w = (uint32_t *)payload;
 				uint32_t nw = MIN(tdata.chunk_size / 4, 13);
-				hakios_say("SWEET QRTR: type %u (sz %u) words:", qtype, tdata.chunk_size);
-				for (uint32_t wi = 0; wi < nw; wi++) hakios_say(" %#x", w[wi]);
-				hakios_say("\n");
+				if (trace) {
+					hakios_say("SWEET QRTR: type %u (sz %u) words:", qtype, tdata.chunk_size);
+					for (uint32_t wi = 0; wi < nw; wi++) hakios_say(" %#x", w[wi]);
+					hakios_say("\n");
+				}
 
 				if (qtype == QRTR_TYPE_HELLO) {
 					hakios_say("SWEET QRTR: received HELLO from node %u! Replying with HELLO (src 1)\n", qhdr->src_node_id);
@@ -8471,6 +8500,7 @@ hakios_mpss_sm7150_start(void)
 	started = true;
 	PE_parse_boot_argn("wlanprobe", &g_wlan_probe, sizeof(g_wlan_probe));
 	PE_parse_boot_argn("mpss_log", &g_ev_log, sizeof(g_ev_log));
+	PE_parse_boot_argn("glink_trace", &g_glink_trace, sizeof(g_glink_trace));
 	PE_parse_boot_argn("wifi_ps", &g_wifi_ps, sizeof(g_wifi_ps));
 	PE_parse_boot_argn("modem_lpm", &g_modem_lpm, sizeof(g_modem_lpm));
 	PE_parse_boot_argn("wlan_kdhcp", &g_kdhcp, sizeof(g_kdhcp));
