@@ -1032,7 +1032,8 @@ static int host_rtc_offset_known;
  * built in (fs/hfs, Apple's hfs-627.100.6), mounted read-write on /private/var instead of the memory filesystem, so
  * that what Darwin keeps there is there at the next boot and its room is the window's ~12 GiB, not a share of the RAM.
  * Journaled: a reset in the middle of a write finds the volume whole at the next mount (the journal is replayed by
- * hfs_mount). Default: not set, nothing changes -- the memory filesystem and var_store as before.
+ * hfs_mount). Default: with var_hfs not given, ufs_darwin_data when its block 0 holds an HFS Plus/HFSX header (see
+ * mount_data_volume), else the memory filesystem and var_store as before; var_hfs=0 or var_hfs=none always means the latter.
  *
  * It never takes the boot down: if the mount fails for any reason (no such node, the node is read only or not there
  * because ufs_data_node=0, no volume on it yet, a volume the kernel cannot make sense of) the reason is logged and
@@ -1167,8 +1168,33 @@ mount_data_volume(void)
 		int flags, journal_tbuffer_size, journal_flags, journal_disable;
 	} args;
 
-	if (arg == NULL) {
+	/*
+	 * Default (no var_hfs= given): the data volume on the flash is the boot setup. var_hfs=0 or var_hfs=none forces the
+	 * memory filesystem and var_store as before the default existed (the old path); var_hfs=NODE names another node.
+	 * With nothing given, ufs_darwin_data is chosen only when it is there AND its block 0 holds an HFS Plus (byte 1024:
+	 * 'H+') or HFSX ('HX') volume header: a phone with no volume on the window (or no flash driver, no node) keeps the
+	 * memory filesystem and var_store exactly as before, so this default can never take a boot down. Block 0 is read
+	 * as 4096 bytes from the raw node (one block of the window), through the driver's read path only.
+	 */
+	if (arg != NULL && (strcmp(arg, "0") == 0 || strcmp(arg, "none") == 0)) {
+		printf("  var_hfs=%s: the memory filesystem on /private/var, var_store as before\n", arg);
 		return 0;
+	}
+	if (arg == NULL) {
+		static unsigned char head[4096];
+		int fd = open("/dev/rufs_darwin_data", O_RDONLY, 0);
+		ssize_t got = fd >= 0 ? read(fd, head, sizeof(head)) : -1;
+
+		if (fd >= 0) {
+			close(fd);
+		}
+		if (got < 1026 || head[1024] != 'H' || (head[1025] != '+' && head[1025] != 'X')) {
+			printf("  var_hfs not given and the data window has no HFS Plus volume (%s): the memory filesystem\n",
+			    got < 0 ? strerror(errno) : "no 'H+'/'HX' header at byte 1024");
+			return 0;
+		}
+		printf("  var_hfs not given: the data window holds an HFS Plus volume: it is the default (var_hfs=0 turns it off)\n");
+		arg = "ufs_darwin_data";
 	}
 	if (strlen(arg) < sizeof(name_copy)) {
 		strcpy(name_copy, arg);
@@ -1859,6 +1885,163 @@ bplist_drop_old_date(unsigned char *data, size_t len, const char *key, long *whe
 	return (long)(len - delta);
 }
 
+/*
+ * ---- jobs the system volume still lists, turned off from /private/var ----
+ *
+ * On Darwin 27 launchd takes its jobs from the system volume's job cache, which is built when the image is made:
+ * the system on the flash (v7, 2026-12-11) was made with com.apple.locationd in it, so the DENY list of mkjobs.py
+ * only reaches the next image. locationd is on-demand (MachServices only), and chronod's CLLocationManager starts
+ * it; here it spins in a yield loop and keeps one A76 busy the whole session (about 4.2 s of every 5 s in
+ * logs/142226), and crashes with SIGBUS now and then. This phone has no GNSS, Wi-Fi location or motion sensors for
+ * it to report, and every Darwin 27 image up to v6 ran without it.
+ *
+ * launchd keeps the jobs turned off with `launchctl disable` in /private/var/db/com.apple.xpc.launchd/
+ * disabled.plist, read when it starts; with /private/var on the flash that file lasts, so writing it before launchd
+ * runs turns locationd off without writing the system volume. When launchd's own file is there already, our key is
+ * added to its dict (an XML plist only; a key launchctl set either way is left alone); launchd_off=0 takes it out.
+ */
+#define LAUNCHD_DISABLED_DIR "/private/var/db/com.apple.xpc.launchd"
+#define LAUNCHD_DISABLED     LAUNCHD_DISABLED_DIR "/disabled.plist"
+
+static const char launchd_disabled_plist[] =
+	"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+	"<plist version=\"1.0\">\n"
+	"<dict>\n"
+	"\t<key>com.apple.locationd</key>\n"
+	"\t<true/>\n"
+	"</dict>\n"
+	"</plist>\n";
+
+/* (the key we add, and where: launchd's own file is XML, a dict of label -> true/false) */
+static const char launchd_off_entry[] = "\t<key>com.apple.locationd</key>\n\t<true/>\n";
+#define LAUNCHD_DISABLED_MAX 16384
+
+static const char *
+find_text(const char *hay, size_t len, const char *needle)
+{
+	size_t n = strlen(needle);
+
+	for (size_t i = 0; n <= len && i <= len - n; i++) {
+		if (memcmp(hay + i, needle, n) == 0) {
+			return hay + i;
+		}
+	}
+	return NULL;
+}
+
+static int
+launchd_disabled_write(const char *data, size_t len)
+{
+	const char *tmp = LAUNCHD_DISABLED ".hakios";
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	ssize_t n;
+
+	if (fd < 0) {
+		return -1;
+	}
+	n = write(fd, data, len);
+	close(fd);
+	if (n != (ssize_t)len || rename(tmp, LAUNCHD_DISABLED) != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	return 0;
+}
+
+static void
+launchd_jobs_off(void)
+{
+	static char have[LAUNCHD_DISABLED_MAX + 1], out[LAUNCHD_DISABLED_MAX + sizeof(launchd_off_entry)];
+	const char *arg = boot_arg("launchd_off");
+	int off = !(arg != NULL && strcmp(arg, "0") == 0);
+	const char *at;
+	struct stat st;
+	ssize_t got = 0, n;
+	size_t head;
+	int fd;
+
+	if (lstat(LAUNCHD_DISABLED, &st) != 0) {
+		if (!off) {
+			return;
+		}
+		if (lstat(VAR_HFS_FLAG, &st) != 0) {
+			printf("init: launchd_off: /private/var is not kept between boots: locationd left on\n");
+			return;
+		}
+		mkdir(LAUNCHD_DISABLED_DIR, 0755);
+		if (launchd_disabled_write(launchd_disabled_plist, sizeof(launchd_disabled_plist) - 1) != 0) {
+			printf("init: launchd_off: %s: %s\n", LAUNCHD_DISABLED, strerror(errno));
+			return;
+		}
+		printf("init: launchd_off: %s written: com.apple.locationd turned off (launchd_off=0 turns it back on)\n",
+		    LAUNCHD_DISABLED);
+		return;
+	}
+	/* launchd's own file is there: add our key to it, or (launchd_off=0) take ours out again */
+	if ((st.st_mode & S_IFMT) != S_IFREG || st.st_size > LAUNCHD_DISABLED_MAX) {
+		printf("init: launchd_off: %s: not a plain file of at most %d bytes: left alone\n", LAUNCHD_DISABLED,
+		    LAUNCHD_DISABLED_MAX);
+		return;
+	}
+	fd = open(LAUNCHD_DISABLED, O_RDONLY, 0);
+	if (fd < 0) {
+		printf("init: launchd_off: %s: %s\n", LAUNCHD_DISABLED, strerror(errno));
+		return;
+	}
+	while (got < LAUNCHD_DISABLED_MAX && (n = read(fd, have + got, (size_t)(LAUNCHD_DISABLED_MAX - got))) > 0) {
+		got += n;
+	}
+	close(fd);
+	have[got] = 0;
+	if (got < 6 || memcmp(have, "<?xml", 5) != 0) {
+		printf("init: launchd_off: %s is not an XML plist (%ld bytes, '%.8s'): left alone\n", LAUNCHD_DISABLED,
+		    (long)got, have);
+		return;
+	}
+	at = find_text(have, (size_t)got, launchd_off_entry);
+	if (!off) {
+		if (at == NULL) {
+			return;
+		}
+		head = (size_t)(at - have);
+		memcpy(out, have, head);
+		memcpy(out + head, at + strlen(launchd_off_entry), (size_t)got - head - strlen(launchd_off_entry));
+		if (launchd_disabled_write(out, (size_t)got - strlen(launchd_off_entry)) == 0) {
+			printf("init: launchd_off=0: com.apple.locationd taken out of %s\n", LAUNCHD_DISABLED);
+		}
+		return;
+	}
+	if (at != NULL) {
+		printf("init: launchd_off: com.apple.locationd is off in %s already\n", LAUNCHD_DISABLED);
+		return;
+	}
+	if (find_text(have, (size_t)got, "<key>com.apple.locationd</key>") != NULL) {
+		printf("init: launchd_off: %s names com.apple.locationd already (launchctl's own choice): left alone\n",
+		    LAUNCHD_DISABLED);
+		return;
+	}
+	/* before the last </dict> (the top dict's end) */
+	at = NULL;
+	for (const char *p = have; (p = find_text(p, (size_t)(have + got - p), "</dict>")) != NULL; p++) {
+		at = p;
+	}
+	if (at == NULL) {
+		printf("init: launchd_off: %s has no </dict>: left alone\n", LAUNCHD_DISABLED);
+		return;
+	}
+	head = (size_t)(at - have);
+	memcpy(out, have, head);
+	memcpy(out + head, launchd_off_entry, strlen(launchd_off_entry));
+	memcpy(out + head + strlen(launchd_off_entry), at, (size_t)got - head);
+	if (launchd_disabled_write(out, (size_t)got + strlen(launchd_off_entry)) != 0) {
+		printf("init: launchd_off: %s: %s\n", LAUNCHD_DISABLED, strerror(errno));
+		return;
+	}
+	printf("init: launchd_off: com.apple.locationd added to launchd's %s (%ld bytes before; launchd_off=0 takes it out)\n",
+	    LAUNCHD_DISABLED, (long)got);
+}
+
 static void
 forget_old_modulation(void)
 {
@@ -2487,6 +2670,7 @@ main(int argc, char **argv, char **envp)
 	clock_floor();
 	clock_rtc();
 	forget_old_modulation();
+	launchd_jobs_off();
 	boot_arg_preferences();
 	test_files();
 	test_writable();

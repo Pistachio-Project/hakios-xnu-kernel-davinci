@@ -2638,19 +2638,20 @@ main(int argc, char **argv, char **envp)
 			return 0;
 		}
 		/*
-		 * var_store_backup=0 (default 1): with /private/var the HFS Plus volume on the flash (var_hfs=NODE: init leaves
+		 * var_store_backup=1 (default 0): with /private/var the HFS Plus volume on the flash (var_hfs=NODE: init leaves
 		 * /private/var/run/.hakios_var_hfs, a file of this boot's own that no store holds) the slots are kept as a
 		 * backup of it, saved as before (at the end of the run, and every var_store_every minutes if asked), so that a
-		 * volume that is lost can be had again from the last good slot (var_store load). var_store_backup=0 turns that
-		 * off: nothing is saved, the slots keep what they hold. It changes nothing when /private/var is the memory
+		 * volume that is lost can be had again from the last good slot (var_store load). That is what var_store_backup=1
+		 * asks for; the default (0, since the data volume is the boot setup: the volume is the one copy, and each backup
+		 * save takes the controller's list out for the mailbox writes) saves nothing and the slots keep what they hold. It changes nothing when /private/var is the memory
 		 * filesystem: there the slots are the only copy and are always kept.
 		 */
-		if (boot_arg_is("var_store_backup", "0")) {
+		if (!boot_arg_is("var_store_backup", "1")) {
 			int flag = open("/private/var/run/.hakios_var_hfs", O_RDONLY, 0);
 
 			if (flag >= 0) {
 				close(flag);
-				printf("var_store: /private/var is HFS Plus on the flash and var_store_backup=0: no backup saved\n");
+				printf("var_store: /private/var is HFS Plus on the flash and var_store_backup=1 is not set: no backup saved\n");
 				return 0;
 			}
 		}
