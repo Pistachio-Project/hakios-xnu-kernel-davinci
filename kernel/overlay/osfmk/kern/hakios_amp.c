@@ -11,6 +11,7 @@
  * What a thread ran is counted when it is switched away from (sched_prim.c: hakios_amp_account), so a
  * thread that never gives up its core shows up late.
  */
+#include <kern/recount.h>
 #include <kern/kern_types.h>
 #include <kern/thread.h>
 #include <kern/task.h>
@@ -101,6 +102,130 @@ static struct { task_t task; uint16_t n[2][TH_BUCKET_SCHED_MAX]; } samp[AMP_TASK
 static uint32_t samp_ms = 10;
 static uint64_t samp_unit_us;   /* the length of a sample of the last 5 s, in us */
 
+/*
+ * Boot-arg amp_ksamp=0 turns this off (default on): what the sampler's "kernel_task" is. In logs/134554-run.log the
+ * sampler put kernel_task on the A76 pair for 1.3-2.1 s of every 5 s, during the scripted swipes and at rest after them,
+ * while the kernel threads' own run time (the ktop lines, counted at each switch) added up to 60-180 ms: the rest is
+ * not a kernel thread that ran. A sample of kernel_task is now split three ways, each by cluster:
+ *
+ *   amp: ksamp P N (irq I, not running R) E N (irq I, not running R) | tid T 'name' P n E n, ... (the 6 most sampled)
+ *
+ * irq: the processor was inside an interrupt handler (its cpu_int_state set by the IRQ entry, locore.s) -- time an
+ * interrupt took from whatever was running; not running: the processor's state was not PROCESSOR_RUNNING (on its way
+ * into or out of idle, or dispatching: the scheduler's own time, charged to the thread it switches away from). And
+ * every report, the interrupts each processor took in the 5 s (its cpu_stat.irq_ex_cnt):
+ *
+ *   amp: irqs cpu0 P N cpu1 P N cpu2 E N ...
+ *
+ * which says whether the device interrupts (GPU, display, touch, storage) land on the A76s, the cores the window
+ * server's frames are made on (gic_v3_spi_attach routes an interrupt to the processor that attaches it). Nothing more
+ * than a few loads and counters a sample; the names are found at the report, by thread id, as the ktop lines do.
+ */
+static uint32_t ksamp_on = 1;
+#define KSAMP_TIDS 32
+static struct { uint64_t tid; uint32_t n[2]; } ksamp_tid[KSAMP_TIDS];
+static uint32_t ksamp_n[2], ksamp_irq[2], ksamp_idle[2], ksamp_lost;
+static uint64_t irq_before[MAX_CPUS];
+
+static void
+ksamp_note(processor_t pr, thread_t th, unsigned int e)
+{
+	cpu_data_t *cdp = processor_to_cpu_datap(pr);
+	uint64_t tid = th->thread_id;
+	unsigned int i;
+
+	ksamp_n[e]++;
+	if (cdp != NULL && cdp->cpu_int_state != NULL) {
+		ksamp_irq[e]++;
+	}
+	if (pr->state != PROCESSOR_RUNNING) {
+		ksamp_idle[e]++;
+	}
+	for (i = 0; i < KSAMP_TIDS && ksamp_tid[i].tid != 0 && ksamp_tid[i].tid != tid; i++) {
+	}
+	if (i == KSAMP_TIDS) {
+		ksamp_lost++;
+		return;
+	}
+	ksamp_tid[i].tid = tid;
+	ksamp_tid[i].n[e]++;
+}
+
+static void
+report_ksamp(void)
+{
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	char line[300], names[6][24];
+	unsigned int order[6], shown = 0;
+	thread_t t;
+	int at;
+
+	/* the six most sampled thread ids */
+	for (unsigned int r = 0; r < 6; r++) {
+		unsigned int best = KSAMP_TIDS;
+
+		for (unsigned int i = 0; i < KSAMP_TIDS && ksamp_tid[i].tid != 0; i++) {
+			bool taken = false;
+
+			for (unsigned int k = 0; k < shown; k++) {
+				taken |= order[k] == i;
+			}
+			if (!taken && (best == KSAMP_TIDS || ksamp_tid[i].n[0] + ksamp_tid[i].n[1] > ksamp_tid[best].n[0] + ksamp_tid[best].n[1])) {
+				best = i;
+			}
+		}
+		if (best == KSAMP_TIDS) {
+			break;
+		}
+		order[shown] = best;
+		names[shown][0] = 0;
+		shown++;
+	}
+	task_lock(kernel_task);
+	queue_iterate(&kernel_task->threads, t, thread_t, task_threads) {
+		for (unsigned int k = 0; k < shown; k++) {
+			if (t->thread_id == ksamp_tid[order[k]].tid && get_bsdthread_info(t) != NULL) {
+				char nm[MAXTHREADNAMESIZE];
+
+				bzero(nm, sizeof(nm));
+				bsd_getthreadname(get_bsdthread_info(t), nm);
+				strlcpy(names[k], nm, sizeof(names[k]));
+			}
+		}
+	}
+	task_unlock(kernel_task);
+	at = snprintf(line, sizeof(line), "amp: ksamp P %u (irq %u, not running %u) E %u (irq %u, not running %u) |", ksamp_n[0], ksamp_irq[0],
+	    ksamp_idle[0], ksamp_n[1], ksamp_irq[1], ksamp_idle[1]);
+	for (unsigned int k = 0; k < shown && at < (int)sizeof(line) - 64; k++) {
+		at += snprintf(line + at, sizeof(line) - at, " tid %llu '%s' P %u E %u,", (unsigned long long)ksamp_tid[order[k]].tid, names[k],
+		    ksamp_tid[order[k]].n[0], ksamp_tid[order[k]].n[1]);
+	}
+	if (at < (int)sizeof(line) - 24) {
+		snprintf(line + at, sizeof(line) - at, " untracked %u\n", ksamp_lost);
+	} else {
+		snprintf(line + sizeof(line) - 2, 2, "\n");
+	}
+	amp_say(line);
+	bzero(ksamp_tid, sizeof(ksamp_tid));
+	ksamp_n[0] = ksamp_n[1] = ksamp_irq[0] = ksamp_irq[1] = ksamp_idle[0] = ksamp_idle[1] = ksamp_lost = 0;
+
+	at = snprintf(line, sizeof(line), "amp: irqs");
+	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && at < (int)sizeof(line) - 32; i++) {
+		cpu_data_t *cdp = cpu_datap((int)topology->cpus[i].cpu_id);
+		uint64_t c;
+
+		if (cdp == NULL) {
+			continue;
+		}
+		c = os_atomic_load(&cdp->cpu_stat.irq_ex_cnt, relaxed);
+		at += snprintf(line + at, sizeof(line) - at, " cpu%u %s %llu", topology->cpus[i].cpu_id,
+		    topology->cpus[i].cluster_type == CLUSTER_TYPE_P ? "P" : "E", (unsigned long long)(c - irq_before[i]));
+		irq_before[i] = c;
+	}
+	snprintf(line + at, sizeof(line) - at, "\n");
+	amp_say(line);
+}
+
 static void
 sample_once(void)
 {
@@ -134,6 +259,9 @@ sample_once(void)
 		}
 		if (i < AMP_TASKS) {
 			samp[i].n[e][b]++;
+		}
+		if (ksamp_on && task == kernel_task) {
+			ksamp_note(pr, th, e);
 		}
 	}
 }
@@ -401,16 +529,172 @@ task_is_ui(task_t t)
 	return ui_mode == 1 && (role == TASK_CONTROL_APPLICATION || role == TASK_GRAPHICS_SERVER);
 }
 
+/*
+ * Boot-arg amp_look=0 turns this off (default on): the look at every thread group, every 500 ms, runs without amp_ui=
+ * as well. Before, it ran only with amp_ui=1|2 (or amp_ui_spill=1), and none of the runs since 2026-12-11 had those:
+ * every "amp: at" line of logs/134554-run.log says ui=0. So the marking ui_critical=1 (the default) is meant to do --
+ * backboardd's and SpringBoard's groups flagged CRITICAL, which sched_clutch.c's floor keeps ahead of other groups of
+ * their QoS -- never happened; what ui_critical's screening (57.0 vs 55.0 fps) measured was its other, global parts.
+ * With the look on and amp_ui=0 the groups' placement is left alone unless amp_lesser= (below) says otherwise.
+ * Cost: a walk of the tasks and their threads, under the tasks lock, twice a second, on this thread.
+ */
+static uint32_t look_on = 1;
+
+/*
+ * Boot-arg amp_lesser=0 turns this off (default on; it acts with the look, amp_look=1, when amp_ui=0): every thread group
+ * has its utility and background work (the UT and BG buckets) preferred on the E cluster, the A55s, and everything else on
+ * P -- what sched_clutch.c gives a group made after the clusters were set up (sched_edge_default_preferred_pset). A
+ * group made before that, in early boot while there was one pset (the default and kernel groups, the ones the daemons
+ * without a group of their own share), kept the boot pset for all of its buckets, BG included, and nothing ever set it
+ * again (no CLPC on this port). logs/134554-run.log, the scripted swipes: BG work ran 2.0-2.5 s of every 5 s on the
+ * A76 pair while the A55s were 10-19% busy, and at rest after the bench 3.8-4.0 s of every 5 s on P with E at 0-1%.
+ * The clutch picks a BG thread over an FG one once FG's warp is spent, so that was time SpringBoard's main thread and
+ * backboardd's other threads could wait behind. FIX, FG, IN and DF keep P (DF too: amp_ui=1, which moved non-UI DF
+ * to E, lost in November); a running thread is not moved (no MIGRATE option), only where it is placed next. A group
+ * whose preference already matches costs nothing (sched_edge_tg_preferred_pset_change returns at once).
+ */
+static uint32_t lesser_on = 1;
+static uint32_t lesser_moved;   /* thread groups whose UT or BG preference amp_lesser changed, since boot (each one also logged) */
+
+/*
+ * Boot-arg amp_spin=0 turns this off (default on; it acts with amp_lesser, amp_look=1, amp_ui=0 or not): a thread that
+ * spins in a yield loop -- found depressed (TH_SFLAG_DEPRESS or POLLDEPRESS: thread_switch(SWITCH_OPTION_DEPRESS),
+ * swtch_pri(), what libdispatch's and libplatform's wait-for-another-thread loops call) at two looks in a row, 500 ms
+ * apart, which a single short yield never is -- is soft-bound to the E cluster (th_bound_pset_id, the pset binding
+ * the kernel's own sysctl uses) until it has been neither seen depressed nor busy (SPIN_KEEP_PART) at SPIN_RELEASE looks in a row (2 s), then let go.
+ * Why amp_lesser alone did nothing for "BG on P" (logs/142226-run.log with it, 142825-run.log with amp_look=0
+ * amp_lesser=0: the same 3.9-4.2 s of BG on P per 5 s at rest, E at 0%, while UT went to E in both): that BG was one
+ * locationd thread spinning, 0.8 s IN + 4.2 s BG of one A76 every 5 s. A depressed thread runs at priority 0, so
+ * sched_clutch_update_thread_bucket() files it under BG (its sched_pri: the hakios_amp_time counters and the sampler
+ * say BG), but sched_edge_thread_preferred_pset() deliberately takes the bucket of its base priority while it is
+ * depressed -- IN here, which prefers P and which amp_keep= keeps there -- so the group's BG preference never applies
+ * to it, an idle E core may not steal it (amp_keep) and nothing rebalances it: it is native where it is. It never
+ * blocks, so it sat on an A76 for the whole session, the A76 pair 51% busy with the phone at rest.
+ * Placement only, nothing else of the thread changes; the threads of a UI task (task_is_ui(): kernel_task, the
+ * amp_ui_names, the foreground app) and threads that are not timeshare, bound to a processor or already bound to a
+ * pset (by themselves, through the sysctl) are never touched. Once bound, the thread leaves P at its next preemption
+ * (the 100 Hz kernel pollers give one every few ms; a yield alone does not consult thread_avoid_processor()).
+ */
+static uint32_t spin_on = 1;
+#define SPIN_MAX        16
+#define SPIN_RELEASE    4
+static struct { thread_t th; uint32_t misses; bool fresh; uint64_t run, at; } spin_bound[SPIN_MAX];
+/*
+ * (A bound thread is kept while it is seen depressed OR used at least 1/SPIN_KEEP_PART of a core since the last look:
+ * the depressed flag is only up for the instant of each yield, so a thread still spinning on an A55 is often caught
+ * between yields; with the flag alone, logs/144237-run.log let the same locationd thread go and bound it again ten
+ * times, back on an A76 most of the time. The run time is recount_thread_time_mach(), the thread's own counters.)
+ */
+#define SPIN_KEEP_PART  10
+static uint64_t spin_prev[SPIN_MAX], spin_now[SPIN_MAX];       /* thread ids seen depressed at the last look, at this one */
+static unsigned int spin_prev_n, spin_now_n;
+static uint32_t spin_bound_n, spin_bound_total;
+
 static uint32_t ui_tgs_seen, ui_tgs_dropped;    /* thread groups of the last look, and those beyond the table (AMP_TGS + AMP_TGS_SPARE) */
 static uint32_t ui_demoted;     /* thread groups with their DF at E at the last look */
+static uint32_t ui_marked;      /* thread groups flagged ui_critical, since boot */
+
+/*
+ * A thread of the walk (its task locked, the thread not): with amp_spin, note it if it is
+ * depressed and may be bound, refresh it if it is one of ours; a thread seen depressed at the previous look too is
+ * returned, referenced, to be bound once the locks are dropped.
+ */
+static thread_t
+spin_note(thread_t th, uint64_t tid, bool depressed, bool movable)
+{
+	unsigned int i;
+
+	for (i = 0; i < SPIN_MAX; i++) {
+		if (spin_bound[i].th == th) {
+			spin_bound[i].fresh |= depressed;
+			return THREAD_NULL;
+		}
+	}
+	if (!depressed || !movable) {
+		return THREAD_NULL;
+	}
+	if (spin_now_n < SPIN_MAX) {
+		spin_now[spin_now_n++] = tid;
+	}
+	for (i = 0; i < spin_prev_n; i++) {
+		if (spin_prev[i] == tid) {
+			thread_reference(th);
+			return th;
+		}
+	}
+	return THREAD_NULL;
+}
+
+/* After the walk, no lock held: the threads of spin_note() bound to E, ours that stopped spinning (or ended) let go */
+static void
+spin_update(pset_id_t e_pset, thread_t *bind, unsigned int nbind)
+{
+	for (unsigned int i = 0; i < SPIN_MAX; i++) {
+		thread_t th = spin_bound[i].th;
+
+		if (th == THREAD_NULL) {
+			continue;
+		}
+		{
+			uint64_t run = th->active ? recount_thread_time_mach(th) : spin_bound[i].run, at = mach_absolute_time();
+			bool busy = (run - spin_bound[i].run) * SPIN_KEEP_PART >= at - spin_bound[i].at;
+
+			spin_bound[i].run = run;
+			spin_bound[i].at = at;
+			spin_bound[i].misses = (spin_bound[i].fresh || busy) ? 0 : spin_bound[i].misses + 1;
+		}
+		spin_bound[i].fresh = false;
+		if (spin_bound[i].misses >= SPIN_RELEASE || !th->active) {
+			if (th->active && th->th_bound_pset_id == e_pset) {
+				(void)thread_soft_bind_pset_id(th, THREAD_BOUND_PSET_NONE, THREAD_UNBIND);
+			}
+			thread_deallocate(th);
+			spin_bound[i].th = THREAD_NULL;
+			spin_bound_n--;
+		}
+	}
+	for (unsigned int k = 0; k < nbind; k++) {
+		thread_t th = bind[k];
+		unsigned int i;
+
+		for (i = 0; i < SPIN_MAX && spin_bound[i].th != THREAD_NULL; i++) {
+		}
+		/* (unbound still: the thread may have bound itself since the walk) */
+		if (i == SPIN_MAX || th->th_bound_pset_id != THREAD_BOUND_PSET_NONE ||
+		    thread_soft_bind_pset_id(th, e_pset, 0) != KERN_SUCCESS) {
+			thread_deallocate(th);
+			continue;
+		}
+		spin_bound[i].th = th;
+		spin_bound[i].misses = 0;
+		spin_bound[i].fresh = false;
+		spin_bound[i].run = recount_thread_time_mach(th);
+		spin_bound[i].at = mach_absolute_time();
+		spin_bound_n++;
+		spin_bound_total++;
+		if (spin_bound_total <= 8) {
+			char line[120];
+			task_t task = get_threadtask(th);
+
+			snprintf(line, sizeof(line), "amp: spin: thread %llu of %s, depressed at two looks in a row, bound to E (%u so far)\n",
+			    (unsigned long long)th->thread_id, task != TASK_NULL ? task_best_name(task) : "?", spin_bound_total);
+			amp_say(line);
+		}
+	}
+	memcpy(spin_prev, spin_now, sizeof(spin_prev));
+	spin_prev_n = spin_now_n;
+	spin_now_n = 0;
+}
 
 static void
 ui_policy_apply(void)
 {
 	static struct { struct thread_group *tg; bool ui; bool named; } tgs[AMP_TGS + AMP_TGS_SPARE];
-	unsigned int dropped = 0;
+	thread_t spin_bind[SPIN_MAX];
+	unsigned int dropped = 0, nbind = 0;
 	unsigned int n = 0;
 	pset_id_t e_pset = PSET_ID_INVALID, p_pset = PSET_ID_INVALID;
+	bool spin = spin_on && lesser_on;
 	task_t t;
 
 	for (pset_id_t id = 0; id < sched_num_psets; id++) {
@@ -437,6 +721,7 @@ ui_policy_apply(void)
 		queue_iterate(&t->threads, th, thread_t, task_threads) {
 			struct thread_group *tg;
 			unsigned int i;
+			bool depressed, movable;
 			spl_t s = splsched();
 
 			/* The thread's group changes under the thread lock, and the thread holds no reference of its own */
@@ -445,8 +730,21 @@ ui_policy_apply(void)
 			if (tg != NULL) {
 				thread_group_retain(tg);
 			}
+			/* (amp_spin: a yield loop's thread, see spin_on) */
+			depressed = (th->sched_flags & TH_SFLAG_DEPRESSED_MASK) != 0;
+			movable = !ui && th->sched_mode == TH_MODE_TIMESHARE && th->bound_processor == PROCESSOR_NULL &&
+			    th->th_bound_pset_id == THREAD_BOUND_PSET_NONE;
 			thread_unlock(th);
 			splx(s);
+			if (spin) {
+				thread_t b = spin_note(th, th->thread_id, depressed, movable);
+
+				if (b != THREAD_NULL && nbind < SPIN_MAX) {
+					spin_bind[nbind++] = b;
+				} else if (b != THREAD_NULL) {
+					thread_deallocate_safe(b);
+				}
+			}
 			if (tg == NULL) {
 				continue;
 			}
@@ -478,10 +776,15 @@ ui_policy_apply(void)
 		pset_id_t want[TH_BUCKET_SCHED_MAX];
 
 		for (int b = 0; b < TH_BUCKET_SCHED_MAX; b++) {
-			want[b] = (b == TH_BUCKET_SHARE_UT || b == TH_BUCKET_SHARE_BG || (b == TH_BUCKET_SHARE_DF && !tgs[i].ui) ||
-		    (hakios_amp_ui_spill && !tgs[i].ui && (b == TH_BUCKET_SHARE_FG || b == TH_BUCKET_SHARE_IN))) ? e_pset : p_pset;
+			if (ui_mode) {
+				want[b] = (b == TH_BUCKET_SHARE_UT || b == TH_BUCKET_SHARE_BG || (b == TH_BUCKET_SHARE_DF && !tgs[i].ui) ||
+				    (hakios_amp_ui_spill && !tgs[i].ui && (b == TH_BUCKET_SHARE_FG || b == TH_BUCKET_SHARE_IN))) ? e_pset : p_pset;
+			} else {
+				/* (amp_look without amp_ui: amp_lesser's placement, the stock default of a group made after the clusters) */
+				want[b] = (b == TH_BUCKET_SHARE_UT || b == TH_BUCKET_SHARE_BG) ? e_pset : p_pset;
+			}
 		}
-		ui_demoted += !tgs[i].ui;
+		ui_demoted += ui_mode && !tgs[i].ui;
 		/*
 		 * Boot-arg ui_critical=1 (default; 0 off): the groups of the processes named by amp_ui_names (backboardd, the
 		 * window server's work-interval groups its threads have joined, SpringBoard) are flagged CRITICAL and
@@ -493,10 +796,33 @@ ui_policy_apply(void)
 		 */
 		if (tgs[i].named && (thread_group_get_flags(tgs[i].tg) & THREAD_GROUP_FLAGS_STRICT_TIMERS) == 0) {
 			thread_group_mark_ui_critical(tgs[i].tg);
+			ui_marked++;
 		}
 		/* With amp_ui_spill the threads of a group moved to E that run on P now are told to go (the stock option: an AST or IPI each), not left to look "foreign" until they block */
-		sched_edge_tg_preferred_pset_change(tgs[i].tg, want, hakios_amp_ui_spill ? SCHED_PERFCONTROL_PREFERRED_PSET_MIGRATE_RUNNING : 0);
+		if (ui_mode || lesser_on) {
+			if (!ui_mode) {
+				/* amp_lesser: what it changes is said, once a group (only the groups made before the clusters should be) */
+				sched_clutch_t c = sched_clutch_for_thread_group(tgs[i].tg);
+				pset_id_t ut = os_atomic_load(&c->sc_clutch_groups[TH_BUCKET_SHARE_UT].scbg_preferred_pset, relaxed);
+				pset_id_t bg = os_atomic_load(&c->sc_clutch_groups[TH_BUCKET_SHARE_BG].scbg_preferred_pset, relaxed);
+
+				if (ut != e_pset || bg != e_pset) {
+					char line[140];
+					const char *name = thread_group_get_name(tgs[i].tg);
+
+					if (++lesser_moved <= 16) {
+						snprintf(line, sizeof(line), "amp: lesser: thread group %llu '%s': UT and BG preferred on E (were pset %u and %u; %u groups so far)\n",
+						    (unsigned long long)thread_group_get_id(tgs[i].tg), name != NULL ? name : "", ut, bg, lesser_moved);
+						amp_say(line);
+					}
+				}
+			}
+			sched_edge_tg_preferred_pset_change(tgs[i].tg, want, hakios_amp_ui_spill ? SCHED_PERFCONTROL_PREFERRED_PSET_MIGRATE_RUNNING : 0);
+		}
 		thread_group_release(tgs[i].tg);
+	}
+	if (spin) {
+		spin_update(e_pset, spin_bind, nbind);
 	}
 }
 
@@ -511,7 +837,7 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 	nanoseconds_to_absolutetime((hakios_amp_ui_spill ? 250 : 500) * NSEC_PER_MSEC, &ui_ticks);
 
 	for (;;) {
-		char line[300];
+		char line[400];         /* (300 before the look's fields: with amp_ui_spill and a budget too the line is ~350) */
 		uint64_t now, ns, busy[MAX_CPU_TYPES] = { 0 }, total[MAX_CPU_TYPES] = { 0 };
 		int at;
 
@@ -525,7 +851,7 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 				sample_once();
 			}
 			now_ns = mach_absolute_time();
-			if (ui_mode && now_ns - last_ui >= ui_ticks) {
+			if ((ui_mode || look_on) && now_ns - last_ui >= ui_ticks) {
 				last_ui = now_ns;
 				ui_policy_apply();
 			}
@@ -557,6 +883,11 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 			bucket_before[1][b] = e;
 		}
 		at += snprintf(line + at, sizeof(line) - at, " ui=%u demoted_tgs=%u", ui_mode, ui_demoted);
+		if ((ui_mode || look_on) && at < (int)sizeof(line) - 64) {
+			/* the look: groups seen, flagged ui_critical (since boot), moved by amp_lesser (since boot); amp_spin: bound now/since boot */
+			at += snprintf(line + at, sizeof(line) - at, " look=%u crit=%u lesser=%u spin=%u/%u", ui_tgs_seen, ui_marked, lesser_moved,
+			    spin_bound_n, spin_bound_total);
+		}
 		if (hakios_amp_ui_spill) {
 			at += snprintf(line + at, sizeof(line) - at, " ui_displace=%llu ui_spill=%llu tgs=%u tgs_dropped=%u",
 			    os_atomic_load(&hakios_amp_ui_displace, relaxed), os_atomic_load(&hakios_amp_ui_spill_n, relaxed), ui_tgs_seen, ui_tgs_dropped);
@@ -583,6 +914,9 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 		if (ktop_on) {
 			report_ktop();
 		}
+		if (ksamp_on && samp_ms) {
+			report_ksamp();
+		}
 		then = now;
 	}
 }
@@ -603,12 +937,28 @@ hakios_amp_start(void)
 	}
 	PE_parse_boot_argn("amp_samp", &samp_ms, sizeof(samp_ms));
 	PE_parse_boot_argn("amp_ktop", &ktop_on, sizeof(ktop_on));
+	PE_parse_boot_argn("amp_ksamp", &ksamp_on, sizeof(ksamp_on));
+	PE_parse_boot_argn("amp_look", &look_on, sizeof(look_on));
+	PE_parse_boot_argn("amp_lesser", &lesser_on, sizeof(lesser_on));
+	PE_parse_boot_argn("amp_spin", &spin_on, sizeof(spin_on));
 	PE_parse_boot_argn("amp_ui", &ui_mode, sizeof(ui_mode));
 	PE_parse_boot_argn("amp_ui_names", ui_names, sizeof(ui_names));
 	/* amp_ui_spill=1 (needs the look amp_ui= makes: it turns it on): FG and IN work of non-UI groups goes to E too */
 	PE_parse_boot_argn("amp_ui_spill", &hakios_amp_ui_spill, sizeof(hakios_amp_ui_spill));
 	if (hakios_amp_ui_spill && !ui_mode) {
 		ui_mode = 1;
+	}
+	{
+		char line[300];
+
+		/* what the look will do, once at boot (its effects: the "amp: lesser:" and "amp: spin:" lines, and look= ... in "amp: at") */
+		snprintf(line, sizeof(line), "amp: look=%u (every %u ms) amp_ui=%u ui_critical=%u: %s; amp_lesser=%u: %s; amp_spin=%u: %s\n",
+		    look_on || ui_mode, hakios_amp_ui_spill ? 250 : 500, ui_mode, hk_ui_critical,
+		    (look_on || ui_mode) && hk_ui_critical ? "the amp_ui_names' groups flagged critical" : "no group flagged critical",
+		    lesser_on, !(look_on || ui_mode) ? "off (no look)" : ui_mode ? "off (amp_ui's placement instead)" :
+		    lesser_on ? "every group's UT and BG preferred on E, the rest on P" : "group preferences left alone",
+		    spin_on, (look_on || ui_mode) && lesser_on && spin_on ? "yield-loop threads of non-UI tasks bound to E" : "off");
+		amp_say(line);
 	}
 	if (kernel_thread_start(amp_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

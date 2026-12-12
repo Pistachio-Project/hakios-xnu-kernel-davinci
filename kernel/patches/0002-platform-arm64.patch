@@ -267,10 +267,11 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
 diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
 --- a/osfmk/arm/caches.c
 +++ b/osfmk/arm/caches.c
-@@ -48,6 +48,51 @@
+@@ -47,6 +47,51 @@
+ 
  #include <arm/misc_protos.h>
  
- /*
++/*
 + * hakios: sync one page of code for the instruction fetch by virtual address, not by flushing every
 + * instruction cache of the machine.
 + *
@@ -315,11 +316,10 @@ diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
 +	__asm__ volatile ("dsb ish\n\tisb" : : : "memory");
 +}
 +
-+/*
+ /*
   * dcache_incoherent_io_flush64() dcache_incoherent_io_store64() result info
   */
- #define LWOpDone 1
-@@ -262,7 +307,7 @@
+@@ -262,7 +307,7 @@ cache_sync_page(
  
  	if (isphysmem(paddr)) {
  		vm_offset_t     vaddr = phystokv(paddr);
@@ -328,7 +328,7 @@ diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
  	} else {
  		FlushPoC_Dcache();
  		InvalidatePoU_Icache();
-@@ -441,7 +486,7 @@
+@@ -441,7 +486,7 @@ cache_sync_page(
  
  	if (isphysmem(paddr)) {
  		vm_offset_t     vaddr = phystokv(paddr);

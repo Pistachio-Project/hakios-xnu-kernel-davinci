@@ -1718,7 +1718,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  	uint64_t running_secondary_map = (cpset->cpu_state_map[PROCESSOR_RUNNING] &
  	    ~cpset->primary_map);
  	for (int cpuid = lsb_first(running_secondary_map); cpuid >= 0; cpuid = lsb_next(running_secondary_map, cpuid)) {
-@@ -2578,6 +2619,10 @@ thread_select(thread_t          thread,
+@@ -2578,12 +2619,26 @@ thread_select(thread_t          thread,
  
  #if CONFIG_SCHED_SMT
  		bool needs_smt_rebalance = !is_yielding && thread->sched_pri < BASEPRI_RTQUEUES && processor->processor_primary != processor;
@@ -1729,7 +1729,31 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  #endif /* CONFIG_SCHED_SMT */
  
  		bool affinity_mismatch   = thread->affinity_set != AFFINITY_SET_NULL && thread->affinity_set->aset_pset != pset;
-@@ -2727,7 +2772,7 @@ pick_new_rt_thread:
+ 
+ 		bool bound_elsewhere     = thread->bound_processor != PROCESSOR_NULL && thread->bound_processor != processor;
+ 
++		/*
++		 * HakiOS: a thread soft-bound to another cluster (th_bound_pset_id, what hakios_amp's amp_spin sets on a
++		 * thread spinning in a yield loop) does not keep this processor either -- yielding included. A yield never
++		 * consults thread_avoid_processor() (below), so a yield loop bound to E kept an A76 for the whole session
++		 * (logs/144237-run.log: locationd bound to E ten times, the A76 pair still 51% busy at rest). Re-queued, the
++		 * thread goes where choose_processor() puts a bound thread: its cluster.
++		 */
++		bool bound_pset_elsewhere = thread->th_bound_pset_id != THREAD_BOUND_PSET_NONE &&
++		    thread->th_bound_pset_id != pset->pset_id;
++
+ 		bool avoid_processor     = !is_yielding && SCHED(avoid_processor_enabled) && SCHED(thread_avoid_processor)(processor, thread, *reason);
+ 
+ 		bool ok_to_run_realtime_thread = sched_ok_to_run_realtime_thread(pset, processor, true);
+@@ -2595,6 +2650,7 @@ thread_select(thread_t          thread,
+ #endif /* CONFIG_SCHED_SMT */
+ 			&& !affinity_mismatch
+ 			&& !bound_elsewhere
++			&& !bound_pset_elsewhere
+ 			&& !avoid_processor);
+ 		if (current_thread_can_keep_running) {
+ 			/*
+@@ -2727,7 +2783,7 @@ pick_new_rt_thread:
  				clear_pending_AST_bits(pset, processor, select_outcome);
  
  #if CONFIG_SCHED_SMT
@@ -1738,7 +1762,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  					processor_t sprocessor = processor->processor_secondary;
  					if ((sprocessor->state == PROCESSOR_RUNNING) || (sprocessor->state == PROCESSOR_DISPATCHING)) {
  						ipi_type = sched_ipi_action(sprocessor, NULL, SCHED_IPI_EVENT_SMT_REBAL);
-@@ -2800,7 +2845,8 @@ send_followup_ipi_before_idle:
+@@ -2800,7 +2856,8 @@ send_followup_ipi_before_idle:
  			}
  
  #if CONFIG_SCHED_SMT
@@ -1748,7 +1772,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  				/* secondary can only run realtime thread */
  				if (select_outcome == IDLE_NONE) {
  					select_outcome = IDLE_SMT_PAIR_REALTIME;
-@@ -2981,6 +3027,127 @@ send_followup_ipi_before_idle:
+@@ -2981,6 +3038,127 @@ send_followup_ipi_before_idle:
  	return processor->idle_thread;
  }
  
@@ -1876,7 +1900,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  /*
   * thread_invoke
   *
-@@ -3021,6 +3188,10 @@ thread_invoke(
+@@ -3021,6 +3199,10 @@ thread_invoke(
  	commpage_update_mach_approximate_time(ctime);
  #endif
  
@@ -1887,7 +1911,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  	if (ctime < thread->last_made_runnable_time) {
  		panic("Non-monotonic time: invoke at 0x%llx, runnable at 0x%llx",
  		    ctime, thread->last_made_runnable_time);
-@@ -3428,6 +3599,24 @@ thread_csw_callout(
+@@ -3428,6 +3610,24 @@ thread_csw_callout(
  }
  
  
@@ -1912,7 +1936,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  /*
   *	thread_dispatch:
   *
-@@ -3632,6 +3821,7 @@ thread_dispatch(
+@@ -3632,6 +3832,7 @@ thread_dispatch(
  			}
  
  			thread->computation_metered += (processor->last_dispatch - thread->computation_epoch);
@@ -1920,7 +1944,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  
  			if (!(thread->state & TH_WAIT)) {
  				/*
-@@ -4634,6 +4824,10 @@ processor_setrun(
+@@ -4634,6 +4835,10 @@ processor_setrun(
  		}
  	}
  
