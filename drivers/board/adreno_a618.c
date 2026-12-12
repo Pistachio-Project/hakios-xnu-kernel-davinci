@@ -1462,7 +1462,14 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 	    first, second, third);
 	snprintf(last_write, sizeof(last_write), "step %u asked TrustZone %#llx(%#llx, %#llx)", step, function, first, second);
 	hold(true);
-	for (int i = 0; i < 100; i++) {
+	/*
+	 * Resumed for as long as it takes, as Linux does and board/scm.h does (SCM_RESUMES_MOST): a long hash (the modem's
+	 * authentication) is preempted by every interrupt, and since the drivers run on interrupts 100 resumes ran out
+	 * mid-call (logs/182557-run.log: "keeps saying the call was interrupted"); the session left half done then held
+	 * TrustZone, and the audio DSP's shutdown call at the run's end never came back. The bound is only against a
+	 * TrustZone that never finishes.
+	 */
+	for (uint32_t i = 0; i < (1u << 20); i++) {
 		register uint64_t x0 __asm__("x0") = i == 0 ? function : SCM_INTERRUPTED;
 		register uint64_t x1 __asm__("x1") = arguments;
 		register uint64_t x2 __asm__("x2") = first;

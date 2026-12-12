@@ -219,7 +219,14 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 
 	hakios_say("mpss: about to ask TrustZone %s: smc %#llx, arguments %#llx, %#llx, %#llx\n", what, function, first,
 	    second, third);
-	for (int i = 0; i < 100; i++) {
+	/*
+	 * Resumed for as long as it takes, as Linux does and board/scm.h does (SCM_RESUMES_MOST): a long hash (the modem's
+	 * authentication) is preempted by every interrupt, and since the drivers run on interrupts 100 resumes ran out
+	 * mid-call (logs/182557-run.log: "keeps saying the call was interrupted"); the session left half done then held
+	 * TrustZone, and the audio DSP's shutdown call at the run's end never came back. The bound is only against a
+	 * TrustZone that never finishes.
+	 */
+	for (uint32_t i = 0; i < (1u << 20); i++) {
 		register uint64_t x0 __asm__("x0") = i == 0 ? function : SCM_INTERRUPTED;
 		register uint64_t x1 __asm__("x1") = arguments;
 		register uint64_t x2 __asm__("x2") = first;
@@ -563,7 +570,7 @@ mpss_start(void)
 	 */
 	{
 		uint64_t mpidr, daif;
-		uint32_t no_shutdown = 0;
+		uint32_t no_shutdown = 1;       /* default 1 (2026-12-12): the slow call never came back here; mpss_no_shutdown=0 tries it */
 
 		__asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
 		__asm__ volatile ("mrs %0, daif" : "=r" (daif));
@@ -2484,7 +2491,12 @@ static struct {
 	uint8_t out[WLFW_OUT_MAX];
 } g_wlfw;
 static uint8_t g_wlfw_bdf[WLFW_BDF_MAX];
-static uint32_t g_wlan_probe;            /* boot-arg wlanprobe=1: read the chip's copy-engine registers once the mode is set */
+/*
+ * boot-arg wlanprobe=N, default 8 (2026-12-12): the whole station -- scan, join, en0 to configd -- whenever the modem runs
+ * (mpss=1, on davinci by default); wlanprobe=0 the modem alone, 1..7 the older look-only steps (wlanprobe=1: read the
+ * chip's copy-engine registers once the mode is set).
+ */
+static uint32_t g_wlan_probe = 8;
 
 #define WCN_MMIO                0x18800000ull
 #define WCN_MMIO_SIZE           0x800000u
