@@ -361,6 +361,26 @@ extern "C" const char * hakios_display_scanout_why(void);
 extern "C" void hakios_display_scanout_rearm(void);
 /* fb_scanout_par=0 (default 1): the ring copy is made by the presenter alone, not shared out with the scaling's helper threads (fb_threads) */
 static TUNABLE(uint32_t, gScanoutPar, "fb_scanout_par", 1);
+/*
+ * Boot-arg fb_scanout_clean=0 (default 1; ring 2 / fb_scanout=2 without the ring): the 'dc cvac' clean of the whole surface that show() makes before the
+ * display fetches it used to be one loop on the presenter alone, while gScanoutLock was held (6 MB, the presenter's 6-7 ms of A55 time a frame).
+ * With 1: (a) a surface that has had no write lock since its last clean (MiniIOSurface's shared seed, which every write lock and unlock moves, is
+ * the same as when this driver last cleaned it) is not cleaned again: the lines the CPU could have dirtied are in memory already, and what the GPU
+ * wrote went to memory, not through this CPU's cache; (b) a clean that is made is shared out with the scaling's helpers (fb_threads) as
+ * fb_scanout_par does for the ring copy. A write made WITHOUT a lock (the seed does not move) would be missed, so a surface is cleaned in full at
+ * least every SCANOUT_CLEAN_EVERY frames whatever the seed says: a stale line is then on screen for half a second at most. 0: the old single loop, every frame.
+ */
+static TUNABLE(uint32_t, gScanoutClean, "fb_scanout_clean", 1);
+#define SCANOUT_CLEAN_EVERY     30
+#define SCANOUT_CLEAN_SLOTS     8
+static struct {
+	const void *    surface;                /* (identity only: never dereferenced) */
+	uint32_t        sid, seed, since;       /* seed read before the last clean, frames skipped since it */
+	bool            valid;
+} gScanoutCleaned[SCANOUT_CLEAN_SLOTS];
+static unsigned gScanoutCleanNext;
+static uint64_t gScanoutCleanTime, gScanoutCleanMax, gScanoutShowTime, gScanoutShowMax, gScanoutHoldTime;      /* stats (absolute time) */
+static unsigned gScanoutCleanDone, gScanoutCleanSkipped;
 /* fb_scanout_late=0 (default 1): the flip is waited for and kicked before the swap completes, as before (late: after it) */
 static TUNABLE(uint32_t, gScanoutLate, "fb_scanout_late", 1);
 static uint32_t gScanoutStride, gScanoutW, gScanoutH;   /* of the picture in the buffer waiting to be flipped to */
@@ -829,6 +849,7 @@ public:
 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
 	bool scanoutFrame(const uint8_t * swap, MiniIOSurface ** surfaces);
 	void ringCopy(uint8_t * to, const uint8_t * from, size_t bytes);
+	void cleanCopy(const uint8_t * from, size_t bytes);
 	void scanoutFlip(void);
 	void scanoutComplete(void);
 	void swapWaitFor(uint32_t id);
@@ -1356,6 +1377,8 @@ struct RowJob {
 	uint8_t *       ringTo;                 /* (fb_scanout_ring) a copy shared out instead: bytes from ringFrom to ringTo */
 	const uint8_t * ringFrom;
 	size_t          ringBytes;
+	const uint8_t * cleanFrom;              /* (fb_scanout_clean) cleaned instead: cleanBytes from cleanFrom */
+	size_t          cleanBytes;
 };
 
 /* The share `share` of `threads` of a copy of `bytes` (in cache lines), out of the processor's cache afterwards for the display to read. */
@@ -1370,6 +1393,20 @@ ringSlice(uint8_t * to, const uint8_t * from, size_t bytes, unsigned share, unsi
 	}
 	memcpy(to + a, from + a, b - a);
 	for (uintptr_t line = (uintptr_t) (to + a) & ~(uintptr_t) 63; line < (uintptr_t) (to + b); line += 64) {
+		__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+/* The share `share` of `threads` of a clean (dc cvac) of `bytes`, in cache lines. The caller's dsb is each thread's own, here. */
+static void
+cleanSlice(const uint8_t * from, size_t bytes, unsigned share, unsigned threads)
+{
+	uintptr_t first = (uintptr_t) from & ~(uintptr_t) 63, end = (uintptr_t) from + bytes;
+	size_t lines = (end - first + 63) / 64;
+	uintptr_t a = first + lines * share / threads * 64, b = share + 1 == threads ? end : first + lines * (share + 1) / threads * 64;
+
+	for (uintptr_t line = a; line < b; line += 64) {
 		__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
@@ -1396,6 +1433,33 @@ IOMobileFramebuffer::ringCopy(uint8_t * to, const uint8_t * from, size_t bytes)
 	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
 	IOLockUnlock(fHelperLock);
 	ringSlice(to, from, bytes, 0, fThreads);
+	IOLockLock(fHelperLock);
+	while (fHelpersBusy != 0) {
+		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
+	}
+	IOLockUnlock(fHelperLock);
+}
+
+/* (fb_scanout_clean) the clean of a surface out of the cache, shared out with the helpers as ringCopy() does (or by the presenter alone) */
+void
+IOMobileFramebuffer::cleanCopy(const uint8_t * from, size_t bytes)
+{
+	if (!gScanoutPar || fThreads <= 1 || fHelpersStarted + 1 < fThreads) {
+		cleanSlice(from, bytes, 0, 1);
+		return;
+	}
+	RowJob job;
+
+	bzero(&job, sizeof(job));
+	job.cleanFrom = from;
+	job.cleanBytes = bytes;
+	IOLockLock(fHelperLock);
+	fHelperJob = &job;
+	fHelpersBusy = fThreads - 1;
+	fHelperGeneration++;
+	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
+	IOLockUnlock(fHelperLock);
+	cleanSlice(from, bytes, 0, fThreads);
 	IOLockLock(fHelperLock);
 	while (fHelpersBusy != 0) {
 		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
@@ -1547,7 +1611,9 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 			bound = true;           /* (at the first frame: every core is up by then) */
 			bindDrawer(index + 1, "a helper");
 		}
-		if (job->ringTo != NULL) {
+		if (job->cleanBytes != 0) {
+			cleanSlice(job->cleanFrom, job->cleanBytes, index + 1, fb->fThreads);
+		} else if (job->ringTo != NULL) {
 			ringSlice(job->ringTo, job->ringFrom, job->ringBytes, index + 1, fb->fThreads);
 		} else if (job->pixels == NULL) {
 			int32_t y0 = (int32_t) ((int64_t) fb->fPanelHeight * (index + 1) / fb->fThreads);
@@ -1922,6 +1988,11 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 			fColumn[x] = (uint32_t) (sx + (int64_t) (x - px0) * sw / (px1 - px0));
 		}
 	}
+	/*
+	 * (zeroed first: a helper picks its work by the fields of the ring copy and the clean, cleanBytes before anything,
+	 * and this job never set them -- stack garbage there would have a helper 'dc cvac' or copy at a wild address)
+	 */
+	bzero(&job, sizeof(job));
 	job.pixels = s->pixels();
 	job.stride = s->info.bytesPerRow;
 	job.sx = sx;
@@ -2428,12 +2499,54 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 		}
 		return true;
 	}
-	/* what the processor has drawn into the surface is in memory before the display reads it there */
-	for (uintptr_t line = (uintptr_t) s->pixels() & ~(uintptr_t) 63; line < (uintptr_t) s->pixels() + (uint64_t) s->info.bytesPerRow * s->info.height;
-	    line += 64) {
-		__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
+	/*
+	 * what the processor has drawn into the surface is in memory before the display reads it there (fb_scanout_clean: not again for a surface no
+	 * write lock has touched since it was cleaned, and the clean shared out with the helpers)
+	 */
+	{
+		const uint8_t * base = s->pixels();
+		size_t bytes = (size_t) s->info.bytesPerRow * s->info.height;
+		uint64_t cleanBegan = mach_absolute_time();
+
+		if (!gScanoutClean) {
+			for (uintptr_t line = (uintptr_t) base & ~(uintptr_t) 63; line < (uintptr_t) base + bytes; line += 64) {
+				__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
+			}
+			__asm__ volatile ("dsb sy" ::: "memory");
+		} else {
+			uint32_t seed = s->shared()->seed;      /* (read before the clean: a write lock after it moves it again) */
+			unsigned slot = SCANOUT_CLEAN_SLOTS;
+			bool skip = false;
+
+			for (unsigned i = 0; i < SCANOUT_CLEAN_SLOTS; i++) {
+				if (gScanoutCleaned[i].valid && gScanoutCleaned[i].surface == s && gScanoutCleaned[i].sid == s->sid) {
+					slot = i;
+					break;
+				}
+			}
+			if (slot == SCANOUT_CLEAN_SLOTS) {
+				slot = gScanoutCleanNext++ % SCANOUT_CLEAN_SLOTS;
+				gScanoutCleaned[slot].surface = s;
+				gScanoutCleaned[slot].sid = s->sid;
+				gScanoutCleaned[slot].valid = false;
+			} else if (gScanoutCleaned[slot].valid && gScanoutCleaned[slot].seed == seed && gScanoutCleaned[slot].since < SCANOUT_CLEAN_EVERY) {
+				skip = true;
+			}
+			if (skip) {
+				gScanoutCleaned[slot].since++;
+				gScanoutCleanSkipped++;
+			} else {
+				cleanCopy(base, bytes);
+				gScanoutCleaned[slot].seed = seed;
+				gScanoutCleaned[slot].since = 0;
+				gScanoutCleaned[slot].valid = true;
+				gScanoutCleanDone++;
+			}
+		}
+		cleanBegan = mach_absolute_time() - cleanBegan;
+		gScanoutCleanTime += cleanBegan;
+		gScanoutCleanMax = cleanBegan > gScanoutCleanMax ? cleanBegan : gScanoutCleanMax;
 	}
-	__asm__ volatile ("dsb sy" ::: "memory");
 	/* the flip before this one has latched (or is waited for, here, before the pipe's registers are written) */
 	uint64_t waitBegan = mach_absolute_time();
 	bool latched = hakios_display_scanout_latched();
@@ -2469,8 +2582,14 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 			return true;
 		}
 	}
-	if (!settled || !hakios_display_scanout_show(s->scanoutAddr, s->info.bytesPerRow, s->info.width, s->info.height,
-	    gScanoutAsync == 0)) {
+	uint64_t showBegan = mach_absolute_time();
+	bool shown = settled && hakios_display_scanout_show(s->scanoutAddr, s->info.bytesPerRow, s->info.width, s->info.height,
+	    gScanoutAsync == 0);
+
+	showBegan = mach_absolute_time() - showBegan;
+	gScanoutShowTime += showBegan;
+	gScanoutShowMax = showBegan > gScanoutShowMax ? showBegan : gScanoutShowMax;
+	if (!shown) {
 		/* a miss is not for good: the pipe goes back to the firmware's picture, this frame is copied, the next tries again */
 		const char * reason = hakios_display_scanout_why();
 
@@ -2506,7 +2625,9 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 	 * Held, and in use to the window server, while the display fetches it: this surface from now, the one before it until this one has
 	 * latched (then scanoutLetGo(): at once if the flip was waited for, else by the timer or the next flip).
 	 */
-	gScanoutKickAt = mach_absolute_time();
+	uint64_t holdBegan = mach_absolute_time();
+
+	gScanoutKickAt = holdBegan;
 	gScanoutLatchSeenAt = 0;
 	gScanoutPrev = gScanoutHeld;
 	gScanoutHeld = MiniIOSurfaceCopy(s->sid);
@@ -2520,6 +2641,7 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 		clock_interval_to_deadline(10, kMillisecondScale, &deadline);
 		thread_call_enter_delayed(gScanoutCall, deadline);
 	}
+	gScanoutHoldTime += mach_absolute_time() - holdBegan;
 	IOLockUnlock(gScanoutLock);
 	gScanoutFrames++;
 	return true;
@@ -2957,6 +3079,16 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			IOLog("MiniIOMobileFramebuffer: fb_scanout%s: %u flips found the one before latched, %u waited for it, %llu us on average (%llu at most)\n",
 			    gScanoutAsync ? " (async)" : "", gScanoutSettled, gScanoutWaits,
 			    gScanoutSettled + gScanoutWaits ? micros(gScanoutWaited / (gScanoutSettled + gScanoutWaits)) : 0, micros(gScanoutWaitedMax));
+			if (gScanoutRing != 1) {
+				unsigned n = gScanoutSettled + gScanoutWaits;
+
+				IOLog("MiniIOMobileFramebuffer: fb_scanout presenter steps (fb_scanout_clean=%u), us a frame on average (at most): clean %llu (%llu), "
+				    "%u cleaned %u skipped; flip registers %llu (%llu); hold and let go %llu\n", gScanoutClean,
+				    n ? micros(gScanoutCleanTime / n) : 0, micros(gScanoutCleanMax), gScanoutCleanDone, gScanoutCleanSkipped,
+				    n ? micros(gScanoutShowTime / n) : 0, micros(gScanoutShowMax), n ? micros(gScanoutHoldTime / n) : 0);
+				gScanoutCleanTime = gScanoutCleanMax = gScanoutShowTime = gScanoutShowMax = gScanoutHoldTime = 0;
+				gScanoutCleanDone = gScanoutCleanSkipped = 0;
+			}
 			if (gScanoutRing == 1) {
 				IOLog("MiniIOMobileFramebuffer: fb_scanout ring: the picture copied into the ring buffer in %llu us on average (%llu at most); "
 				    "no surface of the window server's is fetched\n", gScanoutFrames ? micros(gScanoutCopyTime / gScanoutFrames) : 0,
