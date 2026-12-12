@@ -27,7 +27,7 @@
 #include <stdio.h>
 
 #define SPMI_CHANNELS           64
-#define SPMI_PERIPHERALS        8
+#define SPMI_PERIPHERALS        12
 #define SPMI_DONE               0x1
 #define SPMI_FAILURE            0x2
 #define SPMI_DENIED             0x4

@@ -240,11 +240,22 @@ struct hakios_board {
 		const char *name;               /* for the log: "the PMK8350's RTC" */
 	} rtc;
 
-	/* the PMIC's fuel gauge (board: qgauge { }), read at run time (board/battery_qg.c, batt_live=1). 0: none named */
+	/* the PMIC's fuel gauge (board: qgauge { }), read at run time (board/battery_qg.c, batt_live=1; board/battery_pmic.c, battery_native=1). 0: none named */
 	struct {
 		uint16_t peripheral;            /* its QG block: slave << 8 | the high byte (qcom,qgauge@4800 on slave 0: 0x048) */
 		const char *name;               /* for the log: "the PM6150's QGauge" */
+		uint16_t sdam;                  /* the SDAM block the gauge's driver keeps its state in (qcom,qg-sdam@b600: 0x0b6); 0: none named */
 	} qgauge;
+
+	/*
+	 * The PMIC's SMB5 charger (board: charger { }), read at run time (board/battery_pmic.c, battery_native=1). Its blocks
+	 * (CHGR, DCDC, BATIF, USBIN, DCIN, TYPEC, MISC) are seven in a row from `base': slave << 8 | the high byte of the first
+	 * (qcom,chgr@1000 on slave 0: 0x010). 0: none named
+	 */
+	struct {
+		uint16_t base;
+		const char *name;               /* for the log: "the PM6150's SMB5 charger" */
+	} charger;
 
 	/*
 	 * What differs between phones that run a WCN3990 through an SM7150's modem (board: wcn3990 { }, feature wifi-wcn3990;

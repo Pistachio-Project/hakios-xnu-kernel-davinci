@@ -89,6 +89,21 @@ struct hakios_battery_state {
 	int32_t minutes_to_empty, minutes_to_full;
 };
 void hakios_battery_report(const struct hakios_battery_state *state);
+/*
+ * The same from a named source (bsd/dev/board/battery.c): HAKIOS_BATTERY_SOURCE_PMIC is the PMIC's own fuel gauge and charger
+ * (battery_pmic.c, battery_native=1). `temperature_live`: the temperature is one that was read now (a source that can only say
+ * the best it knows says false, and the flashlight's guard is then told there is none). A report of the PMIC is taken at any
+ * time; the audio DSP's is not while the PMIC's is new. hakios_battery_source_lost(): the source cannot be believed for now, and
+ * the loader's snapshot is passed on again at its next look. hakios_battery_loader_snapshot(): what the snapshot says (soc -1 if
+ * it gives none, or only an estimate), false if there is no whole snapshot.
+ */
+#define HAKIOS_BATTERY_SOURCE_LOADER    0
+#define HAKIOS_BATTERY_SOURCE_DSP       1
+#define HAKIOS_BATTERY_SOURCE_PMIC      2
+void hakios_battery_report_source(const struct hakios_battery_state *state, unsigned source, bool temperature_live);
+void hakios_battery_source_lost(unsigned source);
+bool hakios_battery_loader_snapshot(int *soc_percent, int *voltage_mv, int *current_ma, int *temperature_c);
+void hakios_battery_pmic_init(void);   /* boot-arg battery_native=1: the PMIC's battery and charger, read (bsd/dev/board/battery_pmic.c) */
 void hakios_net_init(void);            /* en0, if there is something to carry its frames: sys/board/net.h */
 void hakios_cpufreq_init(void);        /* boot-arg cpufreq=1: the phone's processor at full speed */
 void hakios_ddr_init(bool with_cpufreq); /* boot-arg ddr=: the memory's bandwidth, asked of RPMh (bsd/dev/board/ddr.c) */

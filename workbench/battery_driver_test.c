@@ -1129,6 +1129,157 @@ time_asked_for_none(void)
 	CHECK(told()->charge_uah == 2500000 && s("battery_soc") == 63, "the rest as ever");
 }
 
+/* ---- the PMIC's own fuel gauge as a source (battery_pmic.c hands its readings to hakios_battery_report_source) ---------- */
+
+static struct hakios_battery_state
+pmic_state(int percent_hundredths, int c_hundredths)
+{
+	struct hakios_battery_state state = {
+		.size = sizeof(state), .percent_hundredths = percent_hundredths, .voltage_uv = 3900000, .current_ua = -300000,
+		.temperature_hundredths = c_hundredths, .present = 1, .external = 0, .status = 2, .full_uah = 3989000, .design_uah = 4000000,
+		.cycles = 835,
+	};
+
+	return state;
+}
+
+/* what it says is what the sysctls say; its temperature goes to Darwin as it is, and to the guard only when it was read now */
+static void
+pmic_source(void)
+{
+	struct hakios_battery_state state = pmic_state(5849, 3149);
+
+	phone("phone-cmd");
+	hakios_battery_report_source(&state, HAKIOS_BATTERY_SOURCE_PMIC, false);
+	CHECK(s("battery_source") == 2 && s("battery_from_dsp") == 0, "the PMIC's: %d", s("battery_source"));
+	CHECK(s("battery_soc") == 58 && s("battery_voltage_mv") == 3900 && s("battery_current_ma") == -300 && s("battery_present") == 1,
+	    "the sysctls: %d%%, %d mV, %d mA", s("battery_soc"), s("battery_voltage_mv"), s("battery_current_ma"));
+	CHECK(s("battery_full_uah") == 3989000 && s("battery_design_uah") == 4000000 && s("battery_cycles") == 835, "what it has learnt");
+	CHECK(reported == 1 && reported_size == sizeof(state), "handed on whole");
+	CHECK(told()->temperature_hundredths == 3149 && told()->percent_hundredths == 5849, "Darwin has its temperature and its charge: %d, %d",
+	    told()->temperature_hundredths, told()->percent_hundredths);
+	CHECK(s("battery_temperature_c") == -273 && s("battery_temperature_known_c") == 31, "not live: %d C, best known %d C",
+	    s("battery_temperature_c"), s("battery_temperature_known_c"));
+	CHECK(hakios_battery_temperature() == -273 && !hakios_battery_went_quiet(),
+	    "the guard is told there is none, and that nothing known was lost: %d C", hakios_battery_temperature());
+	state.temperature_hundredths = 3250;
+	hakios_battery_report_source(&state, HAKIOS_BATTERY_SOURCE_PMIC, true);
+	CHECK(s("battery_temperature_c") == 33 && s("battery_temperature_known_c") == -273 && hakios_battery_temperature() == 33,
+	    "live: the guard has it: %d C", hakios_battery_temperature());
+	hakios_battery_report_source(&state, HAKIOS_BATTERY_SOURCE_PMIC, false);
+	CHECK(hakios_battery_temperature() == -273 && hakios_battery_went_quiet(), "and when it was known and no longer is: told so");
+	/* a source nobody knows is not taken */
+	reported = 0;
+	hakios_battery_report_source(&state, 7, true);
+	hakios_battery_report_source(&state, HAKIOS_BATTERY_SOURCE_LOADER, true);
+	CHECK(reported == 0, "no source of that number");
+}
+
+/* the PMIC's is taken at any time, over the loader's cache and the DSP's; the DSP's is not taken while the PMIC's is new */
+static void
+pmic_over_the_others(void)
+{
+	struct hakios_battery_state state = pmic_state(5100, 3000), dsp = pmic_state(9000, 2500);
+
+	phone("phone-cmd");
+	publish(VALID | PRESENT | VOLTAGE_VALID, 64, 3960, 200, 30);
+	hakios_battery_init();
+	WAIT_FOR(reported > 0, 2000);
+	CHECK(s("battery_source") == 0, "the loader's to begin with");
+	hakios_battery_report(&dsp);
+	CHECK(s("battery_source") == 1 && s("battery_soc") == 90, "the DSP's over the loader's");
+	hakios_battery_report_source(&state, HAKIOS_BATTERY_SOURCE_PMIC, false);
+	CHECK(s("battery_source") == 2 && s("battery_soc") == 51, "the PMIC's over the DSP's: %d%%", s("battery_soc"));
+	reported = 0;
+	hakios_battery_report(&dsp);
+	CHECK(reported == 0 && s("battery_source") == 2 && s("battery_soc") == 51 && s("battery_from_dsp") == 0,
+	    "the DSP's is not taken while the PMIC's is new: %u", reported);
+	publish(VALID | PRESENT | VOLTAGE_VALID, 20, 3700, 200, 35);
+	usleep(250 * 1000);
+	CHECK(reported == 0 && s("battery_soc") == 51, "nor the cache's: %u reports, %d%%", reported, s("battery_soc"));
+	clock_ahead(61);
+	hakios_battery_report(&dsp);
+	CHECK(s("battery_source") == 1 && s("battery_soc") == 90, "a minute without the PMIC's: the DSP's is taken: %d%%", s("battery_soc"));
+}
+
+/* the PMIC's source gives up: the loader's cache is passed on again at its next look, and the PMIC's is taken again when it speaks */
+static void
+pmic_given_up(void)
+{
+	struct hakios_battery_state state = pmic_state(5100, 3000);
+
+	phone("phone-cmd");
+	publish(VALID | PRESENT | VOLTAGE_VALID, 64, 3960, 200, 30);
+	hakios_battery_init();
+	WAIT_FOR(reported > 0, 2000);
+	hakios_battery_report_source(&state, HAKIOS_BATTERY_SOURCE_PMIC, false);
+	CHECK(s("battery_source") == 2, "the PMIC's");
+	reported = 0;
+	hakios_battery_source_lost(HAKIOS_BATTERY_SOURCE_DSP);
+	CHECK(s("battery_source") == 2, "a source that is not the one in use cannot give it up");
+	hakios_battery_source_lost(HAKIOS_BATTERY_SOURCE_PMIC);
+	WAIT_FOR(reported > 0 && s("battery_source") == 0, 2000);
+	CHECK(s("battery_source") == 0 && reported > 0, "the loader's cache at its next look: %u", reported);
+	CHECK(logged("battery: the PMIC's fuel gauge is given up: xnuloader's cache is passed on again at its next look"), "said: %s", log_text);
+	CHECK(s("battery_soc") == 64 && s("battery_voltage_mv") == 3960, "the cache's figures: %d%%, %d mV", s("battery_soc"), s("battery_voltage_mv"));
+	CHECK(told()->percent_hundredths >= 5000 && told()->percent_hundredths <= 5400, "what is shown goes on from the PMIC's 51%% (a step "
+	    "toward the cache's, not a jump to it): %d", told()->percent_hundredths);
+	hakios_battery_source_lost(HAKIOS_BATTERY_SOURCE_PMIC);
+	CHECK(times_said("is given up") == 1, "nothing to give up twice: %s", log_text);
+	hakios_battery_report_source(&state, HAKIOS_BATTERY_SOURCE_PMIC, false);
+	CHECK(s("battery_source") == 2 && times_said("battery: the PMIC's fuel gauge speaks again") == 1, "and it speaks again: %s", log_text);
+	reported = 0;
+	publish(VALID | PRESENT | VOLTAGE_VALID, 63, 3950, 200, 30);
+	usleep(250 * 1000);
+	CHECK(reported == 0 && s("battery_soc") == 51, "the cache is not passed on again while it speaks: %u", reported);
+}
+
+/* a lost source with no loader behind it: nothing to fall back on, and nothing breaks */
+static void
+pmic_given_up_without_a_cache(void)
+{
+	struct hakios_battery_state state = pmic_state(5100, 3000);
+
+	phone("phone-cmd");
+	hakios_battery_report_source(&state, HAKIOS_BATTERY_SOURCE_PMIC, false);
+	hakios_battery_source_lost(HAKIOS_BATTERY_SOURCE_PMIC);
+	CHECK(s("battery_source") == 0, "the loader's is the source on paper");
+	CHECK(!hakios_battery_loader_snapshot(&(int){ 0 }, &(int){ 0 }, &(int){ 0 }, &(int){ 0 }), "no cache, no snapshot");
+	hakios_battery_report_source(&state, HAKIOS_BATTERY_SOURCE_PMIC, false);
+	CHECK(s("battery_source") == 2, "it speaks again");
+}
+
+/* battery_shown=N is what iOS is shown from the PMIC as from the loader; the sysctls keep what the gauge says */
+static void
+pmic_shown_as_told(void)
+{
+	static char arguments[128];
+	struct hakios_battery_state state = pmic_state(8000, 3000);
+
+	phone("phone-cmd");
+	snprintf(arguments, sizeof(arguments), "%s battery_shown=19", boot_args);
+	boot_args = arguments;
+	hakios_battery_report_source(&state, HAKIOS_BATTERY_SOURCE_PMIC, false);
+	CHECK(told()->percent_hundredths == 1900 && s("battery_soc") == 80 && s("battery_shown") == 190, "19%% shown, the gauge's 80%% kept: %d, %d, %d",
+	    told()->percent_hundredths, s("battery_soc"), s("battery_shown"));
+}
+
+/* how long the charge lasts, from the PMIC's full charge and its charge shown */
+static void
+pmic_minutes(void)
+{
+	struct hakios_battery_state state = pmic_state(5000, 3000);
+
+	phone("phone-cmd");
+	state.current_ua = -500000;
+	state.full_uah = 4000000;
+	hakios_battery_report_source(&state, HAKIOS_BATTERY_SOURCE_PMIC, false);
+	clock_ahead(40);
+	hakios_battery_report_source(&state, HAKIOS_BATTERY_SOURCE_PMIC, false);
+	CHECK(told()->minutes_to_empty == 240 && told()->minutes_to_full == -1, "2000 mAh at 500 mA: %d min", told()->minutes_to_empty);
+	CHECK(s("battery_minutes") == 240, "said by the sysctl as well: %d", s("battery_minutes"));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1147,7 +1298,9 @@ main(int argc, char **argv)
 		{ "dsp_speaks_as_the_cache_is_taken", dsp_speaks_as_the_cache_is_taken },
 		{ "time_arithmetic", time_arithmetic }, { "time_to_empty", time_to_empty }, { "time_to_full", time_to_full },
 		{ "time_not_said", time_not_said }, { "time_without_a_charge", time_without_a_charge },
-		{ "time_asked_for_none", time_asked_for_none },
+		{ "time_asked_for_none", time_asked_for_none }, { "pmic_source", pmic_source }, { "pmic_over_the_others", pmic_over_the_others },
+		{ "pmic_given_up", pmic_given_up }, { "pmic_given_up_without_a_cache", pmic_given_up_without_a_cache },
+		{ "pmic_shown_as_told", pmic_shown_as_told }, { "pmic_minutes", pmic_minutes },
 	};
 
 	if (argc < 2) {

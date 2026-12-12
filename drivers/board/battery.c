@@ -11,6 +11,11 @@
  * for BATTERY_QUIET_SECONDS is taken for quiet: its temperature is no longer handed out (-273), which the
  * flashlight's guard takes for trouble (hakios_battery_went_quiet()), and this is said once, and once again when
  * it speaks again. A quiet audio DSP gives way to the loader's cache while that is new.
+ *
+ * A third source is the PMIC's own fuel gauge and charger (board/battery_pmic.c, boot-arg battery_native=1): it hands its
+ * figures to hakios_battery_report_source(), is taken at any time over the audio DSP's, and when it cannot be believed
+ * says so (hakios_battery_source_lost()) and the loader's cache is passed on again. The cache is only a snapshot Qualcomm's
+ * UEFI took before the kernel started, and does not change while the kernel runs.
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -52,6 +57,7 @@ static volatile struct loader_battery *shared_battery;
 static int battery_soc_percent = -1, battery_voltage_mv = -1, battery_current_ma;
 static int battery_temperature_c = -273, battery_present, battery_charger_present;
 static int battery_charging, battery_soc_estimated, battery_charger_action = -1;
+static int battery_temperature_known_c = -273;  /* the best known, which a source that cannot read it now (the PMIC's) says */
 static uint64_t battery_updates, battery_failures;
 
 SYSCTL_NODE(_kern, OID_AUTO, hakios, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the values HakiOS' drivers keep");
@@ -73,6 +79,8 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_soc_estimated, CTLFLAG_RD | CTLFLAG_L
     &battery_soc_estimated, 0, "1 only when SOC had to be estimated from voltage");
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_charger_action, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_charger_action, 0, "last Qualcomm charger action, for diagnostics");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_temperature_known_c, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_temperature_known_c, 0, "the battery's best known temperature in Celsius where the source cannot read it live (the PMIC's), else -273");
 
 /* what was loaded so far is loaded before what follows (the loader writes the cache on another core) */
 static inline void
@@ -102,7 +110,23 @@ battery_snapshot(struct loader_battery *out)
 	return false;
 }
 
+/*
+ * Where what is handed to Darwin comes from: HAKIOS_BATTERY_SOURCE_LOADER (xnuloader's cache, the default), _DSP (the audio
+ * DSP's battery manager) or _PMIC (the PMIC's own fuel gauge and charger, battery_pmic.c). battery_source_dsp is the sysctl's
+ * view of the same: 1 while it is the DSP's.
+ */
+static int battery_source = HAKIOS_BATTERY_SOURCE_LOADER;
 static int battery_source_dsp;
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_source, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_source, 0, "where the battery's figures come from: 0 xnuloader's cache, 1 the audio DSP's battery manager, 2 the PMIC's fuel gauge");
+static int battery_gave_way_from;       /* the source (not the loader's) that went quiet or was given up, and the cache was passed on again */
+
+static void
+battery_set_source(int source)
+{
+	battery_source = source;
+	battery_source_dsp = source == HAKIOS_BATTERY_SOURCE_DSP;
+}
 
 /*
  * When the source in use last said something new (mach_absolute_time): the loader's cache when its polls or its
@@ -113,13 +137,26 @@ static int battery_source_dsp;
 static uint64_t battery_fresh_at;
 static bool battery_heard;              /* the source in use has said something in this run */
 static bool battery_quiet_said;         /* that it went quiet was said, and not yet that it speaks again */
-static bool battery_dsp_gave_way;       /* the audio DSP went quiet and the loader's cache was passed on again */
 static uint32_t loader_polls, loader_sequence;  /* the cache's at the last whole look */
+
+static const char *
+battery_name_of(int source)
+{
+	return source == HAKIOS_BATTERY_SOURCE_DSP ? "the audio DSP's battery manager" :
+	       source == HAKIOS_BATTERY_SOURCE_PMIC ? "the PMIC's fuel gauge" : "xnuloader's cache";
+}
 
 static const char *
 battery_source_name(void)
 {
-	return battery_source_dsp ? "the audio DSP's battery manager" : "xnuloader's cache";
+	return battery_name_of(battery_source);
+}
+
+/* (the log's short word for it) */
+static const char *
+battery_source_tag(void)
+{
+	return battery_source == HAKIOS_BATTERY_SOURCE_DSP ? "dsp" : battery_source == HAKIOS_BATTERY_SOURCE_PMIC ? "native" : "uefi";
 }
 
 /* nothing new from the source in use for BATTERY_QUIET_SECONDS, at `now` */
@@ -168,6 +205,13 @@ battery_plausible_c(int c)
 	}
 	__atomic_store_n(&battery_temperature_was_known, true, __ATOMIC_RELAXED);
 	return c;
+}
+
+/* the same look, without taking the temperature for known (a reader that only wants to know) */
+static int
+battery_plausible_c_peek(int c)
+{
+	return c < BATTERY_COLDEST_C || c > BATTERY_HOTTEST_C ? -273 : c;
 }
 
 /* for others in the kernel (the flashlight's thermal guard): -273 while it is not known, or no longer */
@@ -288,7 +332,7 @@ battery_tell_ios(const struct loader_battery *sample)
 	const int gaining = external && ma < BAT_GAINING_MA;
 	struct hakios_battery_state state;
 
-	if (battery_source_dsp) {
+	if (battery_source != HAKIOS_BATTERY_SOURCE_LOADER) {
 		return;
 	}
 	battery_shown_tenths = bat_shown_tenths(battery_shown_tenths,
@@ -307,7 +351,7 @@ battery_tell_ios(const struct loader_battery *sample)
 	/* (POWER_SUPPLY_STATUS_*: charging 1, discharging 2, not charging 3, full 4) */
 	state.status = !external ? 2 : gaining ? 1 : battery_shown_tenths >= 1000 ? 4 : 3;
 	lck_mtx_lock(&battery_report_lock);
-	if (!battery_source_dsp) {
+	if (battery_source == HAKIOS_BATTERY_SOURCE_LOADER) {
 		battery_time_tell(&state);
 		HakiosBatteryReport(&state, sizeof(state));
 	}
@@ -333,6 +377,7 @@ battery_poll(void)
 {
 	struct loader_battery sample;
 	bool fresh, taken_over = false;
+	int gave_way_from = HAKIOS_BATTERY_SOURCE_LOADER;
 
 	if (!battery_snapshot(&sample) || sample.magic != LOADER_BATTERY_MAGIC ||
 	    sample.version != LOADER_BATTERY_VERSION || sample.size < sizeof(sample) ||
@@ -344,13 +389,15 @@ battery_poll(void)
 	fresh = loader_polls != sample.polls || loader_sequence != sample.sequence || !battery_heard;
 	loader_polls = sample.polls;
 	loader_sequence = sample.sequence;
-	if (battery_source_dsp && fresh && battery_silent_at(mach_absolute_time())) {
-		battery_source_dsp = 0;
-		battery_dsp_gave_way = taken_over = true;
-		/* (what is shown goes on from the DSP's last figure, not from the cache's of before the DSP spoke) */
+	if (battery_source != HAKIOS_BATTERY_SOURCE_LOADER && fresh && battery_silent_at(mach_absolute_time())) {
+		gave_way_from = battery_source;
+		battery_gave_way_from = gave_way_from;
+		battery_set_source(HAKIOS_BATTERY_SOURCE_LOADER);
+		taken_over = true;
+		/* (what is shown goes on from the last source's figure, not from the cache's of before it spoke) */
 		battery_shown_tenths = battery_soc_percent * 10;
 	}
-	if (battery_source_dsp) {
+	if (battery_source != HAKIOS_BATTERY_SOURCE_LOADER) {
 		lck_mtx_unlock(&battery_report_lock);
 		return;
 	}
@@ -373,8 +420,8 @@ battery_poll(void)
 	if (taken_over) {
 		/* (this says it, not battery_quiet(): the source is another now, and it is not quiet) */
 		__atomic_store_n(&battery_quiet_said, false, __ATOMIC_RELAXED);
-		printf("battery: nothing new from the audio DSP's battery manager for %d s: xnuloader's cache, which is new, is "
-		    "passed on again\n", BATTERY_QUIET_SECONDS);
+		printf("battery: nothing new from %s for %d s: xnuloader's cache, which is new, is "
+		    "passed on again\n", battery_name_of(gave_way_from), BATTERY_QUIET_SECONDS);
 	}
 	battery_tell_ios(&sample);
 }
@@ -395,25 +442,62 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_cycles, CTLFLAG_RD | CTLFLAG_LOCKED,
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_source_dsp, 0, "1 when the values come from the audio DSP's battery manager");
 
+/* Boot-arg battery_shown (above) is read once, by whichever source needs it first. */
+static bool battery_shown_parsed;
+
+static void
+battery_shown_parse(void)
+{
+	if (!battery_shown_parsed) {
+		battery_shown_parsed = true;
+		PE_parse_boot_argn("battery_shown", &battery_shown_override, sizeof(battery_shown_override));
+	}
+}
+
 void
-hakios_battery_report(const struct hakios_battery_state *b)
+hakios_battery_report_source(const struct hakios_battery_state *b, unsigned source, bool temperature_live)
 {
 	int percent = (b->percent_hundredths + 50) / 100;
 	const int hundredths = b->temperature_hundredths;
-	struct hakios_battery_state told = *b;  /* what is handed on: the DSP's, and how long the charge lasts */
+	struct hakios_battery_state told = *b;  /* what is handed on: the source's, and how long the charge lasts */
+	const bool pmic = source == HAKIOS_BATTERY_SOURCE_PMIC;
 	bool back;
+	int best_c;
 
-	/* (under the lock, as the loader's readings: see battery_report_lock) */
-	lck_mtx_lock(&battery_report_lock);
-	battery_soc_percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
-	battery_voltage_mv = b->voltage_uv / 1000;
-	battery_current_ma = b->current_ua / 1000;
+	if (source != HAKIOS_BATTERY_SOURCE_DSP && !pmic) {
+		return;
+	}
 	/*
 	 * (looked at before it is rounded: near the int's end, adding to it went past. Rounded half away from 0: C's division
 	 * goes toward 0, and + 50 made -1.00 C 0 C, -40.00 C -39 C)
 	 */
-	battery_temperature_c = hundredths >= BATTERY_COLDEST_C * 100 && hundredths <= BATTERY_HOTTEST_C * 100 ?
-	    battery_plausible_c((hundredths + (hundredths < 0 ? -50 : 50)) / 100) : -273;
+	best_c = hundredths >= BATTERY_COLDEST_C * 100 && hundredths <= BATTERY_HOTTEST_C * 100 ?
+	    (hundredths + (hundredths < 0 ? -50 : 50)) / 100 : -273;
+	if (pmic) {
+		battery_shown_parse();
+		if (battery_shown_override <= 100) {
+			told.percent_hundredths = (int)battery_shown_override * 100;
+		}
+	}
+	/* (under the lock, as the loader's readings: see battery_report_lock) */
+	lck_mtx_lock(&battery_report_lock);
+	if (source == HAKIOS_BATTERY_SOURCE_DSP && battery_source == HAKIOS_BATTERY_SOURCE_PMIC &&
+	    !battery_silent_at(mach_absolute_time())) {
+		/* (the PMIC's own fuel gauge reports, and is new: the audio DSP's battery manager is not the better of the two) */
+		lck_mtx_unlock(&battery_report_lock);
+		return;
+	}
+	battery_soc_percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+	battery_voltage_mv = b->voltage_uv / 1000;
+	battery_current_ma = b->current_ua / 1000;
+	if (pmic && !temperature_live) {
+		/* the best the source knows is not a reading: Darwin is given it, the flashlight's guard is told there is none */
+		battery_temperature_c = -273;
+		battery_temperature_known_c = best_c;
+	} else {
+		battery_temperature_c = best_c != -273 ? battery_plausible_c(best_c) : -273;
+		battery_temperature_known_c = -273;
+	}
 	battery_present = b->present != 0;
 	battery_charger_present = b->external != 0;
 	battery_charging = b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */
@@ -428,9 +512,14 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	if (b->cycles > 0) {
 		battery_cycles = b->cycles;
 	}
-	back = !battery_source_dsp && battery_dsp_gave_way;
-	battery_dsp_gave_way = false;
-	battery_source_dsp = 1;
+	back = battery_source == HAKIOS_BATTERY_SOURCE_LOADER && battery_gave_way_from == (int)source;
+	if (battery_gave_way_from == (int)source) {
+		battery_gave_way_from = HAKIOS_BATTERY_SOURCE_LOADER;
+	}
+	battery_set_source((int)source);
+	if (pmic) {
+		battery_shown_tenths = told.percent_hundredths / 10;
+	}
 	__atomic_store_n(&battery_fresh_at, mach_absolute_time(), __ATOMIC_RELAXED);
 	__atomic_store_n(&battery_heard, true, __ATOMIC_RELAXED);
 	battery_updates++;
@@ -438,9 +527,69 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	HakiosBatteryReport(&told, sizeof(told));
 	lck_mtx_unlock(&battery_report_lock);
 	if (back) {
-		printf("battery: the audio DSP's battery manager speaks again: its readings are passed on again\n");
+		printf("battery: %s speaks again: its readings are passed on again\n", battery_name_of((int)source));
 	}
 	(void)battery_quiet();          /* (that it speaks again, if it had gone quiet) */
+	if (pmic) {
+		uint64_t now_ns;
+
+		/* (a line a look, beside the thermal ones, as the loader's readings have: darwin/tools/frames.py) */
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+		hakios_tl("tl: b at %llu shown %d mv %d ma %d c %d external %d\n", now_ns / 1000, told.percent_hundredths / 10,
+		    b->voltage_uv / 1000, b->current_ua / 1000, best_c, b->external != 0);
+	}
+}
+
+/* The audio DSP's battery manager reports (bsd/dev/board/adsp.c). */
+void
+hakios_battery_report(const struct hakios_battery_state *b)
+{
+	hakios_battery_report_source(b, HAKIOS_BATTERY_SOURCE_DSP, true);
+}
+
+/*
+ * The PMIC's source cannot be believed for now (battery_pmic.c says so after readings that failed): the loader's cache is
+ * passed on again at its next look, whether the loader has polled since or not.
+ */
+void
+hakios_battery_source_lost(unsigned source)
+{
+	bool taken = false;
+
+	lck_mtx_lock(&battery_report_lock);
+	if (battery_source == (int)source && source != HAKIOS_BATTERY_SOURCE_LOADER) {
+		battery_gave_way_from = (int)source;
+		battery_set_source(HAKIOS_BATTERY_SOURCE_LOADER);
+		battery_shown_tenths = battery_soc_percent * 10;
+		loader_polls = ~0u;     /* (so that the next look at the cache finds it new) */
+		taken = true;
+	}
+	lck_mtx_unlock(&battery_report_lock);
+	if (taken) {
+		__atomic_store_n(&battery_quiet_said, false, __ATOMIC_RELAXED);
+		printf("battery: %s is given up: xnuloader's cache is passed on again at its next look\n", battery_name_of((int)source));
+	}
+}
+
+/*
+ * What the loader's cache says, for the PMIC source's start (its figure and temperature as one more vote): false when there is no
+ * whole cache. The charge is -1 when the cache gives none that can be believed (an estimate from the voltage, or out of range).
+ */
+bool
+hakios_battery_loader_snapshot(int *soc_percent, int *voltage_mv, int *current_ma, int *temperature_c)
+{
+	struct loader_battery sample;
+
+	if (shared_battery == NULL || !battery_snapshot(&sample) || sample.magic != LOADER_BATTERY_MAGIC ||
+	    sample.version != LOADER_BATTERY_VERSION || sample.size < sizeof(sample) || !(sample.flags & LOADER_BATTERY_VALID)) {
+		return false;
+	}
+	*soc_percent = sample.soc_percent >= 0 && sample.soc_percent <= 100 && !(sample.flags & LOADER_BATTERY_SOC_ESTIMATED) ?
+	    sample.soc_percent : -1;
+	*voltage_mv = (sample.flags & LOADER_BATTERY_VOLTAGE_VALID) ? sample.voltage_mv : -1;
+	*current_ma = sample.current_ma;
+	*temperature_c = battery_plausible_c_peek(sample.temperature_c);
+	return true;
 }
 
 static void
@@ -451,10 +600,10 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 		(void)battery_quiet();  /* (said here too: nothing else may ask) */
 		if (tick % 12 == 0) {
 			printf("battery: SOC=%d%%%s, V=%d mV, I=%d mA, T=%d C, battery=%d charger=%d charging=%d "
-			    "action=%d (%llu reads, %llu failed)\n", battery_soc_percent,
+			    "action=%d (%llu reads, %llu failed) src=%s\n", battery_soc_percent,
 			    battery_soc_estimated ? " (voltage estimate)" : "", battery_voltage_mv,
 			    battery_current_ma, battery_temperature_c, battery_present, battery_charger_present,
-			    battery_charging, battery_charger_action, battery_updates, battery_failures);
+			    battery_charging, battery_charger_action, battery_updates, battery_failures, battery_source_tag());
 		}
 		delay_for_interval(5000, NSEC_PER_MSEC);
 	}
@@ -470,7 +619,7 @@ hakios_battery_init(void)
 
 	if (!hakios_board_has(HAKIOS_HAS_BATTERY_UEFI)) return;
 	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) return;
-	PE_parse_boot_argn("battery_shown", &battery_shown_override, sizeof(battery_shown_override));
+	battery_shown_parse();
 	/* battery_shared_pa=ADDRESS: the page the loader shares the charger's state in (the loader gives it) */
 	if (!PE_parse_boot_argn("battery_shared_pa", &shared_pa, sizeof(shared_pa)) || shared_pa == 0) {
 		printf("battery: xnuloader did not provide battery_shared_pa\n");

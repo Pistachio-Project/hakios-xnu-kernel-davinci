@@ -60,11 +60,18 @@ K:	backlight { }; backlight=
 BATTERY
 F:	drivers/board/battery.c
 F:	drivers/board/battery_core.h
+F:	drivers/board/battery_pmic.c
+F:	drivers/board/battery_qg.c
+F:	drivers/board/battery_soc_core.h
+F:	drivers/board/battery_profile_davinci.h
+F:	tools/gen_battery_profile.py
 F:	drivers/board/plug_watch_core.h
 F:	drivers/iokit/BoardBattery.cpp
 T:	workbench/battery_driver_test.c
+T:	workbench/battery_pmic_test.c
+T:	workbench/battery_soc_test.c
 T:	workbench/plug_watch_test.c
-K:	battery-uefi; battery=
+K:	battery-uefi; battery=; battery_native=; qgauge { }; charger { }
 
 BLUETOOTH
 F:	drivers/board/bt_uart.c

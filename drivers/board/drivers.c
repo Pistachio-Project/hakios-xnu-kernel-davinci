@@ -32,6 +32,7 @@ extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_battery_qg_init(void);      /* bsd/dev/board/battery_qg.c */
+extern void hakios_battery_pmic_init(void);    /* bsd/dev/board/battery_pmic.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
@@ -108,6 +109,9 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_QCOM_BATTERY_QG) {
 		hakios_battery_qg_init();  /* boot-arg batt_live=1: the PMIC fuel gauge's current and voltage, live */
+	}
+	if (CONFIG_QCOM_BATTERY_PMIC) {
+		hakios_battery_pmic_init();  /* boot-arg battery_native=1: iOS's battery from the PMIC's fuel gauge and charger, not the loader's snapshot */
 	}
 	if (CONFIG_QCOM_UFS) {
 		hakios_ufs_init();  /* the phone's storage, read only */

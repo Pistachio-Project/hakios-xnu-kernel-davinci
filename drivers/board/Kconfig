@@ -124,6 +124,16 @@ config QCOM_BATTERY_QG
 	  file's qgauge { } names, with a 5 s log line, hw.battery.* sysctls and an energy accumulator
 	  (board/battery_qg.c, batt_live=1; off by default).
 
+config QCOM_BATTERY_PMIC
+	bool "The battery and the charger, read live from the PMIC (QGauge and SMB5), given to Darwin's power source"
+	default y
+	select QCOM_SPMI
+	help
+	  The charge, voltage, current, charger state and USB port of a phone whose PMIC has a QGauge fuel gauge and an
+	  SMB5 charger, read (never written) through the SPMI arbiter from the blocks the board file's qgauge { } and
+	  charger { } name, and given to board/battery.c in place of the loader's snapshot, which never changes while the
+	  kernel runs (board/battery_pmic.c, battery_native=1; off by default).
+
 config BATTERY_FROM_LOADER
 	bool "The battery and the charger, as the loader reads them from UEFI's charger drivers"
 	default y

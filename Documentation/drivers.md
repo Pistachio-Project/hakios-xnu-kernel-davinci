@@ -75,6 +75,7 @@ global surfaces.
 | `bsd/dev/board/bench.c` | Measurements: how fast the cores get at memory, how busy each core is. | — / `membench=`, `cpuload=` | any |
 | `bsd/dev/board/thermal.c` | Reads TSENS; holds CPU groups and the panel back when hot. | `thermal { }` / `thermal=` | data |
 | `bsd/dev/board/battery.c` | The battery as the UEFI's charger drivers report it to the loader. | `battery-uefi` / `battery=1` | any phone whose loader provides it |
+| `bsd/dev/board/battery_pmic.c` | The battery and the charger read live from the PMIC (QGauge and SMB5), given to the same power source in place of the loader's snapshot, which never changes after boot; read only; falls back to the snapshot. | `qgauge { }`, `charger { }` / `battery_native=1` | data (the board file's `qgauge { }`, `charger { }`, `rtc { }`); the cell's profile is the Mi 9T's (`battery_profile_davinci.h`) |
 | `bsd/dev/board/cputop.c` | Which processes use the CPU (`cputop=S`). | — | any |
 
 The frequency table of a group is read as Linux's `qcom-cpufreq-hw.c` reads it for the source and the multiplier, up
@@ -104,7 +105,7 @@ or not known). `board/battery.c` works the minutes out of every reading it hands
 | to empty | with no charger: the charge in the battery at the average current out of it |
 | to full | while it charges: what is missing to the full charge at the average current into it, 0 once the gauge counts it full. "At this rate" -- the current falls as the cell fills, and the figure is corrected as it does |
 | the charge | the gauge's count in uAh; without one, the full charge it has learnt at the percentage shown |
-| nothing said | for the first half minute of an average; under 20 mA either way; on a port and not charging; with no battery; when no charge in uAh is known -- the loader's cache alone (`battery-uefi` without `adsp=1`) has a percentage and no charge, so a phone with only that is never told a time; beyond 65534 minutes |
+| nothing said | for the first half minute of an average; under 20 mA either way; on a port and not charging; with no battery; when no charge in uAh is known -- the loader's cache alone (`battery-uefi` without `adsp=1`) has a percentage and no charge, so a phone with only that is never told a time (the PMIC's gauge, `battery_native=1`, gives the full charge, Android's learnt one or the profile's, and is); beyond 65534 minutes |
 
 `kern.hakios.battery_minutes` (-1 not known, -2 switched off) and `kern.hakios.battery_average_ma` (more than 0 into
 the battery) have what was worked out, and the log says it once each time the charge turns (`battery: at -412 mA on
@@ -213,6 +214,7 @@ says what each test covers and what it leaves out.
 | `board/rtc.c` | `rtc_driver_test.c` | the PMIC arbiter with a clock's block behind it |
 | `board/torch.c` | `torch_driver_test.c` | the PMIC arbiter with a flash module behind it |
 | `board/battery.c` | `battery_driver_test.c` | the page the loader writes the battery's state into |
+| `board/battery_pmic.c` | `battery_pmic_test.c`, `battery_soc_test.c` | the PMIC arbiter with a fuel gauge, its SDAM, the charger's blocks and the clock behind it |
 | `board/haptic.c` | `haptic_driver_test.c` | the SoC's pins with an I2C chip on them |
 | `board/haptic_ldo.c` | `haptic_ldo_driver_test.c` | the PMIC arbiter with a vibrator LDO behind it |
 | `board/imu.c` | `imu_driver_test.c` | the SoC's pins with an LSM6DSO on them, or a BMI160 |

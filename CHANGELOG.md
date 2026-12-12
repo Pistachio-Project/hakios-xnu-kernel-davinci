@@ -8,6 +8,15 @@ tags yet, so the current work is one section.
 
 ### For whoever brings up a phone
 
+- **The battery can be read from the PMIC itself instead of a snapshot that never changes.** The loader's cache is what Qualcomm's
+  UEFI saw before the kernel started: a 4-minute Mi 9T run read 98%, 4302 mV, -84 mA and 35 C thirty-seven times, so iOS showed a
+  frozen percentage and charge state. `battery_native=1` (`=2` only looks) reads the PM6150's QGauge (voltage, current), the SDAM
+  where Android saved its charge, temperature, cycles and learnt capacity, the SMB5 charger's state and the USB port, and works the
+  charge out from Android's figure (checked against the voltage), the current's integral and a slow pull of the voltage on
+  the cell's own profile. It feeds the same power source as before, and any failed check or readings that stop hand iOS back to the
+  loader's snapshot, said in the log. Read only: nothing is written to the gauge, its SDAM or the charger. New board sections
+  `qgauge { sdam }` and `charger { base }`; `tools/gen_battery_profile.py` makes the cell's tables. The battery's temperature cannot
+  be read without a write, so the flashlight's guard is told there is none (`battery_native_temp=1` says otherwise). Off by default.
 - **The kept data volume stops growing with diagnostics, and a save writes only what changed.** `var_store` leaves out logs
   and regenerable data (CrashReporter and analytics, powerlog, dyld closures, Spotlight, Biome, CoreDuet, mediaanalysis,
   app-switcher snapshots, asset downloads, log files over 1 MiB) unless `var_store_diag=1`; shader caches, icon caches,
