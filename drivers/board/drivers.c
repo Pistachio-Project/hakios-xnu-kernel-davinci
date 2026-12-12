@@ -26,6 +26,7 @@
 #include "log.h"
 
 extern void hakios_bt_uart_init(void);
+extern void hakios_bluetooth_init(void);       /* bsd/dev/board/bluetooth.c */
 extern void hakios_scmi_perf_init(void);
 extern void hakios_prof_start(void);            /* osfmk/arm64/prof.c */
 extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
@@ -163,6 +164,7 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_BT_WCN_UART) {
 		hakios_bt_uart_init();  /* boot-arg bt=1: Bluetooth UART identification, after RPMh/SPMI users */
+		hakios_bluetooth_init();  /* boot-arg bt_wcn=N: the Mi 9T's WCN3990 Bluetooth, a ladder of levels (board/bluetooth.c) */
 	}
 
 	/* storage that is not the phone's own */

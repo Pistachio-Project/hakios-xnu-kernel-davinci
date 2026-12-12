@@ -31,6 +31,7 @@ F:	drivers/board/speaker.c
 F:	drivers/board/tfa9874.h
 F:	tools/tfa-trace2seq.py
 F:	drivers/board/mic.c
+F:	drivers/board/mic_sm7150.h
 F:	drivers/board/guard.c
 F:	drivers/board/adsp.c
 F:	components/audio/
@@ -75,6 +76,8 @@ K:	battery-uefi; battery=; battery_native=; qgauge { }; charger { }
 
 BLUETOOTH
 F:	drivers/board/bt_uart.c
+F:	drivers/board/bluetooth.c
+F:	include/board/bluetooth.h
 F:	drivers/board/bt_host.c
 F:	drivers/board/bt_hci.h
 F:	drivers/board/bt_qca.h
@@ -86,9 +89,11 @@ T:	workbench/bt_hci_test.c
 T:	workbench/bt_qca_test.c
 T:	workbench/bt_queue_test.c
 T:	workbench/bt_host_test.c
+T:	workbench/bluetooth_test.c
+T:	workbench/bluetooth_driver_test.c
 D:	Documentation/bluetooth.md
 D:	Documentation/drivers.md
-K:	bluetooth-wcn-uart; bt=, bt_fw=, bt_quirks=
+K:	bluetooth-wcn-uart; bt=, bt_fw=, bt_quirks=, bt_wcn=
 
 BOARDS AND DEVICE PACKAGES
 F:	arch/arm64/boot/dts/
@@ -157,6 +162,7 @@ T:	workbench/var_store_test.c
 T:	workbench/init_test.c
 T:	workbench/backboard_input_test.c
 T:	workbench/backboard_input16_test.c
+T:	workbench/audio_clock_test.c
 T:	workbench/springboard_remote_test.c
 D:	darwin/README.md
 D:	Documentation/darwin26-boot.md
@@ -182,6 +188,7 @@ F:	drivers/iokit/MiniIOMobileFramebuffer.cpp
 F:	components/metal/
 T:	workbench/adreno_driver_test.c
 T:	workbench/board_test.c
+T:	workbench/iosurface_maps_test.c
 T:	components/metal/plugin/Makefile (make -C components/metal/plugin test)
 D:	Documentation/metal-glass.md
 D:	Documentation/metal-plugin.md
@@ -293,14 +300,21 @@ F:	drivers/board/sensor_axes_core.h
 F:	drivers/board/sensors_core.h
 F:	drivers/board/lsm6dso_core.h
 F:	drivers/board/bmi160_core.h
+F:	drivers/board/sensors_see.h
+F:	drivers/board/sensors_see_hid.h
+F:	include/board/motion.h
+F:	userland/userland/src/hid_rotate.h
 T:	workbench/imu_driver_test.c
 T:	workbench/orientation_test.c
 T:	workbench/sensor_axes_test.c
 T:	workbench/sensors_test.c
 T:	workbench/lsm6dso_test.c
 T:	workbench/bmi160_test.c
+T:	workbench/sensors_see_test.c
+T:	workbench/sensors_see_link_test.c
+T:	workbench/sensors_see_hid_test.c
 T:	workbench/backboard_input_test.c
-K:	orient_; imu-lsm6dso; imu-bmi160; sensors=; orientation_hid=; motion_hid=; gyro_hid=
+K:	orient_; imu-lsm6dso; imu-bmi160; sensors=; orientation_hid=; motion_hid=; gyro_hid=; adsp_see=; adsp_see_hid
 
 QEMU
 F:	tools/qemu-kernel.sh
@@ -401,6 +415,7 @@ F:	tools/components.py
 F:	tools/heredoc-python.py
 F:	tools/kernel-view.sh
 F:	tools/logcheck.py
+F:	tools/logmerge.py
 F:	tools/analyze-userland.sh
 F:	tools/recording.py
 F:	tools/mk-focaltech-fw.py
@@ -415,6 +430,7 @@ F:	MAINTAINERS
 T:	workbench/maintainers_test.py
 T:	workbench/tools_test.py
 T:	workbench/logcheck_test.py
+T:	workbench/logmerge_test.py
 T:	workbench/phone_day_test.py
 T:	workbench/phone_ready_test.py
 T:	workbench/release_test.py

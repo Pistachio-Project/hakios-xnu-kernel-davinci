@@ -14,7 +14,7 @@ extern char log_text[];
 
 static char started[1024];
 #define STARTS(name) void name(void); void name(void) { strcat(started, #name " "); }
-STARTS(hakios_bt_uart_init)
+STARTS(hakios_bt_uart_init) STARTS(hakios_bluetooth_init)
 STARTS(hakios_scmi_perf_init)
 STARTS(hakios_input_init) STARTS(hakios_cpufreq_init) STARTS(hakios_virtio_input_init) STARTS(hakios_fts_init)
 STARTS(hakios_ft5x06_init) STARTS(hakios_gt9889_init)
@@ -64,7 +64,7 @@ static void
 all_once(const char *touch)
 {
 	static const char *const every[] = {
-		"hakios_bt_uart_init ", "hakios_input_init ", "hakios_board_init ", "hakios_scmi_perf_init ", "hakios_cpufreq_init ", "hakios_virtio_input_init ", "hakios_prof_start ",
+		"hakios_bt_uart_init ", "hakios_bluetooth_init ", "hakios_input_init ", "hakios_board_init ", "hakios_scmi_perf_init ", "hakios_cpufreq_init ", "hakios_virtio_input_init ", "hakios_prof_start ",
 		"hakios_buttons_init ", "hakios_rtc_init ", "hakios_battery_init ", "hakios_battery_qg_init ", "hakios_battery_pmic_init ", "hakios_ufs_init ", "hakios_net_init ", "hakios_adreno_init ",
 		"hakios_backlight_init ", "hakios_thermal_init ", "hakios_wifi_init ", "hakios_adsp_init ", "hakios_mpss_init ", "hakios_audio_init ",
 		"hakios_virtio_sound_init ", "hakios_speaker_init ", "hakios_haptic_init ", "hakios_haptic_ldo_init ", "hakios_imu_init ", "hakios_torch_init ", "hakios_camera_init ",
