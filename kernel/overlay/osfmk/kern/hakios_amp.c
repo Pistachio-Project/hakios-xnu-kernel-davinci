@@ -226,6 +226,29 @@ report_ksamp(void)
 	amp_say(line);
 }
 
+/*
+ * Per-thread FIX time of the user processes, for rt_fix_window() below (amp_fixthr_ms, amp_rt_cap): the sampler counts, per
+ * thread id and by cluster, the samples that found a thread of a task other than kernel_task in the FIX bucket. Written by the
+ * sampler and read and cleared by the report, both on the amp thread; a thread of the table is only ever found again by its
+ * id, under the tasks lock. A task with more FIX threads than the table has places is partly counted (the rest are lost).
+ */
+#define FIXTHR_MAX 64
+static struct { task_t task; uint64_t tid; uint32_t n[2]; } fixthr[FIXTHR_MAX];
+
+static void
+fixthr_note(task_t task, thread_t th, unsigned int e)
+{
+	unsigned int i;
+
+	for (i = 0; i < FIXTHR_MAX && fixthr[i].task != TASK_NULL && fixthr[i].tid != th->thread_id; i++) {
+	}
+	if (i < FIXTHR_MAX) {
+		fixthr[i].task = task;
+		fixthr[i].tid = th->thread_id;
+		fixthr[i].n[e]++;
+	}
+}
+
 static void
 sample_once(void)
 {
@@ -262,6 +285,9 @@ sample_once(void)
 		}
 		if (ksamp_on && task == kernel_task) {
 			ksamp_note(pr, th, e);
+		}
+		if (b == TH_BUCKET_FIXPRI && task != kernel_task) {
+			fixthr_note(task, th, e);
 		}
 	}
 }
@@ -826,6 +852,282 @@ ui_policy_apply(void)
 	}
 }
 
+/*
+ * Boot-arg amp_fixthr_ms=N (default 1000; 0 off): when a task that is not UI (task_is_ui(): kernel_task, the amp_ui_names, the
+ * foreground app) ran more than N ms in the FIX bucket in the 5 s (P and E together), a line for each of its (at most 4) busiest
+ * FIX threads, from the sampler's per-thread counts (a thread's ms is its samples times the sample length):
+ *
+ *   amp: fixthr audiomxd[65] tid 1234 'name' pri 97 base 97 mode 2 P ms 1500 E ms 20 bound E|-
+ *
+ * (pri: the scheduled priority now; mode: TH_MODE_REALTIME 1, FIXED 2, TIMESHARE 3; the name is pthread_setname_np's, empty
+ * if the thread has none -- a dispatch worker has none, a thread of a CoreAudio IO or a CoreMedia server queue often does.)
+ * Why: audiomxd burned 1.3-2.7 s of FIX on the A76 pair per 5 s (logs/142825, 145752, 153014) and the process totals of "amp: top"
+ * do not say which of its threads.
+ *
+ * Boot-arg amp_rt_cap=0 turns the safety net off (default on), amp_rt_cap_pct=N (default 20) is its limit: a task that is not
+ * UI whose FIX threads ran more than N percent of one A76 (so N*50 ms of the 5 s) on P in the 5 s has the threads that ran 100 ms
+ * or more of it soft-bound to the E cluster (thread_soft_bind_pset_id, as amp_spin does; the busiest 8 threads in all), and
+ *
+ *   amp: rt_cap: audiomxd[65] FIX P 1500 ms E 20 ms in 5 s (limit 1000): thread(s) 1234 5678 bound to E
+ *
+ * is said, once for each task and look. A bound thread is let go when its FIX time (P and E) has been under half the limit in
+ * two reports running ("amp: rt_cap: released thread 1234 of audiomxd"), when it ends, or at once when its task has become UI
+ * (" (UI now)"). Bounded: CAP_LINES rt_cap lines (binds and releases) and FIXTHR_LINES fixthr lines a boot. No lock is held in the binding and the
+ * releasing: the threads are referenced under the task's lock, as amp_spin's are, and bound only if nothing else has bound them.
+ * Why 20 and not more: the burn that this is for is 1.3-2.7 s of the 5 s (26-54% of a core), no other process that is not UI
+ * has ever shown more than 110 ms of FIX in these logs (134554, 144237, 145752), and a bound thread only runs on an A55 instead.
+ * Whether a TH_MODE_REALTIME thread obeys the binding is not known (the edge scheduler's real-time path may ignore it): the
+ * next "amp: fixthr" lines of a bound thread show it, as P ms against E ms.
+ * WHEN AUDIO PLAYS (a sink on davinci): the cap must leave the real I/O threads alone, or a speaker's real-time I/O thread
+ * (about 20% of a core with Darwin's chains, logs/235754) would be moved to an A55 and glitch. Skip a task's threads while the
+ * HAL's plug-in reports I/O running (its "hakios: audio: ... I/O starts" lines; there is no kernel flag for it yet: it would
+ * be one set by /dev/hakios-audio's open or by the plug-in), or raise amp_rt_cap_pct above the I/O's share. Today no audio plays
+ * on this board, so a capped audiomxd cannot glitch anything.
+ */
+static uint32_t fixthr_ms = 1000;
+static uint32_t rt_cap_on = 1;
+static uint32_t rt_cap_pct = 20;
+#define CAP_MAX         8
+#define CAP_RELEASE     2
+#define CAP_REPS        12
+#define CAP_LINES       64      /* the "amp: rt_cap:" lines, binds and releases together, said in all since boot */
+static struct { thread_t th; uint32_t calm; } cap_bound[CAP_MAX];
+static uint32_t cap_lines;
+#define FIXTHR_LINES    240     /* the "amp: fixthr" lines said in all since boot (a long burn: 4 a task every 5 s) */
+static uint32_t fixthr_lines;
+
+static bool
+find_psets(pset_id_t *e_pset, pset_id_t *p_pset)
+{
+	*e_pset = *p_pset = PSET_ID_INVALID;
+	for (pset_id_t id = 0; id < sched_num_psets; id++) {
+		if (pset_array[id] != PROCESSOR_SET_NULL) {
+			if (pset_array[id]->pset_type == PSET_AMP_E && *e_pset == PSET_ID_INVALID) {
+				*e_pset = id;
+			} else if (pset_array[id]->pset_type == PSET_AMP_P && *p_pset == PSET_ID_INVALID) {
+				*p_pset = id;
+			}
+		}
+	}
+	return *e_pset != PSET_ID_INVALID && *p_pset != PSET_ID_INVALID;
+}
+
+static uint32_t
+fixthr_ms_of(uint64_t tid, int e)
+{
+	uint64_t n = 0;
+
+	for (unsigned int i = 0; i < FIXTHR_MAX && fixthr[i].task != TASK_NULL; i++) {
+		if (fixthr[i].tid == tid) {
+			n = e < 0 ? fixthr[i].n[0] + fixthr[i].n[1] : fixthr[i].n[e];
+		}
+	}
+	return (uint32_t)(n * samp_unit_us / 1000);
+}
+
+/* the threads the cap holds, once a report: calm ones (and ended ones) let go */
+static void
+rt_cap_release(pset_id_t e_pset, uint32_t limit_ms)
+{
+	for (unsigned int i = 0; i < CAP_MAX; i++) {
+		thread_t th = cap_bound[i].th;
+		uint32_t used;
+
+		if (th == THREAD_NULL) {
+			continue;
+		}
+		used = th->active ? fixthr_ms_of(th->thread_id, -1) : 0;
+		cap_bound[i].calm = used * 2 < limit_ms ? cap_bound[i].calm + 1 : 0;
+		{
+			/* (the thread's reference holds its task's: get_threadtask() is safe while it is ours) */
+			task_t task = th->active ? get_threadtask(th) : TASK_NULL;
+			/* a task that has become UI since (the foreground app now) is let go at once: the cap never holds UI work */
+			bool ui = task != TASK_NULL && task_is_ui(task);
+
+			if (cap_bound[i].calm >= CAP_RELEASE || !th->active || ui) {
+				char line[140];
+
+				if (th->active && th->th_bound_pset_id == e_pset) {
+					(void)thread_soft_bind_pset_id(th, THREAD_BOUND_PSET_NONE, THREAD_UNBIND);
+				}
+				if (cap_lines++ < CAP_LINES) {
+					snprintf(line, sizeof(line), "amp: rt_cap: released thread %llu of %s%s\n", (unsigned long long)th->thread_id,
+					    task != TASK_NULL ? task_best_name(task) : "(ended)", ui ? " (UI now)" : "");
+					amp_say(line);
+				}
+				thread_deallocate(th);
+				cap_bound[i].th = THREAD_NULL;
+			}
+		}
+	}
+}
+
+/*
+ * Once a report, from the amp thread with no lock held, before report_top() clears the samples: the amp_fixthr_ms lines and
+ * the amp_rt_cap binding (see above).
+ */
+static void
+rt_fix_window(void)
+{
+	struct { task_t task; uint32_t p, e; } ct[8];
+	struct {
+		char task[20], name[MAXTHREADNAMESIZE];
+		int pid, pri, base, mode;
+		uint64_t tid;
+		uint32_t p, e;
+		bool was_bound;
+	} rep[CAP_REPS];
+	struct { task_t task; char name[20]; int pid; uint32_t p, e; uint64_t tids[CAP_MAX]; unsigned int nt; } capped[3];
+	thread_t bind[CAP_MAX];
+	unsigned int nct = 0, nrep = 0, ncap = 0, nbind = 0;
+	uint32_t cap_ms = (uint32_t)((uint64_t)AMP_PERIOD_MS * rt_cap_pct / 100);
+	pset_id_t e_pset, p_pset;
+	bool psets = find_psets(&e_pset, &p_pset);
+
+	if (!psets || samp_unit_us == 0) {
+		return;
+	}
+	if (rt_cap_on) {
+		rt_cap_release(e_pset, cap_ms);
+	}
+	if (!fixthr_ms && !rt_cap_on) {
+		return;
+	}
+	/* per task: its FIX ms on P and on E */
+	for (unsigned int i = 0; i < FIXTHR_MAX && fixthr[i].task != TASK_NULL; i++) {
+		unsigned int k;
+
+		for (k = 0; k < nct && ct[k].task != fixthr[i].task; k++) {
+		}
+		if (k == nct) {
+			if (nct == 8) {
+				continue;
+			}
+			ct[nct].task = fixthr[i].task;
+			ct[nct].p = ct[nct].e = 0;
+			nct++;
+		}
+		ct[k].p += (uint32_t)((uint64_t)fixthr[i].n[0] * samp_unit_us / 1000);
+		ct[k].e += (uint32_t)((uint64_t)fixthr[i].n[1] * samp_unit_us / 1000);
+	}
+	lck_mtx_lock(&tasks_threads_lock);
+	for (unsigned int k = 0; k < nct; k++) {
+		bool diag = fixthr_ms && ct[k].p + ct[k].e > fixthr_ms;
+		bool cap = rt_cap_on && ct[k].p > cap_ms;
+		char name[20] = "?";
+		int role;
+		task_t t = ct[k].task;
+		bool used[FIXTHR_MAX] = { false };
+
+		if ((!diag && !cap) || nrep + 4 > CAP_REPS || ncap == 3 ||
+		    !task_info_locked(t, name, sizeof(name), &role) || task_is_ui(t)) {
+			continue;
+		}
+		if (cap) {
+			capped[ncap].task = t;
+			strlcpy(capped[ncap].name, name, sizeof(capped[ncap].name));
+			capped[ncap].pid = task_pid(t);
+			capped[ncap].p = ct[k].p;
+			capped[ncap].e = ct[k].e;
+			capped[ncap].nt = 0;
+		}
+		task_lock(t);
+		for (unsigned int r = 0; r < 4; r++) {
+			unsigned int best = FIXTHR_MAX;
+			thread_t th;
+
+			for (unsigned int i = 0; i < FIXTHR_MAX && fixthr[i].task != TASK_NULL; i++) {
+				if (fixthr[i].task == t && !used[i] &&
+				    (best == FIXTHR_MAX || fixthr[i].n[0] + fixthr[i].n[1] > fixthr[best].n[0] + fixthr[best].n[1])) {
+					best = i;
+				}
+			}
+			if (best == FIXTHR_MAX) {
+				break;
+			}
+			used[best] = true;
+			queue_iterate(&t->threads, th, thread_t, task_threads) {
+				if (th->thread_id == fixthr[best].tid) {
+					uint32_t p = (uint32_t)((uint64_t)fixthr[best].n[0] * samp_unit_us / 1000);
+					spl_t sp = splsched();
+					uint32_t bound;
+
+					thread_lock(th);
+					if (diag) {
+						rep[nrep].pri = th->sched_pri;
+						rep[nrep].base = th->base_pri;
+						rep[nrep].mode = (int)th->sched_mode;
+					}
+					bound = th->th_bound_pset_id;
+					thread_unlock(th);
+					splx(sp);
+					if (diag) {
+						strlcpy(rep[nrep].task, name, sizeof(rep[nrep].task));
+						rep[nrep].pid = task_pid(t);
+						rep[nrep].tid = th->thread_id;
+						rep[nrep].p = p;
+						rep[nrep].e = (uint32_t)((uint64_t)fixthr[best].n[1] * samp_unit_us / 1000);
+						rep[nrep].was_bound = bound != THREAD_BOUND_PSET_NONE;
+						rep[nrep].name[0] = '\0';
+						if (get_bsdthread_info(th) != NULL) {
+							bsd_getthreadname(get_bsdthread_info(th), rep[nrep].name);
+						}
+						nrep++;
+					}
+					if (cap && p >= 100 && bound == THREAD_BOUND_PSET_NONE && th->bound_processor == PROCESSOR_NULL &&
+					    nbind < CAP_MAX && capped[ncap].nt < CAP_MAX) {
+						thread_reference(th);
+						bind[nbind++] = th;
+						capped[ncap].tids[capped[ncap].nt++] = th->thread_id;
+					}
+					break;
+				}
+			}
+		}
+		task_unlock(t);
+		ncap += cap;
+	}
+	lck_mtx_unlock(&tasks_threads_lock);
+
+	for (unsigned int i = 0; i < nrep && fixthr_lines < FIXTHR_LINES; i++, fixthr_lines++) {
+		char line[160];
+
+		snprintf(line, sizeof(line), "amp: fixthr %s[%d] tid %llu '%s' pri %d base %d mode %d P ms %u E ms %u bound %s\n", rep[i].task,
+		    rep[i].pid, (unsigned long long)rep[i].tid, rep[i].name, rep[i].pri, rep[i].base, rep[i].mode, rep[i].p, rep[i].e,
+		    rep[i].was_bound ? "E" : "-");
+		amp_say(line);
+	}
+	for (unsigned int i = 0; i < ncap; i++) {
+		char line[200];
+		int at = snprintf(line, sizeof(line), "amp: rt_cap: %s[%d] FIX P %u ms E %u ms in %u s (limit %u): ", capped[i].name,
+		    capped[i].pid, capped[i].p, capped[i].e, AMP_PERIOD_MS / 1000, cap_ms);
+
+		at += snprintf(line + at, sizeof(line) - at, capped[i].nt ? "thread(s)" : "no thread to bind (all bound already or under 100 ms)");
+		for (unsigned int k = 0; k < capped[i].nt && at < (int)sizeof(line) - 32; k++) {
+			at += snprintf(line + at, sizeof(line) - at, " %llu", (unsigned long long)capped[i].tids[k]);
+		}
+		snprintf(line + at, sizeof(line) - at, "%s\n", capped[i].nt ? " bound to E" : "");
+		if (cap_lines++ < CAP_LINES) {
+			amp_say(line);
+		}
+	}
+	for (unsigned int k = 0; k < nbind; k++) {
+		thread_t th = bind[k];
+		unsigned int i;
+
+		for (i = 0; i < CAP_MAX && cap_bound[i].th != THREAD_NULL; i++) {
+		}
+		/* (unbound still: the thread may have bound itself since the walk) */
+		if (i == CAP_MAX || th->th_bound_pset_id != THREAD_BOUND_PSET_NONE ||
+		    thread_soft_bind_pset_id(th, e_pset, 0) != KERN_SUCCESS) {
+			thread_deallocate(th);
+			continue;
+		}
+		cap_bound[i].th = th;
+		cap_bound[i].calm = 0;
+	}
+}
+
 static void
 amp_thread(void *arg __unused, wait_result_t wr __unused)
 {
@@ -909,6 +1211,8 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 		snprintf(line + at, sizeof(line) - at, "\n");
 		amp_say(line);
 		if (samp_ms) {
+			rt_fix_window();
+			bzero(fixthr, sizeof(fixthr));
 			report_top(now - then);
 		}
 		if (ktop_on) {
@@ -941,6 +1245,9 @@ hakios_amp_start(void)
 	PE_parse_boot_argn("amp_look", &look_on, sizeof(look_on));
 	PE_parse_boot_argn("amp_lesser", &lesser_on, sizeof(lesser_on));
 	PE_parse_boot_argn("amp_spin", &spin_on, sizeof(spin_on));
+	PE_parse_boot_argn("amp_fixthr_ms", &fixthr_ms, sizeof(fixthr_ms));
+	PE_parse_boot_argn("amp_rt_cap", &rt_cap_on, sizeof(rt_cap_on));
+	PE_parse_boot_argn("amp_rt_cap_pct", &rt_cap_pct, sizeof(rt_cap_pct));
 	PE_parse_boot_argn("amp_ui", &ui_mode, sizeof(ui_mode));
 	PE_parse_boot_argn("amp_ui_names", ui_names, sizeof(ui_names));
 	/* amp_ui_spill=1 (needs the look amp_ui= makes: it turns it on): FG and IN work of non-UI groups goes to E too */
