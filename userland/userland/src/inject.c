@@ -2864,6 +2864,410 @@ warmup_off_the_main_thread(uintptr_t cache, size_t cache_length)
 	vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
 }
 
+/*
+ * Boot-arg waitstack=audio: where audiomxd's busy thread spins. Seen on the phone (logs/160246-run.log): audiomxd runs
+ * one fixed-priority thread (pri 60) flat out, 1.8 s of every 5 s on the big cores and then, held to the little ones
+ * by amp's rt_cap guard, 2.8 s of every 5 s for the rest of the run; the audio plug-in is called not at all meanwhile,
+ * and audiomxd sometimes ends on CoreMedia's FigXPC server timeout. Which code spins is what this finds out.
+ *
+ * libhakios.dylib is put into audiomxd (etc/inject.conf; root26-darwin.sh WAITSTACK_AUDIO, on by default; audio_sampler_start says how to turn it off) and there
+ * does nothing but this, in a thread of its own: every five seconds it reads each thread's processor time
+ * (thread_info THREAD_BASIC_INFO on task_threads(mach_task_self())), and a thread that used over a second since the
+ * last look (up to AU_HOT_MAX of them, the busiest) is sampled for two seconds, every 3 ms: stopped, its registers and
+ * frame-pointer chain read through vm_read_overwrite (no lock, no malloc -- a stopped thread may hold either), started.
+ * The stacks are aggregated by their frames in static tables while the thread runs on; the lines are said afterwards,
+ * with no thread stopped (dladdr takes dyld's lock). At most AU_EPISODES episodes a boot, each at most about 40 lines.
+ * The sampler itself is an ordinary timesharing thread, not a fixed-priority one, so that amp's FIX accounting and the
+ * rt_cap guard do not take it for the thing they look for; the spinner, held to the E cores, leaves the others free for
+ * it, and thread_suspend works on a thread wherever it runs.
+ *
+ * Lines (to /dev/console when the daemon may open it, else stderr):
+ *   hakios: audiomxd: episode E thread T tid X [NAME] queue "LABEL" pri CUR base BASE max MAX policy P cpu D ms in 5 s
+ *       S samples (K of them with the pc just after a system call: waiting or blocked in the kernel, the rest in user code)
+ *   hakios: audiostack T S N/S K|U: the stack of rank S of thread T, seen N times of S (K: in a system call, U: user code)
+ *   hakios: sbstack T S 0: FRAME FRAME ...   innermost first: an unslid address of the shared cache, or IMAGE+OFFSET
+ * T is EPISODE*10 + the thread's number in the episode (0..2), the key that ties the lines of one stack together.
+ * The sbstack line is the format of davinci-data/tools/dscsym.py: `python3 -I dscsym.py LOG` names every frame.
+ */
+#define AU_PERIOD_US    5000000u        /* between looks at the threads' processor time */
+#define AU_HOT_US       1000000u        /* a thread with more than this in one period is sampled */
+#define AU_SAMPLE_NS    2000000000ull   /* how long one episode samples */
+#define AU_TICK_US      3000u           /* between samples */
+#define AU_HOT_MAX      3
+#define AU_EPISODES     6               /* episodes a boot */
+#define AU_THREADS      128
+#define AU_DEPTH        32
+#define AU_SLOTS        96              /* distinct stacks kept per hot thread */
+#define AU_TOP          4               /* stacks said per thread */
+
+static int au_out = 2;
+
+static void
+au_say(const char *format, ...)
+{
+	char line[1000];
+	va_list ap;
+	int n;
+
+	va_start(ap, format);
+	n = vsnprintf(line, sizeof(line), format, ap);
+	va_end(ap);
+	if (n > (int)sizeof(line) - 1) {
+		n = sizeof(line) - 1;
+	}
+	if (n > 0) {
+		write(au_out, line, (size_t)n);
+	}
+}
+
+static struct {
+	uint64_t key;
+	uint32_t count, kernel;
+	unsigned n;
+	uintptr_t f[AU_DEPTH];
+} au_seen[AU_HOT_MAX][AU_SLOTS];
+static struct {
+	mach_port_t port;
+	uint64_t cpu_us;
+	unsigned epoch;
+} au_prev[AU_THREADS];
+
+static uint64_t
+au_cpu_us(const thread_basic_info_data_t *basic)
+{
+	return (uint64_t)basic->user_time.seconds * 1000000 + basic->user_time.microseconds +
+	    (uint64_t)basic->system_time.seconds * 1000000 + basic->system_time.microseconds;
+}
+
+/* A C string of another thread's making (a queue's label) read through the kernel, so that a bad pointer is an error and
+ * not a fault: up to size - 1 characters, never across a page it did not check. */
+static bool
+au_cstr(uintptr_t address, char *out, size_t size)
+{
+	size_t used = 0;
+
+	out[0] = 0;
+	while (used + 1 < size) {
+		const size_t room = 16 - (address & 15);
+		vm_size_t got = 0;
+		char chunk[16];
+
+		if (address < 4096 || vm_read_overwrite(mach_task_self(), (vm_address_t)address, room, (vm_address_t)(uintptr_t)chunk, &got) != KERN_SUCCESS || got != room) {
+			break;
+		}
+		for (size_t i = 0; i < room && used + 1 < size; i++) {
+			if (chunk[i] == 0) {
+				out[used] = 0;
+				return used != 0;
+			}
+			out[used++] = (chunk[i] >= 32 && chunk[i] < 127 && chunk[i] != '"') ? chunk[i] : '?';
+		}
+		address += room;
+	}
+	out[used] = 0;
+	return used != 0;
+}
+
+/* The dispatch queue a thread is running a block of, by label: THREAD_IDENTIFIER_INFO's dispatch_qaddr is the thread's
+ * TSD slot that holds the current queue; the queue is read as dispatch_queue_get_label reads it (checked readable first). */
+static void
+au_queue(thread_act_t thread, char *out, size_t size)
+{
+	thread_identifier_info_data_t id;
+	mach_msg_type_number_t n = THREAD_IDENTIFIER_INFO_COUNT;
+	uintptr_t queue = 0;
+	uint8_t probe[0x60];
+	vm_size_t got = 0;
+
+	strlcpy(out, "-", size);
+	if (thread_info(thread, THREAD_IDENTIFIER_INFO, (thread_info_t)&id, &n) != KERN_SUCCESS || id.dispatch_qaddr == 0) {
+		return;
+	}
+	if (vm_read_overwrite(mach_task_self(), (vm_address_t)id.dispatch_qaddr, sizeof(queue), (vm_address_t)(uintptr_t)&queue, &got) != KERN_SUCCESS ||
+	    got != sizeof(queue) || queue < 4096 || (queue & 7) != 0) {
+		return;
+	}
+	if (vm_read_overwrite(mach_task_self(), (vm_address_t)queue, sizeof(probe), (vm_address_t)(uintptr_t)probe, &got) != KERN_SUCCESS || got != sizeof(probe)) {
+		return;
+	}
+	if (!au_cstr((uintptr_t)dispatch_queue_get_label((dispatch_queue_t)queue), out, size)) {
+		strlcpy(out, "-", size);
+	}
+}
+
+/* One sample of a stopped thread: pc, lr and the frame-pointer chain, innermost first (as waitstack's); *kernel says the
+ * instruction before the pc is the system call (svc #0x80): the thread is in, or has just returned to, the kernel. */
+static unsigned
+au_walk(thread_act_t thread, uintptr_t *frames, bool *kernel)
+{
+	arm_thread_state64_t st;
+	mach_msg_type_number_t sn = ARM_THREAD_STATE64_COUNT;
+	uintptr_t fp, pc;
+	uint32_t before = 0;
+	vm_size_t read = 0;
+	unsigned n = 0;
+
+	*kernel = false;
+	if (thread_get_state(thread, ARM_THREAD_STATE64, (thread_state_t)&st, &sn) != KERN_SUCCESS) {
+		return 0;
+	}
+	pc = (uintptr_t)ptrauth_strip((void *)__darwin_arm_thread_state64_get_pc(st), ptrauth_key_function_pointer);
+	fp = (uintptr_t)__darwin_arm_thread_state64_get_fp(st);
+	frames[n++] = pc;
+	frames[n++] = (uintptr_t)ptrauth_strip((void *)__darwin_arm_thread_state64_get_lr(st), ptrauth_key_return_address);
+	if (pc > 4 && vm_read_overwrite(mach_task_self(), (vm_address_t)(pc - 4), 4, (vm_address_t)(uintptr_t)&before, &read) == KERN_SUCCESS &&
+	    read == 4 && before == 0xd4001001u) {
+		*kernel = true;
+	}
+	for (int d = 0; d < 100 && n < AU_DEPTH && fp != 0 && (fp & 7) == 0; d++) {
+		uint64_t frame[2];
+
+		if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof(frame), (vm_address_t)(uintptr_t)frame, &read) != KERN_SUCCESS || read != sizeof(frame)) {
+			break;
+		}
+		const uintptr_t ret = (uintptr_t)ptrauth_strip((void *)(uintptr_t)frame[1], ptrauth_key_return_address);
+
+		if (ret != 0 && ret != frames[n - 1]) {
+			frames[n++] = ret;
+		}
+		fp = (uintptr_t)frame[0];
+	}
+	return n;
+}
+
+static void
+au_episode(const thread_act_t *hot, const uint64_t *delta_us, unsigned nhot, unsigned episode, uintptr_t cache, size_t cache_length)
+{
+	uint32_t samples[AU_HOT_MAX] = { 0 }, kernel[AU_HOT_MAX] = { 0 }, lost[AU_HOT_MAX] = { 0 };
+	char queue[AU_HOT_MAX][64];
+	const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+	memset(au_seen, 0, sizeof(au_seen));
+	for (unsigned h = 0; h < nhot; h++) {
+		au_queue(hot[h], queue[h], sizeof(queue[h]));
+	}
+	while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start < AU_SAMPLE_NS) {
+		usleep(AU_TICK_US);
+		for (unsigned h = 0; h < nhot; h++) {
+			uintptr_t frames[AU_DEPTH] = { 0 };
+			unsigned n = 0, i, k = 0;
+			bool in_kernel = false;
+			uint64_t key = 1469598103934665603ull;
+
+			/* (stopped: only mach traps, and arithmetic on static tables, until it is started again) */
+			if (thread_suspend(hot[h]) != KERN_SUCCESS) {
+				continue;
+			}
+			n = au_walk(hot[h], frames, &in_kernel);
+			thread_resume(hot[h]);
+			if (n == 0) {
+				continue;
+			}
+			for (i = 0; i < n; i++) {
+				key = (key ^ frames[i]) * 1099511628211ull;
+			}
+			key = (key ^ (in_kernel ? 'K' : 'U')) * 1099511628211ull;
+			samples[h]++;
+			kernel[h] += in_kernel;
+			i = (unsigned)(key % AU_SLOTS);
+			while (k < AU_SLOTS && au_seen[h][i].count != 0 && au_seen[h][i].key != key) {
+				i = (i + 1) % AU_SLOTS;
+				k++;
+			}
+			if (k == AU_SLOTS) {
+				lost[h]++;
+				continue;
+			}
+			if (au_seen[h][i].count == 0) {
+				au_seen[h][i].key = key;
+				au_seen[h][i].kernel = in_kernel;
+				au_seen[h][i].n = n;
+				memcpy(au_seen[h][i].f, frames, n * sizeof(frames[0]));
+			}
+			au_seen[h][i].count++;
+		}
+	}
+	/* said now, with every thread running: dladdr takes dyld's lock, and the writes may block */
+	for (unsigned h = 0; h < nhot; h++) {
+		thread_basic_info_data_t basic;
+		thread_extended_info_data_t ext;
+		thread_identifier_info_data_t ident;
+		mach_msg_type_number_t bn = THREAD_BASIC_INFO_COUNT, en = THREAD_EXTENDED_INFO_COUNT, in = THREAD_IDENTIFIER_INFO_COUNT;
+		const unsigned id = episode * 10 + h;
+
+		memset(&ext, 0, sizeof(ext));
+		memset(&basic, 0, sizeof(basic));
+		memset(&ident, 0, sizeof(ident));
+		/* (the kernel's thread id, as the kernel's own lines and spindump give it: what ties this thread to amp's
+		 * FIX and rt_cap lines) */
+		(void)thread_info(hot[h], THREAD_IDENTIFIER_INFO, (thread_info_t)&ident, &in);
+		(void)thread_info(hot[h], THREAD_EXTENDED_INFO, (thread_info_t)&ext, &en);
+		(void)thread_info(hot[h], THREAD_BASIC_INFO, (thread_info_t)&basic, &bn);
+		ext.pth_name[sizeof(ext.pth_name) - 1] = 0;
+		au_say("hakios: audiomxd: episode %u thread %u tid %llu [%s] queue \"%s\" pri %d base %d max %d policy %d cpu %llu ms in 5 s "
+		    "%u samples (%u in a system call, %u stacks past %u)\n", episode, id, (unsigned long long)ident.thread_id, ext.pth_name[0] != 0 ? ext.pth_name : "-",
+		    queue[h], ext.pth_curpri, ext.pth_priority, ext.pth_maxpriority, basic.policy,
+		    (unsigned long long)(delta_us[h] / 1000), samples[h], kernel[h], lost[h], AU_SLOTS);
+		for (unsigned rank = 0; rank < AU_TOP; rank++) {
+			unsigned best = AU_SLOTS;
+			char line[1000];
+			size_t used;
+
+			for (unsigned i = 0; i < AU_SLOTS; i++) {
+				if (au_seen[h][i].count != 0 && (best == AU_SLOTS || au_seen[h][i].count > au_seen[h][best].count)) {
+					best = i;
+				}
+			}
+			if (best == AU_SLOTS) {
+				break;
+			}
+			au_say("hakios: audiostack %u %u %u/%u %c\n", id, rank, au_seen[h][best].count, samples[h],
+			    au_seen[h][best].kernel ? 'K' : 'U');
+			used = (size_t)snprintf(line, sizeof(line), "hakios: sbstack %u %u 0:", id, rank);
+			for (unsigned i = 0; i < au_seen[h][best].n && used < 900; i++) {
+				ws_frame(line + used, sizeof(line) - used - 2, au_seen[h][best].f[i], cache, cache_length);
+				used = strlen(line);
+			}
+			line[used++] = '\n';
+			write(au_out, line, used);
+			au_seen[h][best].count = 0;
+		}
+	}
+}
+
+static void *
+au_sampler(void *unused)
+{
+	size_t cache_length = 0;
+	const uintptr_t cache = (uintptr_t)_dyld_get_shared_cache_range(&cache_length);
+	struct sched_param sp = { .sched_priority = 47 };
+	unsigned epoch = 0, episodes = 0;
+	bool first = true;
+
+	(void)unused;
+	pthread_setname_np("hakios.audiostack");
+	(void)pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
+	while (episodes < AU_EPISODES) {
+		thread_act_array_t threads = NULL;
+		mach_msg_type_number_t count = 0;
+		const thread_t self = mach_thread_self();
+		thread_act_t hot[AU_HOT_MAX];
+		uint64_t delta[AU_HOT_MAX];
+		unsigned nhot = 0;
+
+		usleep(AU_PERIOD_US);
+		epoch++;
+		if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+			mach_port_deallocate(mach_task_self(), self);
+			continue;
+		}
+		for (mach_msg_type_number_t t = 0; t < count; t++) {
+			thread_basic_info_data_t basic;
+			mach_msg_type_number_t bn = THREAD_BASIC_INFO_COUNT;
+			unsigned slot, free_slot = AU_THREADS;
+			uint64_t cpu, was = 0;
+			bool keep = false;
+
+			if (threads[t] != self && thread_info(threads[t], THREAD_BASIC_INFO, (thread_info_t)&basic, &bn) == KERN_SUCCESS) {
+				cpu = au_cpu_us(&basic);
+				for (slot = 0; slot < AU_THREADS && au_prev[slot].port != threads[t]; slot++) {
+					if (free_slot == AU_THREADS && (au_prev[slot].port == 0 || au_prev[slot].epoch + 1 < epoch)) {
+						free_slot = slot;
+					}
+				}
+				if (slot < AU_THREADS && au_prev[slot].cpu_us <= cpu) {
+					was = au_prev[slot].cpu_us;
+				} else if (slot < AU_THREADS) {
+					/* (less than last time: the port name is now another thread's, the old one gone and its
+					 * name reused -- a fresh baseline, not hot this time; without this was stayed 0 and the
+					 * new thread's whole life counted as one period) */
+					was = cpu;
+				} else if (slot == AU_THREADS && free_slot != AU_THREADS) {
+					slot = free_slot;
+					au_prev[slot].port = threads[t];
+					was = cpu;      /* (no baseline yet: not hot this time) */
+				} else if (slot == AU_THREADS) {
+					was = cpu;
+				}
+				if (slot < AU_THREADS) {
+					au_prev[slot].cpu_us = cpu;
+					au_prev[slot].epoch = epoch;
+				}
+				if (!first && cpu - was > AU_HOT_US) {
+					/* kept, among the AU_HOT_MAX busiest */
+					unsigned at = AU_HOT_MAX;
+
+					if (nhot < AU_HOT_MAX) {
+						at = nhot++;
+					} else {
+						unsigned least = 0;
+
+						for (unsigned i = 1; i < nhot; i++) {
+							if (delta[i] < delta[least]) least = i;
+						}
+						if (delta[least] < cpu - was) {
+							mach_port_deallocate(mach_task_self(), hot[least]);
+							at = least;
+						}
+					}
+					if (at < AU_HOT_MAX) {
+						hot[at] = threads[t];
+						delta[at] = cpu - was;
+						keep = true;
+					}
+				}
+			}
+			if (!keep) {
+				mach_port_deallocate(mach_task_self(), threads[t]);
+			}
+		}
+		vm_deallocate(mach_task_self(), (vm_address_t)(uintptr_t)threads, count * sizeof(thread_t));
+		mach_port_deallocate(mach_task_self(), self);
+		first = false;
+		if (nhot != 0) {
+			episodes++;
+			au_episode(hot, delta, nhot, episodes, cache, cache_length);
+			for (unsigned i = 0; i < nhot; i++) {
+				mach_port_deallocate(mach_task_self(), hot[i]);
+			}
+			/* (the busy thread's time during the episode must not count as the next look's: baselines taken afresh) */
+			first = true;
+		}
+	}
+	au_say("hakios: audiomxd: %u episodes sampled, no more this boot\n", AU_EPISODES);
+	return NULL;
+}
+
+static void
+audio_sampler_start(void)
+{
+	pthread_t thread;
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	int console;
+
+	/*
+	 * Boot-arg audiosample=0: audiomxd's sampler (the waitstack=audio of the comment above) off. Default on, in an image made
+	 * with WAITSTACK_AUDIO (root26-darwin.sh, on unless =0): audiomxd's threads over a second of processor time in 5 s are
+	 * sampled for 2 s, at most six times a boot, and their stacks said as "hakios: audiostack" and "hakios: sbstack" lines
+	 * (dscsym.py names the frames). Idle otherwise: a thread_info per thread every 5 s. (The daemon's sandbox may refuse
+	 * kern.bootargs, as Settings' does: then the sampler runs.)
+	 */
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && strstr(arguments, "audiosample=0") != NULL) {
+		return;
+	}
+	/* (opened only now: with audiosample=0 the daemon keeps no descriptor of ours) */
+	console = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+	if (console >= 0) {
+		au_out = console;
+	}
+	if (pthread_create(&thread, NULL, au_sampler, NULL) == 0) {
+		pthread_detach(thread);
+		au_say("hakios: waitstack=audio: audiomxd's threads with over %u ms of processor time in 5 s are sampled for 2 s (at most %u times)\n",
+		    AU_HOT_US / 1000, AU_EPISODES);
+	}
+}
+
 __attribute__((constructor))
 static void
 hakios_init(void)
@@ -2914,6 +3318,11 @@ hakios_init(void)
 			    ws_turn_observer, NULL), kCFRunLoopCommonModes);
 			wait_stack_start("waitstack=1");
 		}
+		return;
+	}
+	/* audiomxd: only waitstack=audio's sampler (above), nothing else of this library is wanted there */
+	if (strcmp(name, "audiomxd") == 0) {
+		audio_sampler_start();
 		return;
 	}
 	if (strcmp(name, "backboardd") == 0) {
