@@ -141,6 +141,12 @@ void hakios_sound_quiesce(void);       /* on a panic's way out: the amplifiers o
 /* the microphones' part of the memory the DSP sees (board/sound.c): false if it cannot be had; given back with _put() */
 bool hakios_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *bytes);
 void hakios_audio_dsp_memory_put(void);
+/* the DSP's FastRPC messages' (board/adsp.c, adsp_fastrpc): asked for first, before the sound starts; the memory has the stream's
+ * address bits already in *dsp_address; what the SMMU has refused the DSP is written to the log by _faults() */
+void hakios_audio_dsp_fastrpc_stream(bool wanted);
+bool hakios_audio_dsp_fastrpc_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *bytes);
+void hakios_audio_dsp_fastrpc_memory_put(void);
+void hakios_audio_dsp_memory_faults(void);
 /* a second handler of the DSP's events (the microphones'), asked when the first does not take one */
 void hakios_adsp_apr_events_second(hakios_apr_events_t handler);
 /* boot-arg rec_sound_mic=1: the recording (rec_sound=N) has what the microphone hears (given with hakios_audio_record_fed()),

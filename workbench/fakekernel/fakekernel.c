@@ -6,6 +6,10 @@
 #include <time.h>
 #include <setjmp.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 #include "fakekernel.h"
 
@@ -388,6 +392,7 @@ pmap_valid_page(ppnum_t pn)
 {
 	return pn != 0;
 }
+
 
 int
 fake_disk_read_async(const char *name, uint64_t sector, void *data, size_t size, struct buf *request)
@@ -1084,4 +1089,83 @@ set_as_root(const char *name, int32_t value)
 	} else {
 		*(volatile int32_t *)oid->arg1 = value;
 	}
+}
+
+/* ---- files of the host's, as a read-only root (sys/vnode.h: fake_vfs_root) ---- */
+
+const char *fake_vfs_root;
+int fake_vfs_vnodes;
+
+static int
+vfs_host_path(const char *path, char *host, size_t room)
+{
+	return fake_vfs_root != NULL && snprintf(host, room, "%s%s", fake_vfs_root, path) < (int)room ? 0 : ENOENT;
+}
+
+int
+fake_vfs_stat(const char *path, int *is_dir, uint64_t *size)
+{
+	char host[1024];
+	struct stat st;
+
+	if (vfs_host_path(path, host, sizeof(host)) != 0 || stat(host, &st) != 0 || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) {
+		return ENOENT;
+	}
+	*is_dir = S_ISDIR(st.st_mode);
+	*size = (uint64_t)st.st_size;
+	return 0;
+}
+
+int
+fake_vfs_read(const char *path, uint64_t offset, void *to, size_t length, size_t *got)
+{
+	char host[1024];
+	ssize_t n;
+	int fd;
+
+	if (vfs_host_path(path, host, sizeof(host)) != 0 || (fd = open(host, O_RDONLY)) < 0) {
+		return ENOENT;
+	}
+	n = pread(fd, to, length, (off_t)offset);
+	close(fd);
+	if (n < 0) {
+		return EIO;
+	}
+	*got = (size_t)n;
+	return 0;
+}
+
+static int
+vfs_names(const struct dirent **a, const struct dirent **b)
+{
+	return strcmp((*a)->d_name, (*b)->d_name);
+}
+
+/* the entries of a host directory in name order: "." and ".." first, as a file system gives them */
+int
+fake_vfs_entry(const char *path, uint64_t index, char *name, size_t room, int *is_dir)
+{
+	char host[1024], child[1280];
+	struct dirent **list = NULL;
+	struct stat st;
+	int count, result = 1;
+
+	if (vfs_host_path(path, host, sizeof(host)) != 0) {
+		return -1;
+	}
+	count = scandir(host, &list, NULL, (int (*)(const struct dirent **, const struct dirent **))vfs_names);
+	if (count < 0) {
+		return -1;
+	}
+	if (index < (uint64_t)count) {
+		snprintf(name, room, "%s", list[index]->d_name);
+		snprintf(child, sizeof(child), "%s/%s", host, name);
+		*is_dir = stat(child, &st) == 0 && S_ISDIR(st.st_mode);
+		result = 0;
+	}
+	for (int i = 0; i < count; i++) {
+		free(list[i]);
+	}
+	free(list);
+	return result;
 }

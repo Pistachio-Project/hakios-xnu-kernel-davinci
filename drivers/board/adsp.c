@@ -32,7 +32,8 @@
  *
  * Boot-arg adsp_step=N performs steps 1 to N and stops; as with wifi_step, a step says what it is
  * about to touch before it touches it, and a step that does not find what it needs ends the
- * sequence. adsp=1 is all of them, on a thread beside the system's start.
+ * sequence. adsp=1 is all of them, on a thread beside the system's start (the davinci's default, with adsp_sensors=1 and
+ * adsp_fastrpc=4: adsp=0 turns it off).
  *
  *   1  reads   the shared memory: our partition with the DSP, its items, whether it has run
  *              since the phone was started (its SMP2P item is there if so), its last words
@@ -96,10 +97,14 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/kauth.h>
+#include <sys/dirent.h>
 #include <sys/stat.h>
 #include <sys/systm.h>
+#include <sys/uio.h>
+#include <sys/uio_internal.h>
 #include <sys/board/input.h>
 #include <sys/vnode.h>
+#include <sys/vnode_if.h>
 #include <sys/vnode_internal.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
@@ -213,6 +218,112 @@ option(const char *name)
 	uint32_t value = 0;
 
 	return PE_parse_boot_argn(name, &value, sizeof(value)) && value != 0;
+}
+
+/*
+ * What the DSP's sensor domain waits for (logs/173835-run.log, logs/175733-run.log): the audio DSP of the SM7150 also runs the
+ * sensors, in a protection domain of its own ("sensor_process"), and that domain has a start-up timer of 40 s
+ * ("dog_virtual_user.c") that only its last initialisation group stops. With nothing of the phone's side behind it the
+ * group never ends, the timer bites, and because this image cannot restart a single domain (num_pdr_records is 0) the whole
+ * DSP goes fatal, 40 s after it started: audio dies with it. On Android the DSP's neighbours are there: the channels
+ * "glink_ssr" and "fastrpcglink-apps-dsp" answered, QRTR services of the phone's side (the locator of protection domains,
+ * the file transfer of the remote file system), two more SMP2P entries. The boot-args below give it each, one by one, so that
+ * a run can tell which of them the domain was waiting for; the boot-arg adsp_sensors turns on all of them at once.
+ *
+ *   adsp_sensors=1  all of the next four (the first thing to try)
+ *   adsp_chan=1     answer the DSP's channels "glink_ssr" and "fastrpcglink-apps-dsp" (what comes in on them is written to the
+ *                   log and let go of)
+ *   adsp_qmi=1      be a QRTR node with a service: the protection-domain locator (QMI service 0x40, instance 1), answered
+ *                   with an empty database; every request its clients make is written to the log
+ *   adsp_tftp=1     the remote file system's TFTP service (4096; instance adsp_tftp_instance=N, default 0): every
+ *                   read is answered "file not found", every write taken and let go of
+ *   adsp_smp2p=1    two more entries in our SMP2P item, "sleepstate" and "rdbg", as Android's device tree has
+ *   adsp_fastrpc=N  be the host of the DSP's FastRPC, on the channel "fastrpcglink-apps-dsp" (the channels are answered by it
+ *                   alone, but not the locator and the file service: those come with the sensors' boot-arg above): the sensor
+ *                   domain's init is thought to wait for its client on our side, which on Android is sscrpcd (the sensors'
+ *                   daemon). N is how far this goes, so that one run each can tell which step the domain needs: 1 attach to
+ *                   the sensor domain (the call sscrpcd's FASTRPC_INIT_ATTACH_SENSORS makes, one invoke of the process-group
+ *                   handle with our process id); 2 ... and the listener's init2 (handle 3; its old init only if init2
+ *                   fails, as Android's libadsprpc); 3 ... and the listener's next2 loop, every request the DSP makes of the phone's side (its apps_remotectl and apps_std: files, the
+ *                   registry) written to the log and answered with an error; 4 ... and what the DSP's sensor domain needs of the
+ *                   phone's side to go on: before init2 the DEFAULT LISTENER is registered (remotectl, handle 0, opens
+ *                   "adsp_default_listener", then its method 0: what sscrpcd does, and without it every file the DSP wants
+ *                   waits for ever), and in the next2 loop the requests are served: remotectl open and close of "apps_std", and
+ *                   apps_std's stat, fileExists, fopen, fread, fseek, ftell, flen, fclose, opendir, readdir and closedir, on files read
+ *                   only from the image's /hakios/dsp (/vendor, /mnt/vendor/persist and /persist, /sys of the DSP's paths; any
+ *                   other path is not there; every write is refused). The messages go in memory of ours that the DSP
+ *                   reaches through the audio context of the SMMU, on the stream Android's adsprpc has (0x1b23), and every
+ *                   message both ways is in the log
+ *   adsp_fastrpc_error=N  the answer to each request of the DSP's at level 3 (the error code as the DSP knows it; default 2, AEE_EFAILED)
+ *   adsp_restart=N  the fallback, when none of that is enough: a DSP that has given up is shut down and started again, up to N
+ *                   times (100, say), the sound and the microphones started afresh with it: audio then works in
+ *                   windows of about 40 s with a gap of some seconds
+ */
+static struct {
+	bool chan, qmi, tftp, smp2p;
+	uint32_t tftp_instance, restart, fastrpc, fastrpc_error;
+} fix;
+
+/*
+ * The davinci's defaults (a board with "adsp-sm7150"; 2026-12-12, logs/210822-run.log and 211228-run.log): adsp=1, and with it
+ * adsp_sensors=1 and adsp_fastrpc=4 -- without the default listener and the files the DSP's sensor domain never finishes its
+ * start and the whole DSP is shut down 40 s later. adsp=0, adsp_sensors=0, adsp_fastrpc=0 turn each off.
+ */
+static bool
+sm7150_default(void)
+{
+	uint32_t on = 1;
+
+	if (!hakios_board_has(HAKIOS_HAS_ADSP_SM7150) || hakios_board_has(HAKIOS_HAS_ADSP)) {
+		return false;
+	}
+	PE_parse_boot_argn("adsp", &on, sizeof(on));
+	return on == 1;
+}
+
+static void
+fixes_read(void)
+{
+	uint32_t value = 0, all = sm7150_default() ? 1 : 0;
+
+	PE_parse_boot_argn("adsp_sensors", &all, sizeof(all));
+	fix.chan = fix.qmi = fix.tftp = fix.smp2p = all != 0;
+	if (PE_parse_boot_argn("adsp_chan", &value, sizeof(value))) {
+		fix.chan = value != 0;
+	}
+	if (PE_parse_boot_argn("adsp_qmi", &value, sizeof(value))) {
+		fix.qmi = value != 0;
+	}
+	if (PE_parse_boot_argn("adsp_tftp", &value, sizeof(value))) {
+		fix.tftp = value != 0;
+	}
+	if (PE_parse_boot_argn("adsp_smp2p", &value, sizeof(value))) {
+		fix.smp2p = value != 0;
+	}
+	fix.fastrpc = sm7150_default() ? 4 : 0;
+	PE_parse_boot_argn("adsp_fastrpc", &fix.fastrpc, sizeof(fix.fastrpc));
+	if (fix.fastrpc > 4) {
+		fix.fastrpc = 4;
+	}
+	fix.fastrpc_error = 2;
+	PE_parse_boot_argn("adsp_fastrpc_error", &fix.fastrpc_error, sizeof(fix.fastrpc_error));
+	if (fix.fastrpc != 0) {
+		fix.chan = true;                /* (the channel has to be answered for the host's side of it) */
+		hakios_audio_dsp_fastrpc_stream(true);
+		printf("adsp: FastRPC at level %u: %s\n", fix.fastrpc, fix.fastrpc == 1 ? "attach to the sensor domain" : fix.fastrpc == 2 ?
+		    "attach, and the listener's init2" : fix.fastrpc == 3 ? "attach, the listener's init2, and its next2 loop (every request "
+		    "answered with an error)" : "attach, the default listener registered, init2, and the next2 loop serving the DSP's files "
+		    "(read only, /hakios/dsp)");
+	}
+	fix.tftp_instance = 0;
+	PE_parse_boot_argn("adsp_tftp_instance", &fix.tftp_instance, sizeof(fix.tftp_instance));
+	fix.restart = 0;
+	PE_parse_boot_argn("adsp_restart", &fix.restart, sizeof(fix.restart));
+	if (fix.chan || fix.qmi || fix.tftp || fix.smp2p || fix.restart || fix.fastrpc) {
+		printf("adsp: for the sensors' domain: channels %s, locator %s, TFTP %s (instance %u), SMP2P entries %s; restarts allowed: %u\n",
+		    fix.chan ? "ANSWERED" : "not", fix.qmi ? "OFFERED" : "not", fix.tftp ? "OFFERED" : "not", fix.tftp_instance,
+		    fix.smp2p ? "ADDED" : "not", fix.restart);
+	}
 }
 
 /* ---- register access (as in board/wifi.c) ------------------------------------------------------- */
@@ -1133,8 +1244,12 @@ step_mailbox(void)
 /* ---- TrustZone, and stopping the DSP --------------------------------------------------------------- */
 
 static LCK_MTX_DECLARE(dsp_lock, &adsp_lock_group);     /* the DSP being started or stopped */
+static LCK_MTX_DECLARE(restart_lock, &adsp_lock_group); /* a restart (adsp_restart) under way, against hakios_adsp_stop() */
 static bool rails_asked;                /* our request for its rails stands (until it asks for its own, or is shut down) */
 static bool dsp_started;
+static volatile bool supervise_wanted;  /* supervisor_thread() is to go on watching for a DSP that has given up */
+static bool adsp_stopped;               /* hakios_adsp_stop() has run: no supervisor is started, no restart begun (restart_lock) */
+static bool restarting;                 /* the DSP is being started again after it gave up (adsp_restart: supervisor_thread()) */
 static bool stopped_by_its_word;
 static uint32_t our_item;
 static bool smp2p_agreed, smp2p_restart_acks, smp2p_restart_acked;
@@ -1274,6 +1389,7 @@ dsp_ask_to_stop(uint32_t bound_ms)
 }
 
 static void link_stop(void);
+static void fastrpc_release(bool from_thread);
 
 /* Asked to stop, then shut down by TrustZone, then the always-on processor told that the image is gone. */
 static bool
@@ -1299,6 +1415,7 @@ dsp_shutdown(const char *why)
 		return false;
 	}
 	printf("adsp: %u: THE AUDIO DSP IS SHUT DOWN\n", step);
+	fastrpc_release(false);         /* (FastRPC's memory, whose last call the DSP can no longer answer into) */
 	need_bells();
 	if (!sm7150) {
 		wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
@@ -1342,7 +1459,9 @@ step_header(void)
 		printf("adsp: %u: adsp_header_page=1 and a header of %llu bytes: more than a page\n", step, image.header_size);
 		return false;
 	}
-	if (dsp_words(&words)) {
+	if (restarting) {
+		printf("adsp: %u: the DSP is started again: it was shut down just now, its words in the shared memory are old\n", step);
+	} else if (dsp_words(&words)) {
 		show_words("the DSP has left words in the shared memory", &words);
 		announce("ask TrustZone to shut down an audio DSP that a kernel before this one may have left running");
 		if (!dsp_shutdown("it may be running")) {
@@ -1621,11 +1740,22 @@ step_our_item(void)
 	hakios_barrier();
 	smem_poke(our_item, SMP2P_MAGIC);
 	smem_poke(our_item + SMP2P_AT_PROCESSORS, SMEM_US | SMEM_ADSP << 16);
-	strlcpy((char *)name, OUR_ENTRY_STOP, sizeof(name));
-	for (uint32_t word = 0; word < 4; word++) {
-		smem_poke(our_item + SMP2P_AT_NAME(0) + 4 * word, name[word]);
+	/*
+	 * "master-kernel" at zero; with the boot-arg adsp_smp2p (or adsp_sensors) "sleepstate" and "rdbg" after it, the two other words Android's
+	 * device tree gives the DSP (smp2p-adsp-out: sleepstate_smp2p_out and rdbg): the DSP's sensor domain has a
+	 * "sleepstate_see" of its own that answers the first, and it may wait to see the entry before it goes on. "sleepstate"
+	 * says "awake" (bit 12), as Android's smp2p_sleepstate.c sets it at its probe, before the DSP is started (0 would tell
+	 * the DSP the phone's processors are suspended); "rdbg" zero.
+	 */
+	for (uint32_t entry = 0; entry < (fix.smp2p ? 3u : 1u); entry++) {
+		bzero(name, sizeof(name));
+		strlcpy((char *)name, entry == 0 ? OUR_ENTRY_STOP : entry == 1 ? "sleepstate" : "rdbg", sizeof(name));
+		for (uint32_t word = 0; word < 4; word++) {
+			smem_poke(our_item + SMP2P_AT_NAME(entry) + 4 * word, name[word]);
+		}
+		smem_poke(our_item + SMP2P_AT_VALUE(entry), entry == 1 ? 1u << 12 : 0);
 	}
-	smem_poke(our_item + SMP2P_AT_COUNTS, 16 | 1u << 16);
+	smem_poke(our_item + SMP2P_AT_COUNTS, 16 | (fix.smp2p ? 3u : 1u) << 16);
 	smem_poke(our_item + SMP2P_AT_VERSION, SMP2P_RESTART_ACKS << 8);
 	hakios_barrier();
 	smem_poke(our_item + SMP2P_AT_VERSION, SMP2P_RESTART_ACKS << 8 | SMP2P_VERSION);
@@ -1734,6 +1864,11 @@ step_start(void)
 			last = words;
 			have = spoke = true;
 			dsp_listen(&words);
+			/*
+			 * (on a restart, adsp_restart, nothing is masked here: dsp_item_clear() has zeroed what the earlier run left, and
+			 * the DSP says "up" some 17 ms after the start -- a first second's words left unread would hide it for good, since
+			 * only a change is looked at; a stale "given up" left by a failed clear ends the restart, as it should)
+			 */
 			state = dsp_state(&words);
 			if ((state & DSP_READY) && ready_at == 0) {
 				ready_at = now;
@@ -1752,7 +1887,7 @@ step_start(void)
 				}
 				lck_mtx_unlock(&dsp_lock);
 			}
-			if (state & DSP_FATAL) {
+			if ((state & DSP_FATAL)) {
 				printf("adsp: %u: THE AUDIO DSP SAYS IT HAS GIVEN UP\n", step);
 				show_crash_reason();
 				break;
@@ -1816,7 +1951,7 @@ struct glink_packet {
  * carries APR, the audio services' own protocol (below; Android's apr_tal_rpmsg.c asks for no
  * particular intents: what the DSP sends there is a few hundred bytes, up to a few kilobytes).
  */
-enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNELS };
+enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNEL_SSR, CHANNEL_FASTRPC, CHANNELS };
 
 struct glink_channel {
 	const char *name;
@@ -1824,6 +1959,7 @@ struct glink_channel {
 	struct {
 		uint32_t size, count;
 	} intents[3];
+	bool off;                               /* not answered when the DSP opens it (the ones the boot-arg adsp_chan turns on, below) */
 	uint32_t theirs;                        /* the DSP's number for it; 0: it has not opened it */
 	bool asked, acknowledged, open;         /* our open sent; acknowledged; both ways done and our intents told */
 	bool request_answered, request_granted; /* our last request for an intent */
@@ -1857,6 +1993,16 @@ static struct {
 		[CHANNEL_APR] = { .name = "apr_audio_svc", .ours = 2, .intents = { { 0x200, 8 }, { 0x1000, 4 }, { 0x2000, 2 } } },
 		/* the battery manager's (battmgr below): answers of a few dozen bytes, a name of 128 */
 		[CHANNEL_PMIC] = { .name = "PMIC_RTR_ADSP_APPS", .ours = 3, .intents = { { 0x200, 6 }, { 0x1000, 2 }, { 0, 0 } } },
+		/*
+		 * The two the Android kernel's device tree binds as well (sm6150.dtsi: glink-edge of qcom,lpass, "glink_ssr" and
+		 * "fastrpcglink-apps-dsp") and the DSP opens on every start: glink_ssr is how the processors tell each other that one
+		 * of them restarts, and the FastRPC channel is where the DSP's user domains (the sensors' among them) call for the
+		 * files and the registry that only the phone's side has. Not answered unless the boot-arg adsp_chan (or adsp_sensors)
+		 * says so; what arrives on them is written to the log and let go of (extra_input()), nothing is answered.
+		 */
+		[CHANNEL_SSR] = { .name = "glink_ssr", .ours = 4, .off = true, .intents = { { 0x200, 4 }, { 0, 0 }, { 0, 0 } } },
+		[CHANNEL_FASTRPC] = { .name = "fastrpcglink-apps-dsp", .ours = 5, .off = true,
+		    .intents = { { 0x800, 5 }, { 0x40, 16 }, { 0, 0 } } },
 	},
 };
 
@@ -2071,7 +2217,7 @@ glink_pump(void)
 			glink_advance(length);
 			channel = NULL;
 			for (unsigned c = 0; c < CHANNELS; c++) {
-				if (strcmp(name, glink.channel[c].name) == 0) {
+				if (strcmp(name, glink.channel[c].name) == 0 && !glink.channel[c].off) {
 					channel = &glink.channel[c];
 				}
 			}
@@ -2367,6 +2513,1661 @@ qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to
 	return error;
 }
 
+/* ---- QRTR services of our own: what the DSP's sensor domain may be waiting for (adsp_qmi, adsp_tftp) ---------- */
+
+/*
+ * On Linux a node announces its own services to the others with NEW_SERVER, right after the hello, and answers a lookup
+ * for one with the same message (net/qrtr/ns.c: announce_servers(), lookup_notify()); the DSP's router does the same
+ * for the 10 services it told us of. We have told it of none, and the DSP's sensor domain has code that looks for two
+ * services only the phone's side has (the protection-domain locator, "Attempting APSS Service Locator Server connection",
+ * and the remote file system's TFTP, tftp_socket_ipcr_modem.c); until they answer, its initialisation may stand still and its
+ * 40 s start-up timer bites (the comment of fixes_read(), above). Each service has a port of ours; what comes in on it is
+ * written to the log, the first ones in hex, so that a run shows what the DSP really asks even where the answer is wrong.
+ *
+ * Fail-safe: every request gets an answer (a QMI request we do not know is answered "malformed", a TFTP one with an error),
+ * and nothing here reads more than the datagram's own bytes.
+ */
+#define QRTR_SERVICE_LOCATOR    0x40u           /* QMI: the protection domains' locator (Linux: service-locator-private.h) */
+#define QRTR_PORT_LOCATOR       0x100u
+#define QRTR_SERVICE_TFTP       4096u           /* tqftpserv's service (from memory, not checked: adsp_tftp_instance= tries another) */
+#define QRTR_PORT_TFTP          0x101u
+
+static uint32_t qrtr_ours_seen;         /* datagrams to our ports, for the log (the first 40 in hex) */
+
+static void
+hex_line(char *line, size_t size, const uint8_t *data, uint32_t length)
+{
+	size_t at = 0;
+
+	line[0] = 0;
+	for (uint32_t i = 0; i < length && i < 48 && at + 3 < size; i++) {
+		at += (size_t)snprintf(line + at, size - at, "%02x", data[i]);
+	}
+}
+
+/* Our services that the DSP is told of: NEW_SERVER for each, to `port' of `node' (the control port, or a client that looked). */
+static void
+qrtr_announce(uint32_t node, uint32_t port, uint32_t looked_service, uint32_t looked_instance /* (as on the wire: version | instance << 8) */)
+{
+	struct {
+		bool on;
+		uint32_t service, version, instance, port;
+	} ours[2] = {
+		{ fix.qmi, QRTR_SERVICE_LOCATOR, 1, 1, QRTR_PORT_LOCATOR },
+		{ fix.tftp, QRTR_SERVICE_TFTP, 1, fix.tftp_instance, QRTR_PORT_TFTP },
+	};
+
+	for (unsigned i = 0; i < 2; i++) {
+		struct qrtr_control control = { .command = QRTR_NEW_SERVER };
+		int error;
+
+		if (!ours[i].on || (looked_service != 0 && looked_service != ours[i].service) ||
+		    (looked_instance != 0 && looked_instance != (ours[i].version | ours[i].instance << 8))) {
+			continue;
+		}
+		control.words[0] = ours[i].service;
+		control.words[1] = ours[i].version | ours[i].instance << 8;
+		control.words[2] = QRTR_US;
+		control.words[3] = ours[i].port;
+		error = qrtr_out_packet(QRTR_NEW_SERVER, QRTR_CONTROL, node, port, &control, sizeof(control));
+		printf("adsp: qrtr: OUR SERVICE %u (%#x), instance %u, at port %#x told to node %u: %s\n", ours[i].service, ours[i].service,
+		    ours[i].instance, ours[i].port, node, error == 0 ? "SENT" : "NOT SENT");
+	}
+}
+
+/* One QMI response (Linux: drivers/soc/qcom/qmi_interface.c): type 2, the request's transaction, the message, its TLVs. */
+static void
+qmi_respond(const struct qrtr_header *to, uint16_t transaction, uint16_t message, const uint8_t *tlvs, uint16_t tlv_length)
+{
+	uint8_t packet[7 + 32];
+	int error;
+
+	if (tlv_length > sizeof(packet) - 7) {
+		return;
+	}
+	packet[0] = 2;
+	packet[1] = (uint8_t)transaction;
+	packet[2] = (uint8_t)(transaction >> 8);
+	packet[3] = (uint8_t)message;
+	packet[4] = (uint8_t)(message >> 8);
+	packet[5] = (uint8_t)tlv_length;
+	packet[6] = (uint8_t)(tlv_length >> 8);
+	memcpy(packet + 7, tlvs, tlv_length);
+	error = qrtr_out_packet(QRTR_DATA, QRTR_PORT_LOCATOR, to->from_node, to->from_port, packet, 7u + tlv_length);
+	if (error != 0) {
+		printf("adsp: qrtr: the locator's answer %#x is not sent (%d)\n", message, error);
+	}
+}
+
+/*
+ * The locator, as an empty database: it knows no domain for any service (so a client that asks for a domain's list is
+ * told there are none, which Linux's pd-mapper does for a name it does not have) and takes every registration. The
+ * names asked for are written to the log: that is what the next run's answer is made from.
+ */
+static void
+locator_input(const struct qrtr_header *header, const uint8_t *data, uint32_t length)
+{
+	static const uint8_t success[] = { 0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
+	static const uint8_t malformed[] = { 0x02, 0x04, 0x00, 0x01, 0x00, 0x01, 0x00 };
+	static const uint8_t no_domains[] = {
+		0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,        /* result: success */
+		0x10, 0x02, 0x00, 0x00, 0x00,                    /* total_domains: 0 */
+		0x11, 0x02, 0x00, 0x01, 0x00,                    /* db_rev_count: 1 */
+	};
+	uint16_t transaction, message, size;
+	char name[72];
+
+	if (length < 7) {
+		return;
+	}
+	transaction = (uint16_t)(data[1] | data[2] << 8);
+	message = (uint16_t)(data[3] | data[4] << 8);
+	size = (uint16_t)(data[5] | data[6] << 8);
+	if (data[0] != 0 || size > length - 7) {
+		printf("adsp: qrtr: the locator was sent a QMI message of type %u (%u bytes of %u): left unanswered\n", data[0], size,
+		    length - 7);
+		return;
+	}
+	/*
+	 * (the first TLV's string, when it is one: a name asked for, or a domain registered. A string that is a whole TLV has
+	 * no length byte of its own -- the TLV's length is the string's: qmi_encdec.c, qmi_encode_string_elem() at level 1)
+	 */
+	bzero(name, sizeof(name));
+	if (size >= 3 && data[7] == 0x01) {
+		uint32_t string = (uint32_t)(data[8] | data[9] << 8);
+
+		printable(name, sizeof(name), data + 10, string <= (uint32_t)size - 3 ? string : (uint32_t)size - 3);
+	}
+	switch (message) {
+	case 0x20:
+		printf("adsp: qrtr: THE LOCATOR IS ASKED to tell of database updates: yes\n");
+		qmi_respond(header, transaction, message, success, sizeof(success));
+		break;
+	case 0x21:
+		printf("adsp: qrtr: THE LOCATOR IS ASKED for the domains of the service \"%s\": none\n", name);
+		qmi_respond(header, transaction, message, no_domains, sizeof(no_domains));
+		break;
+	case 0x22:
+		printf("adsp: qrtr: THE LOCATOR IS TOLD the services of the domain \"%s\" (%u bytes): taken\n", name, size);
+		qmi_respond(header, transaction, message, success, sizeof(success));
+		break;
+	default:
+		printf("adsp: qrtr: THE LOCATOR IS ASKED a message it does not know (%#x, %u bytes): answered as malformed\n", message, size);
+		qmi_respond(header, transaction, message, malformed, sizeof(malformed));
+		break;
+	}
+}
+
+/* One TFTP packet to the file service: (RFC 1350; the remote file system's client of the DSP, over QRTR datagrams). */
+static void
+tftp_send(const struct qrtr_header *to, const void *packet, uint32_t length)
+{
+	int error = qrtr_out_packet(QRTR_DATA, QRTR_PORT_TFTP, to->from_node, to->from_port, packet, length);
+
+	if (error != 0) {
+		printf("adsp: qrtr: the file service's answer is not sent (%d)\n", error);
+	}
+}
+
+/*
+ * Reads are answered "file not found", writes are taken (the client may probe the service with a write, "/readwrite/
+ * server_check.txt": an OACK for the options it asked for, which are echoed, and an ACK for each block, nothing kept).
+ * The answers come from the port the request went to: the datagram's own node and port say where they go.
+ */
+static void
+tftp_input(const struct qrtr_header *header, const uint8_t *data, uint32_t length)
+{
+	static const uint8_t not_found[] = { 0, 5, 0, 1, 'F', 'i', 'l', 'e', ' ', 'n', 'o', 't', ' ', 'f', 'o', 'u', 'n', 'd', 0 };
+	uint16_t opcode;
+	char name[64];
+
+	if (length < 4) {
+		return;
+	}
+	opcode = (uint16_t)(data[0] << 8 | data[1]);
+	switch (opcode) {
+	case 1:
+	case 2: {
+		uint8_t answer[160];
+		uint32_t at = 2, out = 2;
+
+		printable(name, sizeof(name), data + 2, length - 2);
+		printf("adsp: qrtr: THE FILE SERVICE IS ASKED to %s \"%s\" (%u bytes)\n", opcode == 1 ? "read" : "write", name, length);
+		if (opcode == 1) {
+			tftp_send(header, not_found, sizeof(not_found));
+			break;
+		}
+		/* "filename\0mode\0", and then the options as pairs "option\0value\0": past the first two strings */
+		for (unsigned n = 0; n < 2; n++) {
+			while (at < length && data[at] != 0) {
+				at++;
+			}
+			at++;
+		}
+		answer[0] = 0;
+		answer[1] = 6;
+		while (at < length) {
+			uint32_t first = at, first_end, second, second_end;
+			char option_name[16];
+
+			while (at < length && data[at] != 0) {
+				at++;
+			}
+			first_end = at++;
+			second = at;
+			while (at < length && data[at] != 0) {
+				at++;
+			}
+			if (first_end >= length || at >= length) {
+				break;                  /* (not ended by a zero: not a pair) */
+			}
+			second_end = at++;
+			printable(option_name, sizeof(option_name), data + first, first_end - first);
+			for (char *c = option_name; *c != 0; c++) {
+				*c = *c >= 'A' && *c <= 'Z' ? (char)(*c + 32) : *c;     /* (RFC 2347: the names are not case sensitive) */
+			}
+			if (strcmp(option_name, "blksize") != 0 && strcmp(option_name, "tsize") != 0 &&
+			    strcmp(option_name, "timeout") != 0) {
+				continue;               /* (an option we do not know is left out of the answer: the client does without) */
+			}
+			if (out + (first_end - first) + (second_end - second) + 4 + 8 > sizeof(answer)) {
+				break;
+			}
+			memcpy(answer + out, data + first, first_end - first + 1);
+			out += first_end - first + 1;
+			if (strcmp(option_name, "blksize") == 0) {
+				uint32_t blocks = 0;
+
+				for (uint32_t i = second; i < second_end && blocks < 100000; i++) {
+					blocks = blocks * 10 + (uint32_t)(data[i] - '0');
+				}
+				/* (at most 1024: a block and its four bytes fit the intents we gave the DSP's datagrams) */
+				if (blocks > 1024 || second_end - second > 5) {
+					memcpy(answer + out, "1024", 5);
+					out += 5;
+					continue;
+				}
+			}
+			memcpy(answer + out, data + second, second_end - second + 1);
+			out += second_end - second + 1;
+		}
+		if (out > 2) {
+			tftp_send(header, answer, out);
+		} else {
+			static const uint8_t ack0[] = { 0, 4, 0, 0 };
+
+			tftp_send(header, ack0, sizeof(ack0));
+		}
+		break;
+	}
+	case 3: {
+		uint8_t ack[4] = { 0, 4, data[2], data[3] };
+
+		tftp_send(header, ack, sizeof(ack));
+		break;
+	}
+	case 5:
+		printf("adsp: qrtr: THE FILE SERVICE IS TOLD an error: %u (\"%s\")\n", (uint32_t)(data[2] << 8 | data[3]),
+		    printable(name, sizeof(name), data + 4, length - 4));
+		break;
+	default:
+		break;
+	}
+}
+
+/* A datagram to one of our ports; true if one is. From the link's thread. */
+static bool
+qrtr_ours_input(const struct qrtr_header *header, const uint8_t *data, uint32_t length)
+{
+	char line[100];
+
+	if (header->type != QRTR_DATA ||
+	    ((header->to_port != QRTR_PORT_LOCATOR || !fix.qmi) && (header->to_port != QRTR_PORT_TFTP || !fix.tftp))) {
+		return false;
+	}
+	if (qrtr_ours_seen++ < 40) {
+		hex_line(line, sizeof(line), data, length);
+		printf("adsp: qrtr: a datagram of %u bytes from node %u port %#x to our port %#x: %s\n", length, header->from_node,
+		    header->from_port, header->to_port, line);
+	}
+	if (header->to_port == QRTR_PORT_LOCATOR) {
+		locator_input(header, data, length);
+	} else {
+		tftp_input(header, data, length);
+	}
+	return true;
+}
+
+/* What comes in on the channels we open and do nothing else with (glink_ssr, FastRPC): the first of it in the log, then let go of. */
+static void
+extra_input(unsigned from, const uint8_t *data, uint32_t length)
+{
+	static uint32_t seen[2];
+	char line[100];
+
+	if (seen[from - CHANNEL_SSR]++ < 20) {
+		hex_line(line, sizeof(line), data, length);
+		printf("adsp: glink: \"%s\": %u bytes from the DSP, not answered: %s\n", glink.channel[from].name, length, line);
+	}
+}
+
+/* ---- FastRPC: the host's side of the DSP's remote procedure calls (boot-arg adsp_fastrpc) ----------------- */
+
+/*
+ * What Android's adsprpc driver does on the channel "fastrpcglink-apps-dsp" (drivers/char/adsprpc.c of the phone's kernel), as far as
+ * the DSP's sensor domain is thought to need it: the DSP never sends on this channel by itself. Every message is a call of ours
+ * (an "invoke": a handle, a scalars word that says how many in and out buffers, and the address of one piece of memory that holds
+ * the argument descriptors and the data), and the DSP answers each with 16 bytes: our context word back, and a result. What
+ * the DSP wants of the phone's side (files, the registry) comes as the answer to a call of ours that stays open on purpose, the
+ * listener's next2 (handle 3): that answer says what the DSP asks, and the next next2 carries our result of it.
+ *
+ * The 40 bytes of a message (smq_msg): pid, tid (u32 each), ctx (u64: a number of ours shifted four bits up, the protection
+ * domain in the low two: 2 for the sensors'), handle, sc (u32 each), and the memory's address and size (u64 each).
+ * The memory (get_args()): per argument a 16-byte descriptor {pointer, length}, then per argument {count of pieces, index of its
+ * first page} (two ints), then per argument a page {address, size}, then 16 x u64 of file descriptors and 64 x u32 of CRCs (all
+ * zero), and from the next 128 bytes on the data, each argument on 128 bytes, in; the out arguments' room is left in it
+ * for the DSP to write into. The DSP reaches it by the address and size in the message and in each argument's page.
+ *
+ * The memory is ours, behind a stream of the SMMU that board/sound.c sets up with the audio stream's page tables
+ * (hakios_audio_dsp_fastrpc_memory()): nothing but these pages can be reached through it.
+ */
+struct rpc_message {
+	uint32_t pid, tid;
+	uint64_t ctx;
+	uint32_t handle, sc;
+	uint64_t page_address, page_size;
+};
+_Static_assert(sizeof(struct rpc_message) == 40, "smq_msg is 40 bytes");
+
+struct rpc_response {
+	uint64_t ctx;
+	int32_t retval;
+	uint32_t padding;
+};
+_Static_assert(sizeof(struct rpc_response) == 16, "smq_invoke_rsp is 16 bytes");
+
+struct rpc_arg {
+	const void *data;                       /* an in argument: copied; an out argument: ignored */
+	uint32_t length;
+	bool out;
+};
+
+#define RPC_HANDLE_REMOTECTL    0               /* (FASTRPC_STATIC_HANDLE_MISC: the DSP's remotectl, which opens its interfaces by name) */
+#define RPC_HANDLE_GROUP        1               /* (FASTRPC_STATIC_HANDLE_PROCESS_GROUP) */
+#define RPC_HANDLE_LISTENER     3               /* (FASTRPC_STATIC_HANDLE_LISTENER) */
+#define RPC_PD_SENSORS          2u              /* the low two bits of every ctx of the sensors' session (fl->pd) */
+#define RPC_SCALARS(method, in, out)    ((uint32_t)(method) << 24 | (uint32_t)(in) << 16 | (uint32_t)(out) << 8)
+#define RPC_LISTENER_INIT       RPC_SCALARS(2, 0, 0)
+#define RPC_LISTENER_INIT2      RPC_SCALARS(3, 0, 0)
+#define RPC_LISTENER_NEXT2      RPC_SCALARS(4, 2, 2)
+#define RPC_PID                 700u            /* our "process" for the DSP: the group of the invokes after the attach, and the tgid the attach says */
+#define RPC_TID_MAIN            700u            /* the thread of the attach */
+#define RPC_TID_LISTENER        701u            /* the listener's thread: its next2 must not share a thread with another call */
+#define RPC_ATTACH_TRIES        20              /* the sensor domain may not be there yet: an error is asked again every 500 ms */
+#define RPC_NEXT2_BYTES         4096            /* the room for the arguments of a request of the DSP's */
+#define RPC_LOUD_CALLS          40              /* the calls (and answers) written to the loader's log; the ones after, to the kernel's */
+#define RPC_SAY(loud, ...)      do { if (loud) { tell(__VA_ARGS__); } else { say(__VA_ARGS__); } } while (0)
+#define RPC_ALIGN(n, a)         (((n) + (a) - 1) & ~((uint32_t)(a) - 1))
+
+static struct {
+	uint32_t level;                         /* how far (the boot-arg adsp_fastrpc), as this run of the thread has it */
+	volatile bool wanted, runs;
+	bool holds;                             /* the memory taken from board/sound.c, not yet given back */
+	volatile bool outstanding;              /* a call sent whose answer has not come: the DSP may still write into the memory */
+	uintptr_t memory;
+	uint64_t dsp;
+	uint32_t bytes;
+	uint32_t counter;                       /* the calls made: their contexts */
+	volatile uint64_t waiting;              /* the context (without the domain's bits) of the call being waited for; 0: none */
+	volatile int32_t retval;
+	volatile bool answered;
+	uint32_t sent, received, requests, loose;
+	uint32_t attach_wait_ms;                /* how long the answer to the attach is waited for (a test makes it short) */
+	uint32_t attach_retry_ms;
+} rpc = { .attach_wait_ms = 30000, .attach_retry_ms = 500 };    /* (30 s: an attach the DSP holds until its sensor domain is up is still taken) */
+
+/* bytes as hex, up to `limit', several lines of 32 bytes each; the first line follows `what' */
+static void
+rpc_dump(const char *what, const uint8_t *data, uint32_t length, uint32_t limit)
+{
+	char line[100];
+
+	if (length == 0) {
+		return;
+	}
+	for (uint32_t at = 0; at < length && at < limit; at += 32) {
+		uint32_t n = length - at < 32 ? length - at : 32;
+		size_t out = 0;
+
+		line[0] = 0;
+		for (uint32_t i = 0; i < n && out + 3 < sizeof(line); i++) {
+			out += (size_t)snprintf(line + out, sizeof(line) - out, "%02x", data[at + i]);
+		}
+		tell("adsp: fastrpc: %s %#x: %s\n", what, at, line);
+	}
+}
+
+/* the same bytes as text, every byte that is not printable shown as a dot: the paths and names in a request are what is looked for */
+static void
+rpc_text(char *to, size_t size, const uint8_t *data, uint32_t length)
+{
+	size_t n;
+
+	for (n = 0; n + 1 < size && n < length; n++) {
+		to[n] = data[n] >= 0x20 && data[n] <= 0x7e ? (char)data[n] : '.';
+	}
+	to[n] = 0;
+}
+
+/*
+ * The memory of a call (get_args()): the descriptors, then the data of the arguments. `offsets' gets each argument's place in
+ * the memory. Returns how many bytes of it are used, 0 if the arguments do not fit in `capacity'. `memory' is where we write,
+ * `dsp' where the DSP reads the same bytes. Written whole, so the memory's earlier content does not stay in it.
+ */
+static void
+rpc_put(uint8_t *at, uint64_t value, unsigned bytes)
+{
+	memcpy(at, &value, bytes);      /* (little-endian, as the DSP: the same as the host's) */
+}
+
+static uint32_t
+rpc_marshal(uint8_t *memory, uint64_t dsp, uint32_t capacity, const struct rpc_arg *args, unsigned count, uint32_t offsets[])
+{
+	uint32_t meta = 40u * count + 16u * 8u + 64u * 4u, at = RPC_ALIGN(meta, 128);
+	uint8_t *descriptors = memory, *list = memory + 16u * count, *pages = memory + 24u * count;
+
+	for (unsigned i = 0; i < count; i++) {
+		if (args[i].length != 0) {
+			at = RPC_ALIGN(at, 128);
+			offsets[i] = at;
+			at += args[i].length;
+		} else {
+			offsets[i] = 0;
+		}
+		if (at > capacity) {
+			return 0;
+		}
+	}
+	bzero(memory, RPC_ALIGN(at, 128));
+	for (unsigned i = 0; i < count; i++) {
+		uint32_t offset = offsets[i], length = args[i].length;
+
+		rpc_put(descriptors + 16u * i + 8, length, 8);
+		rpc_put(list + 8u * i + 4, i, 4);
+		if (length == 0) {
+			continue;
+		}
+		/* (the pointer is where the data is in our own address space, as Android's driver gives it: the DSP looks only at its page offset) */
+		rpc_put(descriptors + 16u * i, (uint64_t)(uintptr_t)(memory + offset), 8);
+		rpc_put(list + 8u * i, 1, 4);
+		rpc_put(pages + 16u * i, dsp + (offset & ~0xfffu), 8);
+		rpc_put(pages + 16u * i + 8, (uint64_t)(((offset & 0xfffu) + length + 0xfffu) >> 12) << 12, 8);
+		if (!args[i].out && args[i].data != NULL) {
+			memcpy(memory + offset, args[i].data, length);
+		}
+	}
+	return at;
+}
+
+/*
+ * One call, and its answer waited for: 0 when it was answered (*retval is the DSP's result), else an error number: ENOTCONN (the
+ * link is down), ETIMEDOUT, ECANCELED (the host's side is being stopped). wait_ms 0: for as long as it takes (the listener's
+ * next2). The memory of the call is rpc.memory, read again for the out arguments after the answer.
+ */
+static int
+rpc_invoke(uint32_t handle, uint32_t sc, uint32_t pid, uint32_t tid, const struct rpc_arg *args, unsigned count, uint32_t offsets[],
+    uint32_t wait_ms, int32_t *retval)
+{
+	struct rpc_message message;
+	uint32_t used;
+	uint64_t ctx;
+	char what[100];
+	int error;
+
+	used = rpc_marshal((uint8_t *)rpc.memory, rpc.dsp, rpc.bytes, args, count, offsets);
+	if (used == 0) {
+		tell("adsp: fastrpc: the arguments of a call to handle %u (sc %#x) do not fit the %u bytes of the memory\n", handle, sc, rpc.bytes);
+		return ENOMEM;
+	}
+	hakios_cache_flush(rpc.memory, rpc.memory + RPC_ALIGN(used, 4096));
+	hakios_barrier();
+	rpc.counter++;
+	if ((rpc.counter & 0xfffffu) == 0) {
+		rpc.counter++;
+	}
+	ctx = (uint64_t)(rpc.counter & 0xfffffu) << 4 | RPC_PD_SENSORS;
+	message = (struct rpc_message){ pid, tid, ctx, handle, sc, rpc.dsp, RPC_ALIGN(used, 4096) };
+	snprintf(what, sizeof(what), "method %u, %u in, %u out", sc >> 24 & 0x1f, sc >> 16 & 0xff, sc >> 8 & 0xff);
+	/* (every call in the loader's log up to RPC_LOUD_CALLS, then in the kernel's only: a DSP that asks without end must not flood it) */
+	RPC_SAY(rpc.sent < RPC_LOUD_CALLS, "adsp: fastrpc: > pid %u tid %u ctx %#llx handle %u sc %#x (%s) memory %#llx + %#llx, %u bytes "
+	    "used\n", pid, tid, ctx, handle, sc, what, rpc.dsp, message.page_size, used);
+	if (rpc.sent < RPC_LOUD_CALLS) {
+		rpc_dump(">   message", (const uint8_t *)&message, sizeof(message), 48);
+	}
+	if (rpc.sent < 12) {
+		rpc_dump(">   memory", (const uint8_t *)rpc.memory, used, 96);
+	}
+	rpc.answered = false;
+	__atomic_store_n(&rpc.waiting, ctx & ~3ull, __ATOMIC_RELEASE);
+	rpc.outstanding = true;
+	error = glink_send(&glink.channel[CHANNEL_FASTRPC], &message, sizeof(message));
+	if (error != 0) {
+		__atomic_store_n(&rpc.waiting, 0, __ATOMIC_RELEASE);
+		rpc.outstanding = false;
+		tell("adsp: fastrpc: the call is NOT SENT (%d)\n", error);
+		return error;
+	}
+	rpc.sent++;
+	for (uint32_t waited = 0;; waited++) {
+		if (__atomic_load_n(&rpc.answered, __ATOMIC_ACQUIRE)) {
+			*retval = rpc.retval;
+			rpc.outstanding = false;
+			/* (the DSP wrote into the memory's out arguments: not the copy the caches hold) */
+			hakios_cache_invalidate(rpc.memory, rpc.memory + RPC_ALIGN(used, 4096));
+			hakios_barrier();
+			return 0;
+		}
+		if (!rpc.wanted) {
+			error = ECANCELED;
+			break;
+		}
+		if (!glink.up || glink.broken || glink.given_up) {
+			error = ENOTCONN;
+			break;
+		}
+		if (wait_ms != 0 && waited >= wait_ms) {
+			error = ETIMEDOUT;
+			break;
+		}
+		sleep_ms(wait_ms == 0 ? 2 : 1);
+	}
+	/* (the answer, if it still comes, is let go of; the memory stays given to the DSP until the thread's end says otherwise) */
+	__atomic_store_n(&rpc.waiting, 0, __ATOMIC_RELEASE);
+	return error;
+}
+
+/* What the DSP sent on the channel (the link's thread): an answer to the call being waited for, or something that was not asked for. */
+static void
+fastrpc_input(const uint8_t *data, uint32_t length)
+{
+	struct rpc_response response = { 0 };
+	uint64_t waiting = __atomic_load_n(&rpc.waiting, __ATOMIC_ACQUIRE);
+
+	rpc.received++;
+	if (length < 12) {
+		if (rpc.received <= 200) {
+			tell("adsp: fastrpc: < %u bytes, too short for an answer\n", length);
+			rpc_dump("<   raw", data, length, 64);
+		}
+		return;
+	}
+	memcpy(&response, data, length < sizeof(response) ? length : sizeof(response));
+	RPC_SAY(rpc.received <= RPC_LOUD_CALLS || (rpc.loose < 20 && (waiting == 0 || (response.ctx & ~3ull) != waiting)),
+	    "adsp: fastrpc: < ctx %#llx result %d (%#x), %u bytes%s\n", response.ctx, response.retval, (uint32_t)response.retval, length,
+	    waiting != 0 && (response.ctx & ~3ull) == waiting ? "" : ": NOT THE ANSWER TO THE CALL WAITED FOR");
+	if ((length != sizeof(response) && rpc.received <= 200) || (rpc.loose < 8 && rpc.received <= RPC_LOUD_CALLS)) {
+		rpc_dump("<   raw", data, length, 64);
+	}
+	if (waiting != 0 && (response.ctx & ~3ull) == waiting) {
+		rpc.retval = response.retval;
+		__atomic_store_n(&rpc.waiting, 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&rpc.answered, true, __ATOMIC_RELEASE);
+	} else {
+		rpc.loose++;
+	}
+}
+
+/*
+ * The memory given back to board/sound.c (the SMMU's mapping goes with its last user): by the thread itself when it ends with no call
+ * open, else when the DSP is shut down (the DSP may write into the memory of an open call).
+ */
+static void
+fastrpc_release(bool from_thread)
+{
+	if (leaving) {
+		return;                 /* (a panic's way out: no lock is taken -- the memory is never given to anybody else after it anyway) */
+	}
+	if (rpc.holds && (from_thread || !rpc.runs)) {
+		hakios_audio_dsp_fastrpc_memory_put();
+		rpc.holds = false;
+		printf("adsp: fastrpc: the memory is given back\n");
+	}
+}
+
+/* the first of the "request" a listener's next2 answered: what the DSP asks of the phone's side, in the log */
+static void
+rpc_request_say(uint32_t ctx, uint32_t handle, uint32_t sc, uint32_t length_required, const uint8_t *bytes, uint32_t length)
+{
+	char text[100];
+
+	rpc.requests++;
+	rpc_text(text, sizeof(text), bytes, length);
+	if (rpc.requests <= 60 || rpc.requests % 100 == 0) {
+		tell("adsp: fastrpc: REQUEST %u OF THE DSP'S: ctx %#x handle %u sc %#x (method %u, %u in, %u out, handles %u/%u), %u bytes of "
+		    "arguments%s: \"%s\"\n", rpc.requests, ctx, handle, sc, sc >> 24 & 0x1f, sc >> 16 & 0xff, sc >> 8 & 0xff, sc >> 4 & 0xf, sc & 0xf,
+		    length_required, length_required > length ? " (more than our room)" : "", text);
+		rpc_dump("  its arguments at", bytes, length, 160);
+	}
+}
+
+/*
+ * ---- adsp_fastrpc=4: the phone's side of the DSP's sensor domain: its default listener, and the files it reads ----
+ *
+ * What sscrpcd does (hexagonrpcd's listener, as the sensor domain's disassembly shows it wait for it): remotectl (the static handle
+ * 0) opens "adsp_default_listener" (SCALARS(0,2,2): in {name length with its NUL, room for the DSP's error text}, the name; out {handle,
+ * nErr (nonzero: the open failed)}, the text) and the method 0 of that handle (no arguments) registers it. Without that the DSP's own threads
+ * never get a file: the registry of the sensors (stat of /vendor/etc/sensors/sns_reg_config, then the json files of its config/, and
+ * /mnt/vendor/persist/sensors/registry/) waits for ever, and 40 s later the domain's watchdog bites.
+ *
+ * What the DSP then asks comes in the next2's answer as a call of ours: a handle (0: remotectl, 1: apps_std, the one we give it), the
+ * scalars word, and its input buffers packed in the 4096 bytes: per buffer a length (u32), padding to 8 if the length is not 0, the bytes.
+ * Our answer to it goes in the next next2: the context back, the result, and the output buffers packed the same way, in its second input
+ * argument. The sizes of the output buffers follow from the call (frs_out_sizes()), as QAIC's skeletons have them.
+ *
+ * The files are the image's, /hakios/dsp (userland/root26-darwin.sh copies firmware/BOARD/dsp there; tools/dsp-files-pull.sh makes it
+ * from the phone's Android): the DSP's /vendor is /hakios/dsp/vendor, its /mnt/vendor/persist and /persist are /hakios/dsp/persist,
+ * its /sys is /hakios/dsp/sys, and nothing else is there. Only read: through vnode_lookup, vnode_getattr and vn_rdwr, never
+ * a create or a write; a write, a mkdir, a remove or a rename is answered with an error (and the path is in the log).
+ * (The numbers of apps_std's methods and their shapes -- buffers in and out, the sizes of the words in and out -- are those of the
+ * sensor domain's own stub of apps_std (its QAIC method table, read out of the DSP's image): 0 fopen, 2 fflush, 3 fclose, 4 fread,
+ * 5 fwrite, 8 ftell, 9 fseek, 10 flen, 19 fopen_with_env, 22 fileExists (one byte out), 23 fsync, 24 fremove, 26 opendir, 27 closedir,
+ * 28 readdir (264 bytes out), 29 mkdir, 30 rmdir, 31 stat (96 bytes out), 32 ftrunc, 33 frename; 31 and up go as method 31 with their
+ * number as the first word. A file is not held open between the DSP's calls: its slot keeps our path, and each fread looks it up again.)
+ */
+#define DSP_ROOT                "/hakios/dsp"
+#define DSP_FILES               16
+#define DSP_NAME                256             /* the longest name of the DSP's with its NUL (names are cut off there: longer ones are refused) */
+#define DSP_PATH                (sizeof(DSP_ROOT) + DSP_NAME + 8)
+#define DSP_READ_MAX            (32 * 1024)     /* the most of one fread (the memory is 64 KB, with the next2's own 4 KB, and the packed answer) */
+#define DSP_PACKED_MAX          (56 * 1024)     /* the most our answer takes, packed */
+#define DSP_PRIMARY             1024            /* the room for an answer's first output buffer */
+#define DSP_LIST_BYTES          (32 * 1024)     /* a directory's names, NUL-terminated one after the other */
+#define DSP_DIR_CHUNK           4096
+#define DSP_DIR_CHUNKS          16              /* (at most this many reads of a directory: 64 KB of entries) */
+#define DSP_ARGS                8
+#define DSP_STAT_BYTES          96
+#define DSP_DIRENT_BYTES        264             /* {inode (u32), name[256], eof (u32)} */
+#define DSP_HANDLE_REMOTECTL    0
+#define DSP_HANDLE_STD          1
+#define AEE_EFAILED             2
+#define AEE_EBADPARM            14
+#define AEE_EUNSUPPORTED        20
+#define DSP_ENOENT              AEE_EFAILED     /* (what the DSP is told of a file that is not there) */
+#define DSP_EROFS               AEE_EUNSUPPORTED        /* (of a write: the file system is read only) */
+#define DSP_SAY(...)            RPC_SAY(rpc.requests <= 150, __VA_ARGS__)
+
+struct frs_in {
+	uint32_t n;
+	struct {
+		const uint8_t *data;
+		uint32_t length;
+	} b[DSP_ARGS];
+};
+
+static struct {
+	struct {
+		bool used, dir;
+		char path[DSP_PATH];            /* a file: our path of it (looked up again at each read: no vnode is held between calls) */
+		uint64_t size, at;
+		uint8_t *names;                 /* a directory: its names, read whole at the opendir */
+		uint32_t names_length;
+	} file[DSP_FILES];
+	uint8_t *input, *packed, *primary, *data;       /* the request's bytes (copied from the DSP's memory), the packed answer, the answer's two output buffers */
+	uint32_t opens, reads, listings, stats, refused, missing, served;
+} frs;
+
+static uint32_t
+frs_word(const struct frs_in *in, uint32_t at)
+{
+	uint32_t word = 0;
+
+	if (in->n > 0 && at + 4 <= in->b[0].length) {
+		memcpy(&word, in->b[0].data + at, 4);
+	}
+	return word;
+}
+
+/* A string argument (input buffer n): a printable C string of its own length (the last byte its NUL, none before), at most DSP_NAME bytes. */
+static bool
+frs_string(const struct frs_in *in, uint32_t n, char *to, size_t room)
+{
+	const uint8_t *data;
+	uint32_t length;
+
+	if (n >= in->n || in->b[n].length == 0 || in->b[n].length > room || in->b[n].data[in->b[n].length - 1] != 0) {
+		return false;
+	}
+	data = in->b[n].data;
+	length = in->b[n].length - 1;
+	for (uint32_t i = 0; i < length; i++) {
+		if (data[i] < 0x20 || data[i] > 0x7e) {
+			return false;
+		}
+	}
+	memcpy(to, data, length + 1);
+	return true;
+}
+
+/* The DSP's path as ours: false if it is not under one of the four places we have (on a component, not just a prefix) or has a "..". */
+static bool
+frs_map(const char *theirs, char *ours, size_t room)
+{
+	static const struct {
+		const char *from, *to;
+	} places[] = {
+		{ "/vendor", DSP_ROOT "/vendor" },
+		{ "/mnt/vendor/persist", DSP_ROOT "/persist" },
+		{ "/persist", DSP_ROOT "/persist" },
+		{ "/sys", DSP_ROOT "/sys" },
+	};
+
+	for (unsigned i = 0; i < sizeof(places) / sizeof(places[0]); i++) {
+		size_t n = strlen(places[i].from);
+		const char *rest;
+
+		if (strncmp(theirs, places[i].from, n) != 0 || (theirs[n] != 0 && theirs[n] != '/')) {
+			continue;
+		}
+		rest = theirs + n;
+		for (const char *p = rest; *p != 0; p++) {
+			if (*p == '/' && p[1] == '.' && p[2] == '.' && (p[3] == 0 || p[3] == '/')) {
+				return false;
+			}
+		}
+		return (size_t)snprintf(ours, room, "%s%s", places[i].to, rest) < room;
+	}
+	return false;
+}
+
+/* A file or directory by our path, found (held: the caller's vnode_put); 0, or an error number. */
+static int
+frs_lookup_ours(const char *ours, vnode_t *vp, bool *is_dir)
+{
+	int error;
+
+	if (rootvnode == NULLVP) {
+		return ENOENT;
+	}
+	*vp = NULLVP;
+	error = vnode_lookup(ours, 0, vp, vfs_context_kernel());
+	if (error != 0) {
+		return error;
+	}
+	*is_dir = vnode_vtype(*vp) == VDIR;
+	if (!*is_dir && vnode_vtype(*vp) != VREG) {
+		vnode_put(*vp);
+		*vp = NULLVP;
+		return ENOENT;
+	}
+	return 0;
+}
+
+/* A file or directory of the DSP's, found (held: the caller's vnode_put); 0, or an error number. */
+static int
+frs_lookup(const char *theirs, vnode_t *vp, bool *is_dir)
+{
+	char ours[DSP_PATH];
+
+	if (!frs_map(theirs, ours, sizeof(ours))) {
+		return ENOENT;
+	}
+	return frs_lookup_ours(ours, vp, is_dir);
+}
+
+static void
+frs_close(uint32_t slot)
+{
+	if (slot >= DSP_FILES || !frs.file[slot].used) {
+		return;
+	}
+	if (frs.file[slot].names != NULL) {
+		kfree_data(frs.file[slot].names, DSP_LIST_BYTES);
+	}
+	bzero(&frs.file[slot], sizeof(frs.file[slot]));
+}
+
+static int
+frs_slot(void)
+{
+	for (int i = 0; i < DSP_FILES; i++) {
+		if (!frs.file[i].used) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+/* the handle the DSP has of an open file: its slot and one (zero stays "no file") */
+static bool
+frs_handle(uint32_t handle, bool dir, uint32_t *slot)
+{
+	if (handle == 0 || handle > DSP_FILES || !frs.file[handle - 1].used || frs.file[handle - 1].dir != dir) {
+		return false;
+	}
+	*slot = handle - 1;
+	return true;
+}
+
+/* A directory's names (not "." and ".."), read whole through the file system's own readdir, into `names'. */
+static bool
+frs_names(vnode_t dvp, uint8_t *names, uint32_t *length)
+{
+	vfs_context_t context = vfs_context_kernel();
+	char *chunk = kalloc_data(DSP_DIR_CHUNK, Z_WAITOK);
+	off_t offset = 0;
+	bool ok = true;
+
+	if (chunk == NULL) {
+		return false;
+	}
+	*length = 0;
+	for (unsigned rounds = 0; rounds < DSP_DIR_CHUNKS && ok; rounds++) {
+		uio_t uio;
+		char uio_buf[UIO_SIZEOF(1)];
+		int eof = 0, items = 0, error;
+		size_t got;
+
+		uio = uio_createwithbuffer(1, offset, UIO_SYSSPACE, UIO_READ, uio_buf, sizeof(uio_buf));
+		if (uio == NULL) {
+			ok = false;
+			break;
+		}
+		uio_addiov(uio, CAST_USER_ADDR_T(chunk), DSP_DIR_CHUNK);
+		error = VNOP_READDIR(dvp, uio, 0, &eof, &items, context);
+		if (error != 0) {
+			ok = false;
+			break;
+		}
+		got = DSP_DIR_CHUNK - (size_t)uio_resid(uio);
+		if (got == 0) {
+			break;
+		}
+		offset = uio_offset(uio);
+		for (char *p = chunk; p < chunk + got;) {
+			struct dirent *entry = (struct dirent *)(void *)p;
+
+			if (got - (size_t)(p - chunk) < __offsetof(struct dirent, d_name) || entry->d_reclen == 0 ||
+			    p + entry->d_reclen > chunk + got) {
+				ok = false;
+				break;
+			}
+			p += entry->d_reclen;
+			if (entry->d_namlen == 0 || entry->d_namlen >= DSP_NAME - 1 || (entry->d_namlen == 1 && entry->d_name[0] == '.') ||
+			    (entry->d_namlen == 2 && entry->d_name[0] == '.' && entry->d_name[1] == '.') ||
+			    memchr(entry->d_name, '/', entry->d_namlen) != NULL || memchr(entry->d_name, 0, entry->d_namlen) != NULL) {
+				continue;
+			}
+			if (*length + entry->d_namlen + 1 > DSP_LIST_BYTES) {
+				eof = 1;        /* (more names than room: the rest is not told) */
+				break;
+			}
+			memcpy(names + *length, entry->d_name, entry->d_namlen);
+			names[*length + entry->d_namlen] = 0;
+			*length += entry->d_namlen + 1;
+		}
+		if (eof) {
+			break;
+		}
+	}
+	kfree_data(chunk, DSP_DIR_CHUNK);
+	return ok;
+}
+
+/* remotectl: open (method 0) one of our interfaces by name, close (1) */
+static uint32_t
+frs_remotectl(uint32_t method, const struct frs_in *in, uint8_t **out, const uint32_t *out_length)
+{
+	static const char why[] = "not served";
+	char name[DSP_NAME];
+	uint32_t pair[2] = { 0, 0 };
+
+	if (method == 1) {
+		/* (in {handle, room for the text}; out {nErr}, the text: nothing to say) */
+		DSP_SAY("adsp: fastrpc: serve: remotectl close of handle %u\n", frs_word(in, 0));
+		return 0;
+	}
+	if (method != 0 || !frs_string(in, 1, name, sizeof(name)) || out_length[0] < 8) {
+		frs.refused++;
+		DSP_SAY("adsp: fastrpc: serve: remotectl method %u refused (%u buffers in)\n", method, in->n);
+		return AEE_EBADPARM;
+	}
+	if (strcmp(name, "apps_std") == 0) {
+		pair[0] = DSP_HANDLE_STD;
+		memcpy(out[0], pair, sizeof(pair));
+		DSP_SAY("adsp: fastrpc: serve: remotectl opens \"%s\": handle %u\n", name, pair[0]);
+		return 0;
+	}
+	/*
+	 * (any other interface: not ours. As Android's open_mod_table tells a failed dlopen: the call is answered (0), with no handle, nErr
+	 * (the second word out) 1, and the error text; a room for the text that is too small is an error of the call itself)
+	 */
+	frs.refused++;
+	DSP_SAY("adsp: fastrpc: serve: remotectl opens \"%s\": we have no such interface, refused\n", name);
+	if (out_length[1] < sizeof(why)) {
+		return AEE_EUNSUPPORTED;
+	}
+	pair[1] = 1;
+	memcpy(out[0], pair, sizeof(pair));
+	memcpy(out[1], why, sizeof(why));
+	return 0;
+}
+
+static void
+frs_stat_mode(uint8_t *to, bool dir, uint64_t size)
+{
+	uint32_t mode = dir ? 040555u : 0100444u, links = dir ? 2 : 1;
+
+	bzero(to, DSP_STAT_BYTES);
+	memcpy(to + 24, &mode, 4);
+	memcpy(to + 28, &links, 4);
+	memcpy(to + 40, &size, 8);
+}
+
+/* apps_std: the files, read only. `method' is the number in apps_std.idl; the argument layouts are QAIC's: the first input buffer holds the words. */
+static uint32_t
+frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint32_t *out_length)
+{
+	char theirs[DSP_NAME], mode[16];
+	vnode_t vp = NULLVP;
+	uint32_t slot;
+	bool is_dir = false;
+	int error, index;
+
+	switch (method) {
+	case 2:         /* fflush: nothing is ever written */
+	case 23:        /* fsync: the same */
+		return 0;
+	case 3:         /* fclose {fd} */
+		if (!frs_handle(frs_word(in, 0), false, &slot)) {
+			DSP_SAY("adsp: fastrpc: serve: fclose of %u: not open\n", frs_word(in, 0));
+			return AEE_EBADPARM;
+		}
+		DSP_SAY("adsp: fastrpc: serve: fclose %u\n", slot + 1);
+		frs_close(slot);
+		return 0;
+	case 4: {       /* fread {fd, size} -> {read, eof}, the bytes */
+		uint32_t size = frs_word(in, 4), n, eof;
+		struct vnode_attr attributes;
+		vfs_context_t context = vfs_context_kernel();
+		int left = 0;
+
+		if (!frs_handle(frs_word(in, 0), false, &slot) || out_length[0] < 8 || out_length[1] < size || size > DSP_READ_MAX) {
+			frs.refused++;
+			DSP_SAY("adsp: fastrpc: serve: fread of %u, %u bytes: refused\n", frs_word(in, 0), size);
+			return AEE_EBADPARM;
+		}
+		/* (looked up again, held only for this read; and the size again: the answer never reaches past what is there now) */
+		error = frs_lookup_ours(frs.file[slot].path, &vp, &is_dir);
+		if (error != 0 || is_dir) {
+			if (error == 0) {
+				vnode_put(vp);
+			}
+			DSP_SAY("adsp: fastrpc: serve: fread of %u: the file is gone (%d)\n", slot + 1, error);
+			return AEE_EFAILED;
+		}
+		VATTR_INIT(&attributes);
+		VATTR_WANTED(&attributes, va_data_size);
+		if (vnode_getattr(vp, &attributes, context) == 0) {
+			frs.file[slot].size = attributes.va_data_size;
+		}
+		n = frs.file[slot].at >= frs.file[slot].size ? 0 : (uint32_t)MIN((uint64_t)size, frs.file[slot].size - frs.file[slot].at);
+		if (n != 0) {
+			error = vn_rdwr(UIO_READ, vp, (caddr_t)out[1], (int)n, (off_t)frs.file[slot].at, UIO_SYSSPACE, 0,
+			    vfs_context_ucred(context), &left, vfs_context_proc(context));
+			if (error != 0 || left < 0 || (uint32_t)left > n) {
+				vnode_put(vp);
+				DSP_SAY("adsp: fastrpc: serve: fread of %u: read error %d (%d left)\n", slot + 1, error, left);
+				return AEE_EFAILED;
+			}
+			n -= (uint32_t)left;
+		}
+		vnode_put(vp);
+		frs.file[slot].at += n;
+		eof = n < size;
+		memcpy(out[0], &n, 4);
+		memcpy(out[0] + 4, &eof, 4);
+		frs.reads++;
+		DSP_SAY("adsp: fastrpc: serve: fread %u: %u of %u bytes%s\n", slot + 1, n, size, eof ? ", end of file" : "");
+		return 0;
+	}
+	case 8: {       /* ftell {fd} -> {position} */
+		uint32_t at;
+
+		if (!frs_handle(frs_word(in, 0), false, &slot) || out_length[0] < 4) {
+			return AEE_EBADPARM;
+		}
+		at = (uint32_t)MIN(frs.file[slot].at, (uint64_t)0x7fffffff);
+		memcpy(out[0], &at, 4);
+		DSP_SAY("adsp: fastrpc: serve: ftell %u: %u\n", slot + 1, at);
+		return 0;
+	}
+	case 10: {      /* flen {fd} -> {length} */
+		if (!frs_handle(frs_word(in, 0), false, &slot) || out_length[0] < 8) {
+			return AEE_EBADPARM;
+		}
+		memcpy(out[0], &frs.file[slot].size, 8);
+		DSP_SAY("adsp: fastrpc: serve: flen %u: %llu\n", slot + 1, frs.file[slot].size);
+		return 0;
+	}
+	case 9: {       /* fseek {fd, offset, whence} */
+		int32_t offset = (int32_t)frs_word(in, 4);
+		uint32_t whence = frs_word(in, 8);
+		int64_t to;
+
+		if (!frs_handle(frs_word(in, 0), false, &slot) || whence > 2) {
+			return AEE_EBADPARM;
+		}
+		to = (whence == 0 ? 0 : whence == 1 ? (int64_t)frs.file[slot].at : (int64_t)frs.file[slot].size) + offset;
+		if (to < 0) {
+			return AEE_EBADPARM;
+		}
+		frs.file[slot].at = (uint64_t)to;
+		DSP_SAY("adsp: fastrpc: serve: fseek %u: %d from %u, now at %lld\n", slot + 1, offset, whence, to);
+		return 0;
+	}
+	case 0:         /* fopen {name length, mode length}, the name, the mode -> {fd} */
+	case 19: {      /* fopen_with_env: the variable, the delimiter, the name, the mode -> {fd} */
+		uint32_t name_at = method == 0 ? 1 : 3, mode_at = method == 0 ? 2 : 4, fd;
+		struct vnode_attr attributes;
+		char ours[DSP_PATH];
+
+		if (!frs_string(in, name_at, theirs, sizeof(theirs)) || !frs_string(in, mode_at, mode, sizeof(mode)) || out_length[0] < 4) {
+			frs.refused++;
+			DSP_SAY("adsp: fastrpc: serve: fopen with arguments we cannot read, refused\n");
+			return AEE_EBADPARM;
+		}
+		frs.opens++;
+		if (mode[0] == 'w' || mode[0] == 'a' || strchr(mode, '+') != NULL) {
+			frs.refused++;
+			DSP_SAY("adsp: fastrpc: serve: fopen \"%s\" mode \"%s\": WRITE REFUSED (read only)\n", theirs, mode);
+			return DSP_EROFS;
+		}
+		if (mode[0] != 'r') {
+			frs.refused++;
+			DSP_SAY("adsp: fastrpc: serve: fopen \"%s\" mode \"%s\": not a mode\n", theirs, mode);
+			return AEE_EBADPARM;
+		}
+		index = frs_slot();
+		if (index < 0) {
+			frs.refused++;
+			DSP_SAY("adsp: fastrpc: serve: fopen \"%s\": all %u files are open\n", theirs, DSP_FILES);
+			return AEE_EFAILED;
+		}
+		error = frs_map(theirs, ours, sizeof(ours)) ? frs_lookup_ours(ours, &vp, &is_dir) : ENOENT;
+		if (error != 0 || is_dir) {
+			if (error == 0) {
+				vnode_put(vp);
+			}
+			frs.missing++;
+			DSP_SAY("adsp: fastrpc: serve: fopen \"%s\": %s\n", theirs, error != 0 ? "not here" : "a directory");
+			return DSP_ENOENT;
+		}
+		VATTR_INIT(&attributes);
+		VATTR_WANTED(&attributes, va_data_size);
+		error = vnode_getattr(vp, &attributes, vfs_context_kernel());
+		vnode_put(vp);
+		if (error != 0) {
+			return AEE_EFAILED;
+		}
+		frs.file[index].used = true;
+		frs.file[index].dir = false;
+		strlcpy(frs.file[index].path, ours, sizeof(frs.file[index].path));
+		frs.file[index].size = attributes.va_data_size;
+		frs.file[index].at = 0;
+		fd = (uint32_t)index + 1;
+		memcpy(out[0], &fd, 4);
+		DSP_SAY("adsp: fastrpc: serve: fopen \"%s\" mode \"%s\": fd %u, %llu bytes\n", theirs, mode, fd, attributes.va_data_size);
+		return 0;
+	}
+	case 26: {      /* opendir {name length}, the name -> {dir (u64)} */
+		uint64_t dir;
+		uint8_t *names;
+		uint32_t length = 0;
+
+		if (!frs_string(in, 1, theirs, sizeof(theirs)) || out_length[0] < 8) {
+			frs.refused++;
+			return AEE_EBADPARM;
+		}
+		index = frs_slot();
+		if (index < 0) {
+			frs.refused++;
+			DSP_SAY("adsp: fastrpc: serve: opendir \"%s\": all %u files are open\n", theirs, DSP_FILES);
+			return AEE_EFAILED;
+		}
+		error = frs_lookup(theirs, &vp, &is_dir);
+		if (error != 0 || !is_dir) {
+			if (error == 0) {
+				vnode_put(vp);
+			}
+			frs.missing++;
+			DSP_SAY("adsp: fastrpc: serve: opendir \"%s\": %s\n", theirs, error != 0 ? "not here" : "not a directory");
+			return DSP_ENOENT;
+		}
+		names = kalloc_data(DSP_LIST_BYTES, Z_WAITOK);
+		if (names == NULL || !frs_names(vp, names, &length)) {
+			vnode_put(vp);
+			if (names != NULL) {
+				kfree_data(names, DSP_LIST_BYTES);
+			}
+			DSP_SAY("adsp: fastrpc: serve: opendir \"%s\": cannot be read\n", theirs);
+			return AEE_EFAILED;
+		}
+		vnode_put(vp);
+		frs.file[index].used = true;
+		frs.file[index].dir = true;
+		frs.file[index].names = names;
+		frs.file[index].names_length = length;
+		frs.file[index].at = 0;
+		dir = (uint64_t)index + 1;
+		memcpy(out[0], &dir, 8);
+		frs.listings++;
+		DSP_SAY("adsp: fastrpc: serve: opendir \"%s\": dir %llu, %u bytes of names\n", theirs, dir, length);
+		return 0;
+	}
+	case 27: {      /* closedir {dir (u64)} */
+		uint64_t dir = 0;
+
+		if (in->n > 0 && in->b[0].length >= 8) {
+			memcpy(&dir, in->b[0].data, 8);
+		}
+		if (dir == 0 || dir > DSP_FILES || !frs_handle((uint32_t)dir, true, &slot)) {
+			return AEE_EBADPARM;
+		}
+		DSP_SAY("adsp: fastrpc: serve: closedir %llu\n", dir);
+		frs_close(slot);
+		return 0;
+	}
+	case 28: {      /* readdir {dir (u64)} -> {inode, name[256], eof} */
+		uint64_t dir = 0;
+		uint32_t inode, eof = 0, length;
+		const char *name;
+
+		if (in->n > 0 && in->b[0].length >= 8) {
+			memcpy(&dir, in->b[0].data, 8);
+		}
+		if (dir == 0 || dir > DSP_FILES || !frs_handle((uint32_t)dir, true, &slot) || out_length[0] < DSP_DIRENT_BYTES) {
+			return AEE_EBADPARM;
+		}
+		bzero(out[0], DSP_DIRENT_BYTES);
+		if (frs.file[slot].at >= frs.file[slot].names_length) {
+			eof = 1;
+			name = "";
+		} else {
+			name = (const char *)frs.file[slot].names + frs.file[slot].at;
+			length = (uint32_t)strnlen(name, frs.file[slot].names_length - (uint32_t)frs.file[slot].at);
+			memcpy(out[0] + 4, name, length);       /* (DIRENT's name[255]: names of at most 254 bytes, frs_names) */
+			frs.file[slot].at += length + 1;
+			inode = (uint32_t)frs.file[slot].at;
+			memcpy(out[0], &inode, 4);
+		}
+		memcpy(out[0] + 260, &eof, 4);
+		DSP_SAY("adsp: fastrpc: serve: readdir %llu: %s%s%s\n", dir, eof ? "end" : "\"", name, eof ? "" : "\"");
+		return 0;
+	}
+	case 31: {      /* stat {name length}, the name -> {..., mode at 24, links at 28, size at 40, ...} (QAIC's 96 bytes) */
+		struct vnode_attr attributes;
+
+		if (!frs_string(in, 1, theirs, sizeof(theirs)) || out_length[0] < DSP_STAT_BYTES) {
+			frs.refused++;
+			DSP_SAY("adsp: fastrpc: serve: stat with a name we cannot read, refused\n");
+			return AEE_EBADPARM;
+		}
+		frs.stats++;
+		error = frs_lookup(theirs, &vp, &is_dir);
+		if (error != 0) {
+			frs.missing++;
+			DSP_SAY("adsp: fastrpc: serve: stat \"%s\": not here\n", theirs);
+			return DSP_ENOENT;
+		}
+		VATTR_INIT(&attributes);
+		VATTR_WANTED(&attributes, va_data_size);
+		if (vnode_getattr(vp, &attributes, vfs_context_kernel()) != 0) {
+			attributes.va_data_size = 0;
+		}
+		vnode_put(vp);
+		frs_stat_mode(out[0], is_dir, is_dir ? 0 : attributes.va_data_size);
+		DSP_SAY("adsp: fastrpc: serve: stat \"%s\": %s, %llu bytes\n", theirs, is_dir ? "a directory" : "a file", is_dir ? 0ull : attributes.va_data_size);
+		return 0;
+	}
+	case 22: {      /* fileExists {name length}, the name -> {exists (one byte)} */
+		uint8_t exists;
+
+		if (!frs_string(in, 1, theirs, sizeof(theirs)) || out_length[0] < 1) {
+			frs.refused++;
+			DSP_SAY("adsp: fastrpc: serve: fileExists with a name we cannot read, refused\n");
+			return AEE_EBADPARM;
+		}
+		frs.stats++;
+		error = frs_lookup(theirs, &vp, &is_dir);
+		if (error == 0) {
+			vnode_put(vp);
+		} else {
+			frs.missing++;
+		}
+		exists = error == 0;
+		out[0][0] = exists;
+		DSP_SAY("adsp: fastrpc: serve: fileExists \"%s\": %s\n", theirs, exists ? "yes" : "not here");
+		return 0;
+	}
+	case 5:         /* fwrite */
+	case 24:        /* fremove */
+	case 29:        /* mkdir */
+	case 30:        /* rmdir */
+	case 32:        /* ftrunc */
+	case 33:        /* frename */
+		frs.refused++;
+		if (frs_string(in, 1, theirs, sizeof(theirs))) {
+			DSP_SAY("adsp: fastrpc: serve: apps_std method %u on \"%s\": WRITE REFUSED (read only)\n", method, theirs);
+		} else {
+			DSP_SAY("adsp: fastrpc: serve: apps_std method %u: WRITE REFUSED (read only)\n", method);
+		}
+		return DSP_EROFS;
+	default:
+		frs.refused++;
+		DSP_SAY("adsp: fastrpc: serve: apps_std method %u (%u buffers in): not served\n", method, in->n);
+		return AEE_EUNSUPPORTED;
+	}
+}
+
+/* The request's input buffers as the DSP packed them {length, to 8, the bytes}: false if one does not fit the bytes there are. */
+static bool
+frs_unpack(const uint8_t *data, uint32_t length, uint32_t count, struct frs_in *in)
+{
+	uint64_t at = 0;
+
+	in->n = 0;
+	if (count > DSP_ARGS) {
+		return false;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		uint32_t n;
+
+		if (at + 4 > length) {
+			return false;
+		}
+		memcpy(&n, data + at, 4);
+		at += 4;
+		if (n != 0) {
+			at = (at + 7) & ~7ull;
+		}
+		if (at + n > length) {
+			return false;
+		}
+		in->b[i].data = data + at;
+		in->b[i].length = n;
+		at += n;
+		in->n++;
+	}
+	return true;
+}
+
+/* Our answer's output buffers, packed the same way into `to' (room bytes): the length, 0 if they do not fit. */
+static uint32_t
+frs_pack(uint8_t *to, uint32_t room, uint8_t *const *out, const uint32_t *out_length, uint32_t count)
+{
+	uint64_t at = 0;
+
+	for (uint32_t i = 0; i < count; i++) {
+		if (at + 4 + 8 + out_length[i] > room) {
+			return 0;
+		}
+		memcpy(to + at, &out_length[i], 4);
+		at += 4;
+		if (out_length[i] != 0) {
+			uint64_t aligned = (at + 7) & ~7ull;
+
+			bzero(to + at, aligned - at);
+			at = aligned;
+			memcpy(to + at, out[i], out_length[i]);
+			at += out_length[i];
+		}
+	}
+	return (uint32_t)at;
+}
+
+/* The sizes of the output buffers of a call (the skeleton's QAIC layout: the first output the words, the others sequences whose lengths come in the words). */
+static bool
+frs_out_sizes(uint32_t handle, uint32_t method, const struct frs_in *in, uint32_t count, uint32_t *sizes)
+{
+	bzero(sizes, sizeof(uint32_t) * DSP_ARGS);
+	if (count > 2) {
+		return false;
+	}
+	if (handle == DSP_HANDLE_REMOTECTL && method == 0 && count == 2) {      /* open: {handle, nErr}, the error text */
+		sizes[0] = 8;
+		sizes[1] = frs_word(in, 4);
+	} else if (handle == DSP_HANDLE_REMOTECTL && method == 1 && count == 2) {       /* close: {nErr}, the error text */
+		sizes[0] = 4;
+		sizes[1] = frs_word(in, 4);
+	} else if (handle == DSP_HANDLE_STD && method == 4 && count == 2) {     /* fread: {read, eof}, the bytes */
+		sizes[0] = 8;
+		sizes[1] = frs_word(in, 4);
+	} else if (handle == DSP_HANDLE_STD && count == 1 && (method == 0 || method == 19 || method == 8)) {
+		sizes[0] = 4;
+	} else if (handle == DSP_HANDLE_STD && count == 1 && (method == 26 || method == 10)) {
+		sizes[0] = 8;
+	} else if (handle == DSP_HANDLE_STD && method == 22 && count == 1) {     /* fileExists: {exists}, one byte */
+		sizes[0] = 1;
+	} else if (handle == DSP_HANDLE_STD && method == 28 && count == 1) {
+		sizes[0] = DSP_DIRENT_BYTES;
+	} else if (handle == DSP_HANDLE_STD && method == 31 && count == 1) {
+		sizes[0] = DSP_STAT_BYTES;
+	} else if (count != 0) {
+		return false;
+	}
+	return true;
+}
+
+/*
+ * One request of the DSP's, answered: the result (what the next next2 carries), and the output buffers packed into frs.packed
+ * (*packed_length bytes of it). `bytes' are the request's input buffers as the DSP packed them (`length' of them, at most the room
+ * we gave it), in frs.input.
+ */
+static int32_t
+frs_serve(uint32_t handle, uint32_t sc, uint32_t length, uint32_t *packed_length)
+{
+	uint32_t sizes[DSP_ARGS], method = sc >> 24 & 0x1f, count_in = sc >> 16 & 0xff, count_out = sc >> 8 & 0xff;
+	uint8_t *out[DSP_ARGS] = { frs.primary, frs.data };
+	struct frs_in in;
+	int32_t result;
+
+	*packed_length = 0;
+	frs.served++;
+	if ((sc & 0xff) != 0 || !frs_unpack(frs.input, length, count_in, &in)) {
+		frs.refused++;
+		DSP_SAY("adsp: fastrpc: serve: handle %u sc %#x: arguments that do not fit the %u bytes (or DMA handles): refused\n", handle, sc,
+		    length);
+		return AEE_EBADPARM;
+	}
+	if (method == 31 && in.n > 0 && in.b[0].length >= 4) {
+		/* (an extended method: its number is the first word, the method's own words follow it) */
+		memcpy(&method, in.b[0].data, 4);
+		in.b[0].data += 4;
+		in.b[0].length -= 4;
+	}
+	if (handle == DSP_HANDLE_STD && (method == 5 || method == 24 || method == 29 || method == 30 || method == 32 || method == 33)) {
+		/* (a write: refused, with every output empty; the DSP reads none of them with an error) */
+		static uint8_t none[1];
+		uint32_t empty[DSP_ARGS] = { 0 };
+		uint8_t *nothing[DSP_ARGS] = { none, none, none, none, none, none, none, none };
+
+		if (count_out <= DSP_ARGS) {
+			result = (int32_t)frs_apps_std(method, &in, nothing, empty);
+			*packed_length = frs_pack(frs.packed, DSP_PACKED_MAX, nothing, empty, count_out);
+			return result;
+		}
+	}
+	if ((handle != DSP_HANDLE_REMOTECTL && handle != DSP_HANDLE_STD) || !frs_out_sizes(handle, method, &in, count_out, sizes)) {
+		frs.refused++;
+		DSP_SAY("adsp: fastrpc: serve: handle %u method %u (sc %#x, %u in, %u out): not served\n", handle, method, sc, count_in, count_out);
+		return AEE_EUNSUPPORTED;
+	}
+	if (sizes[0] > DSP_PRIMARY || sizes[1] > DSP_READ_MAX) {
+		frs.refused++;
+		DSP_SAY("adsp: fastrpc: serve: handle %u method %u asks for answers of %u and %u bytes: more than our %u and %u, refused\n", handle,
+		    method, sizes[0], sizes[1], DSP_PRIMARY, DSP_READ_MAX);
+		return AEE_EBADPARM;
+	}
+	bzero(frs.primary, DSP_PRIMARY);
+	bzero(frs.data, sizes[1]);
+	result = (int32_t)(handle == DSP_HANDLE_REMOTECTL ? frs_remotectl(method, &in, out, sizes) : frs_apps_std(method, &in, out, sizes));
+	if (result == 0) {
+		*packed_length = frs_pack(frs.packed, DSP_PACKED_MAX, out, sizes, count_out);
+		if (*packed_length == 0 && count_out != 0) {
+			DSP_SAY("adsp: fastrpc: serve: the answer of handle %u method %u does not fit: refused\n", handle, method);
+			return AEE_EBADPARM;
+		}
+	}
+	return result;
+}
+
+static bool
+frs_buffers_get(void)
+{
+	frs.input = kalloc_data(RPC_NEXT2_BYTES, Z_WAITOK | Z_ZERO);
+	frs.packed = kalloc_data(DSP_PACKED_MAX, Z_WAITOK | Z_ZERO);
+	frs.primary = kalloc_data(DSP_PRIMARY, Z_WAITOK | Z_ZERO);
+	frs.data = kalloc_data(DSP_READ_MAX, Z_WAITOK | Z_ZERO);
+	return frs.input != NULL && frs.packed != NULL && frs.primary != NULL && frs.data != NULL;
+}
+
+/* every file closed, the buffers given back (the thread's end; at any level) */
+static void
+frs_shutdown(void)
+{
+	for (uint32_t i = 0; i < DSP_FILES; i++) {
+		frs_close(i);
+	}
+	if (frs.input != NULL) {
+		kfree_data(frs.input, RPC_NEXT2_BYTES);
+	}
+	if (frs.packed != NULL) {
+		kfree_data(frs.packed, DSP_PACKED_MAX);
+	}
+	if (frs.primary != NULL) {
+		kfree_data(frs.primary, DSP_PRIMARY);
+	}
+	if (frs.data != NULL) {
+		kfree_data(frs.data, DSP_READ_MAX);
+	}
+	frs.input = frs.packed = frs.primary = frs.data = NULL;
+}
+
+/*
+ * Step 2b (level 4): the default listener registered, as sscrpcd does: remotectl (handle 0) opens "adsp_default_listener" (the
+ * thread of the attach, pid and tid 700), then method 0 of the handle it gives. False if the DSP cannot be reached (the thread ends);
+ * a refusal is said, and the next steps go on (the log then shows what the domain does without it).
+ */
+static bool
+frs_register(uint32_t offsets[])
+{
+	static const char name[] = "adsp_default_listener";
+	uint32_t in0[2] = { sizeof(name), 256 }, out0[2];
+	struct rpc_arg args[4] = {
+		{ in0, sizeof(in0), false }, { name, sizeof(name), false }, { NULL, sizeof(out0), true }, { NULL, 256, true }
+	};
+	char text[100];
+	int32_t retval = 0;
+	int error;
+
+	error = rpc_invoke(RPC_HANDLE_REMOTECTL, RPC_SCALARS(0, 2, 2), RPC_PID, RPC_TID_MAIN, args, 4, offsets, 5000, &retval);
+	if (error != 0) {
+		tell("adsp: fastrpc: THE DEFAULT LISTENER'S OPEN GOT NO ANSWER (error %d)\n", error);
+		hakios_audio_dsp_memory_faults();
+		return false;
+	}
+	memcpy(out0, (const uint8_t *)rpc.memory + offsets[2], sizeof(out0));
+	rpc_text(text, sizeof(text), (const uint8_t *)rpc.memory + offsets[3], (uint32_t)strnlen((const char *)rpc.memory + offsets[3], 256));
+	tell("adsp: fastrpc: remotectl open \"%s\": result %d (%#x), handle %u, nErr %u, dlerror \"%s\"\n", name, retval, (uint32_t)retval,
+	    out0[0], out0[1], text);
+	if (retval != 0 || out0[1] != 0) {
+		tell("adsp: fastrpc: THE DEFAULT LISTENER IS NOT OPENED: the DSP's own threads will get no file\n");
+		return true;
+	}
+	error = rpc_invoke(out0[0], RPC_SCALARS(0, 0, 0), RPC_PID, RPC_TID_MAIN, NULL, 0, offsets, 5000, &retval);
+	if (error != 0) {
+		tell("adsp: fastrpc: THE DEFAULT LISTENER'S REGISTER GOT NO ANSWER (error %d)\n", error);
+		hakios_audio_dsp_memory_faults();
+		return false;
+	}
+	tell("adsp: fastrpc: the default listener (handle %u) registered: result %d (%#x)%s\n", out0[0], retval, (uint32_t)retval,
+	    retval == 0 ? "" : ": REFUSED");
+	return true;
+}
+
+static void
+fastrpc_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	uint32_t offsets[4], tgid = RPC_PID;
+	int32_t retval = 0;
+	uint64_t began = now_us();
+	bool attached = false, failed = false;
+	int error = 0;
+
+	printf("adsp: fastrpc: THE THREAD BEGINS, level %u\n", rpc.level);
+	for (unsigned waited = 0; waited < 30000 && rpc.wanted && glink.up && !glink.channel[CHANNEL_FASTRPC].open; waited++) {
+		sleep_ms(1);
+	}
+	if (!rpc.wanted || !glink.channel[CHANNEL_FASTRPC].open) {
+		tell("adsp: fastrpc: THE DSP HAS NOT OPENED THE CHANNEL \"%s\" (%llu ms): nothing is done\n", glink.channel[CHANNEL_FASTRPC].name,
+		    (now_us() - began) / 1000);
+		goto out;
+	}
+	tell("adsp: fastrpc: the channel is open (%llu ms after the thread began, %llu.%03llu s after the kernel's start): "
+	    "memory for the messages is asked of the sound's SMMU context\n", (now_us() - began) / 1000, now_us() / 1000000, now_us() / 1000 % 1000);
+	if (!hakios_audio_dsp_fastrpc_memory(&rpc.memory, &rpc.dsp, &rpc.bytes)) {
+		tell("adsp: fastrpc: NO MEMORY THE DSP CAN REACH: FastRPC is not done (the audio goes on)\n");
+		goto out;
+	}
+	rpc.holds = true;
+	tell("adsp: fastrpc: %u KB of ours at %#lx, the DSP's address for it %#llx\n", rpc.bytes / 1024, rpc.memory, rpc.dsp);
+
+	/* step 1: the attach to the sensor domain: handle 1, one in argument, our process id, in the memory's first page */
+	for (unsigned tries = 0; tries < RPC_ATTACH_TRIES && !attached && !failed; tries++) {
+		struct rpc_arg tgid_arg = { &tgid, sizeof(tgid), false };
+
+		error = rpc_invoke(RPC_HANDLE_GROUP, RPC_SCALARS(0, 1, 0), 0, RPC_TID_MAIN, &tgid_arg, 1, offsets, rpc.attach_wait_ms, &retval);
+		if (error != 0) {
+			tell("adsp: fastrpc: THE ATTACH GOT NO ANSWER (error %d, %llu ms after the thread began): what the SMMU has refused follows\n",
+			    error, (now_us() - began) / 1000);
+			hakios_audio_dsp_memory_faults();
+			failed = true;
+		} else if (retval == 0) {
+			attached = true;
+		} else {
+			tell("adsp: fastrpc: the attach is answered with the error %#x: %s\n", (uint32_t)retval, tries + 1 < RPC_ATTACH_TRIES ?
+			    "asked again (the sensor domain may not be up yet)" : "given up");
+			sleep_ms(rpc.attach_retry_ms);
+		}
+	}
+	if (!attached) {
+		tell("adsp: fastrpc: NOT ATTACHED: FastRPC is stopped (the audio goes on)\n");
+		goto out;
+	}
+	tell("adsp: fastrpc: ATTACHED to the sensor domain (%llu ms after the thread began, %llu.%03llu s after the kernel's start)\n",
+	    (now_us() - began) / 1000, now_us() / 1000000, now_us() / 1000 % 1000);
+	if (rpc.level < 2) {
+		goto out;
+	}
+	/* step 1b (level 4): the default listener registered, which the DSP's sensor domain waits for before it asks for any file */
+	if (rpc.level >= 4 && !frs_register(offsets)) {
+		goto out;
+	}
+
+	/*
+	 * step 2: the listener's initialiser, as Android's libadsprpc (listener_android.c) does it: init2 (method 3: the interface's order is
+	 * next_invoke, invoke_get_in_bufs, init, init2, next2, get_in_bufs2), and the old init (method 2) only if init2 fails -- init is the
+	 * older protocol's, which Android does not start beside the next2 loop
+	 */
+	for (unsigned n = 0; n < 2 && rpc.wanted && !failed; n++) {
+		uint32_t sc = n == 0 ? RPC_LISTENER_INIT2 : RPC_LISTENER_INIT;
+
+		error = rpc_invoke(RPC_HANDLE_LISTENER, sc, RPC_PID, RPC_TID_LISTENER, NULL, 0, offsets, 5000, &retval);
+		if (error != 0) {
+			tell("adsp: fastrpc: THE LISTENER'S %s GOT NO ANSWER (error %d)\n", n == 0 ? "init2" : "init", error);
+			hakios_audio_dsp_memory_faults();
+			failed = true;
+		} else {
+			tell("adsp: fastrpc: the listener's %s (sc %#x) is answered with %d (%#x)%s\n", n == 0 ? "init2" : "init", sc, retval,
+			    (uint32_t)retval, n == 0 && retval != 0 ? ": the old init is tried" : "");
+			if (retval == 0) {
+				break;
+			}
+		}
+	}
+	if (failed || rpc.level < 3) {
+		goto out;
+	}
+
+	/*
+	 * step 3: the listener's next2, for as long as the thread is wanted: what comes back is a request of the DSP's, answered with an error
+	 * (level 3), or served (level 4: frs_serve(); its answer is the second input argument of the next next2)
+	 */
+	if (rpc.level >= 4 && !frs_buffers_get()) {
+		tell("adsp: fastrpc: no memory for the DSP's requests: they are not served\n");
+		goto out;
+	}
+	{
+		uint32_t previous_ctx = 0, previous_length = 0;
+		int32_t previous_result = -1;
+		unsigned bad = 0;
+
+		tell("adsp: fastrpc: the listener's next2 begins: it stays open until the DSP has a request%s\n",
+		    rpc.level >= 4 ? " (and is served)" : "");
+		while (rpc.wanted && !failed) {
+			uint32_t first[4] = { previous_ctx, (uint32_t)previous_result, previous_length, RPC_NEXT2_BYTES };
+			struct rpc_arg args[4] = {
+				{ first, sizeof(first), false }, { frs.packed, previous_length, false }, { NULL, 16, true }, { NULL, RPC_NEXT2_BYTES, true }
+			};
+			uint32_t answer[4], request_bytes;
+			const uint8_t *buffer;
+
+			error = rpc_invoke(RPC_HANDLE_LISTENER, RPC_LISTENER_NEXT2, RPC_PID, RPC_TID_LISTENER, args, 4, offsets, 0, &retval);
+			if (error != 0) {
+				if (error != ECANCELED) {
+					tell("adsp: fastrpc: the listener's next2 ends with error %d\n", error);
+				}
+				failed = true;
+				break;
+			}
+			if (retval != 0) {
+				tell("adsp: fastrpc: the listener's next2 is answered with the error %#x (%u in a row)\n", (uint32_t)retval, ++bad);
+				if (bad >= 5) {
+					tell("adsp: fastrpc: the listener gives up\n");
+					failed = true;
+					break;
+				}
+				previous_ctx = 0;
+				previous_result = -1;
+				previous_length = 0;
+				sleep_ms(1000);
+				continue;
+			}
+			bad = 0;
+			memcpy(answer, (const uint8_t *)rpc.memory + offsets[2], sizeof(answer));
+			buffer = (const uint8_t *)rpc.memory + offsets[3];
+			request_bytes = answer[3];
+			rpc_request_say(answer[0], answer[1], answer[2], request_bytes, buffer, request_bytes < RPC_NEXT2_BYTES ? request_bytes : RPC_NEXT2_BYTES);
+			/* (level 3: what the DSP asked of us is not done: it is told it failed, so that it goes on, and the next next2 carries that) */
+			previous_ctx = answer[0];
+			previous_result = (int32_t)fix.fastrpc_error;
+			previous_length = 0;
+			if (rpc.level >= 4 && answer[0] != 0) {
+				if (request_bytes > RPC_NEXT2_BYTES) {
+					tell("adsp: fastrpc: serve: a request of %u bytes of arguments, more than our %u: refused\n", request_bytes,
+					    RPC_NEXT2_BYTES);
+					previous_result = AEE_EBADPARM;
+				} else {
+					memcpy(frs.input, buffer, request_bytes);
+					previous_result = frs_serve(answer[1], answer[2], request_bytes, &previous_length);
+					DSP_SAY("adsp: fastrpc: serve: request ctx %#x answered %d (%#x), %u bytes of results go in the next next2\n", answer[0],
+					    previous_result, (uint32_t)previous_result, previous_length);
+				}
+			}
+			if (answer[0] == 0) {
+				/* (an answer with no request in it: the next call goes as the first one did) */
+				previous_result = -1;
+			}
+		}
+	}
+
+out:
+	if (rpc.level >= 4) {
+		tell("adsp: fastrpc: served: %u requests, %u files opened, %u reads, %u directories, %u stats, %u not there, %u refused\n", frs.served,
+		    frs.opens, frs.reads, frs.listings, frs.stats, frs.missing, frs.refused);
+	}
+	frs_shutdown();                 /* (every file closed, the buffers given back: the DSP reaches none of them, only the SMMU's memory) */
+	tell("adsp: fastrpc: THE THREAD ENDS after %llu ms: %u calls sent, %u answers heard, %u requests of the DSP's%s\n", (now_us() - began) / 1000,
+	    rpc.sent, rpc.received, rpc.requests, rpc.outstanding ? "; a call is still open, so the memory is not given back before the DSP is shut down" : "");
+	if (!rpc.outstanding) {
+		fastrpc_release(true);
+	}
+	rpc.runs = false;
+	thread_terminate(current_thread());
+}
+
+static void
+fastrpc_start(void)
+{
+	thread_t thread;
+
+	if (fix.fastrpc == 0) {
+		return;
+	}
+	if (rpc.runs) {
+		tell("adsp: fastrpc: the thread of the last start has not ended: not started again\n");
+		return;
+	}
+	rpc.level = fix.fastrpc;
+	rpc.wanted = true;
+	rpc.runs = true;
+	rpc.outstanding = false;
+	rpc.waiting = 0;
+	rpc.answered = false;
+	rpc.counter = rpc.sent = rpc.received = rpc.requests = rpc.loose = 0;
+	if (kernel_thread_start(fastrpc_thread, NULL, &thread) != KERN_SUCCESS) {
+		rpc.runs = rpc.wanted = false;
+		tell("adsp: fastrpc: no thread\n");
+		return;
+	}
+	thread_deallocate(thread);
+}
+
+static void
+fastrpc_stop(void)
+{
+	if (!rpc.runs) {
+		return;
+	}
+	rpc.wanted = false;
+	for (unsigned ms = 0; ms < 3000 && rpc.runs; ms++) {
+		sleep_ms(1);
+	}
+	if (rpc.runs) {
+		tell("adsp: fastrpc: THE THREAD DOES NOT END\n");
+	}
+}
+
 static void
 qrtr_control(const struct qrtr_header *header, const struct qrtr_control *control)
 {
@@ -2391,6 +4192,10 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		qrtr_hello_answered = opening;
 		error = qrtr_out_packet(QRTR_HELLO, QRTR_CONTROL, header->from_node, QRTR_CONTROL, &hello, sizeof(hello));
 		printf("adsp: qrtr: HELLO FROM NODE %u; ours to it: %s\n", header->from_node, error == 0 ? "SENT" : "NOT SENT");
+		/* (a node tells the one it has said hello to of its own services at once: Linux's ns.c, announce_servers()) */
+		if (error == 0) {
+			qrtr_announce(header->from_node, QRTR_CONTROL, 0, 0);
+		}
 		break;
 	case QRTR_NEW_SERVER:
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
@@ -2421,11 +4226,15 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		}
 		break;
 	case QRTR_NEW_LOOKUP:
-		/* the DSP looks for a service of ours (a protection domain's locator, say): there are none yet */
+		/*
+		 * the DSP looks for a service (a protection domain's locator, say): the ones of ours that match are told it, to the
+		 * port it looked from (ns.c, lookup_notify()); nothing is said for the others, as Linux says nothing
+		 */
 		if (qrtr_lookups++ < 16) {
-			printf("adsp: qrtr: the DSP looks for service %u (%#x), instance %u: nobody here offers it\n", control->words[0],
-			    control->words[0], control->words[1]);
+			printf("adsp: qrtr: the DSP looks for service %u (%#x), instance %u: %s\n", control->words[0], control->words[0],
+			    control->words[1], fix.qmi || fix.tftp ? "the ones of ours that fit are told" : "nobody here offers it");
 		}
+		qrtr_announce(header->from_node, header->from_port, control->words[0], control->words[1]);
 		break;
 	case QRTR_BYE:
 		printf("adsp: qrtr: BYE from node %u\n", header->from_node);
@@ -2470,6 +4279,9 @@ qrtr_input(const uint8_t *data, uint32_t length)
 
 		memcpy(&control, data + at, header.size < sizeof(control) ? header.size : sizeof(control));
 		qrtr_control(&header, &control);
+		return;
+	}
+	if (qrtr_ours_input(&header, data + at, header.size)) {
 		return;
 	}
 	printf("adsp: qrtr: a datagram of %u bytes from node %u port %u to our port %u: nobody here listens there\n", header.size,
@@ -3005,6 +4817,10 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				qrtr_input(packet->data, packet->length);
 			} else if (from == CHANNEL_PMIC) {
 				battmgr_input(packet->data, packet->length);
+			} else if (from == CHANNEL_FASTRPC && fix.fastrpc != 0) {
+				fastrpc_input(packet->data, packet->length);
+			} else if (from == CHANNEL_SSR || from == CHANNEL_FASTRPC) {
+				extra_input(from, packet->data, packet->length);
 			} else {
 				apr_input(packet->data, packet->length);
 			}
@@ -3020,6 +4836,7 @@ link_stop(void)
 {
 	struct glink_packet *packet;
 
+	fastrpc_stop();         /* (before the link: its thread sends, and waits for answers, through it) */
 	if (link_runs) {
 		link_wanted = false;
 		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
@@ -3112,6 +4929,7 @@ step_link(void)
 
 		channel->asked = channel->acknowledged = channel->open = false;
 		channel->theirs = channel->our_intent_count = channel->openings = 0;
+		channel->off = (c == CHANNEL_SSR || c == CHANNEL_FASTRPC) && !fix.chan;
 		bzero(channel->their_intents, sizeof(channel->their_intents));
 	}
 	apr_in = apr_out = 0;
@@ -3119,7 +4937,7 @@ step_link(void)
 	bzero(glink.others, sizeof(glink.others));
 	glink.trace = 60;
 	glink.up = true;
-	qrtr_hellos = qrtr_in = qrtr_out = qrtr_lookups = qrtr_hello_answered = 0;
+	qrtr_hellos = qrtr_in = qrtr_out = qrtr_lookups = qrtr_hello_answered = qrtr_ours_seen = 0;
 	doorbell.since = began = now_us();
 	glink_say(GLINK_VERSION, GLINK_VERSION_1, glink.features, NULL, 0);
 	lck_mtx_unlock(&glink_lock);
@@ -3130,6 +4948,7 @@ step_link(void)
 		return false;
 	}
 	thread_deallocate(thread);
+	fastrpc_start();                /* (adsp_fastrpc=N: its thread waits for the DSP to open the channel itself) */
 	for (unsigned ms = 0; ms < 5000 && !glink.channel[CHANNEL_QRTR].open && !glink.broken; ms++) {
 		sleep_ms(1);
 	}
@@ -3240,6 +5059,14 @@ steps_over(uint32_t done)
 void
 hakios_adsp_stop(void)
 {
+	/*
+	 * (adsp_restart: a restart under way is waited for -- it looks at supervise_wanted between its steps and ends after the one
+	 * it is in --, so that it neither starts the DSP again nor the sound after this has taken them down)
+	 */
+	lck_mtx_lock(&restart_lock);
+	adsp_stopped = true;
+	supervise_wanted = false;
+	lck_mtx_unlock(&restart_lock);
 	battmgr_stop();
 	hakios_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
 	hakios_mic_dsp_down();                 /* ... and the microphones' path: its stream, its votes and clocks, the codec */
@@ -3293,6 +5120,96 @@ run_steps(void)
 	printf("adsp: over after step %u; %s\n", done, last_write);
 }
 
+/*
+ * The fallback (boot-arg adsp_restart, the comment of fixes_read()): when the DSP gives up -- the link's thread has seen
+ * its "slave-kernel" word say so and set glink.given_up -- the sound, the microphones and the battery are taken down, the DSP
+ * is shut down (as on the way out), its old words are cleared, and steps 2 to 11 are run again (the image is read again --
+ * step 5 gives its memory back once it is in the DSP's --, goes back in, and the DSP is started afresh), then the sound and
+ * the microphones are started again. With the
+ * sensors' domain's 40 s start-up timer that is about 35 s of sound and a few seconds without it, over and over. Linux does
+ * the same when a DSP crashes (qcom_q6v5_pas: the subsystem restart). Up to N times, and no more if a start fails.
+ */
+static uint32_t restarted;
+
+static void
+dsp_item_clear(void)
+{
+	uint32_t size = 0, at = smem_item(ITEM_SMP2P_THEIRS, &size);
+
+	/* (the DSP is off: its words are nobody's to change but a start's; a stale "up" or "given up" must not be read as new) */
+	for (uint32_t entry = 0; at != 0 && size >= sizeof(struct smp2p) && entry < 16; entry++) {
+		smem_poke(at + SMP2P_AT_VALUE(entry), 0);
+	}
+}
+
+static void
+supervisor_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	while (supervise_wanted && restarted < fix.restart) {
+		bool gave_up;
+
+		sleep_ms(250);
+		lck_mtx_lock(&glink_lock);
+		gave_up = glink.up && glink.given_up;
+		lck_mtx_unlock(&glink_lock);
+		if (!gave_up || !dsp_started || leaving) {
+			continue;
+		}
+		/* (held to the end of the restart: hakios_adsp_stop() waits for it, and none begins once that has run) */
+		lck_mtx_lock(&restart_lock);
+		if (!supervise_wanted || adsp_stopped) {
+			lck_mtx_unlock(&restart_lock);
+			break;
+		}
+		restarted++;
+		tell("adsp: THE AUDIO DSP HAS GIVEN UP: it is started again (adsp_restart, %u of %u): the sound, the microphones and the "
+		    "battery are taken down first\n", restarted, fix.restart);
+		battmgr_stop();
+		hakios_sound_dsp_down();
+		hakios_mic_dsp_down();
+		lck_mtx_lock(&dsp_lock);
+		if (!dsp_shutdown("it has given up")) {
+			lck_mtx_unlock(&dsp_lock);
+			tell("adsp: the audio DSP could not be shut down: it is not started again\n");
+			lck_mtx_unlock(&restart_lock);
+			break;
+		}
+		lck_mtx_unlock(&dsp_lock);
+		dsp_item_clear();
+		sleep_ms(500);
+		restarting = true;
+		new_from = STEPS + 1;
+		/* (from step 2: step 5 gave back the image's memory once it was in the DSP's, so it is read again; 3 is a no-op when open) */
+		for (step = 2; step <= STEPS && supervise_wanted; step++) {
+			if (!steps[step - 1]()) {
+				break;
+			}
+		}
+		restarting = false;
+		if (step <= STEPS) {
+			tell("adsp: THE AUDIO DSP DID NOT COME UP AGAIN: step %u %s (%s)\n", step, supervise_wanted ? "failed" :
+			    "was not reached, the run ends", last_write);
+			lck_mtx_lock(&dsp_lock);
+			if (dsp_started) {
+				dsp_shutdown("it did not come up again");
+			}
+			lck_mtx_unlock(&dsp_lock);
+			lck_mtx_unlock(&restart_lock);
+			break;
+		}
+		step = STEPS;
+		tell("adsp: THE AUDIO DSP IS UP AGAIN (restart %u): node %u\n", restarted, qrtr_peer);
+		if (supervise_wanted) {         /* (the run's end, waiting for this, takes the DSP down next: nothing started for it) */
+			hakios_sound_dsp_up();
+			hakios_mic_dsp_up();
+			battmgr_start();
+		}
+		lck_mtx_unlock(&restart_lock);
+	}
+	supervise_wanted = false;
+	thread_terminate(current_thread());
+}
+
 static void
 whole_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -3313,6 +5230,18 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, board/sound.c) */
 		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, board/mic.c) */
 		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
+		lck_mtx_lock(&restart_lock);
+		if (fix.restart != 0 && !adsp_stopped) {
+			thread_t supervisor;
+
+			supervise_wanted = true;
+			if (kernel_thread_start(supervisor_thread, NULL, &supervisor) == KERN_SUCCESS) {
+				thread_deallocate(supervisor);
+			} else {
+				supervise_wanted = false;
+			}
+		}
+		lck_mtx_unlock(&restart_lock);
 	} else {
 		tell("adsp: THE AUDIO DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n", step + 1,
 		    last_write);
@@ -3365,7 +5294,11 @@ hakios_adsp_init(void)
 	thread_t thread;
 
 	PE_parse_boot_argn("adsp_step", &last_step, sizeof(last_step));
-	if (last_step == 0 && (!PE_parse_boot_argn("adsp", &on, sizeof(on)) || on != 1)) {
+	fixes_read();
+	/* (the davinci: on unless adsp=0, sm7150_default()) */
+	on = sm7150_default() ? 1 : 0;
+	PE_parse_boot_argn("adsp", &on, sizeof(on));
+	if (last_step == 0 && on != 1) {
 		return;
 	}
 	if (hakios_board_has(HAKIOS_HAS_ADSP_SM7150) && !hakios_board_has(HAKIOS_HAS_ADSP)) {

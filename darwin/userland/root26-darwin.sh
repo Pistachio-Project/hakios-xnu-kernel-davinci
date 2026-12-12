@@ -68,6 +68,9 @@ pac_strip "$OBJ/mem_test"
 # the flashlight as an application reaches it, through AVFlashlight (rc.jobs.torch; darwin/userland/torch_test.c)
 $DYN -framework CoreFoundation -lobjc -o "$OBJ/torch_test" "$RN/userland/torch_test.c"
 pac_strip "$OBJ/torch_test"
+# Darwin playing sound the way a program does (audio queue, system sounds, the route), for a job list (RC_JOBS): components/audio/sound_test.c
+$DYN -framework CoreFoundation -framework AudioToolbox -framework AVFoundation -lobjc -o "$OBJ/sound_test" "$RN/../components/audio/sound_test.c"
+pac_strip "$OBJ/sound_test"
 # the microphone as an application records from it, through AVAudioRecorder (components/audio/record_test.c: SECONDS; no
 # sound is played), with the entitlement TCC asks of a recorder
 $DYN -framework CoreFoundation -framework Foundation -framework AVFAudio -lobjc -o "$OBJ/record_test" "$RN/../components/audio/record_test.c"
@@ -104,6 +107,7 @@ done
 cp "$OBJ/rwtouch" "$T/bin/rwtouch"
 cp "$OBJ/mem_test" "$T/bin/mem_test"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
+cp "$OBJ/sound_test" "$T/bin/sound_test"
 cp "$OBJ/record_test" "$T/bin/record_test"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
 # this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
@@ -209,6 +213,20 @@ if [ -n "$BOARD" ] && [ -d "$IOS_REPO/firmware/$BOARD/fw" ]; then
 	echo "  firmware of $BOARD: $(find "$T/fw" -type f | wc -l) files"
 else
 	echo "root26-darwin.sh: no phone's firmware in the image (board: ${BOARD:-none}; firmware/BOARD/fw/): no GPU, no Wi-Fi" >&2
+fi
+# the files the audio DSP's sensor domain reads through the application processor (board/adsp.c, boot-arg adsp_fastrpc=4:
+# its registry and the chips' configuration), read only, at /hakios/dsp/{vendor,persist,sys}: the DSP's /vendor,
+# /mnt/vendor/persist (and /persist) and /sys. From the phone's Android, by tools/dsp-files-pull.sh (firmware/BOARD/dsp/;
+# never published). Not in PLAIN: the kernel reads them through the file system, which undoes the image's compression
+if [ -n "$BOARD" ] && [ -d "$IOS_REPO/firmware/$BOARD/dsp" ]; then
+	mkdir -p "$T/dsp"
+	for d in vendor persist sys; do
+		[ ! -d "$IOS_REPO/firmware/$BOARD/dsp/$d" ] || cp -r "$IOS_REPO/firmware/$BOARD/dsp/$d" "$T/dsp/$d"
+	done
+	chmod -R u+rwX,go+rX "$T/dsp"
+	echo "  the DSP's files of $BOARD: $(find "$T/dsp" -type f | wc -l) files in /hakios/dsp"
+else
+	echo "root26-darwin.sh: no DSP files in the image (board: ${BOARD:-none}; firmware/BOARD/dsp/, tools/dsp-files-pull.sh): the sensor domain gets none (adsp_fastrpc=4)" >&2
 fi
 # the audio server's output device (inj26.sh): arm64e, in place of 16.5's arm64 one, which the audio server cannot load;
 # the system image links /System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver to it (mkimage26.py)

@@ -96,6 +96,7 @@ static struct {
 	uint32_t field;                 /* the volume field now */
 	volatile uint32_t soft_below;   /* with no volume field in the script: eighths of a dB the sound is attenuated in software (sound.c) */
 	bool loaded, prepared, started, reset_released;
+	bool restartable;               /* set up once without fault: a start after a stop may set it up again (tfa_bring_up()) */
 } tfa = { .id_reg = TFA_REVISION, .id_mask = 0x00ff, .id_value = 0x0074, .soft_below = TFA_MIN_BELOW };
 
 /* For board/sound.c: how far under full scale its samples are put before they go to the DSP (the amplifier has no volume of ours). */
@@ -388,17 +389,31 @@ tfa_down(const char *why)
 	tfa.prepared = false;
 }
 
+static bool tfa_bring_up(void);
+
 static bool
 tfa_prepare(const uint8_t *script, uint64_t size)
 {
-	uint16_t id = 0;
-
 	tfa_map();
 	if (script == NULL || !tfa_parse(script, size)) {
 		say("speaker: no usable tfa9874.seq: put it into firmware/davinci/fw/ (how to write it: the notes of the audio port)\n");
 		return false;
 	}
 	tfa.loaded = true;
+	return tfa_bring_up();
+}
+
+/*
+ * Out of reset, the chip checked, [prepare], [setup] and [check] run: prepared, powered down. Once from tfa_prepare(), and again
+ * from tfa_start() after every stop -- tfa_down() holds the chip in reset, which undoes all of it (logs/212010-run.log: the second
+ * sound after three seconds of silence found it "not prepared", and the amplifiers were given up on). The script stays parsed.
+ */
+static bool
+tfa_bring_up(void)
+{
+	uint16_t id = 0;
+
+	tfa.restartable = false;        /* (until this succeeds: a chip that failed [setup] or [check] is not written to again) */
 	say("speaker: the TFA9874 at I2C address %#x of the bus gpio%u/gpio%u: reset pin gpio%u released (it is active high)\n",
 	    TFA_ADDRESS, TFA_SDA, TFA_SCL, TFA_RESET);
 	tfa_reset(true);
@@ -458,6 +473,7 @@ tfa_prepare(const uint8_t *script, uint64_t size)
 		}
 	}
 	tfa.prepared = true;
+	tfa.restartable = true;
 	say("speaker: the TFA9874 is prepared, powered down, the volume at its quietest\n");
 	return true;
 }
@@ -465,11 +481,18 @@ tfa_prepare(const uint8_t *script, uint64_t size)
 static bool
 tfa_start(void)
 {
+	if (!tfa.prepared && tfa.loaded && tfa.restartable) {
+		say("speaker: the TFA9874 was stopped (held in reset since): set up again\n");
+		if (!tfa_bring_up()) {
+			return false;
+		}
+	}
 	if (!tfa.prepared) {
 		say("speaker: the TFA9874 is not prepared\n");
 		return false;
 	}
 	if (!tfa_field_write((uint32_t)tfa.vol_mask >> tfa.vol_shift) || !tfa_run(TFA_START, false)) {
+		tfa.restartable = false;        /* (a fault: not set up again by the next start) */
 		tfa_down("[start] failed");
 		return false;
 	}
@@ -518,10 +541,17 @@ tfa_volume(uint32_t below, uint32_t step_ms)
 static bool
 tfa_healthy(void)
 {
+	/*
+	 * Not started: stopped (or never started), and then held in reset by its pin (tfa_down(): a GPIO, no I2C that could fail),
+	 * which is as powered down as it gets. board/sound.c asks this right after each stop, and an answer of false there gives
+	 * the amplifiers up for the rest of the run (logs/211228-run.log: Darwin's tone played, then three seconds of silence
+	 * stopped the amplifier, and nothing was heard again).
+	 */
 	if (!tfa.started) {
-		return false;
+		return true;
 	}
 	if (tfa.section[TFA_OK].count != 0 && !tfa_run(TFA_OK, false)) {
+		tfa.restartable = false;        /* (a fault: not set up again by the next start) */
 		tfa_down("[ok] did not hold: a fault");
 		return false;
 	}

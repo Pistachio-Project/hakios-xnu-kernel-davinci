@@ -373,6 +373,87 @@ smmu_set_up(void)
 	hakios_audio_dsp_memory_put();
 }
 
+/*
+ * FastRPC's memory (board/adsp.c, adsp_fastrpc): asked for, a second free match register sends the stream 0x1803 through the
+ * audio context's page tables (no mask: the phone's SMMU takes none), and the FastRPC pages behind the microphones' are at the DSP's address with the stream's
+ * nibble 3; not asked for, or with somebody's match register on that stream, nothing of it; and put back as found.
+ */
+static void
+smmu_fastrpc(void)
+{
+	uintptr_t at = 0, fast_at = 0;
+	uint64_t dsp = 0, fast_dsp = 0, ttbr, *root, *second, *third;
+	uint32_t bytes = 0, fast_bytes = 0;
+
+	an_smmu();
+	smmu_writes = 0;
+	CHECK(!hakios_audio_dsp_fastrpc_memory(&fast_at, &fast_dsp, &fast_bytes) && smmu_writes == 0 && logged("the stream was not asked for"),
+	    "not asked for: nothing, nothing written (%u): %s", smmu_writes, log_text);
+	hakios_audio_dsp_fastrpc_stream(true);
+	CHECK(hakios_audio_dsp_fastrpc_memory(&fast_at, &fast_dsp, &fast_bytes), "given: %s", log_text);
+	CHECK(*smmu(SMMU_AT + SMMU_SMR(2)) == (1u << 31 | AUDIO) && *smmu(SMMU_AT + SMMU_S2CR(2)) == 2,
+	    "match register 2 takes the audio stream, no mask: %#x", *smmu(SMMU_AT + SMMU_SMR(2)));
+	CHECK(*smmu(SMMU_AT + SMMU_SMR(3)) == (1u << 31 | ((AUDIO & ~0xfu) | 3)) && *smmu(SMMU_AT + SMMU_S2CR(3)) == 2,
+	    "match register 3 sends the stream 0x1803 to the same context: %#x", *smmu(SMMU_AT + SMMU_SMR(3)));
+	CHECK(fast_at == buffer + BUFFER_BYTES + MIC_BYTES && fast_bytes == FASTRPC_BYTES &&
+	    fast_dsp == ((AUDIO_ADDRESSES + BUFFER_BYTES + MIC_BYTES) | 3ull << 32), "behind the microphones', the stream's nibble 3: %#llx",
+	    (unsigned long long)fast_dsp);
+	ttbr = (uint64_t)*smmu(CONTEXT_AT(2) + SMMU_CB_TTBR0 + 4) << 32 | *smmu(CONTEXT_AT(2) + SMMU_CB_TTBR0);
+	root = (uint64_t *)(uintptr_t)(ttbr & PTE_ADDRESS);
+	second = (uint64_t *)(uintptr_t)(root[0] & PTE_ADDRESS);
+	third = (uint64_t *)(uintptr_t)(second[0x80] & PTE_ADDRESS);
+	for (unsigned page = (BUFFER_BYTES + MIC_BYTES) / 4096; page < SHARED_BYTES / 4096; page++) {
+		CHECK(third[page] == ((uint64_t)(buffer + 4096 * page) | AUDIO_PTE), "FastRPC page %u mapped", page);
+	}
+	CHECK(third[SHARED_BYTES / 4096] == 0, "and no page past them");
+	/* the microphones come too: one context, one set of tables; the last to leave takes them down */
+	CHECK(memory(&at, &dsp, &bytes) && at == buffer + BUFFER_BYTES, "the microphones' memory beside it");
+	hakios_audio_dsp_memory_put();
+	CHECK(*smmu(SMMU_AT + SMMU_SMR(2)) == (1u << 31 | AUDIO) && *smmu(SMMU_AT + SMMU_SMR(3)) == (1u << 31 | ((AUDIO & ~0xfu) | 3)),
+	    "still there for FastRPC");
+	hakios_audio_dsp_fastrpc_memory_put();
+	CHECK(*smmu(SMMU_AT + SMMU_SMR(2)) == 0x0333 && *smmu(SMMU_AT + SMMU_S2CR(2)) == 0x0444 && *smmu(CONTEXT_AT(2) + SMMU_CB_SCTLR) == 0 &&
+	    *smmu(SMMU_AT + SMMU_SMR(3)) == 0 && *smmu(SMMU_AT + SMMU_S2CR(3)) == 0, "put back as found");
+}
+
+/* somebody's match register has the FastRPC stream already: the audio stream is set up without it, FastRPC refused */
+static void
+smmu_fastrpc_conflict(void)
+{
+	uintptr_t at = 0;
+	uint64_t dsp = 0;
+	uint32_t bytes = 0;
+
+	an_smmu();
+	*smmu(SMMU_AT + SMMU_SMR(0)) = 1u << 31 | 0x1803;
+	*smmu(SMMU_AT + SMMU_S2CR(0)) = 5;
+	hakios_audio_dsp_fastrpc_stream(true);
+	CHECK(!hakios_audio_dsp_fastrpc_memory(&at, &dsp, &bytes) && logged("covers the FastRPC stream 0x1803 already"),
+	    "refused, and why: %s", log_text);
+	CHECK(*smmu(SMMU_AT + SMMU_SMR(0)) == (1u << 31 | 0x1803) && *smmu(SMMU_AT + SMMU_S2CR(0)) == 5, "the other's match register as it was");
+	CHECK(memory(&at, &dsp, &bytes), "the microphones' memory is given all the same: %s", log_text);
+	CHECK(*smmu(SMMU_AT + SMMU_SMR(2)) == (1u << 31 | AUDIO), "with the audio stream alone in the match register: %#x", *smmu(SMMU_AT + SMMU_SMR(2)));
+	hakios_audio_dsp_memory_put();
+}
+
+/* asked for after the audio stream was set up without it (the sound is running): refused, the match register not touched */
+static void
+smmu_fastrpc_too_late(void)
+{
+	uintptr_t at = 0;
+	uint64_t dsp = 0;
+	uint32_t bytes = 0;
+
+	an_smmu();
+	CHECK(memory(&at, &dsp, &bytes), "the microphones first");
+	hakios_audio_dsp_fastrpc_stream(true);
+	CHECK(logged("asked for too late"), "said so: %s", log_text);
+	smmu_writes = 0;
+	CHECK(!hakios_audio_dsp_fastrpc_memory(&at, &dsp, &bytes) && smmu_writes == 0, "refused, nothing written");
+	CHECK(*smmu(SMMU_AT + SMMU_SMR(2)) == (1u << 31 | AUDIO), "the match register as it was");
+	hakios_audio_dsp_memory_put();
+}
+
 /* the boot chain lets the stream through untranslated already (a match register whose mask covers it): used as it is */
 static void
 smmu_let_through(void)
@@ -841,6 +922,8 @@ main(int argc, char **argv)
 		{ "the_boards_pins", the_boards_pins, 1 }, { "the_clock_watched_at_the_boards_pins", the_clock_watched_at_the_boards_pins, 1 },
 		{ "not_at_the_first_phones", not_at_the_first_phones, 1 }, { "no_frames", no_frames, 1 },
 		{ "smmu_set_up", smmu_set_up, 1 }, { "smmu_let_through", smmu_let_through, 1 },
+		{ "smmu_fastrpc", smmu_fastrpc, 1 }, { "smmu_fastrpc_conflict", smmu_fastrpc_conflict, 1 },
+		{ "smmu_fastrpc_too_late", smmu_fastrpc_too_late, 1 },
 		{ "smmu_left_alone", smmu_left_alone, 8 }, { "smmu_faults_said", smmu_faults_said, 1 },
 		{ "the_streams_events", the_streams_events, 1 }, { "the_dsps_answers", the_dsps_answers, 1 },
 		{ "darwins_frames_through_the_ring", darwins_frames_through_the_ring, 1 }, { "said_off", said_off, 2 },

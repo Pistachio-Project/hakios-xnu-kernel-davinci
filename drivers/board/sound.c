@@ -26,7 +26,7 @@
  *            up, started once the clock runs, faded in to sound_below eighths of a dB under
  *            Android's own level (default 240: 30 dB under, the least it may be is 0, the most 960), faded
  *            out and powered down at the end. Audible.
- *   sound=4  what Darwin plays (/dev/hakios-audio, board/audio.c), until the run ends: the port
+ *   sound=4  (the davinci's default; sound=0 turns it off) what Darwin plays (/dev/hakios-audio, board/audio.c), until the run ends: the port
  *            and the stream as above, kept running (silence when Darwin writes nothing); the
  *            amplifiers set up once and powered down, started and faded in (the driver's quick
  *            fade) whenever a write is not silence, stopped after three seconds of silence; their
@@ -560,6 +560,7 @@ static struct block apps_smmu_context = { "apps smmu, the audio context", 0, 0x1
 #define AUDIO_STREAM            (hakios_board()->smmu.audio_stream[0])     /* the SoC file's smmu { } */
 #define AUDIO_STREAM_MASK       (hakios_board()->smmu.audio_stream[1])
 #define AUDIO_ADDRESSES         0x10000000ull   /* dt: qcom,iommu-dma-addr-pool of qcom,msm-audio-ion */
+#define FASTRPC_STREAM          (((uint32_t)AUDIO_STREAM & ~0xfu) | FASTRPC_STREAM_NIBBLE)
 #define AUDIO_STREAM_BITS       ((uint64_t)(AUDIO_STREAM & 0xf) << 32)    /* the stream's low bits, where the DSP takes them from */
 
 #define PERIODS                 8
@@ -567,10 +568,19 @@ static struct block apps_smmu_context = { "apps smmu, the audio context", 0, 0x1
 #define PERIOD_BYTES            (PERIOD_FRAMES * 4)
 #define BUFFER_BYTES            (PERIODS * 4096)        /* a page each */
 #define MIC_BYTES               (16 * 4096)             /* the microphones' (board/mic.c), behind the periods */
-#define SHARED_BYTES            (BUFFER_BYTES + MIC_BYTES)
+#define FASTRPC_BYTES           (16 * 4096)             /* the DSP's FastRPC messages' (board/adsp.c, adsp_fastrpc), behind the microphones' */
+#define SHARED_BYTES            (BUFFER_BYTES + MIC_BYTES + FASTRPC_BYTES)
+#define FASTRPC_STREAM_NIBBLE   3               /* Android's adsprpc: compute context banks 0x1b23 to 0x1b28, the DSP taking the stream from the address */
 
 static struct {
 	bool found, on, passed;         /* passed: the boot chain lets the stream through untranslated */
+	bool fastrpc_wanted, fastrpc_ok;        /* the FastRPC stream (hakios_audio_dsp_fastrpc_stream()) asked for, and not in somebody's way */
+	/*
+	 * fastrpc_on: a second match register of ours (fastrpc_match) sends the FastRPC stream through the audio context. Not a
+	 * mask on the audio one: the SMMU here takes no match register with a mask (logs/195318-run.log: 0x80021b21 read back 0).
+	 */
+	bool fastrpc_on;
+	uint32_t fastrpc_match, fastrpc_old_smr, fastrpc_old_s2cr;
 	uint32_t page, pages, match, context, old_smr, old_s2cr, old_sctlr;
 	vm_offset_t tables;             /* three of 4K: the root, one of the second level, one of the third */
 } space;
@@ -596,12 +606,20 @@ space_find(void)
 		return false;
 	}
 	space.match = ~0u;
+	space.fastrpc_match = ~0u;
+	space.fastrpc_ok = space.fastrpc_wanted;
 	for (uint32_t n = 0; n < matches && SMMU_SMR(n) < 0xc00; n++) {
 		uint32_t smr = rd(apps_smmu.base + SMMU_SMR(n)), s2cr = rd(apps_smmu.base + SMMU_S2CR(n));
 		uint32_t stream = smr & 0x7fff, mask = smr >> 16 & 0x7fff;
 
 		if (smr >> 31) {
 			used[s2cr & 0xff] = true;
+			if (space.fastrpc_ok && ((stream ^ FASTRPC_STREAM) & ~mask) == 0 && ((stream ^ AUDIO_STREAM) & ~mask) != 0) {
+				/* (two match registers for one stream is a conflict fault: the audio stream is left as it is, without the FastRPC's) */
+				say("sound: match register %u covers the FastRPC stream %#x already (stream %#x mask %#x, s2cr %#x): it is somebody's, "
+				    "and FastRPC gets no memory here\n", n, FASTRPC_STREAM, stream, mask, s2cr);
+				space.fastrpc_ok = false;
+			}
 			if (((stream ^ AUDIO_STREAM) & ~mask) == 0) {
 				say("sound: match register %u covers the audio stream already: stream %#x mask %#x, s2cr %#x\n", n,
 				    stream, mask, s2cr);
@@ -616,7 +634,15 @@ space_find(void)
 			space.match = n;
 			space.old_smr = smr;
 			space.old_s2cr = s2cr;
+		} else if (space.fastrpc_match == ~0u) {
+			space.fastrpc_match = n;
+			space.fastrpc_old_smr = smr;
+			space.fastrpc_old_s2cr = s2cr;
 		}
+	}
+	if (space.fastrpc_ok && space.fastrpc_match == ~0u) {
+		say("sound: no second free match register for the FastRPC stream %#x: FastRPC gets no memory here\n", FASTRPC_STREAM);
+		space.fastrpc_ok = false;
 	}
 	for (space.context = 0; space.context < contexts && used[space.context]; space.context++) {
 	}
@@ -673,7 +699,9 @@ static bool
 space_on(void)
 {
 	uint64_t *root, *second, *third, table_root;
-	uint32_t smr = SMMU_SMR(space.match), s2cr = SMMU_S2CR(space.match), sees = 1u << 31 | (uint32_t)AUDIO_STREAM_MASK << 16 | AUDIO_STREAM;
+	uint32_t smr = SMMU_SMR(space.match), s2cr = SMMU_S2CR(space.match), sees;
+
+	sees = 1u << 31 | (uint32_t)AUDIO_STREAM_MASK << 16 | AUDIO_STREAM;
 
 	/* (made once and kept: the next user after the last has left finds them as they were, the same buffer behind them) */
 	if (space.tables == 0 &&
@@ -731,6 +759,26 @@ space_on(void)
 		return false;
 	}
 	say("sound: THE AUDIO STREAM GOES THROUGH CONTEXT %u of the SMMU, with our page tables\n", space.context);
+	if (space.fastrpc_ok) {
+		uint32_t smr2 = SMMU_SMR(space.fastrpc_match), s2cr2 = SMMU_S2CR(space.fastrpc_match);
+		uint32_t sees2 = 1u << 31 | FASTRPC_STREAM;
+
+		/* (the same context, the same tables: only our own pages behind either stream) */
+		put(&apps_smmu, "s2cr", s2cr2, space.context);
+		put(&apps_smmu, "smr", smr2, sees2);
+		if (get(&apps_smmu, "smr", smr2) == sees2 && (get(&apps_smmu, "s2cr", s2cr2) & 0x300ff) == space.context) {
+			space.fastrpc_on = true;
+			say("sound: THE FASTRPC STREAM %#x GOES THROUGH CONTEXT %u too (match register %u)\n", FASTRPC_STREAM, space.context,
+			    space.fastrpc_match);
+		} else {
+			/* (put back; the audio goes on without it) */
+			say("sound: THE SMMU DID NOT TAKE THE FASTRPC STREAM %#x (match register %u): FastRPC gets no memory, the audio goes on\n",
+			    FASTRPC_STREAM, space.fastrpc_match);
+			put(&apps_smmu, "smr", smr2, space.fastrpc_old_smr);
+			put(&apps_smmu, "s2cr", s2cr2, space.fastrpc_old_s2cr);
+			space.fastrpc_ok = false;
+		}
+	}
 	return true;
 }
 
@@ -742,6 +790,11 @@ space_off(void)
 	}
 	space_faults();
 	say("sound: the audio stream and context %u of the SMMU are put back as they were found\n", space.context);
+	if (space.fastrpc_on) {
+		put(&apps_smmu, "smr", SMMU_SMR(space.fastrpc_match), space.fastrpc_old_smr);
+		put(&apps_smmu, "s2cr", SMMU_S2CR(space.fastrpc_match), space.fastrpc_old_s2cr);
+		space.fastrpc_on = false;
+	}
 	put(&apps_smmu, "smr", SMMU_SMR(space.match), space.old_smr);
 	put(&apps_smmu, "s2cr", SMMU_S2CR(space.match), space.old_s2cr);
 	put(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR, space.old_sctlr);
@@ -781,7 +834,8 @@ shared_get(unsigned user)
 		}
 		buffer_address = space.passed ? (kvtophys(buffer) | AUDIO_STREAM_BITS) : (AUDIO_ADDRESSES | AUDIO_STREAM_BITS);
 		if (space.passed) {
-			for (unsigned page = 1; page < SHARED_BYTES / 4096; page++) {
+			/* (the periods' and the microphones' only: FastRPC's pages behind them are never given out untranslated) */
+			for (unsigned page = 1; page < (BUFFER_BYTES + MIC_BYTES) / 4096; page++) {
 				if (kvtophys(buffer + 4096 * page) != kvtophys(buffer) + 4096 * page) {
 					say("sound: the DSP's buffers are not one piece of memory, and the stream is not translated\n");
 					return false;
@@ -826,6 +880,73 @@ hakios_audio_dsp_memory_put(void)
 {
 	lck_mtx_lock(&hakios_smmu_lock);
 	shared_put(1);
+	lck_mtx_unlock(&hakios_smmu_lock);
+}
+
+/*
+ * The DSP's FastRPC messages (board/adsp.c, boot-arg adsp_fastrpc) are in memory of ours behind the microphones', and the DSP
+ * reaches it on the stream Android's adsprpc gives its compute context banks (0x1b23: the audio stream with its low four bits 3,
+ * the DSP taking them from bits 32 to 35 of the address): a second match register sends that stream through the audio context,
+ * the same page tables, and only our own buffers are in them. Asked for (stream) before the sound or the microphones start,
+ * since both match registers are written when the context is set up.
+ */
+void
+hakios_audio_dsp_fastrpc_stream(bool wanted)
+{
+	lck_mtx_lock(&hakios_smmu_lock);
+	if (wanted && space.on && !space.fastrpc_on) {
+		say("sound: the FastRPC stream is asked for too late: the audio stream is through the SMMU already, without it\n");
+	} else {
+		space.fastrpc_wanted = wanted;
+		space.fastrpc_ok = wanted;
+	}
+	lck_mtx_unlock(&hakios_smmu_lock);
+}
+
+bool
+hakios_audio_dsp_fastrpc_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *bytes)
+{
+	bool ok = false;
+
+	lck_mtx_lock(&hakios_smmu_lock);
+	if (!space.fastrpc_wanted) {
+		say("sound: no FastRPC memory: the stream was not asked for\n");
+	} else if ((apps_smmu.phys == 0 && hakios_board()->smmu.apps == 0) || AUDIO_STREAM == 0) {
+		say("sound: no FastRPC memory: the SoC file does not say where the SMMU is, or its audio stream (smmu { })\n");
+	} else {
+		if (apps_smmu.phys == 0) {
+			apps_smmu.phys = hakios_board()->smmu.apps;
+		}
+		/* (a stream the boot chain lets through untranslated is not made to go through ours: the sound's own buffer is all that is shown then) */
+		if (shared_get(2) && (space.passed || !space.fastrpc_on)) {
+			say("sound: no FastRPC memory: the SMMU does not send stream %#x through our page tables (%s)\n", FASTRPC_STREAM,
+			    space.passed ? "the audio stream is passed untranslated" : "no match register of ours for it");
+			shared_put(2);
+		} else if (space_users & 1u << 2) {
+			*memory = buffer + BUFFER_BYTES + MIC_BYTES;
+			*dsp_address = ((AUDIO_ADDRESSES + BUFFER_BYTES + MIC_BYTES) | ((uint64_t)FASTRPC_STREAM_NIBBLE << 32));
+			*bytes = FASTRPC_BYTES;
+			ok = true;
+		}
+	}
+	lck_mtx_unlock(&hakios_smmu_lock);
+	return ok;
+}
+
+void
+hakios_audio_dsp_fastrpc_memory_put(void)
+{
+	lck_mtx_lock(&hakios_smmu_lock);
+	shared_put(2);
+	lck_mtx_unlock(&hakios_smmu_lock);
+}
+
+/* What the SMMU has refused the DSP, in the log (nothing when the audio context is not on). */
+void
+hakios_audio_dsp_memory_faults(void)
+{
+	lck_mtx_lock(&hakios_smmu_lock);
+	space_faults();
 	lck_mtx_unlock(&hakios_smmu_lock);
 }
 
@@ -1665,8 +1786,13 @@ hakios_sound_dsp_up(void)
 			seconds = 2;
 		}
 		say("sound: audio_tone=1: sound=3, the 1 kHz tone, %u s\n", seconds);
-	} else if (!PE_parse_boot_argn("sound", &level, sizeof(level)) || level == 0) {
-		return;
+	} else {
+		/* (the davinci, "adsp-sm7150" without the AW88261s: sound=4 unless sound=0, 2026-12-12, logs/211228-run.log) */
+		level = hakios_board_has(HAKIOS_HAS_ADSP_SM7150) && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) ? 4 : 0;
+		PE_parse_boot_argn("sound", &level, sizeof(level));
+		if (level == 0) {
+			return;
+		}
 	}
 	mi2s = hakios_board_has(HAKIOS_HAS_ADSP_SM7150) && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261);
 	if (!mi2s && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
@@ -1713,6 +1839,9 @@ hakios_sound_dsp_up(void)
 	if (level >= 2 && level <= 3 && seconds > 3) {
 		seconds = 3;            /* the test tone: three seconds at most */
 	}
+	/* (a DSP started again after it gave up -- board/adsp.c, adsp_restart -- finds the sound taken down: made ready afresh) */
+	stopping = false;
+	taken_down = false;
 	running = true;
 	if (kernel_thread_start(sound_thread, NULL, &thread) != KERN_SUCCESS) {
 		running = false;

@@ -254,6 +254,13 @@ played(void)
 	CHECK(write_count == base + 6 && written(base + 4, 0x00, 0x0019) && written(base + 5, 0x00, 0x0011), "[stop]'s writes: %u writes",
 	    write_count);
 	CHECK(in_reset(), "held in reset at the end");
+	/* stopped and held in reset is powered down: healthy (board/sound.c gives the amplifiers up for the run on false) */
+	CHECK(hakios_speaker_healthy(), "healthy after the stop");
+	/* the next sound after a stop: the reset undid the set-up, so it is done again before [start] (logs/212010-run.log) */
+	CHECK(hakios_speaker_start(), "started again after the stop: set up anew");
+	CHECK(!in_reset() && hakios_speaker_healthy(), "out of reset, [ok] holds");
+	hakios_speaker_stop();
+	CHECK(in_reset(), "and held in reset after the second stop");
 }
 
 /* a register of [check] is not what Android's was: nothing is powered up, the chip goes back into reset */
@@ -333,7 +340,13 @@ fault_while_playing(void)
 	reg16(0x14, 0x0080);   /* MANSTATE 0: the manager has left operating */
 	CHECK(!hakios_speaker_healthy(), "the fault is seen");
 	CHECK(in_reset(), "held in reset at once");
-	CHECK(!hakios_speaker_healthy(), "and not healthy after");
+	CHECK(hakios_speaker_healthy(), "after that, held in reset: powered down, so healthy (sound.c has given up already)");
+	{
+		unsigned before = write_count;
+
+		CHECK(!hakios_speaker_start() && write_count == before && in_reset(), "after a fault it is not set up and started again: %u writes",
+		    write_count - before);
+	}
 }
 
 /* the amplifier never reports it runs: [start]'s expect fails, reset */
