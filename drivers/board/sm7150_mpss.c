@@ -557,6 +557,9 @@ mpss_start(void)
 		int rail_error = hakios_rpmh_arc_votes(rails, levels, 2);
 
 		hakios_say("mpss: rail votes %d\n", rail_error);
+		if (rail_error == 16) {
+			hakios_say("mpss: rail vote NOT placed (lock busy)\n");
+		}
 		note("[rails %d]", rail_error);
 	}
 	/* Linux's qcom_scm_bw_enable() around every PAS call: the crypto engine's path to memory (see sweet_rpmh.c). */
@@ -5443,11 +5446,17 @@ static volatile uint32_t g_scan_req;
  *   mpss_dark_poll_ms (default 25; lit: 5)       the GLINK and TFTP look of mpss_thread
  *   wlan_dark_idle_ms (default 20; lit: 2)       the longest wait of the station loop when no frame came (doubling from 2 ms)
  *   wlan_scan_dark_s  (default 120; lit: 20)     how old the scan cache may be before a scan request starts a real scan
+ *   wlan_dark_noscan=S (default 120; 0 off)       dark and not joined: one scan a pass instead of four, then S seconds (e.g. 120) of wait instead of 5, polled every
+ *                                                200 ms instead of 10 ms; the wait ends early on a Settings join, a wifid scan request (one
+ *                                                after wlan_dark_scan_min_s) or the screen lighting up
+ *   wlan_dark_scan_min_s=S (default 60)          with wlan_dark_noscan: a wifid scan request ends the dark wait only after S seconds of it
  *   dark_pm (default 0)                          bitmask shared by the drivers; bit 0x1 = radios: while dark the modem poll is at least 100 ms and the
  *                                                station loop wait at least 100 ms (mpss.c: link thread 250 ms); all as lit again on wake, nothing else changed
  */
 extern volatile uint32_t hakios_screen_dark;
-static uint32_t g_dark_poll_ms = 25, g_dark_idle_ms = 20, g_dark_scan_s = 120, g_dark_pm;
+static uint32_t g_dark_poll_ms = 25, g_dark_idle_ms = 20, g_dark_scan_s = 120, g_dark_pm, g_dark_noscan = 120;
+static uint32_t g_dark_scan_min_s = 60;        /* boot-arg wlan_dark_scan_min_s: with wlan_dark_noscan, the least wait before a wifid scan request ends it */
+static volatile uint32_t g_scan_asked;          /* counts the wifid scan requests (also those answered from the cache) */
 static uint64_t g_last_scan_us;
 /* protects wp.bss against the pruning in the service thread while the Apple80211 ioctls read it (allocated in ew_if_create) */
 static lck_mtx_t *g_bss_lock;
@@ -6052,6 +6061,7 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 				ev("A80211: scan request #%u (%u networks cached)", nscan, wp.nbss);
 			}
 			err = 0;
+			g_scan_asked++;
 			/* (whatever the request names -- channels, names, a scan that only listens, flags -- the radio scans every channel it has and
 			 * the cache is what is read afterwards: one answer for every kind of scan) */
 			if (fresh) {
@@ -7162,7 +7172,9 @@ wlan_station_loop(void)
 			g_join_t0 = nt_us();
 			hakios_say("wifi-join: t=%llu ms: the station loop takes the join up\n", g_join_t0 / 1000);
 		}
-		for (unsigned att = 0; att < 4 && !found && !g_wlan_crashed && !g_modem_crashed; att++) {
+		const bool dark_pass = g_dark_noscan != 0 && hakios_screen_dark != 0 && g_join_t0 == 0;   /* (a Settings join keeps its four scans) */
+
+		for (unsigned att = 0; att < (dark_pass ? 1u : 4u) && !found && !g_wlan_crashed && !g_modem_crashed; att++) {
 			if (att > 0 && g_ujoin_pending && !g_ujoin_valid) {
 				break;          /* a join Settings asked for came while this one (the stored network) went on: that one first */
 			}
@@ -7212,6 +7224,43 @@ wlan_station_loop(void)
 				jn_cleanup();
 			}
 			/* (a join asked for in Settings ends the wait: wifid gives a join some seconds, and it came during this attempt) */
+			if (g_dark_noscan != 0 && hakios_screen_dark != 0) {
+				/* screen dark, nothing to join (boot-arg wlan_dark_noscan=S): a long wait, polled slowly */
+				const uint64_t w0 = nt_us(), wend = w0 + (uint64_t)g_dark_noscan * 1000000ull;
+				const uint32_t asked0 = g_scan_asked;
+				const char *why = "time up";
+
+				hakios_say("wifi-dark: no connection, dark pass: waiting %u s (poll 200 ms)\n", g_dark_noscan);
+				while (nt_us() < wend) {
+					if (g_wlan_crashed || g_modem_crashed) {
+						why = "crash";
+						break;
+					}
+					if (g_ujoin_pending) {
+						why = "join request";
+						break;
+					}
+					/*
+					 * (not g_scan_req: only the associated loop clears it, so it can stay set here). wifid asks every
+					 * 13-16 s while dark and is answered from the cache at once; only one asked after
+					 * wlan_dark_scan_min_s (default 60) of this wait gets a fresh scan (davinci 2026-12-13: 5 of 6 waits
+					 * ended by it after 7-16 s)
+					 */
+					if (g_scan_asked != asked0 && nt_us() - w0 >= (uint64_t)g_dark_scan_min_s * 1000000ull) {
+						why = "scan request";
+						break;
+					}
+					if (hakios_screen_dark == 0) {
+						why = "screen on";
+						break;
+					}
+					wp_poll();
+					sleep_ms(200);
+				}
+				if (strcmp(why, "time up") != 0) {
+					hakios_say("wifi-dark: wait left early after %llu ms: %s\n", (nt_us() - w0) / 1000, why);
+				}
+			} else
 			for (unsigned t = 0; t < 5000 && !g_wlan_crashed && !g_modem_crashed && !g_ujoin_pending; t += 10) {
 				wp_poll();
 				sleep_ms(10);
@@ -8012,6 +8061,7 @@ sweet_wlfw_pump(void)
 }
 
 /*
+ * Boot-arg dms_lpm (default 0): 1 = also from FTM (2), offline (3) if LPM is refused, then the mode logged again; once per modem boot.
  * The modem's cellular side to low-power mode (boot-arg modem_lpm, default 1; 0: left online): with no SIM it otherwise
  * searches for any network to camp on for emergency calls, and the modem stays busy (~110 mA idle in the 2026-11-19
  * measurements, its largest single part). QMI DMS (service 2) SET_OPERATING_MODE (0x002E), TLV 0x01 = 1 (LPM), what
@@ -8022,6 +8072,9 @@ sweet_wlfw_pump(void)
 #define DMS_SET_OPERATING_MODE  0x002e
 #define DMS_GET_OPERATING_MODE  0x002d
 static uint32_t g_modem_lpm = 1, g_dms_sent, g_dms_node, g_dms_port;
+/* boot-arg dms_lpm=1 (default 0): the modem in FTM (2) or online (0) is set to LPM (1), offline (3) if refused, then the mode read again; once per modem boot.
+ * g_dms_lpm_phase: 0 not started, 1 SET LPM asked, 2 SET offline asked, 3 re-read asked, 4 done. WLAN is its own PD on the Q6; DMS only touches the cellular radio. */
+static uint32_t g_dms_lpm, g_dms_lpm_phase;
 static bool g_dms_known;
 
 /* (noted when the modem announces it; asked at 90 s of the modem's life, by the 1 Hz loop, where the log keeps it) */
@@ -8041,7 +8094,7 @@ sweet_dms_send(void)
 	uint8_t lpm = 1;
 	uint32_t at, node = g_dms_node, port = g_dms_port;
 
-	if (!g_modem_lpm || g_dms_sent) {
+	if ((!g_modem_lpm && !g_dms_lpm) || g_dms_sent) {
 		return;
 	}
 	if (!g_dms_known) {
@@ -8083,7 +8136,20 @@ sweet_dms_handle(const uint8_t *p, uint32_t len)
 	if (msg == DMS_GET_OPERATING_MODE) {
 		hakios_say("mpss: DMS: the cellular radio's operating mode is %u (0 online, 1 low power, 3 offline, 6 persistent low power), result %u error %u\n",
 		    mode, result, error);
-		if (result == 0 && mode == 0 && g_dms_known) {
+		if (g_dms_lpm && g_dms_lpm_phase == 3) {
+			hakios_say("mpss: DMS: dms_lpm: mode after the change: %u (result %u error %u)\n", mode, result, error);
+			g_dms_lpm_phase = 4;
+		} else if (g_dms_lpm && g_dms_lpm_phase == 0 && result == 0 && (mode == 2 || mode == 0) && g_dms_known) {
+			uint8_t q[16], lpm = 1;
+			uint32_t at;
+
+			g_dms_lpm_phase = 1;
+			qmi_put_header(q, 3, DMS_SET_OPERATING_MODE);
+			at = qmi_put_tlv(q, 7, 0x01, &lpm, 1);
+			q[5] = (uint8_t)(at - 7);
+			q[6] = (uint8_t)((at - 7) >> 8);
+			hakios_say("mpss: DMS: dms_lpm: mode %u -> low power (1): %s\n", mode, tftp_send_to(g_dms_node, g_dms_port, DMS_CLIENT_PORT, q, at) ? "asked" : "NOT sent");
+		} else if (!g_dms_lpm && result == 0 && mode == 0 && g_dms_known) {
 			uint8_t q[16], lpm = 1;
 			uint32_t at;
 
@@ -8092,6 +8158,29 @@ sweet_dms_handle(const uint8_t *p, uint32_t len)
 			q[5] = (uint8_t)(at - 7);
 			q[6] = (uint8_t)((at - 7) >> 8);
 			hakios_say("mpss: DMS: to low-power mode: %s\n", tftp_send_to(g_dms_node, g_dms_port, DMS_CLIENT_PORT, q, at) ? "asked" : "NOT sent");
+		}
+	} else if (msg == DMS_SET_OPERATING_MODE && g_dms_lpm && (g_dms_lpm_phase == 1 || g_dms_lpm_phase == 2)) {
+		uint8_t q[16];
+		uint32_t at;
+		uint8_t want = g_dms_lpm_phase == 1 ? 1 : 3;
+
+		hakios_say("mpss: DMS: dms_lpm: set to %u: result %u error %u\n", want, result, error);
+		if (result != 0 && g_dms_lpm_phase == 1) {
+			uint8_t off = 3;
+
+			g_dms_lpm_phase = 2;
+			qmi_put_header(q, 4, DMS_SET_OPERATING_MODE);
+			at = qmi_put_tlv(q, 7, 0x01, &off, 1);
+			q[5] = (uint8_t)(at - 7);
+			q[6] = (uint8_t)((at - 7) >> 8);
+			hakios_say("mpss: DMS: dms_lpm: low power refused, offline (3): %s\n", tftp_send_to(g_dms_node, g_dms_port, DMS_CLIENT_PORT, q, at) ? "asked" : "NOT sent");
+		} else {
+			g_dms_lpm_phase = 3;
+			qmi_put_header(q, 5, DMS_GET_OPERATING_MODE);
+			at = 7;
+			q[5] = 0;
+			q[6] = 0;
+			hakios_say("mpss: DMS: dms_lpm: mode read again: %s\n", tftp_send_to(g_dms_node, g_dms_port, DMS_CLIENT_PORT, q, at) ? "asked" : "NOT sent");
 		}
 	} else if (msg == DMS_SET_OPERATING_MODE) {
 		hakios_say("mpss: DMS: low-power mode %s (result %u, error %u)\n", result == 0 ? "SET" : "REFUSED", result, error);
@@ -8851,6 +8940,8 @@ hakios_mpss_sm7150_start(void)
 	PE_parse_boot_argn("mpss_dark_poll_ms", &g_dark_poll_ms, sizeof(g_dark_poll_ms));
 	PE_parse_boot_argn("wlan_dark_idle_ms", &g_dark_idle_ms, sizeof(g_dark_idle_ms));
 	PE_parse_boot_argn("wlan_scan_dark_s", &g_dark_scan_s, sizeof(g_dark_scan_s));
+	PE_parse_boot_argn("wlan_dark_noscan", &g_dark_noscan, sizeof(g_dark_noscan));
+	PE_parse_boot_argn("wlan_dark_scan_min_s", &g_dark_scan_min_s, sizeof(g_dark_scan_min_s));
 	PE_parse_boot_argn("dark_pm", &g_dark_pm, sizeof(g_dark_pm));
 	PE_parse_boot_argn("mpss_irq", &g_mpss_irq, sizeof(g_mpss_irq));
 	if ((g_dark_pm & 1) != 0) {
@@ -8861,6 +8952,7 @@ hakios_mpss_sm7150_start(void)
 	PE_parse_boot_argn("glink_trace", &g_glink_trace, sizeof(g_glink_trace));
 	PE_parse_boot_argn("wifi_ps", &g_wifi_ps, sizeof(g_wifi_ps));
 	PE_parse_boot_argn("modem_lpm", &g_modem_lpm, sizeof(g_modem_lpm));
+	PE_parse_boot_argn("dms_lpm", &g_dms_lpm, sizeof(g_dms_lpm));
 	PE_parse_boot_argn("wlan_kdhcp", &g_kdhcp, sizeof(g_kdhcp));
 	PE_parse_boot_argn("mpss_dump", &g_ev_dump, sizeof(g_ev_dump));
 	PE_parse_boot_argn("wlannoht", &swu_no_ht, sizeof(swu_no_ht));
