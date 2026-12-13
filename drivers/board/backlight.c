@@ -570,6 +570,7 @@ apply(uint32_t level)
  * engine's autorefresh stopped (fb_dark), then, with panel_sleep=1, display-off and sleep-in; lit: sleep-out, 120 ms, display-on,
  * then the autorefresh back, then the light (the thread's own apply). Every step said once.
  */
+extern bool hakios_cmdpanel_dark_quiesced(bool dark);   /* the same without its lock, for the loader's way back */
 extern bool hakios_cmdpanel_dark(bool dark);            /* cmdpanel.c: true when the autorefresh was stopped / restored */
 
 static bool
@@ -636,7 +637,7 @@ screen_dark_leave(bool may_block)
 		say("backlight: lit: panel sleep-out %s, display-on %s\n", out ? "sent" : "NOT SENT", on ? "sent" : "NOT SENT");
 	}
 	if (fb_paused) {
-		fb_paused = !hakios_cmdpanel_dark(false);
+		fb_paused = !(may_block ? hakios_cmdpanel_dark(false) : hakios_cmdpanel_dark_quiesced(false));
 		say("backlight: lit: display engine autorefresh %s\n", fb_paused ? "NOT RESTORED" : "restored");
 	}
 	if (fb_gated) {

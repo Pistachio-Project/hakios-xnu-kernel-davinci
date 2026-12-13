@@ -84,6 +84,7 @@ static vm_offset_t tlmm;
 void hakios_cmdpanel_init(void);
 int hakios_cmdpanel_te_level(void);
 bool hakios_cmdpanel_dark(bool dark);
+bool hakios_cmdpanel_dark_quiesced(bool dark);
 void hakios_cmdpanel_lock(void);
 void hakios_cmdpanel_unlock(void);
 bool hakios_cmdpanel_is_dark(void);
@@ -325,6 +326,20 @@ hakios_cmdpanel_dark(bool dark)
 	result = cp_set_dark(dark);
 	lck_mtx_unlock(&cp_lock);
 	return result;
+}
+
+/*
+ * The same on the way back to the loader (hakios_backlight_quiesce, from the CPU signal with preemption off and the
+ * other CPUs stopped): no lock can be taken there, and nothing else can hold it any more. Taking cp_lock there
+ * panicked ("Attempt to take mutex with preemption disabled", davinci 2026-12-13, a run that ended dark).
+ */
+bool
+hakios_cmdpanel_dark_quiesced(bool dark)
+{
+	if (cp_pp == 0) {
+		return false;
+	}
+	return cp_set_dark(dark);
 }
 
 static bool
