@@ -1337,7 +1337,7 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `amp_fixthr_ms` | amp_fixthr_ms=N (default 1000; 0 off): when a task that is not UI (task_is_ui(): kernel_task, the amp_ui_names, the foreground app) ran more than N ms in the FIX bucket in the 5 s (P and E together), a line for each of its (at most 4) busiest FIX threads, from the sampler's per-thread counts (a thre… |
-| `amp_icons_e` | amp_icons_e=1 (default 0, off; needs the look, amp_look=1, and amp_lesser=1): while a critical UI process (the amp_ui_names: backboardd, SpringBoard) is busy -- its threads used at least 1/ICON_BUSY_PART of a core over the last look -- the threads of the processes named by amp_lesser_names (default… |
+| `amp_icons_e` | amp_icons_e=1 (default 1; 0 off; davinci 2026-12-14: 1% low 12.7 vs 12.9 and 9.0 vs 9.2 against controls of the same bench mode, so no loss, and P time freed; needs the look, amp_look=1, and amp_lesser=1): while a critical UI process (the amp_ui_names: backboardd, SpringBoard) is busy -- its threads… |
 | `amp_ksamp` | amp_ksamp=0 turns this off (default on): what the sampler's "kernel_task" is. |
 | `amp_ktop` | Switch: boot-arg amp_ktop=0. |
 | `amp_lesser` | amp_lesser=0 turns this off (default on; it acts with the look, amp_look=1, when amp_ui=0): every thread group has its utility and background work (the UT and BG buckets) preferred on the E cluster, the A55s, and everything else on P -- what sched_clutch.c gives a group made after the clusters were… |

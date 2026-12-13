@@ -815,7 +815,7 @@ spin_update(pset_id_t e_pset, thread_t *bind, unsigned int nbind)
 }
 
 /*
- * Boot-arg amp_icons_e=1 (default 0, off; needs the look, amp_look=1, and amp_lesser=1): while a critical UI process (the
+ * Boot-arg amp_icons_e=1 (default 1; 0 off; davinci 2026-12-14: 1% low 12.7 vs 12.9 and 9.0 vs 9.2 against controls of the same bench mode, so no loss, and P time freed; needs the look, amp_look=1, and amp_lesser=1): while a critical UI process (the
  * amp_ui_names: backboardd, SpringBoard) is busy -- its threads used at least 1/ICON_BUSY_PART of a core over the last look --
  * the threads of the processes named by amp_lesser_names (default iconservicesagent; a,b,c, matched like amp_ui_names but a
  * name cut at 15-16 characters by the kernel matches too, e.g. iconservicesagent,chronod) are soft-bound to the E cluster
@@ -826,7 +826,7 @@ spin_update(pset_id_t e_pset, thread_t *bind, unsigned int nbind)
  *
  *   amp: icons: iconservicesagent P ms x E ms y (sampled) | UI busy looks b/n bound now/total
  */
-static uint32_t icons_e;
+static uint32_t icons_e = 1;
 static char lesser_names[64] = "iconservicesagent";
 #define ICON_MAX        16
 #define ICON_BUSY_PART  10
