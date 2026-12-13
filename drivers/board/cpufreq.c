@@ -16,6 +16,7 @@
  * whose hardware is not in charge of its clock (the block's enable bit clear) is left alone, as Linux leaves it.
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -552,6 +553,12 @@ static bool park_wanted;
  * 100, 0 to 100): the floor, in percent of a group's top speed, while the interface moved in the last GOV_HINT_MS.
  * Every 5 s a line "tl: gov_thermal" tells each group's row and MHz now, its mean and lowest, its mean while the
  * interface moved and while it did not, the ceiling thermal gave it, and how many hints came.
+ *
+ * gov_hint_kick=1 (boot-arg, with gov_thermal=1; default 0): a hint that comes after a quiet period (none for GOV_KICK_QUIET_MS, 100 ms)
+ * or finds a governed group below its hint floor (gov_hint_pct, or thermal's ceiling if lower) wakes the governor thread at once, which raises
+ * the groups to the floor then, instead of at its next look up to PARK_MS (8 ms) later. The hint caller (the touch post, the frame present;
+ * never an interrupt) only sets a flag and wakes the thread; it never blocks. Every 5 s, while non-zero, a line "tl: gov_kick" tells the
+ * kicks, how many changed a row, and the mean and the longest time from the hint to the row written.
  */
 #define GOV_HEADROOM_PCT        125
 #define GOV_UP_BUSY             90
@@ -591,6 +598,15 @@ static volatile uint64_t gov_hint_at;           /* mach_absolute_time() of the l
 static uint64_t gov_hint_span;                  /* GOV_HINT_MS in absolute time */
 static uint64_t gov_hints;                      /* hints since the last "tl: gov_thermal" line */
 static uint32_t gov_looks_moving, gov_looks_all;        /* ... and the looks under one, of all looks */
+/* gov_hint_kick=1: see above */
+#define GOV_KICK_QUIET_MS       100
+static uint32_t gov_hint_kick;                  /* boot-arg gov_hint_kick (with gov_thermal=1; default 0) */
+static uint64_t gov_kick_quiet;                 /* GOV_KICK_QUIET_MS in absolute time */
+static int gov_kick_event;                      /* the park thread waits on its address */
+static volatile uint32_t gov_kick_pending;      /* a kick is asked for (set by the hint, cleared by the park thread) */
+static volatile uint64_t gov_kick_at;           /* the hint's time of the kick pending */
+static uint64_t gov_kicks, gov_kicks_changed, gov_kick_sum, gov_kick_max;   /* since the last "tl: gov_kick" line (all but the first: park thread's) */
+static volatile uint64_t gov_kick_asked;        /* kicks asked for (hint callers) */
 
 static LCK_GRP_DECLARE(gov_lock_group, "hakios-cpugov");
 static LCK_MTX_DECLARE(gov_lock, &gov_lock_group);
@@ -775,8 +791,32 @@ hakios_cpufreq_hint(void)
 	if (!gov_thermal_active) {
 		return;
 	}
-	gov_hint_at = mach_absolute_time();
+	const uint64_t now = mach_absolute_time();
+	const uint64_t prev = gov_hint_at;
+
+	gov_hint_at = now;
 	os_atomic_inc(&gov_hints, relaxed);
+	if (gov_hint_kick && gov_on && !pm_screen_off) {
+		bool kick = prev == 0 || now - prev > gov_kick_quiet;
+
+		for (uint32_t d = 0; !kick && d < CPUFREQ_GROUPS; d++) {
+			const struct gov_group *g = &gov[d];
+
+			/* (no lock: a stale read costs a wake-up too many or one look late) */
+			if (g->base != 0 && !g->hold_top && g->row < MIN(pm_row_at_pct(g, MIN(gov_hint_pct, 100u)), MIN(g->cap, g->top))) {
+				kick = true;
+			}
+		}
+		/* (never blocks: a flag and a wake-up; the first hint of a burst wins, the others find it set) */
+		if (kick && gov_kick_pending == 0) {
+			/* (the time before the flag, released with it: the park thread reads it once it sees the flag) */
+			gov_kick_at = now;
+			if (os_atomic_cmpxchg(&gov_kick_pending, 0, 1, release)) {
+				os_atomic_inc(&gov_kick_asked, relaxed);
+				thread_wakeup((event_t)&gov_kick_event);
+			}
+		}
+	}
 }
 
 /* the groups the kernel has every core of: their tables, and the governor on (cpufreq=1 has raised them) */
@@ -795,6 +835,7 @@ gov_start(void)
 	PE_parse_boot_argn("thermal", &thermal, sizeof(thermal));
 	PE_parse_boot_argn("gov_thermal", &gov_thermal, sizeof(gov_thermal));
 	PE_parse_boot_argn("gov_hint_pct", &gov_hint_pct, sizeof(gov_hint_pct));
+	PE_parse_boot_argn("gov_hint_kick", &gov_hint_kick, sizeof(gov_hint_kick));
 	PE_parse_boot_argn("gov_loader_group", &gov_loader_group, sizeof(gov_loader_group));
 	PE_parse_boot_argn("pm_gov", &pm_gov, sizeof(pm_gov));
 	PE_parse_boot_argn("pm_floor_pct", &pm_floor_pct, sizeof(pm_floor_pct));
@@ -822,6 +863,8 @@ gov_start(void)
 	}
 	gov_thermal_active = gov_thermal != 0 && !pm_gov;
 	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
+	nanoseconds_to_absolutetime(GOV_KICK_QUIET_MS * NSEC_PER_MSEC, &gov_kick_quiet);
+	gov_hint_kick = gov_hint_kick != 0 && gov_thermal_active;
 	for (unsigned int i = 0; i < topology->num_cpus && i < 32; i++) {
 		int d = domain_of(topology->cpus[i].phys_id);
 
@@ -958,6 +1001,60 @@ gov_look(const uint32_t *busy)
 	if (gov_thermal_active) {
 		lck_mtx_unlock(&gov_lock);
 	}
+}
+
+/*
+ * gov_hint_kick=1: the park thread, woken by a hint after a quiet period: each lit governed group up to the hint floor (under thermal's
+ * ceiling) now, and the time from the hint to the row written counted. Only up: the look's own down-counting is left alone.
+ */
+static void
+gov_kick(void)
+{
+	const uint64_t at = gov_kick_at;
+	bool changed = false;
+
+	gov_kick_pending = 0;
+	if (!gov_on || pm_screen_off) {
+		return;
+	}
+	lck_mtx_lock(&gov_lock);
+	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
+		struct gov_group *g = &gov[d];
+		uint32_t want;
+
+		if (g->base == 0 || g->hold_top) {
+			continue;
+		}
+		want = MIN(pm_row_at_pct(g, MIN(gov_hint_pct, 100u)), MIN(g->cap, g->top));
+		if (want > g->row) {
+			gov_set(g, want);
+			g->down_looks = 0;
+			g->down_most = 0;
+			changed = true;
+		}
+	}
+	lck_mtx_unlock(&gov_lock);
+	{
+		uint64_t ns, t = mach_absolute_time() - at;
+
+		absolutetime_to_nanoseconds(t, &ns);
+		gov_kicks++;
+		gov_kicks_changed += changed;
+		gov_kick_sum += ns;
+		gov_kick_max = MAX(gov_kick_max, ns);
+	}
+}
+
+/* gov_hint_kick=1: the 5 s line while there were kicks (the times in microseconds: hint to the row written, or to the look's end if no row changed) */
+static void
+gov_report_kick(void)
+{
+	if (gov_kicks != 0) {
+		hakios_tl("tl: gov_kick: %llu kicks (%llu asked), %llu changed a row, hint to row: mean %llu us, max %llu us\n", gov_kicks,
+		    gov_kick_asked, gov_kicks_changed, gov_kick_sum / gov_kicks / 1000, gov_kick_max / 1000);
+	}
+	gov_kicks = gov_kicks_changed = gov_kick_sum = gov_kick_max = 0;
+	gov_kick_asked = 0;
 }
 
 /* gov_thermal=1: the 5 s line, then the counters start again */
@@ -1217,7 +1314,29 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		uint64_t now, least = 100;
 		uint32_t busy_of[32] = { 0 };
 
-		delay_for_interval(pm_screen_off ? (pm_dark_look_eff > pm_dark_look_ms ? pm_dark_look_eff : pm_dark_look_ms) : PARK_MS, NSEC_PER_MSEC);
+		if (gov_hint_kick && gov_on) {
+			/* the same wait, but a kick (hakios_cpufreq_hint) ends it early for gov_kick(), and the wait goes on to the look's time */
+			uint64_t until;
+
+			clock_interval_to_deadline(pm_screen_off ? (pm_dark_look_eff > pm_dark_look_ms ? pm_dark_look_eff : pm_dark_look_ms) : PARK_MS,
+			    NSEC_PER_MSEC, &until);
+			for (;;) {
+				if (os_atomic_load(&gov_kick_pending, acquire)) {
+					gov_kick();
+				}
+				if (mach_absolute_time() >= until) {
+					break;
+				}
+				assert_wait_deadline((event_t)&gov_kick_event, THREAD_UNINT, until);
+				if (gov_kick_pending) {
+					clear_wait(current_thread(), THREAD_AWAKENED);
+					continue;
+				}
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+		} else {
+			delay_for_interval(pm_screen_off ? (pm_dark_look_eff > pm_dark_look_ms ? pm_dark_look_eff : pm_dark_look_ms) : PARK_MS, NSEC_PER_MSEC);
+		}
 		now = mach_absolute_time();
 		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
 			uint64_t idle = 0, busy;
@@ -1285,6 +1404,9 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		}
 		if (gov_thermal_active && gov_on && now - said_gt >= ten / 2) {
 			gov_report_thermal();
+			if (gov_hint_kick) {
+				gov_report_kick();
+			}
 			said_gt = now;
 		}
 		if (now - said >= ten) {
