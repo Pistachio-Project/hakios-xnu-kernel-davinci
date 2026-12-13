@@ -250,6 +250,7 @@ static unsigned pm_screen_calls, pm_screen_last_off, wakers_dark, wakers_lit, au
 static unsigned button_presses;
 void hakios_pm_screen(bool off) { pm_screen_calls++; pm_screen_last_off = off; }
 bool hakios_cmdpanel_dark(bool dark) { if (dark) { autorefresh_stops++; } else { autorefresh_restores++; } return true; }
+void hakios_display_dark(bool dark, bool kick) { (void)dark; (void)kick; }
 void hakios_buttons_dark(bool dark) { if (dark) { wakers_dark++; } else { wakers_lit++; } }
 void hakios_gt9889_dark(bool dark) { (void)dark; }
 void hakios_thermal_dark(bool dark) { (void)dark; }

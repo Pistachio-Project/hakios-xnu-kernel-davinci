@@ -4738,6 +4738,29 @@ extern void hakios_cmdpanel_lock(void);
 extern void hakios_cmdpanel_unlock(void);
 extern bool hakios_cmdpanel_is_dark(void);
 
+/*
+ * The screen dark (backlight.c: the panel may be asleep, the autorefresh stopped): no flip is written and none waited for. The panel takes
+ * nothing over then, so a flush would stay unlatched and the presenter would time out on it (60 ms a frame, then "miss 11 of 10" and the
+ * give-up). Frames are accepted at once instead (the registers are staged, nothing is flushed); the wake flushes the latest one.
+ */
+static volatile bool scanout_dark;
+static void scanout_kick_ar(void);
+
+void hakios_display_dark(bool dark, bool kick);
+void
+hakios_display_dark(bool dark, bool kick)
+{
+	hakios_cmdpanel_lock();
+	if (dark) {
+		__atomic_store_n(&scanout.pend, 0, __ATOMIC_SEQ_CST);   /* (a flush in flight is forgotten: nobody waits for it) */
+	}
+	scanout_dark = dark;
+	hakios_cmdpanel_unlock();
+	if (!dark && kick && scanout.open && scanout.on) {
+		scanout_kick_ar();      /* the latest surface, staged while dark */
+	}
+}
+
 static void
 scanout_kick_ar(void)
 {
@@ -4749,6 +4772,10 @@ scanout_kick_ar(void)
 	if (!scanout_kick_read) {
 		scanout_kick_read = true;
 		PE_parse_boot_argn("fb_kick", &scanout_kick_mode, sizeof(scanout_kick_mode));
+	}
+	if (scanout_dark) {
+		hakios_cmdpanel_unlock();
+		return;
 	}
 	trigger = scanout_kick_mode != 0 && scanout_irq_wait && te_intf != 0 && !hakios_cmdpanel_is_dark();
 	ar = trigger && (rd(te_intf + TE_INTF_AUTOREFRESH) & 0x80000000u);   /* (as Qualcomm's: the drain only if it is on) */
@@ -4850,6 +4877,10 @@ scanout_latched(void)
 static bool
 scanout_wait(bool may_sleep)
 {
+	if (scanout_dark) {
+		__atomic_store_n(&scanout.pend, 0, __ATOMIC_SEQ_CST);
+		return true;
+	}
 	if (scanout_latched()) {
 		return true;
 	}
@@ -4904,6 +4935,9 @@ scanout_wait(bool may_sleep)
 static bool
 scanout_flush(bool may_sleep)
 {
+	if (scanout_dark) {
+		return true;
+	}
 	scanout_kick();
 	return scanout_wait(may_sleep);
 }
@@ -5018,6 +5052,7 @@ scanout_restore(bool may_sleep)
 	if (!scanout.open || !scanout.on) {
 		return;
 	}
+	scanout_dark = false;                   /* (the firmware's picture goes back for real: the loader, or a give-up) */
 	scanout_wait(may_sleep);                /* (a flip in flight lands first) */
 	for (unsigned i = 0; i < SCANOUT_REGS; i++) {
 		scanout_put(scanout_regs[i], scanout.saved[i]);

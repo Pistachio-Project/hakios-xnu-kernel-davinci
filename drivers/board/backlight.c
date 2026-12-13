@@ -58,7 +58,7 @@
  *   pm_screen=0           (default 1) none of the clock caps below (cpufreq.c: the processors, the small cluster; ddr.c; the GPU)
  *   fb_dark=0             (default 1) the display engine's autorefresh is stopped while dark and restored lit (cmdpanel.c): a
  *                         command-mode panel is otherwise sent a frame at every tear pulse, 60 times a second, from DDR
- *   panel_sleep=1         (default 0) DCS display-off (0x28) then sleep-in (0x10, 120 ms) when dark; sleep-out (0x11), 120 ms,
+ *   panel_sleep=1         (default 1 on a DCS command-mode panel) DCS display-off (0x28) then sleep-in (0x10, 120 ms) when dark; sleep-out (0x11), 120 ms,
  *                         display-on (0x29) when lit again. The order the panel's own device tree gives (dsi-panel-ss-fhd-ea-f10-cmd.dtsi:
  *                         qcom,mdss-dsi-off-command "28 00", "10 00" delay 0x78); not on by default because the wake has not been seen
  *                         on this phone (the panel's init registers are assumed to survive sleep-in, as on every Samsung DDIC we know)
@@ -214,7 +214,7 @@ static uint32_t unsent;                         /* backend dcs: commands not sen
 static bool error_said;                         /* backend dcs: the controller's error said, for the commands since */
 static int poke;                                /* the thread's wait channel */
 static volatile uint32_t power_changes;         /* how many times hw.backlight.power went to or from 0 (the power meter's windows, chg_hold.c) */
-static bool panel_sleep_wanted;                 /* boot-arg panel_sleep (default 0) */
+static bool panel_sleep_wanted;                 /* boot-arg panel_sleep (default: on for a DCS command-mode panel) */
 static bool panel_asleep;                       /* sleep-in was sent and sleep-out has not been */
 static uint32_t fb_dark_wanted = 1;             /* boot-arg fb_dark (default 1) */
 static uint32_t dark_wakers_wanted = 1;         /* boot-arg dark_wakers (default 1) */
@@ -571,11 +571,19 @@ panel_wait_ms(uint32_t ms, bool may_block)
 	}
 }
 
+static bool fb_gated;
+extern void hakios_display_dark(bool dark, bool kick);
+
 static void
 screen_dark_enter(void)
 {
 	if (profile.backend != BL_DCS || broken) {
 		return;
+	}
+	if ((fb_dark_wanted != 0 && !profile.video_mode) || panel_sleep_wanted) {
+		/* the display driver stops flipping and waiting first: a sleeping panel takes nothing over (adreno.c hakios_display_dark) */
+		hakios_display_dark(true, false);
+		fb_gated = true;
 	}
 	if (fb_dark_wanted != 0 && !profile.video_mode) {
 		fb_paused = hakios_cmdpanel_dark(true);
@@ -608,6 +616,10 @@ screen_dark_leave(bool may_block)
 	if (fb_paused) {
 		fb_paused = !hakios_cmdpanel_dark(false);
 		say("backlight: lit: display engine autorefresh %s\n", fb_paused ? "NOT RESTORED" : "restored");
+	}
+	if (fb_gated) {
+		fb_gated = false;
+		hakios_display_dark(false, may_block);  /* (the latest surface is flushed; not on the way back to the loader) */
 	}
 }
 
@@ -952,6 +964,25 @@ test_wait(bool dark, unsigned limit)
 	return (power == 0) == dark ? (int)limit : -1;
 }
 
+/*
+ * The press, and if Darwin has not answered in 8 s (the window server busy, the press lost) one more; then 7 s more before the caller
+ * forces. (A first press that was only very slow would be undone by the second: the log shows both presses.)
+ */
+static int
+test_press_wait(const char *what, bool dark)
+{
+	int took;
+
+	test_press(what);
+	took = test_wait(dark, 8);
+	if (took < 0) {
+		say("screen_off_test: no answer to the press in 8 s: pressed once more\n");
+		test_press(what);
+		took = test_wait(dark, 7);
+	}
+	return took;
+}
+
 static void
 test_force(uint32_t value)
 {
@@ -969,8 +1000,7 @@ screen_off_test_thread(__unused void *argument, __unused wait_result_t result)
 		delay_for_interval(500, NSEC_PER_MSEC);
 	}
 	say("screen_off_test: %llu s after boot: display off for %u s, then on\n", (unsigned long long)uptime_s(), test_hold_s);
-	test_press("off");
-	took = test_wait(true, 15);
+	took = test_press_wait("off", true);
 	if (took < 0) {
 		say("screen_off_test: Darwin did not turn the display off in 15 s: FORCED hw.backlight.power=0 (iOS keeps drawing)\n");
 		test_force(0);
@@ -981,8 +1011,7 @@ screen_off_test_thread(__unused void *argument, __unused wait_result_t result)
 	while (uptime_s() < dark_at + test_hold_s) {
 		delay_for_interval(250, NSEC_PER_MSEC);
 	}
-	test_press("on");
-	took = test_wait(false, 15);
+	took = test_press_wait("on", false);
 	if (took < 0) {
 		say("screen_off_test: Darwin did not light the display in 15 s: FORCED hw.backlight.power=1\n");
 		test_force(1);
@@ -1011,6 +1040,8 @@ hakios_backlight_init(void)
 	if (PE_parse_boot_argn("bl_floor", &value, sizeof(value))) {
 		soft_floor = value > 256 ? 256 : value;
 	}
+	/* on by default for a DCS command-mode panel (davinci 2026-12-13: dark 1.52 -> 1.34 W, woke cleanly twice) */
+	panel_sleep_wanted = profile.backend == BL_DCS && !profile.video_mode;
 	if (PE_parse_boot_argn("panel_sleep", &value, sizeof(value))) {
 		panel_sleep_wanted = value != 0;
 	}
