@@ -3677,9 +3677,10 @@ static volatile bool link_wanted, link_runs;
  * lookup from another thread, which kicks it awake) puts it back to 1 ms at once.
  *   boot-arg link_idle=0 (default 1)     the old fixed millisecond
  *   boot-arg link_idle_ms=N (default 50) the longest wait while dark; link_idle_lit_ms=N (default 8) while lit
+ *   boot-arg dark_pm=N (default 0)       bitmask shared by the drivers; bit 0x1 (radios): the dark wait is at least 250 ms (a kick still wakes it at once)
  */
 extern volatile uint32_t hakios_screen_dark;    /* backlight.c: hakios_dark_wakers() */
-static uint32_t link_idle_on = 1, link_idle_dark_ms = 50, link_idle_lit_ms = 8;
+static uint32_t link_idle_on = 1, link_idle_dark_ms = 50, link_idle_lit_ms = 8, link_dark_pm;
 static char link_kick_event;
 static volatile bool link_kicked;
 static thread_t link_self;
@@ -3698,6 +3699,14 @@ link_nap(uint32_t *idle_us, bool busy)
 {
 	uint32_t cap = (hakios_screen_dark != 0 ? link_idle_dark_ms : link_idle_lit_ms) * 1000;
 
+	if ((link_dark_pm & 1) != 0) {
+		static bool dpm_dark;
+		if ((hakios_screen_dark != 0) != dpm_dark) {
+			dpm_dark = hakios_screen_dark != 0;
+			say("dark_pm radios: link thread %s: idle wait cap %u ms; nothing to restore\n",
+			    dpm_dark ? "dark" : "wake, back to the lit pace", dpm_dark ? link_idle_dark_ms : link_idle_lit_ms);
+		}
+	}
 	if (link_idle_on == 0 || cap <= 1000) {
 		sleep_us(1000);
 		return;
@@ -3721,6 +3730,10 @@ link_idle_args(void)
 	PE_parse_boot_argn("link_idle", &link_idle_on, sizeof(link_idle_on));
 	PE_parse_boot_argn("link_idle_ms", &link_idle_dark_ms, sizeof(link_idle_dark_ms));
 	PE_parse_boot_argn("link_idle_lit_ms", &link_idle_lit_ms, sizeof(link_idle_lit_ms));
+	PE_parse_boot_argn("dark_pm", &link_dark_pm, sizeof(link_dark_pm));
+	if ((link_dark_pm & 1) != 0 && link_idle_dark_ms < 250) {
+		link_idle_dark_ms = 250;
+	}
 }
 
 

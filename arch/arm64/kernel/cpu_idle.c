@@ -134,6 +134,10 @@ static struct pm_cpu {
 } pm_cpu[MAX_CPUS] __attribute__((aligned(128)));
 
 static uint32_t pm_mode;                        /* boot-arg pm_idle */
+/* how often l3-pc was asked for and how often the all-cores rule let it through (the 5 s "pm: idle: broadcast" line). An "own cluster"
+ * rule for dark_pm (bit 0x4) was tried and taken out in review, 2026-12-13: all eight cores are one DynamIQ cluster (MPIDR Aff2 0 for
+ * every core, logs/144541: 0x000..0x700) and l3-pc is that whole cluster's state, so the all-cores rule is the right one. */
+static uint32_t pm_l3_seen, pm_l3_glob;
 static volatile bool pm_ready, pm_broken;
 static uint64_t pm_ticks_per_us_x16;            /* (not 0 once ready) */
 
@@ -307,11 +311,19 @@ pm_choose(int cpu, struct pm_cpu *c, uint64_t now, uint64_t next)
 	}
 	if (want == 3) {
 		/* the cluster goes too only when every other core of the kernel is down to rail-pc or deeper already */
+		bool glob = true;
+
 		for (int other = 0; other <= ml_get_max_cpu_number(); other++) {
 			if (other != cpu && other != master_processor->cpu_id && cpu_datap(other) != NULL && pm_cpu[other].state < 2) {
-				want = 2;
+				glob = false;
 				break;
 			}
+		}
+		__atomic_fetch_add(&pm_l3_seen, 1, __ATOMIC_RELAXED);
+		if (glob) {
+			__atomic_fetch_add(&pm_l3_glob, 1, __ATOMIC_RELAXED);
+		} else {
+			want = 2;
 		}
 	}
 	return want;
@@ -424,9 +436,9 @@ pm_report(uint64_t *last_ticks, uint32_t *last_entries, uint64_t span)
 	}
 	pm_say("pm: idle (mode %u, share of %us / entries):%s; resumed from reset %u, came back at once %u, refused %u, woken by hand %u%s\n",
 	    pm_mode, PM_REPORT_S, line, resets, quick, refused, kicks, pm_broken ? " TIMER LOST: deep states off" : "");
-	pm_say("pm: idle: broadcast: %s, fired %u, cores woken by it %u, late wakes (> %u us past the deadline) %u, worst %llu us\n",
+	pm_say("pm: idle: broadcast: %s, fired %u, cores woken by it %u, late wakes (> %u us past the deadline) %u, worst %llu us; L3 asks %u, let through %u\n",
 	    pm_bc_base != NULL ? "frame 0 armed" : "NO broadcast timer", pm_bc_fires, bwakes, PM_LATE_US, late,
-	    max_late * 16 / pm_ticks_per_us_x16);
+	    max_late * 16 / pm_ticks_per_us_x16, pm_l3_seen, pm_l3_glob);
 }
 
 static void

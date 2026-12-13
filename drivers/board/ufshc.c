@@ -2042,15 +2042,79 @@ hc_watch_once(void)
 extern volatile uint32_t hakios_screen_dark;
 static uint32_t hc_watch_dark_ms = 100;
 
+/*
+ * boot-arg dark_pm (bit 0x8 = peripherals; default 0, all off; one mask shared by every driver's dark-screen power savings):
+ * with the bit set, while the screen is dark (hakios_screen_dark) the UFS auto-hibernate timer (AHIT, 10 ms) is on if the
+ * firmware left it off, so that the link rests in Hibern8 between the rare commands; the value read before is written back
+ * when the screen is lit, and again before the loader gets the controller back (hakios_ufs_quiesce). Log lines "dark_pm periph: ufs".
+ */
+#define DARK_PM_PERIPH          0x8u
+#define HC_AHIT_DARK            ((3u << 10) | 10u)      /* 10 x 1 ms */
+static uint32_t hc_dark_pm;
+static uint32_t hc_ahit_saved;
+static volatile bool hc_ahit_changed;
+
+static void
+hc_dark_pm_edge(bool dark)
+{
+	static bool last_dark;
+
+	if (dark == last_dark) {
+		return;                 /* (edges only: the watcher calls this every look, and a "left as it is" said once per dark) */
+	}
+	last_dark = dark;
+	if (dark && !hc_ahit_changed) {
+		uint32_t before;
+		static bool unsupported_said;
+
+		/*
+		 * (review 2026-12-13) AHIT exists from UFSHCI 3.0 on, with CAP bit 23 (AUTOH8); this phone's controller says VER 2.1
+		 * (logs/154559): there the register is reserved and nothing is written. Never while the loader has asked for the
+		 * controller back (take_back) or after the end (hc_closed): the loader is to find the firmware's AHIT.
+		 */
+		if (hc_closed || (hc_loader.take_back != NULL && *hc_loader.take_back != 0)) {
+			return;
+		}
+		if ((hc_read(UFSHC_CAP) & (1u << 23)) == 0 || ((hc_read(UFSHC_VER) >> 8) & 0xf) < 3) {
+			if (!unsupported_said) {
+				unsupported_said = true;
+				hc_say("dark_pm periph: ufs: dark: no auto-hibernate on this controller (VER %08x, CAP %08x): AHIT not written\n",
+				    hc_read(UFSHC_VER), hc_read(UFSHC_CAP));
+			}
+			return;
+		}
+		before = hc_read(UFSHC_AHIT);
+		if ((before & 0x3ff) != 0 || hc_dead || !hc_in) {
+			hc_say("dark_pm periph: ufs: dark: AHIT %08x left as it is (%s)\n", before,
+			    (before & 0x3ff) != 0 ? "auto-hibernate already on" : "list not in or controller dead");
+			return;
+		}
+		hc_ahit_saved = before;
+		hc_ahit_changed = true;
+		hc_write(UFSHC_AHIT, HC_AHIT_DARK);
+		hc_say("dark_pm periph: ufs: dark: AHIT %08x -> %08x (read back %08x)\n", before, HC_AHIT_DARK, hc_read(UFSHC_AHIT));
+	} else if (!dark && hc_ahit_changed) {
+		hc_write(UFSHC_AHIT, hc_ahit_saved);
+		hc_ahit_changed = false;
+		hc_say("dark_pm periph: ufs: wake: AHIT back to %08x (read back %08x, HCS %08x)\n", hc_ahit_saved,
+		    hc_read(UFSHC_AHIT), hc_read(UFSHC_HCS));
+	}
+}
+
 static void
 hc_watcher(__unused void *arg, __unused wait_result_t wr)
 {
 	PE_parse_boot_argn("ufs_native_watch_dark_ms", &hc_watch_dark_ms, sizeof(hc_watch_dark_ms));
+	PE_parse_boot_argn("dark_pm", &hc_dark_pm, sizeof(hc_dark_pm));
 	if (hc_watch_dark_ms > 1000) {
 		hc_watch_dark_ms = 1000;
 	}
 	for (;;) {
 		IOSleep(hakios_screen_dark != 0 && hc_watch_dark_ms > hc_watch_ms ? hc_watch_dark_ms : hc_watch_ms);
+		if ((hc_dark_pm & DARK_PM_PERIPH) != 0) {
+			/* (the loader asking for the controller back counts as lit: it gets the firmware's AHIT first) */
+			hc_dark_pm_edge(hakios_screen_dark != 0 && !(hc_loader.take_back != NULL && *hc_loader.take_back != 0));
+		}
 		hc_watch_once();
 	}
 }
@@ -2728,6 +2792,11 @@ hakios_ufs_quiesce(void)
 	}
 	if (!hc_usable) {
 		return;
+	}
+	if (hc_ahit_changed) {
+		hc_write(UFSHC_AHIT, hc_ahit_saved);    /* (the loader gets the firmware's setting back) */
+		hc_ahit_changed = false;
+		hc_say_late("dark_pm periph: ufs: end: AHIT back to %08x\n", hc_ahit_saved);
 	}
 	hc_closed = true;
 	hakios_barrier();

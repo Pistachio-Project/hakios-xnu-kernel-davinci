@@ -112,9 +112,28 @@ hakios_spmi_unlock(void)
 static volatile bool dark_slow;         /* hakios_buttons_dark(): the screen is dark (backlight.c, dark_wakers=1) */
 
 void hakios_buttons_dark(bool dark);
+/*
+ * boot-arg dark_pm (bit 0x8 = peripherals; default 0, all off; one mask shared by every driver's dark-screen power savings):
+ * with the bit set the key block is looked at every 64 ms, not 32, while the screen is dark and no key is held (a press
+ * shorter than that can be missed; 96 ms was cut to 64 in review: a quick tap of the power key, the way to wake, is ~70-100 ms). Back to 32 ms when lit. Log lines "dark_pm periph: buttons".
+ */
+static volatile uint32_t dark_poll_mult = 2;    /* POLL_MS times this while dark */
+
 void
 hakios_buttons_dark(bool dark)
 {
+	uint32_t mask = 0;
+
+	if (dark) {
+		(void)PE_parse_boot_argn("dark_pm", &mask, sizeof(mask));
+		dark_poll_mult = (mask & 0x8) != 0 ? 4 : 2;
+		if (dark_poll_mult == 4) {
+			printf("dark_pm periph: buttons: dark: key block looked at every %u ms, not %u\n", 4 * 16, 2 * 16);
+		}
+	} else if (dark_poll_mult != 2) {
+		dark_poll_mult = 2;
+		printf("dark_pm periph: buttons: wake: key block back to %u ms (while dark) / %u ms (lit)\n", 2 * 16, 16);
+	}
 	dark_slow = dark;
 }
 
@@ -813,7 +832,7 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 			}
 		} else {
 			/* (dark screen, nothing held: twice as slow, 32 ms; INT_LATCHED would catch shorter presses but latches nothing until the interrupts are enabled, which is a write) */
-			delay_for_interval(dark_slow && !keys_busy() ? POLL_MS * 2 : POLL_MS, NSEC_PER_MSEC);
+			delay_for_interval(dark_slow && !keys_busy() ? POLL_MS * dark_poll_mult : POLL_MS, NSEC_PER_MSEC);
 		}
 	}
 out:

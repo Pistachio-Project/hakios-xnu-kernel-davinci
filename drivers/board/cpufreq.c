@@ -650,6 +650,14 @@ static uint32_t pm_screen_cpu = 1, pm_screen_ddr = 1, pm_screen_gpu = 1;   /* bo
 static uint32_t pm_e_dark = 1;          /* boot-arg pm_e_dark: while dark the small cluster with the loader's core is governed by its load (see gov_look) */
 static uint32_t pm_dark_look_ms = 100;  /* boot-arg pm_dark_look_ms: how often the park thread looks while dark (it looks every PARK_MS lit) */
 static bool pm_dark_seen, pm_dark_ddr, pm_dark_gpu;
+/*
+ * boot-arg dark_pm (bit 0x4 = soc; default 0, all off; one mask shared by every driver's dark-screen power savings): with the
+ * bit set, hakios_pm_screen() (the dark edge) lets the park thread look every 250 ms instead of pm_dark_look_ms while dark.
+ * Lit again: back at once, before anything else. Log lines "dark_pm soc:". (An "own cluster" l3-pc rule in cpu_idle.c was taken out
+ * in review: all eight cores are one cluster.)
+ */
+static uint32_t pm_dark_pm, pm_dark_look_eff;
+static volatile uint32_t hakios_dark_soc;       /* 1 while dark with bit 0x4 (the log's edges) */
 extern bool hakios_ufs_native_active(void);     /* ufs.c: this kernel's own driver serves the flash: the loader's core has no request to wait for */
 
 /* the lowest row of the group whose frequency is at least PCT percent of its top */
@@ -803,6 +811,7 @@ gov_start(void)
 	PE_parse_boot_argn("pm_e_dark", &pm_e_dark, sizeof(pm_e_dark));
 	PE_parse_boot_argn("pm_dark_look_ms", &pm_dark_look_ms, sizeof(pm_dark_look_ms));
 	pm_dark_look_ms = MIN(MAX(pm_dark_look_ms, 8u), 1000u);
+	PE_parse_boot_argn("dark_pm", &pm_dark_pm, sizeof(pm_dark_pm));
 	if (pm_gov) {
 		on = 1;
 		thermal = 0;            /* (the limiter hands its rows over: hakios_cpufreq_pm_cap()) */
@@ -1094,6 +1103,16 @@ hakios_pm_screen(bool off)
 		return;
 	}
 	pm_dark_seen = off;
+	if (off && (pm_dark_pm & 0x4) != 0) {
+		pm_dark_look_eff = 250;
+		hakios_dark_soc = 1;
+		tell("dark_pm soc: dark: park look every %u ms (was %u); no RPMh or clock write\n",
+		    MAX(pm_dark_look_eff, pm_dark_look_ms), pm_dark_look_ms);
+	} else if (!off && hakios_dark_soc != 0) {
+		hakios_dark_soc = 0;
+		pm_dark_look_eff = 0;
+		tell("dark_pm soc: wake: park look back to every %u ms\n", PARK_MS);
+	}
 	if (off) {
 		if (pm_screen_cpu) {
 			pm_screen_off = true;
@@ -1158,6 +1177,8 @@ gov_quiesce(void)
 		}
 	}
 	gov_on = false;
+	hakios_dark_soc = 0;
+	pm_dark_look_eff = 0;
 }
 
 static void
@@ -1196,7 +1217,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		uint64_t now, least = 100;
 		uint32_t busy_of[32] = { 0 };
 
-		delay_for_interval(pm_screen_off ? pm_dark_look_ms : PARK_MS, NSEC_PER_MSEC);
+		delay_for_interval(pm_screen_off ? (pm_dark_look_eff > pm_dark_look_ms ? pm_dark_look_eff : pm_dark_look_ms) : PARK_MS, NSEC_PER_MSEC);
 		now = mach_absolute_time();
 		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
 			uint64_t idle = 0, busy;

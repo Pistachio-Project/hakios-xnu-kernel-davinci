@@ -3339,6 +3339,15 @@ rpc_marshal(uint8_t *memory, uint64_t dsp, uint32_t capacity, const struct rpc_a
 extern volatile uint32_t hakios_screen_dark;    /* backlight.c */
 static char rpc_event;
 static uint32_t rpc_wake_on = 1, rpc_dark_ms = 50;
+/*
+ * boot-arg dark_pm (bit 0x2 = dsps; default 0, all off; one mask shared by every driver's dark-screen power savings): with the bit set,
+ * while dark only, the FastRPC listener waits 250 ms instead of fastrpc_dark_ms, the GLINK thread naps up to 200 ms instead of
+ * link_idle_ms, and the battmgr port look is every 8 rounds instead of 4. The values are chosen from the dark flag at each use, so
+ * the wake puts the lit ones back with nothing to restore. Sensor streams are not touched.
+ */
+#define DARK_PM_RPC_MS 250
+#define DARK_PM_LINK_MS 200
+static volatile bool dark_pm_dsps_on;   /* bit 0x2 of dark_pm is set and the screen is dark */
 
 static int
 rpc_invoke(uint32_t handle, uint32_t sc, uint32_t pid, uint32_t tid, const struct rpc_arg *args, unsigned count, uint32_t offsets[],
@@ -3407,7 +3416,7 @@ rpc_invoke(uint32_t handle, uint32_t sc, uint32_t pid, uint32_t tid, const struc
 		}
 		if (wait_ms == 0 && rpc_wake_on != 0) {
 			/* the listener's next2, waiting for the DSP's request: not every 2 ms; the answer wakes it (fastrpc_input) */
-			assert_wait_timeout((event_t)&rpc_event, THREAD_UNINT, hakios_screen_dark != 0 ? rpc_dark_ms : 10, NSEC_PER_MSEC);
+			assert_wait_timeout((event_t)&rpc_event, THREAD_UNINT, hakios_screen_dark != 0 ? (dark_pm_dsps_on ? DARK_PM_RPC_MS : rpc_dark_ms) : 10, NSEC_PER_MSEC);
 			if (__atomic_load_n(&rpc.answered, __ATOMIC_ACQUIRE) || !rpc.wanted) {
 				thread_wakeup((event_t)&rpc_event);
 			}
@@ -5003,7 +5012,19 @@ void hakios_adsp_dark(bool dark);
 void
 hakios_adsp_dark(bool dark)
 {
+	static bool parsed;
+	static uint32_t dark_pm;
+
+	if (!parsed) {
+		PE_parse_boot_argn("dark_pm", &dark_pm, sizeof(dark_pm));
+		parsed = true;
+	}
 	adsp_dark = dark;
+	if ((dark_pm & 2) != 0 && dark != dark_pm_dsps_on) {
+		dark_pm_dsps_on = dark;
+		tell("dark_pm dsps: %s: fastrpc wait %u ms, glink idle cap %u ms, battmgr port look every 8 rounds (was 50/50/4); sensor streams untouched\n",
+		    dark ? "dark" : "wake, all back to lit values", dark ? DARK_PM_RPC_MS : 10, dark ? DARK_PM_LINK_MS : 8);
+	}
 }
 
 static void
@@ -5109,7 +5130,7 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 				uint32_t online = 0;
 				bool answered = battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &online);
 
-				next_look += adsp_dark ? 4 * look_ms : look_ms;
+				next_look += adsp_dark ? (dark_pm_dsps_on ? 8 : 4) * look_ms : look_ms;
 
 				if (plug_watch_look(&watch, answered ? online != 0 : -1, now_us() / 1000)) {
 					if (watch.changes <= 20) {
@@ -5189,7 +5210,7 @@ link_kick(void)
 static void
 link_nap(uint32_t *idle_us, bool busy)
 {
-	uint32_t cap = (hakios_screen_dark != 0 ? link_idle_dark_ms : link_idle_lit_ms) * 1000;
+	uint32_t cap = (hakios_screen_dark != 0 ? (dark_pm_dsps_on ? DARK_PM_LINK_MS : link_idle_dark_ms) : link_idle_lit_ms) * 1000;
 
 	if (link_idle_on == 0 || cap <= 1000) {
 		sleep_us(1000);
