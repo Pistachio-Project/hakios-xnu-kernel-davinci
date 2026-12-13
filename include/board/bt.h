@@ -14,13 +14,21 @@ struct board_bt_controller {
 	int (*send)(const uint8_t *h4, unsigned length);
 	/* one whole H4 packet from it, waiting WAIT_MS at most: its length; 0 when none came; < 0 when it failed */
 	int (*receive)(uint8_t *h4, unsigned room, unsigned wait_ms);
+	/* the controller's own address, 6 bytes as people write it: what the service "bluetooth" publishes as local-mac-address
+	 * (NULL: the loader's, /chosen mac-address-bluetooth0). It has to be the address the controller really has. */
+	const uint8_t *address;
+	/* bt_hci.h's BT_Q_* bits that stay on whatever bt_quirks= says (a controller for which a vendor command that reaches
+	 * it is harmful: bluetoothd's are Broadcom's and Apple's) */
+	uint32_t required_quirks;
 };
 
-/* The Darwin side made, and a thread carrying packets for good: 0, or an errno (nothing is made then) */
+/* The Darwin side made, and a thread carrying packets for good: 0, or an errno (nothing is made then; EAGAIN: IOKit's platform
+ * is not up yet, a later try may do) */
 int board_bt_start(const struct board_bt_controller *controller);
 
-/* The service bluetoothd finds the controller by (iokit/Kernel/BoardBluetooth.cpp): 0, or an errno; and taken away again */
-int board_bt_publish(void);
+/* The service bluetoothd finds the controller by (iokit/Kernel/BoardBluetooth.cpp), with ADDRESS (6 bytes) as its
+ * local-mac-address, or the loader's when NULL: 0, or an errno; and taken away again */
+int board_bt_publish(const uint8_t *address);
 void board_bt_unpublish(void);
 
 #endif /* _SYS_BOARD_BT_H */

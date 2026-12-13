@@ -23,8 +23,10 @@
  *       3.2 Mbaud the stock configuration asks for, 300 MHz x 128/375) and are put back at the end. The controller's SoC debug log (ACL
  *       packets of handle 0x2edc that logs/020117-run.log showed after the patch) is skipped as Linux does and turned off (0xfc17).
  *
- * At every level the chip is powered down and everything put back before the thread ends; it is never handed to Darwin
- * here (that is board/bt_uart.c's and bt_host.c's work, the next step). The pure parts -- commands, events, the file, the
+ * At levels up to 3 the chip is powered down and everything put back before the thread ends. Level 4 does all of level 3 (the scan
+ * only when bt_wcn_scan asks), reads the address the chip has, and hands the powered chip to Darwin's bluetoothd through board/bt_host.c
+ * (include/board/bt.h: whole H4 packets through this UART, the SoC debug log packets skipped, vendor commands answered in the
+ * kernel and never sent to it); the chip then stays powered and the UART as it is until the way back to the loader. The pure parts -- commands, events, the file, the
  * names, the DFS arithmetic -- are in <sys/board/bluetooth.h>, tested on a host (workbench/bluetooth_test.c).
  *
  * The wiring is this board's, written below (a bluetooth { } of board.dts is the next step; board/bt_uart.c is for chips
@@ -32,12 +34,15 @@
  * drivers/bluetooth/btqca.{c,h}, hci_qca.c, drivers/clk/qcom/clk-rcg2.c. Nothing here writes a partition, firmware or
  * calibration: the chip's firmware files are read from the RAM disks.
  */
+#include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
 #include <sys/board/bluetooth.h>
+#include <sys/board/bt.h>
 #include <sys/errno.h>
+#include <sys/sysctl.h>
 
 #include "kernel.h"
 #include "board.h"
@@ -520,13 +525,22 @@ transmit(const uint8_t *bytes, unsigned length)
 
 static uint32_t rx_word;
 static unsigned rx_left;
+static unsigned rx_poll_us = 100;       /* how long receive_byte sleeps between looks at the FIFO (the bridge's idle wait uses longer ones) */
+/*
+ * The bridge's idle wait backs off: once a first-byte wait has found nothing for 20 ms (rx_grow_after, set by bridge_receive), each
+ * further look doubles the sleep to 10 ms lit / 50 ms dark; a packet, or the next call, is back at 1 ms. The controller's RTS holds
+ * the chip off while the FIFO is full. boot-arg bt_idle=0 (default 1): the fixed 1 ms; bt_idle_ms=N (default 50): the dark cap.
+ */
+extern volatile uint32_t hakios_screen_dark;    /* backlight.c */
+static uint64_t rx_grow_after;
+static uint32_t bt_idle_on = 1, bt_idle_dark_ms = 50;
 
 /* A byte from the controller: one the FIFO's last word still holds, else one that comes before DEADLINE (a clock in
  * microseconds; the tries left are a backstop for a clock that does not move). */
 static bool
 receive_byte(uint8_t *byte, uint64_t deadline)
 {
-	static unsigned said;
+	static unsigned said, errors_said;
 
 	for (unsigned tries = 0; tries < 1000000; tries++) {
 		uint32_t irq;
@@ -541,7 +555,10 @@ receive_byte(uint8_t *byte, uint64_t deadline)
 		if (irq) {
 			wr(SE(0x648), irq);
 			if (irq & S_ERRORS) {
-				hakios_say("bt-wcn: RX error %#x\n", irq);
+				/* (said 16 times at most: a line that keeps erring after the handover would fill the log for good) */
+				if (errors_said++ < 16) {
+					hakios_say("bt-wcn: RX error %#x\n", irq);
+				}
 				return false;
 			}
 		}
@@ -568,7 +585,12 @@ receive_byte(uint8_t *byte, uint64_t deadline)
 		if (now_us() >= deadline) {
 			return false;
 		}
-		waitus(100);
+		if (rx_grow_after != 0 && now_us() >= rx_grow_after) {
+			unsigned cap = (hakios_screen_dark != 0 ? bt_idle_dark_ms : 10) * 1000;
+
+			rx_poll_us = rx_poll_us * 2 > cap ? (rx_poll_us > cap ? rx_poll_us : cap) : rx_poll_us * 2;
+		}
+		waitus(rx_poll_us);
 	}
 	return false;
 }
@@ -1876,6 +1898,250 @@ scan_stage(unsigned seconds)
 	}
 }
 
+/*
+ * sysctl kern.hakios.bt_state, read by libhakios-bluetool.dylib (darwin/userland/inject_bluetool.c, in BlueTool), which answers
+ * bluetoothd's "boot" and "init" by it: 0 no controller of ours (bt_wcn unset or below 4), 1 its bring-up under way,
+ * 2 Darwin's (board_bt_start succeeded), -1 the bring-up failed and the chip is powered down.
+ */
+static int bt_state;
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_INT(_kern_hakios, OID_AUTO, bt_state, CTLFLAG_RD | CTLFLAG_LOCKED, &bt_state, 0,
+    "the Bluetooth controller: 0 none, 1 coming up, 2 Darwin's, -1 failed");
+
+/* ---- level 4: the controller handed to Darwin (board/bt_host.c carries bluetoothd's packets) ------------------------------------- */
+
+/*
+ * What board/bt_host.c's thread calls once the thread of this file has handed the powered controller over: whole H4 packets
+ * through the UART this file set up. The two functions take one lock between them, so that whoever calls them (the bridge's one
+ * thread, a test's two) does not interleave two packets' bytes on the wire or read the FIFO's word twice; the way back to the
+ * loader (stopping) refuses both without taking it: its other cores are stopped, and a lock held by one of them never comes back.
+ * Every wait is bounded: a packet's first byte by what the caller asks, the rest of it by 200 ms a byte and 500 ms + 200 us a
+ * byte in all.
+ */
+static LCK_GRP_DECLARE(btw_lck_grp, "bt-wcn");
+static LCK_MTX_DECLARE(btw_lock, &btw_lck_grp);
+static bool handed, tx_lost;                    /* the controller is Darwin's; a packet went out in part: nothing more is sent */
+static unsigned stray_said, resyncs, sent_packets, received_packets;
+static uint8_t handed_address[6];
+#define BRIDGE_IDLE_POLL_US 1000                /* (a byte at 115200 baud takes 87 us; the FIFO's 64 bytes and CTS/RTS cover a millisecond) */
+#define BRIDGE_TX_WAIT_MS 250
+
+/* What is left of a packet thrown away, to be in step again: bytes until the line has been quiet for 5 ms, 50 ms at the most. -1. */
+static int
+bridge_resync(void)
+{
+	uint64_t until = now_us() + 50000;
+	unsigned dropped = rx_left;
+	uint8_t byte;
+
+	rx_left = 0;
+	while (dropped < 65536 && now_us() < until && receive_byte(&byte, now_us() + 5000 < until ? now_us() + 5000 : until)) {
+		dropped++;
+	}
+	resyncs++;
+	hakios_say("bt-wcn: %u more bytes thrown away to be in step with the controller again\n", dropped);
+	return -1;
+}
+
+/* BYTES h4[from..to) from the controller by END (each within 200 ms of the one before): true when all came */
+static bool
+bridge_fill(uint8_t *h4, unsigned from, unsigned to, uint64_t end)
+{
+	for (unsigned i = from; i < to; i++) {
+		uint64_t t = now_us(), by = t + RX_BYTE_WAIT_US < end ? t + RX_BYTE_WAIT_US : end;
+
+		if (t >= end || !receive_byte(&h4[i], by)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* The controller's SoC debug log packet (its header taken, LENGTH bytes to come): read to its end and thrown away, counted. */
+static void
+bridge_skip_debug(const uint8_t *header, unsigned length)
+{
+	uint64_t end = now_us() + 500000ull + 200ull * length;
+	unsigned got = 0;
+	uint8_t byte;
+
+	while (got < length) {
+		uint64_t t = now_us();
+
+		if (t >= end || !receive_byte(&byte, t + RX_BYTE_WAIT_US < end ? t + RX_BYTE_WAIT_US : end)) {
+			break;
+		}
+		got++;
+	}
+	if (debug_packets++ == 0) {
+		hakios_say("bt-wcn: SoC debug log packet (handle %#x, %u bytes) skipped, not handed on to Darwin\n", header[0] | header[1] << 8, length);
+	}
+	debug_bytes += 5 + got;
+	if (got < length) {
+		hakios_say("bt-wcn: SoC debug log packet cut short: %u of %u bytes\n", got, length);
+	}
+}
+
+/* One whole packet to the controller: 0, or an errno. A packet that went out in part leaves the controller out of step with
+ * what would follow: it is sent nothing more (a restart is what brings it back). */
+static int
+bridge_send(const uint8_t *h4, unsigned length)
+{
+	int error = 0;
+
+	if (stopping || returning || !handed) {
+		return ENXIO;
+	}
+	if (h4 == NULL || length < 4 || length > BT_H4_MOST || (h4[0] != BT_H4_COMMAND && h4[0] != BT_H4_ACL && h4[0] != BT_H4_SCO &&
+	    h4[0] != BT_H4_ISO) || bt_h4_length(h4, length) != length) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&btw_lock);
+	if (tx_lost) {
+		error = EIO;
+	} else if (!transmit(h4, length)) {
+		tx_lost = true;
+		hakios_say("bt-wcn: a packet of %u bytes went out in part, or not at all: the controller is out of step with what would "
+		    "follow, and is sent nothing more\n", length);
+		error = EIO;
+	} else {
+		sent_packets++;
+	}
+	lck_mtx_unlock(&btw_lock);
+	return error;
+}
+
+/* One whole packet from the controller, its first byte waited for WAIT_MS at most (a debug log packet is not one: it is
+ * read through and the wait goes on): its length; 0 when none came; -1 when the line was out of step (put back in step). */
+static int
+bridge_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
+{
+	uint64_t deadline = now_us() + wait_ms * 1000ull, end;
+	int result = 0;
+
+	if (stopping || returning || !handed) {
+		return -1;
+	}
+	if (h4 == NULL || room < 7) {
+		return -1;
+	}
+	lck_mtx_lock(&btw_lock);
+	for (;;) {
+		unsigned header, length = 0;
+		bool first;
+
+		static bool idle_args;
+
+		if (!idle_args) {
+			idle_args = true;
+			PE_parse_boot_argn("bt_idle", &bt_idle_on, sizeof(bt_idle_on));
+			PE_parse_boot_argn("bt_idle_ms", &bt_idle_dark_ms, sizeof(bt_idle_dark_ms));
+		}
+		rx_poll_us = BRIDGE_IDLE_POLL_US;
+		rx_grow_after = bt_idle_on != 0 ? now_us() + 20000 : 0;
+		first = receive_byte(&h4[0], deadline);
+		rx_grow_after = 0;
+		rx_poll_us = 100;
+		if (!first) {
+			/* (an RX error comes back at once, not at the deadline: waited out here, so that the caller's loop does not spin on it) */
+			if (now_us() < deadline) {
+				waitus(BRIDGE_IDLE_POLL_US);
+				continue;
+			}
+			break;
+		}
+		header = h4[0] == BT_H4_EVENT ? 3 : h4[0] == BT_H4_SCO ? 4 : h4[0] == BT_H4_ACL || h4[0] == BT_H4_ISO ? 5 : 0;
+		if (header == 0) {
+			/* (an in-band sleep byte the chip may still send, a lone 0x00: not the start of a packet) */
+			if (stray_said++ < 8) {
+				hakios_say("bt-wcn: a byte %#x from the controller where a packet was to begin: dropped\n", h4[0]);
+			}
+			if (now_us() < deadline) {
+				continue;
+			}
+			break;
+		}
+		end = now_us() + 500000ull;
+		if (!bridge_fill(h4, 1, header, end)) {
+			hakios_say("bt-wcn: a packet from the controller cut short in its header\n");
+			result = bridge_resync();
+			break;
+		}
+		if (h4[0] == BT_H4_ACL) {
+			unsigned debug_length;
+
+			if (btw_debug_acl(h4 + 1, &debug_length)) {
+				bridge_skip_debug(h4 + 1, debug_length);
+				if (now_us() < deadline) {
+					continue;
+				}
+				break;
+			}
+		}
+		length = bt_h4_length(h4, header);
+		if (length == 0 || length > room) {
+			hakios_say("bt-wcn: a packet of %u bytes from the controller, room for %u: out of step\n", length, room);
+			result = bridge_resync();
+			break;
+		}
+		end += 200ull * length;
+		if (!bridge_fill(h4, header, length, end)) {
+			hakios_say("bt-wcn: a packet from the controller cut short in its %u bytes\n", length);
+			result = bridge_resync();
+			break;
+		}
+		received_packets++;
+		result = (int)length;
+		break;
+	}
+	lck_mtx_unlock(&btw_lock);
+	return result;
+}
+
+/* bluetoothd's is not Broadcom's: a vendor command (OGF 0x3f) must never reach this chip (0xfc00 is its firmware loader, 0xfc48 its baud rate,
+ * 0xfc14 its address ...); bt_host.c answers each in the kernel as long as BT_Q_VENDOR is on, and it is made to be, whatever bt_quirks= says */
+static const struct board_bt_controller wcn_controller = {
+	.name = "the WCN3990 on the UART", .send = bridge_send, .receive = bridge_receive, .address = handed_address,
+	.required_quirks = BT_Q_VENDOR | BT_Q_VENDOR_EVENTS,
+};
+
+/* The controller's address now, read from it; then board_bt_start (IOKit's platform may not be up yet: EAGAIN, tried again for two
+ * minutes). The controller stays powered: nothing is put back, the UART stays as it is. true when Darwin has it. */
+static bool
+handover(void)
+{
+	uint8_t chosen[6];
+	int error = EAGAIN;
+
+	(void)drain_rx();
+	if (!read_address(handed_address) || !btw_address_usable(handed_address)) {
+		hakios_say("bt-wcn: handed to Darwin: NOT: the controller's address could not be read, or is not usable\n");
+		return false;
+	}
+	say_address("handed to Darwin: the controller's address", handed_address);
+	if (address_source(chosen) && memcmp(chosen, handed_address, 6) != 0) {
+		say_address("handed to Darwin: /chosen's mac-address-bluetooth0 is another (the service has the controller's)", chosen);
+	}
+	tx_wait_ms = BRIDGE_TX_WAIT_MS;
+	tx_lost = false;
+	rx_left = 0;
+	handed = true;
+	for (unsigned tries = 0; tries < 120 && error == EAGAIN && !stopping; tries++) {
+		if (tries > 0) {
+			waitms(1000);
+		}
+		error = board_bt_start(&wcn_controller);
+	}
+	if (error != 0) {
+		handed = false;
+		hakios_say("bt-wcn: handed to Darwin: NOT: board_bt_start says %d\n", error);
+		return false;
+	}
+	hakios_say("bt-wcn: handed to Darwin: the controller stays powered, packets whole through the UART at %u baud "
+	    "(the service \"bluetooth\" has its address)\n", host_baud);
+	return true;
+}
+
 /* ---- putting it all back ---------------------------------------------------------------------------------------------- */
 
 /* Shared rollback: locks and sleeping are bypassed only at loader return. Idempotent. */
@@ -1950,7 +2216,7 @@ summary(void)
 {
 	static const struct { unsigned bit; const char *name; } names[] = {
 		{ BTW_LOOK, "look" }, { BTW_CLOCKS, "clocks" }, { BTW_POWER, "power" }, { BTW_UART, "uart" },
-		{ BTW_FIRMWARE, "firmware" }, { BTW_ADDRESS, "address" },
+		{ BTW_FIRMWARE, "firmware" }, { BTW_ADDRESS, "address" }, { BTW_HANDOVER, "handover" },
 	};
 	char line[96];
 	unsigned at = 0;
@@ -1963,6 +2229,10 @@ summary(void)
 	hakios_say("bt-wcn: result: reached%s\n", reached ? line : " nothing");
 	if (debug_packets) {
 		hakios_say("bt-wcn: the controller's SoC debug log: %u ACL packets (handle 0x2edc), %u bytes, skipped\n", debug_packets, debug_bytes);
+	}
+	if (handed) {
+		hakios_say("bt-wcn: the controller is Darwin's from here on (%u packets sent, %u received so far, %u resyncs)\n", sent_packets, received_packets,
+		    resyncs);
 	}
 	if (stopped_at != NULL) {
 		hakios_say("bt-wcn: stopped at: %s\n", stopped_at);
@@ -1998,6 +2268,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 		probe_asked = probe != 0;
 	}
 	debug_packets = debug_bytes = 0;
+	handed = false;
 	host_baud = BTW_BAUD_INIT;
 	file_baud = 0;
 	steps = btw_steps(level);
@@ -2162,11 +2433,24 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	if (btw_scan_seconds(scan) > 0) {
 		scan_stage(btw_scan_seconds(scan));
 	}
+	if (steps & BTW_HANDOVER) {
+		if (stopping || !handover()) {
+			FAIL("the controller was not handed to Darwin");
+		}
+		STAGE(BTW_HANDOVER, "handover");
+		bt_state = 2;
+		hakios_say("bt-wcn: kern.hakios.bt_state 2 (Darwin's)\n");
+	}
 	goto done;
  failed:
 	hakios_say("bt-wcn: bring-up stopped; powering down\n");
  done:
-	bt_cleanup();
+	if (!handed && bt_state == 1) {
+		bt_state = -1;
+	}
+	if (!handed) {
+		bt_cleanup();
+	}
 	summary();
 	hakios_say("bt-wcn: done\n");
 	thread_terminate(current_thread());
@@ -2182,9 +2466,10 @@ hakios_bluetooth_init(void)
 	 * Boot-arg bt_wcn=LEVEL: off when 0 or absent; -1 reads and logs the clock controller's registers of the UART's clock (and its DFS
 	 * table), the UART's pins and the engine if its clocks happen to be on; 1 also votes the engine's clocks and reads the engine, with
 	 * nothing powered; 2 also powers the chip, sets the UART up and asks the chip's ROM for HCI_Reset and its version; 3 also sends its
-	 * firmware (the configuration changed in RAM for 115200 baud) and writes its address. At every level all is powered down and put
-	 * back before the run ends, and the controller is never handed to Darwin. The Mi 9T's WCN3990 only.
-	 * bt_wcn_scan=SECONDS at level 2 or 3, after the chip's ROM or firmware answered: listen that long (30 at most) to LE advertisements
+	 * firmware (the configuration changed in RAM for 115200 baud) and writes its address. At levels up to 3 all is powered down and put
+	 * back before the run ends; 4 does what 3 does and then hands the controller, left powered, to Darwin's bluetoothd (board/bt_host.c:
+	 * the service "bluetooth" with the address the chip has, the kernel control com.apple.uart.sk.bluetooth, a Skywalk channel). The Mi 9T's WCN3990 only.
+	 * bt_wcn_scan=SECONDS at level 2, 3 or 4, after the chip's ROM or firmware answered: listen that long (30 at most) to LE advertisements
 	 * and then to a classic inquiry, and log the addresses and signal strengths heard (default 0: no scan).
 	 * bt_wcn_nvm=N how the chip's configuration file is treated at level 3: 0 (default) changes baud rate, in-band sleep and software
 	 * flow control in a RAM copy for 115200 baud; 1 sends the file as it is (the chip may move to 3.2 Mbaud and go silent); 2 changes
@@ -2218,7 +2503,12 @@ hakios_bluetooth_init(void)
 		hakios_say("bt-wcn: the board lists no clock controller or pins\n");
 		return;
 	}
+	if (btw_steps(level) & BTW_HANDOVER) {
+		bt_state = 1;   /* (before the thread runs: BlueTool may ask first, and waits for it) */
+	}
 	if (kernel_thread_start(bt_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
+	} else if (bt_state == 1) {
+		bt_state = -1;
 	}
 }

@@ -74,12 +74,13 @@ static uint8_t nvm[1024];
 static void
 steps(void)
 {
-	CHECK(btw_steps(0) == 0 && btw_steps(4) == 0 && btw_steps(-2) == 0 && btw_steps(100) == 0, "not a level: nothing");
+	CHECK(btw_steps(0) == 0 && btw_steps(5) == 0 && btw_steps(-2) == 0 && btw_steps(100) == 0, "not a level: nothing");
 	CHECK(btw_steps(-1) == BTW_LOOK, "level -1 only looks");
 	CHECK(!(btw_steps(-1) & (BTW_CLOCKS | BTW_POWER)), "looking powers nothing");
 	CHECK(btw_steps(1) == (BTW_LOOK | BTW_CLOCKS), "level 1: clocks, no power");
 	CHECK((btw_steps(2) & BTW_POWER) && (btw_steps(2) & BTW_UART) && !(btw_steps(2) & BTW_FIRMWARE), "level 2: power and UART");
 	CHECK((btw_steps(3) & BTW_FIRMWARE) && (btw_steps(3) & BTW_ADDRESS), "level 3: firmware and address");
+	CHECK(btw_steps(4) == (btw_steps(3) | BTW_HANDOVER) && !(btw_steps(3) & BTW_HANDOVER), "level 4: all of level 3, and the handover (which 3 never does)");
 	CHECK(btw_scan_seconds(-5) == 0 && btw_scan_seconds(0) == 0 && btw_scan_seconds(7) == 7 && btw_scan_seconds(30) == 30 &&
 	    btw_scan_seconds(31) == 30 && btw_scan_seconds(0x7fffffff) == BTW_SCAN_MOST, "scan seconds bounded");
 }

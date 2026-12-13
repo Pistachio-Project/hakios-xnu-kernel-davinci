@@ -48,6 +48,19 @@ What the bridge does when the two sides go at different speeds, or bluetoothd co
 | `bt_fw=0` | With `bt=2`: no firmware, the controller as its ROM runs. |
 | `bt_quirks=BITS` | What is answered or changed between bluetoothd and the controller (below); default all of them. |
 
+### The Mi 9T (`bt_wcn=4`)
+
+The Mi 9T's WCN3990 is brought up by `drivers/board/bluetooth.c` (boot-arg `bt_wcn=LEVEL`, not `bt=`: that is `bt_uart.c`'s, for
+boards with an enable pin). Levels 2 and 3 power it, talk to its ROM and give it its firmware and address, and power it down again.
+`bt_wcn=4` does all of level 3 (a scan only with `bt_wcn_scan=N`), reads the address the chip has, and hands the powered chip to
+`board_bt_start()`: whole H4 packets go through the driver's own UART, the chip's SoC debug log (ACL handle 0x2edc) is skipped on the
+way in, and the service `bluetooth` publishes the address the chip really has (the loader's `mac-address-bluetooth0` is only what was
+written to it; a difference is logged). The controller stays powered until the way back to the loader. bluetoothd's Broadcom and Apple
+vendor commands are answered in the kernel and never reach this chip, whatever `bt_quirks=` says (`required_quirks`). If IOKit is not
+up when the driver is ready, the start is tried again every second for two minutes. `btnolpcore=1` is worth setting with it:
+bluetoothd takes the chip for Apple's and scans through vendor command 0xfdd7 otherwise. Log lines: `bt-wcn: handed to Darwin: ...`,
+`bt-wcn: stage handover: ok`, then `bt: service "bluetooth" registered` and the `bt:` lines below.
+
 ## What the board says
 
 `bluetooth { }` of `board.dts` (`arch/arm64/boot/dts/_template/board.dts` explains each key): the serial engine and its

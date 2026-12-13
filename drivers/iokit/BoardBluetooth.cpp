@@ -20,7 +20,7 @@
 #include <sys/errno.h>
 
 /* (declared for C in include/board/bt.h, which the IOKit side's include paths do not reach) */
-extern "C" int board_bt_publish(void);
+extern "C" int board_bt_publish(const uint8_t * address);
 extern "C" void board_bt_unpublish(void);
 
 class BoardBluetooth : public IOService
@@ -48,23 +48,40 @@ loader_address(uint8_t address[6])
 	return found;
 }
 
+/*
+ * GIVEN is the address the controller has (its driver read it back): published as it is. Without one the loader's. A
+ * controller that keeps an address other than the loader's makes the two differ (MobileGestalt reads the loader's): said.
+ */
 int
-board_bt_publish(void)
+board_bt_publish(const uint8_t * given)
 {
 	BoardBluetooth * made;
 	IOService * platform;
-	uint8_t address[6];
+	uint8_t address[6], loader[6];
 	uint32_t encoding = 3, speed = 3000000;
+	bool have_loader = loader_address(loader);
 
 	if (published != NULL) {
 		return 0;
 	}
-	if (!loader_address(address)) {
-		IOLog("bt: no address in /chosen mac-address-bluetooth0: no service \"bluetooth\" (bluetoothd would leave)\n");
+	if (given != NULL && (given[0] | given[1] | given[2] | given[3] | given[4] | given[5]) != 0) {
+		memcpy(address, given, 6);
+		if (have_loader && memcmp(loader, address, 6) != 0) {
+			IOLog("bt: the controller's address %02x:%02x:%02x:%02x:%02x:%02x is not /chosen's mac-address-bluetooth0 "
+			    "%02x:%02x:%02x:%02x:%02x:%02x: the service has the controller's\n", address[0], address[1], address[2],
+			    address[3], address[4], address[5], loader[0], loader[1], loader[2], loader[3], loader[4], loader[5]);
+		}
+	} else if (given == NULL && have_loader) {
+		memcpy(address, loader, 6);
+	} else {
+		IOLog("bt: no address (the controller's or /chosen mac-address-bluetooth0): no service \"bluetooth\" (bluetoothd would leave)\n");
 		return ENXIO;
 	}
+	if ((platform = IOService::getPlatform()) == NULL) {
+		return EAGAIN;          /* IOKit is not up yet: the caller may try again */
+	}
 	made = OSTypeAlloc(BoardBluetooth);
-	if ((platform = IOService::getPlatform()) == NULL || made == NULL || !made->init()) {
+	if (made == NULL || !made->init()) {
 		OSSafeReleaseNULL(made);
 		return ENOMEM;
 	}

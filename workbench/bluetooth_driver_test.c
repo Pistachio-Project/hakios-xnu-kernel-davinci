@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include "fakekernel.h"
+volatile uint32_t hakios_screen_dark;      /* backlight.c's: the link threads, the UFS watcher and the bridge read it */
 #include "board/board.h"
 #include "tlmm_model.h"
 
@@ -712,6 +713,30 @@ vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size __unused) { mapping
 #include "board/board.c"
 #include "board/bluetooth.c"
 
+/* ---- level 4's bridge: board_bt_start as a fake that keeps what the driver hands over (the real one is board/bt_host.c, tested by bt_host_test) ---- */
+
+static struct board_bt_controller given;        /* what the driver handed over (a copy) */
+static uint8_t given_address[6];                /* the address it said the service is to publish */
+static unsigned bridge_starts;
+static int bridge_mode;                         /* 0: takes it; 1: refuses (ENOMEM); 2: EAGAIN twice (IOKit not up), then takes it */
+
+int
+board_bt_start(const struct board_bt_controller *controller)
+{
+	bridge_starts++;
+	if (bridge_mode == 1) {
+		return ENOMEM;
+	}
+	if (bridge_mode == 2 && bridge_starts <= 2) {
+		return EAGAIN;
+	}
+	given = *controller;
+	if (controller->address != NULL) {
+		memcpy(given_address, controller->address, 6);
+	}
+	return 0;
+}
+
 /* the RAM disks' files: the phone's chip's two, made here in the real files' shapes -- or, in the scenario that has BT_FW_DIR, the phone's own */
 static uint8_t patch_file[262144], nvm_file[16384];
 
@@ -1058,13 +1083,207 @@ probe_scenario(const char *scenario)
 	CHECK(logged("probe done; the UART back at 115200 (sampling 32, CTS/RTS)"), "the UART put back after the probe: %s", log_text);
 }
 
+/* ---- level 4: what is handed over, and packets through it ------------------------------------------------------------------------ */
+
+static const uint8_t read_bd_addr[] = { 1, 0x09, 0x10, 0 };
+static const uint8_t read_local_version[] = { 1, 0x01, 0x10, 0 };
+
+/* the controller's next packet by the bridge's receive, waiting WAIT_MS: its length (0: none; -1: out of step) */
+static int
+bridge_get(uint8_t *packet, unsigned wait_ms)
+{
+	return given.receive(packet, BT_H4_MOST, wait_ms);
+}
+
+struct hammer { unsigned sent, got, bad; };
+
+static void *
+hammer_thread(void *argument)
+{
+	struct hammer *h = argument;
+	static const uint8_t reply_head[] = { 4, 0x0e, 10, 1, 0x09, 0x10, 0 };
+	uint8_t packet[BT_H4_MOST];
+
+	for (unsigned i = 0; i < 25; i++) {
+		int n;
+
+		if (given.send(read_bd_addr, sizeof(read_bd_addr)) == 0) {
+			h->sent++;
+		}
+		while ((n = given.receive(packet, sizeof(packet), 2)) > 0) {
+			h->got++;
+			if (n != 13 || memcmp(packet, reply_head, sizeof(reply_head)) != 0 || memcmp(packet + 7, wire_address, 6) != 0) {
+				h->bad++;
+			}
+		}
+	}
+	return NULL;
+}
+
+static void
+handover_checks(const char *scenario)
+{
+	static uint8_t packet[BT_H4_MOST];
+	static const uint8_t vendor_commands[][4] = { { 1, 0x48, 0xfc, 0 }, { 1, 0x00, 0xfc, 0 }, { 1, 0x14, 0xfc, 0 }, { 1, 0x17, 0xfc, 0 }, { 1, 0x01, 0xfc, 0 },
+	    { 1, 0x1b, 0xfd, 0 }, { 1, 0xd7, 0xfd, 0 }, { 1, 0xe2, 0xfc, 0 } };
+	uint8_t reply[300];
+	int n;
+	const bool refused = !strcmp(scenario, "handover_refused"), own = !strcmp(scenario, "handover_own_address");
+
+	if (refused) {
+		CHECK(bridge_starts == 1 && logged("handed to Darwin: NOT: board_bt_start says 12") && logged("stopped at: the controller was not handed to Darwin") &&
+		    !logged("stage handover"), "a bridge that refuses: the run stops there: %s", log_text);
+		put_back();
+		CHECK(rail_was("off ldoc10 0") && rail_was("off ldoa9 0") && logged("dropping GCC votes") && pulse_log[pulse_n - 1].byte == 0xc0,
+		    "and the chip is powered down as at any other stop: %s", log_text);
+		return;
+	}
+	CHECK(logged("stage address: ok") && logged("stage handover: ok") && logged("handed to Darwin: the controller stays powered"), "the stages: %s", log_text);
+	CHECK(logged("the controller is Darwin's from here on") && !logged("stopped at:") && !logged("bring-up stopped"), "said: %s", log_text);
+	CHECK(bridge_starts == (!strcmp(scenario, "handover_retry") ? 3u : 1u), "board_bt_start called %u times", bridge_starts);
+	if (!strcmp(scenario, "handover_retry")) {
+		CHECK(logged("bt-wcn: done"), "the EAGAINs waited out: %s", log_text);
+	}
+	/* kept powered: nothing off, no OFF pulse after the last ON, the votes and the pins as the run left them */
+	CHECK(!rail_was("off ldoc10 0") && !rail_was("off ldoa9 0") && !rail_was("off ldoc1 0") && !rail_was("off ldoc2 0"), "no rail of the chip's is off: %s", log_text);
+	CHECK(pulse_n >= 2 && pulse_log[pulse_n - 1].byte == 0xfc && !logged("OFF (power down)") && !logged("dropping GCC votes") && voted(),
+	    "no power-down pulse, the clocks still voted: %u pulses, last %#x", pulse_n, pulse_log[pulse_n - 1].byte);
+	/* the address the service is to publish is the one the chip has, which is the one it was given (the loader's) unless it was given none */
+	{
+		static const uint8_t loader[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee }, factory[6] = { 0x00, 0x07, 0x64, 0x21, 0x90, 0x39 };
+		uint8_t chip[6];
+
+		btw_wire_address(chip, wire_address);
+		CHECK(given.address == handed_address && memcmp(given_address, chip, 6) == 0, "the published address is the chip's: %02x:%02x:%02x:%02x:%02x:%02x",
+		    given_address[0], given_address[1], given_address[2], given_address[3], given_address[4], given_address[5]);
+		CHECK(memcmp(given_address, own ? factory : loader, 6) == 0, "and, as it was given %s, %s", own ? "none" : "the loader's", own ? "its own" : "the loader's");
+		CHECK(own ? logged("the controller's address") && !writes_addr : writes_addr == 1 && !logged("is another"), "the address said and written: %s", log_text);
+	}
+	CHECK(given.send != NULL && given.receive != NULL && (given.required_quirks & BT_Q_VENDOR) && (given.required_quirks & BT_Q_VENDOR_EVENTS),
+	    "a controller with the quirks that keep vendor commands from the chip");
+	if (!strcmp(scenario, "handover_scan")) {
+		CHECK(scans_on == 1 && inquiries == 1 && logged("scan done"), "the scan asked for ran before the handover: %u %u", scans_on, inquiries);
+	} else {
+		CHECK(scans_on == 0 && inquiries == 0 && event_masks == 0 && !logged("scan for"), "level 4 does not scan unless asked: %u %u", scans_on, inquiries);
+	}
+
+	/* what bluetoothd's vendor commands get in the kernel, whatever bt_quirks= says: an answer here, nothing for the chip */
+	for (unsigned i = 0; i < sizeof(vendor_commands) / sizeof(vendor_commands[0]); i++) {
+		CHECK(bt_answer_here(vendor_commands[i], 4, 0 | given.required_quirks, reply, sizeof(reply)) >= 7, "vendor command %02x%02x answered in the kernel", vendor_commands[i][2],
+		    vendor_commands[i][1]);
+	}
+
+	if (!strcmp(scenario, "handover_threads")) {
+		struct hammer a = { 0, 0, 0 }, c = { 0, 0, 0 };
+		pthread_t ta, tc;
+		unsigned before = reset_count;
+
+		pthread_create(&ta, NULL, hammer_thread, &a);
+		pthread_create(&tc, NULL, hammer_thread, &c);
+		pthread_join(ta, NULL);
+		pthread_join(tc, NULL);
+		while ((n = given.receive(packet, sizeof(packet), 2)) > 0) {      /* what was left in the FIFO */
+			a.got++;
+			a.bad += n != 13;
+		}
+		CHECK(a.sent == 25 && c.sent == 25 && a.got + c.got == 50 && a.bad == 0 && c.bad == 0, "two threads' 50 packets: every one went whole, every reply came whole: "
+		    "sent %u+%u, got %u+%u, bad %u+%u", a.sent, c.sent, a.got, c.got, a.bad, c.bad);
+		(void)before;
+		goto quiesce;
+	}
+
+	/* a command out, its answer in */
+	CHECK(given.send(read_local_version, sizeof(read_local_version)) == 0 && tx_size == 4 && !memcmp(tx, read_local_version, 4), "the command reached the chip as it is");
+	n = bridge_get(packet, 200);
+	CHECK(n == 7 + 8 && packet[0] == 4 && packet[1] == 0x0e && packet[4] == 0x01 && packet[5] == 0x10 && packet[6] == 0, "its Command Complete whole: %d bytes", n);
+	/* an ACL packet out: whole, byte for byte, 300 bytes of data (the model's buffer is 400) */
+	{
+		static uint8_t acl[5 + 300];
+
+		acl[0] = 2;
+		acl[1] = 0x01;
+		acl[2] = 0x20;
+		acl[3] = 300 & 0xff;
+		acl[4] = 300 >> 8;
+		for (unsigned i = 5; i < sizeof(acl); i++) {
+			acl[i] = (uint8_t)(i * 13);
+		}
+		tx_size = 0;
+		CHECK(given.send(acl, sizeof(acl)) == 0, "an ACL packet of 300 bytes sent");
+		CHECK(engine[0x270 / 4] == sizeof(acl), "and put on the wire as one transfer");
+	}
+	/* a packet that is not whole, or none: refused, nothing sent */
+	CHECK(given.send(read_local_version, 3) == EINVAL && given.send(read_local_version, 5) == EINVAL && given.send(NULL, 4) == EINVAL, "a length that is not the packet's is refused");
+	{
+		static const uint8_t event[] = { 4, 0x0e, 4, 1, 0, 0, 0 };
+
+		CHECK(given.send(event, sizeof(event)) == EINVAL, "an event is not a packet a host sends");
+	}
+	/* the controller's debug log in front of an answer: skipped whole, the answer comes through the same call */
+	logs_on = true;
+	CHECK(given.send(read_bd_addr, sizeof(read_bd_addr)) == 0, "a command with the debug log on");
+	{
+		unsigned before = debug_packets;
+
+		n = bridge_get(packet, 500);
+		CHECK(n == 13 && packet[0] == 4 && packet[1] == 0x0e && !memcmp(packet + 7, wire_address, 6) && debug_packets == before + 1, "the log packet skipped, the answer whole: %d bytes, %u skipped", n,
+		    debug_packets - before);
+		CHECK(bridge_get(packet, 20) == 0, "nothing left over");
+	}
+	logs_on = false;
+	/* what a chip may send that is not an answer: a lone sleep byte, an ACL packet from a device, a packet cut short, an event of 255 bytes */
+	queue((const uint8_t[]){ 0xfd }, 1);
+	queue((const uint8_t[]){ 4, 0x05, 4, 0x00, 0x34, 0x12, 0x13 }, 7);
+	n = bridge_get(packet, 100);
+	CHECK(n == 7 && packet[0] == 4 && packet[1] == 5, "a stray byte dropped, the event after it taken: %d", n);
+	queue((const uint8_t[]){ 2, 0x34, 0x20, 3, 0, 0xaa, 0xbb, 0xcc }, 8);
+	n = bridge_get(packet, 100);
+	CHECK(n == 8 && packet[0] == 2 && packet[1] == 0x34 && packet[2] == 0x20 && packet[7] == 0xcc, "an ACL packet of a device's handle comes through (not the log's): %d", n);
+	{
+		static uint8_t big[3 + 255];
+
+		big[0] = 4;
+		big[1] = 0x3e;
+		big[2] = 255;
+		for (unsigned i = 3; i < sizeof(big); i++) {
+			big[i] = (uint8_t)i;
+		}
+		queue(big, sizeof(big));
+		n = bridge_get(packet, 100);
+		CHECK(n == 258 && !memcmp(packet, big, 258), "the longest event whole: %d", n);
+	}
+	queue((const uint8_t[]){ 4, 0x3e, 10, 1 }, 4);
+	{
+		uint64_t t = now_us();
+
+		n = bridge_get(packet, 100);
+		CHECK(n == -1 && now_us() - t < 1500000, "a packet cut short: out of step, put back in step, in %u us (bounded)", (unsigned)(now_us() - t));
+	}
+	queue((const uint8_t[]){ 4, 0x05, 4, 0x00, 0x34, 0x12, 0x13 }, 7);
+	n = bridge_get(packet, 100);
+	CHECK(n == 7, "and the next packet is whole again: %d", n);
+	{
+		uint64_t t = now_us();
+
+		n = bridge_get(packet, 30);
+		CHECK(n == 0 && now_us() - t < 200000, "no packet: 0, in the time asked (%u us)", (unsigned)(now_us() - t));
+	}
+quiesce:
+	/* the way back to the loader: both refused at once, the chip put down, as any other level's */
+	hakios_bluetooth_quiesce();
+	CHECK(given.send(read_bd_addr, sizeof(read_bd_addr)) == ENXIO && given.receive(packet, sizeof(packet), 5) == -1, "stopped: nothing sent, nothing received");
+	put_back();
+	CHECK(rail_was("off ldoc10 0") && rail_was("off ldoa9 0") && logged("dropping GCC votes"), "the quiesce put it all back: %s", log_text);
+}
+
 int
 main(int argc, char **argv)
 {
 	static const char *const names[] = { "off", "wrong_level", "other_board", "look", "look_clocks_off", "look_clocked_wrong_protocol", "clocks", "clocks_off_wait",
 	    "clocks_dfs", "clocks_dfs_missing", "wrong_protocol", "power", "power_wifi", "power_mic", "power_busy", "power_rail_fails", "silent", "firmware",
 	    "firmware_stock", "firmware_missing", "firmware_silent_after_nvm", "firmware_cc", "firmware_chatty", "firmware_addr_vendor", "firmware_real", "firmware_refused", "firmware_unanswered", "firmware_logs", "firmware_logs_stubborn", "baud_230400", "baud_3200000", "baud_unmoved", "baud_lost",
-	    "baud_unreachable", "stock_follow", "stock_hunt", "hunt_230400", "no_address", "scan", "pulse", "pulse_default", "pulse_silent", "pulse_cts_high", "pulse_os16", "no_pulse", "probe", "probe_os16", "probe_chip_230400", "quiesce_midway", "quiesce_after" };
+	    "baud_unreachable", "stock_follow", "stock_hunt", "hunt_230400", "no_address", "scan", "pulse", "pulse_default", "pulse_silent", "pulse_cts_high", "pulse_os16", "no_pulse", "probe", "probe_os16", "probe_chip_230400", "quiesce_midway", "quiesce_after",
+	    "handover", "handover_scan", "handover_own_address", "handover_threads", "handover_refused", "handover_retry" };
 	const char *scenario = argc > 1 ? argv[1] : NULL;
 	bool pulsing;
 
@@ -1094,7 +1313,7 @@ main(int argc, char **argv)
 	} else if (!strcmp(scenario, "wrong_level")) {
 		boot_args = "bt_wcn=0";
 		hakios_bluetooth_init();
-		boot_args = "bt_wcn=4";
+		boot_args = "bt_wcn=5";
 		hakios_bluetooth_init();
 		boot_args = "bt_wcn=-2";
 		hakios_bluetooth_init();
@@ -1167,6 +1386,8 @@ main(int argc, char **argv)
 			{ "pulse_silent", "bt_wcn=2" }, { "pulse_cts_high", "bt_wcn=2" }, { "pulse_os16", "bt_wcn=2" },
 			{ "no_pulse", "bt_wcn=2 bt_wcn_pulse=0" },
 			{ "quiesce_midway", "bt_wcn=2" }, { "quiesce_after", "bt_wcn=3" },
+			{ "handover", "bt_wcn=4" }, { "handover_scan", "bt_wcn=4 bt_wcn_scan=1" }, { "handover_own_address", "bt_wcn=4" }, { "handover_threads", "bt_wcn=4" },
+			{ "handover_refused", "bt_wcn=4" }, { "handover_retry", "bt_wcn=4" },
 		};
 		unsigned timeout = real_files_on ? 90 : 20;
 
@@ -1202,6 +1423,11 @@ main(int argc, char **argv)
 		if (chatty) {
 			patch_file[4 + 10] = 1;         /* download mode 1: no vendor event for the segments but the last (and this chip sends a Command Complete for each) */
 		}
+		no_address = no_address || !strcmp(scenario, "handover_own_address");
+		bridge_mode = !strcmp(scenario, "handover_refused") ? 1 : !strcmp(scenario, "handover_retry") ? 2 : 0;
+		if (!strncmp(scenario, "handover", 8)) {
+			timeout = 40;
+		}
 		block_on_getver = !strcmp(scenario, "quiesce_midway");
 		if (block_on_getver) {
 			hakios_bluetooth_init();
@@ -1227,6 +1453,11 @@ main(int argc, char **argv)
 			goto end;
 		}
 		run(timeout);
+		if (!strncmp(scenario, "handover", 8)) {
+			handover_checks(scenario);
+			goto end;
+		}
+		CHECK(bridge_starts == 0, "levels up to 3 hand nothing to Darwin: %u", bridge_starts);
 		put_back();
 		CHECK(!se_reads_off, "engine registers read while off");
 		if (strcmp(scenario, "power_rail_fails") != 0) {

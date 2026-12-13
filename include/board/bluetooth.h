@@ -33,10 +33,12 @@ enum btw_step {
 	BTW_UART     = 1u << 3,         /* the UART set up and HCI_Reset answered, the version asked */
 	BTW_FIRMWARE = 1u << 4,         /* the patch and the (changed) configuration sent, HCI_Reset after them */
 	BTW_ADDRESS  = 1u << 5,         /* the address written and read back */
+	BTW_HANDOVER = 1u << 6,         /* the controller left powered and handed to Darwin's bluetoothd (board/bt_host.c) */
 };
 
 /* LEVEL -1 looks only; 1 adds the clocks and reads the engine; 2 powers the chip and talks to its ROM; 3 gives it its
- * firmware and its address. Anything else: nothing is done (0). */
+ * firmware and its address; 4 does all of 3 and then hands the powered controller to Darwin. Anything else: nothing is
+ * done (0). */
 static inline unsigned
 btw_steps(int level)
 {
@@ -49,6 +51,8 @@ btw_steps(int level)
 		return BTW_LOOK | BTW_CLOCKS | BTW_POWER | BTW_UART;
 	case 3:
 		return BTW_LOOK | BTW_CLOCKS | BTW_POWER | BTW_UART | BTW_FIRMWARE | BTW_ADDRESS;
+	case 4:
+		return BTW_LOOK | BTW_CLOCKS | BTW_POWER | BTW_UART | BTW_FIRMWARE | BTW_ADDRESS | BTW_HANDOVER;
 	default:
 		return 0;
 	}

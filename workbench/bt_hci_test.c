@@ -125,7 +125,10 @@ vendor_commands(void)
 	static const struct { uint16_t op; uint8_t sub; unsigned data; int first; } cases[] = {
 		{ 0xfd1b, 0, 64, 0x51 }, { 0xfce2, 0x15, 16, 0 }, { 0xfce2, 0x36, 16, 0 }, { 0xfce2, 0x0d, 8, 0 }, { 0xfce2, 0x2d, 4, 0 },
 		{ 0xfce2, 0x05, 1, 0 }, { 0xfce2, 0x0a, 1, 0 }, { 0xfce2, 0x01, 0, 0 }, { 0xfd48, 0, 1, 0 }, { 0xfce9, 0, 0, 0 },
-		{ 0xfc01, 0, 0, 0 }, { 0xfc6f, 0, 0, 0 },
+		{ 0xfc01, 0, 0, 0 }, { 0xfc6f, 0, 0, 0 }, { 0xfdda, 0, 4, 0 },
+		/* SET_EXT_SCAN_LIMITS (2026-12-13), the others of that start-up: HDR_CONTROL 0xfdfd, TIMESYNC 0xfff2, HOST_WAKE_REPORT 0xfce2/0x2a */
+		{ 0xfce2, 0x2c, 16, 0 }, { 0xfce2, 0x2a, 0, 0 }, { 0xfce2, 0x49, 16, 0 }, { 0xfdfd, 0, 0, 0 }, { 0xfff2, 1, 16, 0 },
+		{ 0xfe2c, 2, 16, 0 }, { 0xfe2c, 0x0a, 0, 0 }, { 0xfeae, 0, 40, 0 }, { 0xfe3b, 1, 224, 0 }, { 0xfce9, 0x4b, 16, 0 }, { 0xfce9, 0x35, 0, 0 }, { 0xfe29, 1, 0, 0 }, { 0xfe5a, 0, 176, 0 }, { 0xff7f, 0, 176, 0 }, { 0xffe6, 0, 64, 0 }, { 0xfdf0, 0, 208, 0 }, { 0xfd9c, 0, 160, 0 }, { 0xfdd0, 0, 0, 0 }, { 0xfdd0, 10, 144, 0 }, 
 	};
 	uint8_t c[16];
 
@@ -142,6 +145,43 @@ vendor_commands(void)
 	CHECK(bt_answer_here(c, command(c, 0xfd1b, NULL, 0), BT_Q_DEFAULT & ~BT_Q_VENDOR, event, sizeof(event)) == 0, "without it: sent");
 	CHECK(bt_answer_here(c, command(c, 0xfd1b, NULL, 0), BT_Q_DEFAULT, event, 70) == 0, "no room for the answer: none");
 	CHECK(bt_answer_here(c, command(c, 0xfd1b, NULL, 0), BT_Q_DEFAULT, event, 71) == 71, "room for it to the byte: made");
+}
+
+/* a command's bytes for the log: spaced hex, at most so many, "..." for the rest, never past the room */
+static void
+hex_log(void)
+{
+	static const uint8_t b[] = { 0x01, 0xab, 0xff, 0x00 };
+	char out[16];
+
+	bt_hex(out, sizeof(out), b, 4, 16);
+	CHECK(strcmp(out, "01 ab ff 00") == 0, "all four: %s", out);
+	bt_hex(out, sizeof(out), b, 4, 2);
+	CHECK(strcmp(out, "01 ab...") == 0, "two of four: %s", out);
+	bt_hex(out, sizeof(out), b, 0, 16);
+	CHECK(out[0] == 0, "none: empty");
+	bt_hex(out, 5, b, 4, 16);
+	CHECK(strcmp(out, "01") == 0 && strlen(out) < 5, "little room: cut whole, ended: %s", out);
+	bt_hex(out, 0, b, 4, 16);
+	CHECK(strcmp(out, "01") == 0, "no room: untouched");
+}
+
+/* what was logged once is not again: by opcode and parameters */
+static void
+seen_log(void)
+{
+	uint32_t set[4] = { 0 };
+	uint8_t a[] = { 1, 0xe9, 0xfc, 2, 0x35, 2 }, b[] = { 1, 0xe9, 0xfc, 2, 0x35, 3 };
+
+	CHECK(!bt_seen_before(set, 4, bt_command_hash(a, 6)), "new");
+	CHECK(bt_seen_before(set, 4, bt_command_hash(a, 6)), "seen");
+	CHECK(!bt_seen_before(set, 4, bt_command_hash(b, 6)), "another parameter: new");
+	CHECK(bt_command_hash(a, 6) != 0, "never an empty slot");
+	for (uint8_t i = 0; i < 8; i++) {
+		b[5] = (uint8_t)(10 + i);
+		(void)bt_seen_before(set, 4, bt_command_hash(b, 6));
+	}
+	CHECK(!bt_seen_before(set, 4, bt_command_hash((uint8_t[]){ 1, 2, 3, 4 }, 4)), "a full set: not seen, no loop");
 }
 
 /* the controller's own vendor events are not handed on; other events are, untouched */
@@ -189,7 +229,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "lengths", lengths }, { "from_host", from_host }, { "to_the_controller", to_the_controller }, { "erroneous_data_reporting", erroneous_data_reporting },
-		{ "legacy_le", legacy_le }, { "vendor_commands", vendor_commands }, { "vendor_events", vendor_events },
+		{ "legacy_le", legacy_le }, { "vendor_commands", vendor_commands }, { "vendor_events", vendor_events }, { "hex_log", hex_log }, { "seen_log", seen_log },
 		{ "supported_commands", supported_commands },
 	};
 

@@ -32,8 +32,23 @@ void mbuf_freem(mbuf_t m __unused) { }
 
 void read_random(void *buffer, u_int size) { memset(buffer, 0x5a, size); }
 
-/* the service bluetoothd finds the controller by (iokit/Kernel/BoardBluetooth.cpp): nothing here */
-int board_bt_publish(void) { return 0; }
+/* the service bluetoothd finds the controller by (iokit/Kernel/BoardBluetooth.cpp): nothing here but what it was asked to publish */
+static uint8_t published_address[6];
+static int published_calls, published_null_address, publish_error;
+int
+board_bt_publish(const uint8_t *address)
+{
+	published_calls++;
+	if (publish_error != 0) {
+		return publish_error;
+	}
+	if (address == NULL) {
+		published_null_address++;
+	} else {
+		memcpy(published_address, address, 6);
+	}
+	return 0;
+}
 void board_bt_unpublish(void) { }
 
 /* ---- the kernel control, kept as registered, and a socket's calls into it as XNU makes them -------------------- */
@@ -101,7 +116,7 @@ controller_receive(uint8_t *h4 __unused, unsigned room __unused, unsigned wait_m
 	return 0;
 }
 
-static const struct board_bt_controller controller_model = { "the model", controller_send, controller_receive };
+static const struct board_bt_controller controller_model = { "the model", controller_send, controller_receive, NULL, 0 };
 
 /* (statics of the file under test are the test's to read) */
 #include "board/bt_host.c"
@@ -174,11 +189,47 @@ not_the_connected_socket(void)
 	EVENTUALLY(sent_exactly(acl, sizeof(acl)), 2000, "only it reaches the controller (%u bytes)", sent_length);
 }
 
+/* a controller that has an address and keeps vendor commands from itself: the service is given the address, and bt_quirks=0 cannot let bluetoothd's vendor
+ * command (a Broadcom baud-rate change, here the WCN's own firmware loader opcode) through */
+static void
+address_and_required_quirks(void)
+{
+	static const uint8_t address[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+	static const uint8_t vendor_loader[] = { BT_H4_COMMAND, 0x00, 0xfc, 2, 0x1e, 0x00 }, reset[] = { BT_H4_COMMAND, 0x03, 0x0c, 0 };
+	static const struct board_bt_controller wcn = { "the model", controller_send, controller_receive, address, BT_Q_VENDOR | BT_Q_VENDOR_EVENTS };
+
+	boot_args = "bt_quirks=0";
+	CHECK(board_bt_start(&wcn) == 0 && published_calls == 1 && published_null_address == 0 && memcmp(published_address, address, 6) == 0,
+	    "started, the service given the controller's address: %s", log_text);
+	CHECK((quirks & BT_Q_VENDOR) && (quirks & BT_Q_VENDOR_EVENTS) && !(quirks & BT_Q_ERRDATA), "the quirks the controller needs are on whatever bt_quirks= says: %#x", quirks);
+	CHECK(connect_unit(1) == 0, "bluetoothd's socket connects");
+	CHECK(write_unit(1, vendor_loader, sizeof(vendor_loader)) == 0 && write_unit(1, reset, sizeof(reset)) == 0, "a vendor command and a reset written");
+	EVENTUALLY(sent_exactly(reset, sizeof(reset)), 2000, "only the reset reaches the controller (%u bytes in %u packets), the vendor command was answered here",
+	    sent_length, sent_packets);
+	EVENTUALLY(answered_here == 1, 2000, "the vendor command answered in the kernel (%u)", answered_here);
+	CHECK(logged("answered here #1: command 0xfc00, 2 parameter bytes [1e 00], reply 7 bytes, 0 after the status []"), "the answer logged: %s", log_text);
+}
+
+/* a start refused by the service (IOKit's platform not there yet: EAGAIN) makes nothing, and a second start is tried afresh */
+static void
+publish_refused_then_taken(void)
+{
+	static const struct board_bt_controller plain = { "the model", controller_send, controller_receive, NULL, 0 };
+
+	publish_error = EAGAIN;
+	CHECK(board_bt_start(&plain) == EAGAIN && published_calls == 1 && controller == NULL && control == NULL && node_major < 0 && !pipe_ready,
+	    "refused with EAGAIN: everything made is taken away again");
+	publish_error = 0;
+	CHECK(board_bt_start(&plain) == 0 && published_calls == 2 && published_null_address == 1 && controller == &plain, "and tried afresh, the loader's address asked for");
+	CHECK(board_bt_start(&plain) == EBUSY, "a second start is refused");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "a_second_socket", a_second_socket }, { "not_the_connected_socket", not_the_connected_socket },
+		{ "address_and_required_quirks", address_and_required_quirks }, { "publish_refused_then_taken", publish_refused_then_taken },
 	};
 
 	if (argc < 2) {

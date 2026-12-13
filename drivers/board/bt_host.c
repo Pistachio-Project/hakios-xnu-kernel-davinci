@@ -54,6 +54,7 @@ static LCK_MTX_DECLARE(bt_host_lock, &bt_host_lck_grp);
 static uint8_t tx_bytes[16384], rx_bytes[32768];
 static struct bt_line tx_line = { tx_bytes, sizeof(tx_bytes), 0 };
 static struct bt_ring rx_ring_queue = { rx_bytes, sizeof(rx_bytes), 0, 0 };
+static uint32_t answered_seen[512];     /* hashes of the commands answered, for the log */
 static uint32_t tx_dropped, rx_dropped, answered_here, sent, received;
 
 /* ---- the Skywalk pipe -------------------------------------------------------------------------------------- */
@@ -403,6 +404,7 @@ control_connect(__unused kern_ctl_ref r, struct sockaddr_ctl *address, __unused 
 		    address->sc_unit, had);
 		return EBUSY;
 	}
+	memset(answered_seen, 0, sizeof(answered_seen));        /* (a new bluetoothd: its commands are logged afresh) */
 	say("bt: com.apple.uart.sk.bluetooth connected by %s (pid %d, unit %u)\n", name, proc_selfpid(), address->sc_unit);
 	return 0;
 }
@@ -647,6 +649,17 @@ carry(__unused void *parameter, __unused wait_result_t result)
 			}
 			if ((length = (int)bt_answer_here(to_controller, (unsigned)n, quirks, answer, sizeof(answer))) > 0) {
 				answered_here++;
+				/* the first 64 always, every command of a shape (opcode and parameters) not seen yet, an exact repeat
+				 * every 64th: which command was answered last is what a bluetoothd assert needs */
+				if (!bt_seen_before(answered_seen, sizeof(answered_seen) / sizeof(answered_seen[0]),
+				    bt_command_hash(to_controller, (unsigned)n)) || answered_here <= 64 || (answered_here & 63) == 0) {
+					char params[3 * 16 + 4], reply[3 * 16 + 4];
+
+					bt_hex(params, sizeof(params), to_controller + 4, n > 4 ? (unsigned)n - 4 : 0, 16);
+					bt_hex(reply, sizeof(reply), answer + 7, (unsigned)length - 7, 16);
+					say("bt: answered here #%u: command %#06x, %d parameter bytes [%s], reply %d bytes, %d after the status [%s]\n",
+					    answered_here, bt_opcode(to_controller, (unsigned)n), n > 4 ? n - 4 : 0, params, length, length - 7, reply);
+				}
 				deliver(answer, (unsigned)length);
 			} else if (controller->send(to_controller, (unsigned)n) == 0) {
 				sent++;
@@ -659,11 +672,16 @@ carry(__unused void *parameter, __unused wait_result_t result)
 		/* what the controller says, a few milliseconds' wait at most and a few packets at most, so that bluetoothd's
 		 * packets are not kept waiting: an LE scan in a busy place has the controller send reports back to back, and a
 		 * command to stop it would wait behind them */
+		length = 0;
 		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller), 5)) > 0; k++) {
 			received++;
 			if ((length = (int)bt_rewrite(from_controller, (unsigned)length, quirks)) > 0) {
 				deliver(from_controller, (unsigned)length);
 			}
+		}
+		if (length < 0) {
+			/* a controller that fails at once (stopped, or out of step) would have this loop spin: wait a little */
+			delay_for_interval(5, NSEC_PER_MSEC);
 		}
 	}
 }
@@ -683,7 +701,12 @@ board_bt_start(const struct board_bt_controller *given)
 	if (controller != NULL) {
 		return EBUSY;
 	}
+	if (given == NULL || given->send == NULL || given->receive == NULL) {
+		return EINVAL;
+	}
+	quirks = BT_Q_DEFAULT;
 	PE_parse_boot_argn("bt_quirks", &quirks, sizeof(quirks));
+	quirks |= given->required_quirks;
 	if ((error = nodes_make()) != 0) {
 		return error;
 	}
@@ -696,7 +719,7 @@ board_bt_start(const struct board_bt_controller *given)
 		nodes_remove();
 		return error;
 	}
-	if ((error = board_bt_publish()) != 0) {
+	if ((error = board_bt_publish(given->address)) != 0) {
 		(void)ctl_deregister(control);
 		control = NULL;
 		pipe_unmake();

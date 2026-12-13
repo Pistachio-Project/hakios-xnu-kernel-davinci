@@ -94,6 +94,9 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib -framework
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-haptic.dylib -lobjc -o "$O/libhakios-haptic.dylib" "$RN/../components/haptic/inject_haptic.c"
 # chronod held until backboardd's window server answers other processes' display queries (components/display/inject_chronod.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-chronod.dylib -o "$O/libhakios-chronod.dylib" "$RN/../components/display/inject_chronod.c"
+# BlueTool: bluetoothd's "boot" and "init" answered by what the kernel did with the WCN3990's Bluetooth (bt_wcn=4)
+# (darwin/userland/inject_bluetool.c)
+$DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib -o "$O/libhakios-bluetool.dylib" "$RN/userland/inject_bluetool.c"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
 	pac_strip "$f"
 	"$LDID" -S "$f"
