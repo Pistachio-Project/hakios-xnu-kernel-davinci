@@ -152,9 +152,38 @@ assembled_tree() {
 		tree_git "$D" apply --cached --whitespace=nowarn "$PATCHES/$patch" ||
 			die "patches/$patch does not apply to $UPSTREAM_TAG"
 	done
+	[ "${HAKIOS_DEV_LEAN:-0}" != 1 ] || lean_edits "$D"
 	tree_git "$D" write-tree
 	rm -f "$GIT_INDEX_FILE"
 	unset GIT_INDEX_FILE
+}
+
+# HAKIOS_DEV_LEAN=1: the DEVELOPMENT kernel without its debug tracking (as UniXNU 4e9ef64 does): no IOKit statistics or
+# tracking, lock statistics, IOTrace, memory microstackshot, importance trace or UBSan minimal, and the user/system time
+# split not precise (config_skip_precise_user_kernel_time, as RELEASE). Called by assembled_tree with GIT_INDEX_FILE set
+# (it edits the index only). Unset or not 1: nothing here runs and the tree is what it always was.
+lean_edits() {
+	local D=$1 cfg=config/MASTER.arm64.bcm2837 blob new dev sha
+	blob=$(tree_git "$D" show ":$cfg") || die "$cfg is not in the tree"
+	new=$(printf '%s\n' "$blob" | sed \
+		-e '/^#  IOKIT_DEV = /s/ iokitstats//;/^#  IOKIT_DEV = /s/ iotracking//' \
+		-e '/^#  LIBKERN_DEV = /s/ iotracking//' \
+		-e '/^#  PERF_DBG_DEV = /s/ lock_stats//;/^#  PERF_DBG_DEV = /s/ config_iotrace//;/^#  PERF_DBG_DEV = /s/ config_memory_microstackshot//' \
+		-e '/^#  MACH_DEV = /s/ importance_trace/ config_skip_precise_user_kernel_time/' \
+		-e '/^#  VM_DEV = /s/ ubsan_minimal//' \
+		-e '/^#  KERNEL_BASE = /i #  HAKIOS_DEV_LEAN: the IOKIT_DEV, LIBKERN_DEV, PERF_DBG_DEV, MACH_DEV and VM_DEV lists below are kernel/lib.sh lean_edits')
+	# (upstream drifted: say so rather than build a kernel that is not the lean one)
+	dev=$(printf '%s\n' "$new" | grep -E '^#  (IOKIT|LIBKERN|PERF_DBG|MACH|VM)_DEV = ')
+	if printf '%s\n' "$dev" | grep -Eq 'iokitstats|iotracking|lock_stats|config_iotrace|config_memory_microstackshot|importance_trace|ubsan_minimal' ||
+		! printf '%s\n' "$dev" | grep -q config_skip_precise_user_kernel_time; then
+		die "HAKIOS_DEV_LEAN: $cfg's DEV lists are not what lean_edits expects:
+$dev"
+	fi
+	sha=$(printf '%s\n' "$new" | git --git-dir="$D/.git" hash-object -w --stdin)
+	git --git-dir="$D/.git" update-index --cacheinfo "100644,$sha,$cfg"
+	# zalloc.c's zone_leaks calls zone_leaks_scan, which is IOTracking's
+	tree_git "$D" apply --cached --whitespace=nowarn "$KERNEL_DIR/lean/zalloc-iotracking.patch" ||
+		die "HAKIOS_DEV_LEAN: kernel/lean/zalloc-iotracking.patch does not apply to $UPSTREAM_TAG"
 }
 
 is_assembled_tree() {

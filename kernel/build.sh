@@ -4,6 +4,7 @@
 # on it learns at boot (/chosen/darwin-board; arch/arm64/boot/dts/).
 #
 #   kernel/build.sh [make args]      e.g. build.sh -j12 (default: available logical CPUs)
+#   HAKIOS_DEV_LEAN=1 kernel/build.sh   the lean DEVELOPMENT kernel (no IOKit/lock/IOTrace tracking, no UBSan; see kernel/lean)
 #
 # From scratch it makes, in order (each step is skipped when its result is already there):
 #   1. $XNU_SRC (default: next to the repository, named after the release): kernel/assemble.sh; a tree
@@ -224,7 +225,7 @@ xnumake() {
 		KERNEL_CONFIGS="$KERNEL_CONFIG" ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=$XNU_ARCH RC_DARWIN_KERNEL_VERSION=${UPSTREAM_TAG#xnu-} \
 		BUILD_WERROR="$BUILD_WERROR" BUILD_LTO="$BUILD_LTO" DO_CTFMERGE=0 BUILD_DSYM=0 PLUTIL=plutil \
 		HOST_CC="$HOST_CC" \
-		HOST_FLEX=flex HOST_BISON=bison HOST_GM4=m4 CC=xnu-clang CXX=xnu-clang++ LOGCOLORS=n "$@")
+		HOST_FLEX=flex HOST_BISON=bison HOST_GM4=m4 CC=xnu-clang CXX=xnu-clang++ LOGCOLORS=n "${LEAN_MAKE_ARGS[@]}" "$@")
 }
 
 # objects of arm64 and arm64e builds share BUILD/obj (the old workspace did both): start over on a change
@@ -233,6 +234,19 @@ if [ -f "$XNU_SRC/BUILD/obj/hakios-arch" ] && [ "$(cat "$XNU_SRC/BUILD/obj/hakio
 	rm -rf "$XNU_SRC/BUILD/obj"
 fi
 mkdir -p "$XNU_SRC/BUILD/obj" && echo "$XNU_ARCH" > "$XNU_SRC/BUILD/obj/hakios-arch"
+# HAKIOS_DEV_LEAN=1: the lean DEVELOPMENT kernel (kernel/lib.sh lean_edits: no IOKit tracking and statistics, lock
+# statistics, IOTrace, memory microstackshot, importance trace, UBSan minimal; precise user/system time off), and the
+# compiler without UBSan's signed-integer-overflow checks (UBSAN_MINIMAL_RUNTIME=DEBUG: only DEBUG has them). Unset or 0:
+# the kernel as before. The configuration's -D flags differ, so objects of the other variant are discarded.
+LEAN=0; [ "${HAKIOS_DEV_LEAN:-0}" != 1 ] || LEAN=1
+export HAKIOS_DEV_LEAN=$LEAN
+LEAN_MAKE_ARGS=(); [ $LEAN = 0 ] || LEAN_MAKE_ARGS=(UBSAN_MINIMAL_RUNTIME=DEBUG)
+if [ "$(cat "$XNU_SRC/BUILD/obj/hakios-dev-lean" 2>/dev/null || echo 0)" != "$LEAN" ]; then
+	log "HAKIOS_DEV_LEAN changed: discarding BUILD/obj"
+	rm -rf "$XNU_SRC/BUILD/obj"
+	mkdir -p "$XNU_SRC/BUILD/obj" && echo "$XNU_ARCH" > "$XNU_SRC/BUILD/obj/hakios-arch"
+fi
+echo "$LEAN" > "$XNU_SRC/BUILD/obj/hakios-dev-lean"
 
 # --- 3. the kernel's own static libraries, against this tree's headers -------------------------
 LIB=$SL/lib/kernel

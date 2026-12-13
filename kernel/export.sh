@@ -30,6 +30,8 @@ done
 [ $# -eq 1 ] || die "usage: export.sh [--to OUT] DIR"
 is_assembled_tree "$1" || die "$1 is not a tree made by assemble.sh"
 D=$(cd "$1" && pwd)
+grep -q '^#  HAKIOS_DEV_LEAN:' "$D/config/MASTER.arm64.bcm2837" 2>/dev/null &&
+	die "$D is a HAKIOS_DEV_LEAN tree (lean configuration, kernel/lean): exporting it would put that into the overlay. Make a normal tree (without HAKIOS_DEV_LEAN) to work in and export"
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 

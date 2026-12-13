@@ -11,7 +11,8 @@
 #
 # The tree is a git repository: tag `upstream` is Apple's release, tag `assembled` what this script put
 # there, branch `hakios` where work goes on. An update touches only the files whose contents change, so
-# the next build compiles only those. Work done in the tree goes back to the repository with
+# the next build compiles only those. HAKIOS_DEV_LEAN=1 in the environment makes the lean DEVELOPMENT configuration (kernel/lib.sh
+# lean_edits); set it on every assemble.sh --update of that tree, or the update turns it back into the normal one. Work done in the tree goes back to the repository with
 # kernel/export.sh. --update never runs over such work: it leaves the tree as it is while the
 # repository has nothing new, and stops when both have changed.
 set -euo pipefail

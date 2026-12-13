@@ -1,0 +1,15 @@
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -10394,7 +10394,11 @@
+ 
+ 	zone_unlock(zone);
+ 
++#if IOTRACKING
+ 	zone_leaks_scan(array, count, (uint32_t)zone_elem_outer_size(zone), &found);
++#else
++	found = 0;     /* HAKIOS_DEV_LEAN: zone_leaks_scan lives in IOTracking, which is off */
++#endif
+ 	assert(found <= count);
+ 
+ 	for (idx = 0; idx < count; idx++) {
