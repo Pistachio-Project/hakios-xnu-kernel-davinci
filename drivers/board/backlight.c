@@ -49,7 +49,7 @@
  *   bl_min= bl_max=    the panel's numbers for the lowest and the highest brightness
  *   bl_bytes=1|2       how many bytes the panel's 0x51 takes; bl_le=1: least significant first
  *   bl_level=N         the level at boot (default 600)
- *   bl_auto=1          automatic brightness from the start
+ *   bl_auto=0 or 1     automatic brightness from the start (default 1; Darwin's Auto-Brightness switch then follows it; 0: by hand)
  *   bl_floor=N         backend soft: what is kept of a pixel at level 0, of 256 (default 24)
  *
  * Screen off (hw.backlight.power 0), each piece with its own boot-arg (and pm_screen_cpu / _ddr / _gpu, pm_e_dark, pm_dark_look_ms in
@@ -58,7 +58,7 @@
  *   pm_screen=0           (default 1) none of the clock caps below (cpufreq.c: the processors, the small cluster; ddr.c; the GPU)
  *   fb_dark=0             (default 1) the display engine's autorefresh is stopped while dark and restored lit (cmdpanel.c): a
  *                         command-mode panel is otherwise sent a frame at every tear pulse, 60 times a second, from DDR
- *   panel_sleep=1         (default 1 on a DCS command-mode panel) DCS display-off (0x28) then sleep-in (0x10, 120 ms) when dark; sleep-out (0x11), 120 ms,
+ *   panel_sleep=1         (default 0) DCS display-off (0x28) then sleep-in (0x10, 120 ms) when dark; sleep-out (0x11), 120 ms,
  *                         display-on (0x29) when lit again. The order the panel's own device tree gives (dsi-panel-ss-fhd-ea-f10-cmd.dtsi:
  *                         qcom,mdss-dsi-off-command "28 00", "10 00" delay 0x78); not on by default because the wake has not been seen
  *                         on this phone (the panel's init registers are assumed to survive sleep-in, as on every Samsung DDIC we know)
@@ -199,7 +199,7 @@ bl_choose(void)
 /* ---- state ------------------------------------------------------------------------------------- */
 
 static volatile uint32_t user_level = 600;      /* the slider */
-static volatile uint32_t automatic;             /* automatic brightness */
+static volatile uint32_t automatic = 1;             /* automatic brightness */
 static volatile uint32_t power = 1;             /* the display: 0 off, 1 on, 2 dimmed (hw.backlight.power) */
 static volatile uint32_t thermal_cap = BL_LEVEL_MAX;    /* the most the panel may show while the phone is hot */
 static volatile int32_t auto_offset;            /* the user's move of the curve */
@@ -214,7 +214,7 @@ static uint32_t unsent;                         /* backend dcs: commands not sen
 static bool error_said;                         /* backend dcs: the controller's error said, for the commands since */
 static int poke;                                /* the thread's wait channel */
 static volatile uint32_t power_changes;         /* how many times hw.backlight.power went to or from 0 (the power meter's windows, chg_hold.c) */
-static bool panel_sleep_wanted;                 /* boot-arg panel_sleep (default: on for a DCS command-mode panel) */
+static bool panel_sleep_wanted;                 /* boot-arg panel_sleep (default 0) */
 static bool panel_asleep;                       /* sleep-in was sent and sleep-out has not been */
 static uint32_t fb_dark_wanted = 1;             /* boot-arg fb_dark (default 1) */
 static uint32_t dark_wakers_wanted = 1;         /* boot-arg dark_wakers (default 1) */
@@ -1040,8 +1040,11 @@ hakios_backlight_init(void)
 	if (PE_parse_boot_argn("bl_floor", &value, sizeof(value))) {
 		soft_floor = value > 256 ? 256 : value;
 	}
-	/* on by default for a DCS command-mode panel (davinci 2026-12-13: dark 1.52 -> 1.34 W, woke cleanly twice) */
-	panel_sleep_wanted = profile.backend == BL_DCS && !profile.video_mode;
+	/*
+	 * Off by default again (davinci 2026-12-13: dark 1.52 -> 1.34 W, but a lock and a press of the power key by hand
+	 * woke the panel at full brightness, then flashing until a brightness was set by hand)
+	 */
+	panel_sleep_wanted = false;
 	if (PE_parse_boot_argn("panel_sleep", &value, sizeof(value))) {
 		panel_sleep_wanted = value != 0;
 	}

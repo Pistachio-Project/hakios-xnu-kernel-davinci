@@ -34,6 +34,9 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
+extern Boolean MGGetBoolAnswer(CFStringRef key);
+extern CFTypeRef MGCopyAnswer(CFStringRef key);
+
 typedef signed char (*set_fn)(id, SEL, id, id);
 typedef id (*copy_fn)(id, SEL, id);
 
@@ -200,7 +203,12 @@ from_kernel(CFTypeRef key)
 		/* Darwin 27 asks before it lets the slider move: the kernel's backlight is the control (none: not hooked) */
 		return CFRetain(kCFBooleanTrue);
 	}
-	if (key_is(key, CFSTR("DisplayBrightnessAuto"))) {
+	if (key_is(key, CFSTR("ALSSupported")) || key_is(key, CFSTR("CBAutoBrightnessAvailable")) ||
+	    key_is(key, CFSTR("autoBrightnessAvailable")) || key_is(key, CFSTR("isALSSupported"))) {
+		/* the kernel has the light (the sensor DSP's ambient_light stream, drivers/board/backlight.c) and does the curve */
+		return CFRetain(kCFBooleanTrue);
+	}
+	if (key_is(key, CFSTR("DisplayBrightnessAuto")) || key_is(key, CFSTR("DisplayAutoBrightnessActive"))) {
 		if (!read_value("hw.backlight.auto", &value)) {
 			return NULL;
 		}
@@ -238,6 +246,49 @@ static id client_copy(id s, SEL c, id k) { return copy_property(CLIENT, s, c, k)
 static id server_copy(id s, SEL c, id k) { return copy_property(SERVER, s, c, k); }
 static const IMP set_imps[CLASSES] = { (IMP)client_set, (IMP)server_set };
 static const IMP copy_imps[CLASSES] = { (IMP)client_copy, (IMP)server_copy };
+
+/*
+ * Settings > Accessibility > Display & Text Size shows the Auto-Brightness switch only where MobileGestalt says
+ * "ambient-light-sensor" (AccessibilitySettings asks for it by that name). The device tree has no sensor node, so the
+ * answer was no. Where the kernel has a backlight (hw.backlight.backend not none) it is yes: the kernel feeds the
+ * light into the panel's curve itself, and the switch reaches it as DisplayBrightnessAuto (to_kernel).
+ * (not taken when the boot-arg bl_als_gestalt=0)
+ */
+static bool als_gestalt;
+
+static bool
+is_als_key(CFStringRef key)
+{
+	return key != NULL && CFStringCompare(key, CFSTR("ambient-light-sensor"), 0) == kCFCompareEqualTo;
+}
+
+static Boolean
+als_MGGetBoolAnswer(CFStringRef key)
+{
+	return (als_gestalt && is_als_key(key)) ? true : MGGetBoolAnswer(key);
+}
+
+static CFTypeRef
+als_MGCopyAnswer(CFStringRef key)
+{
+	CFTypeRef was;
+
+	if (!als_gestalt || !is_als_key(key)) {
+		return MGCopyAnswer(key);
+	}
+	was = MGCopyAnswer(key);
+	if (was != NULL) {
+		CFRelease(was);
+	}
+	return CFRetain(kCFBooleanTrue);
+}
+
+__attribute__((used)) static struct {
+	const void *ours, *theirs;
+} interposed[] __attribute__((section("__DATA,__interpose"))) = {
+	{ (const void *)als_MGGetBoolAnswer, (const void *)MGGetBoolAnswer },
+	{ (const void *)als_MGCopyAnswer, (const void *)MGCopyAnswer },
+};
 
 /* a method's type encoding without the offsets ("B32@0:8@16@24" -> "B@:@@") */
 static bool
@@ -320,7 +371,7 @@ image_loaded(const struct mach_header *header __attribute__((unused)))
 __attribute__((constructor)) static void
 brightness_init(void)
 {
-	char arguments[1024];
+	char arguments[1024] = "";
 	size_t size = sizeof(arguments);
 	int backend_ok;
 	char backend[16] = "?";
@@ -346,6 +397,7 @@ brightness_init(void)
 		say(line);
 		return;
 	}
+	als_gestalt = strstr(arguments, "bl_als_gestalt=0") == NULL;
 	for (int which = 0; which < CLASSES; which++) {
 		hook(which);
 	}
