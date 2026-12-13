@@ -190,6 +190,21 @@ d.update(SetupDone=True, SetupFinishedAllSteps=True, SetupVersion=99, ForceNoBud
          SetupState='SetupUsingAssistant', SetupLastExit=datetime.datetime(2026, 10, 1))
 plistlib.dump(d, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
 PY
+# The device's name (Settings > General > About > Name, Bluetooth, AirDrop, the Wi-Fi host name): setup writes it
+# into configd's preferences; without the file configd answers "localhost" (DEVICE_NAME= changes it)
+mkdir -p "$T/var/preferences/SystemConfiguration"
+python3 - "$T/var/preferences/SystemConfiguration/preferences.plist" "${DEVICE_NAME:-Mi 9T}" <<'PY'
+import plistlib, re, sys
+name = sys.argv[2]
+host = re.sub(r'[^A-Za-z0-9-]+', '-', name).strip('-') or 'iPhone'
+plistlib.dump({'System': {'System': {'ComputerName': name, 'ComputerNameEncoding': 0x08000100},
+                          'Network': {'HostNames': {'LocalHostName': host}}}},
+              open(sys.argv[1], 'wb'), fmt=plistlib.FMT_XML)
+PY
+# the same name for init (init/init.c device_name_preferences): a preferences.plist restored from an earlier boot (var_store, the
+# data volume) that has no ComputerName gets it at every boot, before any job; one that has a name (set in Settings) is not touched
+printf '%s\n' "${DEVICE_NAME:-Mi 9T}" > "$T/etc/device_name"
+printf 'd\t755\t0\t0\t/private/var/preferences/SystemConfiguration\n' >> "$T/etc/var.skel"
 printf 'd\t755\t0\t0\t/private/var/root/Library/Preferences/ByHost\nd\t755\t501\t501\t/private/var/mobile/Library/Preferences/ByHost\n' >> "$T/etc/var.skel"
 (cd "$T/var" && find . -type f | sed 's|^\./||' | sort) | while read -r f; do
 	case $f in mobile/*) owner=501 ;; *) owner=0 ;; esac

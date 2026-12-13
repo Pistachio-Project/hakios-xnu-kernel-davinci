@@ -1033,6 +1033,244 @@ boot_arg_preferences(void)
 	}
 }
 
+/*
+ * The device's name (Settings > General > About > Name, Bluetooth, AirDrop): configd's preferences hold it as
+ * System/System/ComputerName, and bluetoothd reads it once, at its start, so it has to be in the file before the
+ * first job runs. The file of an earlier boot (var_store, or the data volume) may have none -- the seed of the
+ * image is only what a new /private/var starts with -- and then the daemons say "localhost". Only a missing name
+ * is added: a name the user gave in Settings is never touched. etc/device_name of the image is the name (the
+ * build's DEVICE_NAME), "Mi 9T" without it; the boot argument device_name=0 leaves the file alone.
+ */
+#define PREFS_SC        "/private/var/preferences/SystemConfiguration/preferences.plist"
+#define PREFS_SC_MAX    65536
+
+static char *
+text_find(char *hay, const char *needle)
+{
+	size_t n = strlen(needle);
+
+	for (; *hay != 0; hay++) {
+		if (strncmp(hay, needle, n) == 0) {
+			return hay;
+		}
+	}
+	return NULL;
+}
+
+/* a plist's key at depth 1 of the dict whose content begins at DICT: where "<key>NAME</key>" is, or NULL */
+static char *
+plist_key_in_dict(char *dict, const char *key)
+{
+	int depth = 1;
+	size_t n = strlen(key);
+
+	for (char *p = dict; *p != 0; p++) {
+		if (*p != '<') {
+			continue;
+		}
+		if (strncmp(p, "<dict>", 6) == 0) {
+			depth++;
+		} else if (strncmp(p, "</dict>", 7) == 0) {
+			if (--depth == 0) {
+				return NULL;
+			}
+		} else if (depth == 1 && strncmp(p, key, n) == 0) {
+			return p;
+		}
+	}
+	return NULL;
+}
+
+/* after the "<dict>" that follows the key at KEY (whitespace between), or NULL (an empty "<dict/>", something else) */
+static char *
+plist_dict_after(char *key)
+{
+	char *p = text_find(key, "</key>");
+
+	if (p == NULL) {
+		return NULL;
+	}
+	p += 6;
+	while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+		p++;
+	}
+	return strncmp(p, "<dict>", 6) == 0 ? p + 6 : NULL;
+}
+
+/* TEXT into the string BUF (CAP bytes) at POS; 0 when it fits */
+static int
+text_insert(char *buf, size_t cap, char *pos, const char *text)
+{
+	size_t n = strlen(text), len = strlen(buf), at = (size_t)(pos - buf);
+
+	if (len + n + 1 > cap) {
+		return -1;
+	}
+	for (size_t i = len + 1; i > at; i--) {
+		buf[i - 1 + n] = buf[i - 1];
+	}
+	memcpy(pos, text, n);
+	return 0;
+}
+
+/* the end of the string DST (CAP bytes) gets S, ESCAPED for XML or not */
+static void
+text_put(char *dst, size_t cap, const char *s, int escaped)
+{
+	size_t n = strlen(dst);
+
+	for (; *s != 0 && n + 8 < cap; s++) {
+		const char *e = !escaped ? NULL : *s == '&' ? "&amp;" : *s == '<' ? "&lt;" : *s == '>' ? "&gt;" : NULL;
+
+		if (e != NULL) {
+			strcpy(dst + n, e);
+			n += strlen(e);
+		} else {
+			dst[n++] = *s;
+		}
+	}
+	dst[n] = 0;
+}
+
+static void
+device_name_preferences(void)
+{
+	static char buf[PREFS_SC_MAX], name[64], host[64], names[512], hosts[256], whole[1024];
+	const char *arg = boot_arg("device_name");
+	char *root, *outer, *dict, *inner;
+	struct stat big;
+	ssize_t len;
+	size_t h = 0;
+	int fit = 1;
+
+	if (arg != NULL && strcmp(arg, "0") == 0) {
+		return;
+	}
+	strcpy(name, "Mi 9T");
+	if (read_whole(in_image("/etc/device_name"), name, sizeof(name)) > 0) {
+		for (char *c = name; *c != 0; c++) {
+			if (*c == '\n' || *c == '\r') {
+				*c = 0;
+				break;
+			}
+		}
+	}
+	if (name[0] == 0) {
+		strcpy(name, "Mi 9T");
+	}
+	/* the host name: letters and digits, the rest a hyphen (as tools make it in root26-darwin.sh) */
+	for (const char *c = name; *c != 0 && h + 1 < sizeof(host); c++) {
+		if ((*c >= '0' && *c <= '9') || (*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z')) {
+			host[h++] = *c;
+		} else if (h > 0 && host[h - 1] != '-') {
+			host[h++] = '-';
+		}
+	}
+	while (h > 0 && host[h - 1] == '-') {
+		h--;
+	}
+	host[h] = 0;
+	if (h == 0) {
+		strcpy(host, "iPhone");
+	}
+	names[0] = 0;
+	text_put(names, sizeof(names), "<key>ComputerName</key><string>", 0);
+	text_put(names, sizeof(names), name, 1);
+	text_put(names, sizeof(names), "</string><key>ComputerNameEncoding</key><integer>134217984</integer>", 0);
+	hosts[0] = 0;
+	text_put(hosts, sizeof(hosts), "<key>Network</key><dict><key>HostNames</key><dict><key>LocalHostName</key><string>", 0);
+	text_put(hosts, sizeof(hosts), host, 1);
+	text_put(hosts, sizeof(hosts), "</string></dict></dict>", 0);
+
+	/* what the seed of the image has: System/System/ComputerName, System/Network/HostNames/LocalHostName */
+	whole[0] = 0;
+	text_put(whole, sizeof(whole), "<key>System</key><dict><key>System</key><dict>", 0);
+	text_put(whole, sizeof(whole), names, 0);
+	text_put(whole, sizeof(whole), "</dict>", 0);
+	text_put(whole, sizeof(whole), hosts, 0);
+	text_put(whole, sizeof(whole), "</dict>", 0);
+
+	/* a file too big for the buffer would be read cut short (read_whole): written back, configd's settings would be lost */
+	if (stat(PREFS_SC, &big) == 0 && big.st_size >= (off_t)sizeof(buf) - 1) {
+		printf("  device name: preferences.plist is too big to look into (%lld bytes): left alone\n", (long long)big.st_size);
+		return;
+	}
+	len = read_whole(PREFS_SC, buf, sizeof(buf));
+	root = len > 0 && strncmp(buf, "<?xml", 5) == 0 ? text_find(buf, "<plist") : NULL;
+	root = root != NULL ? text_find(root, "<dict>") : NULL;
+	if (len >= 0 && text_find(buf, "<key>ComputerName</key>") != NULL) {
+		printf("  device name: preferences.plist has its own, kept\n");
+		return;
+	}
+	/*
+	 * configd on iOS writes the file as a binary plist: the key is there as the ASCII string object 0x5c "ComputerName"
+	 * (0x5_: ASCII, length 12), with zero bytes before it that end text_find(). Without this look a name set in Settings
+	 * (or the one added here, once configd wrote it back) would be replaced at every boot.
+	 */
+	for (ssize_t i = 0; root == NULL && len >= 13 && i <= len - 13; i++) {
+		if (memcmp(buf + i, "\x5c" "ComputerName", 13) == 0) {
+			printf("  device name: preferences.plist (binary) has its own, kept\n");
+			return;
+		}
+	}
+	if (len < 0 || root == NULL) {
+		/* none (a new volume), or not XML (a binary plist: no text to merge into): ours; an old one is kept beside it */
+		static char fresh[1536];
+
+		fresh[0] = 0;
+		text_put(fresh, sizeof(fresh), "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>", 0);
+		text_put(fresh, sizeof(fresh), whole, 0);
+		text_put(fresh, sizeof(fresh), "</dict></plist>\n", 0);
+		if (len >= 0) {
+			rename(PREFS_SC, PREFS_SC ".noname");
+		}
+		if (put_preferences(PREFS_SC, fresh, strlen(fresh), 0644, 0, 0, "device name") == 0) {
+			printf("  device name: \"%s\" (a new preferences.plist%s)\n", name,
+			    len >= 0 ? "; the old one was not XML, kept as preferences.plist.noname" : "");
+		}
+		return;
+	}
+	root += 6;
+	outer = plist_key_in_dict(root, "<key>System</key>");
+	dict = outer != NULL ? plist_dict_after(outer) : NULL;
+	if (outer != NULL && dict == NULL) {
+		printf("  device name: preferences.plist has an empty or odd System: left alone\n");
+		return;
+	}
+	if (dict == NULL) {
+		/* no System at all */
+		fit = text_insert(buf, sizeof(buf), root, whole) == 0;
+	} else {
+		inner = plist_key_in_dict(dict, "<key>System</key>");
+		if (inner != NULL) {
+			char *d = plist_dict_after(inner);
+
+			fit = d != NULL && text_insert(buf, sizeof(buf), d, names) == 0;
+		} else {
+			char add[640];
+
+			add[0] = 0;
+			text_put(add, sizeof(add), "<key>System</key><dict>", 0);
+			text_put(add, sizeof(add), names, 0);
+			text_put(add, sizeof(add), "</dict>", 0);
+			fit = text_insert(buf, sizeof(buf), dict, add) == 0;
+		}
+		/* the host name too, when the file has none and System has no Network */
+		if (fit && text_find(buf, "<key>LocalHostName</key>") == NULL && plist_key_in_dict(dict, "<key>Network</key>") == NULL) {
+			fit = text_insert(buf, sizeof(buf), dict, hosts) == 0;
+		}
+	}
+	if (!fit) {
+		printf("  device name: preferences.plist could not be merged (too big or odd): left alone\n");
+		return;
+	}
+	if (put_preferences(PREFS_SC, buf, strlen(buf), 0644, 0, 0, "device name") == 0) {
+		printf("  device name: \"%s\" added to preferences.plist (it had none)\n", name);
+	} else {
+		printf("  device name: preferences.plist: %s\n", strerror(errno));
+	}
+}
+
 #define EPOCH_2100      4102444800L     /* 1 January 2100, in seconds since 1970 */
 
 /*
@@ -2904,6 +3142,7 @@ main(int argc, char **argv, char **envp)
 	forget_old_modulation();
 	launchd_jobs_off();
 	boot_arg_preferences();
+	device_name_preferences();
 	test_files();
 	test_writable();
 	test_memory();
