@@ -450,10 +450,20 @@ gpu_draws(void)
  * Such views have a switch, the user default BSUIVibrancyEffectViewDisabled: with it they show
  * their content as it is drawn, the clock in plain white. It is set for this run of SpringBoard
  * alone (nothing is written), and only where the software renderer draws.
+ *
+ * gpu_draws() asks about OpenGL ES (libhakios-gl), not about the Metal device the window server has on the phone, so
+ * there it says no and the clock was plain. Boot-arg clock_vibrancy=1 leaves the views as iOS has them (the vibrant
+ * clock and the toned-down wallpaper, drawn by the window server's Metal); default off (plain white, as before).
  */
+static bool boot_arg_is_set(const char *word);
+
 static void
 plain_vibrancy(void)
 {
+	if (boot_arg_is_set("clock_vibrancy=1")) {
+		say("hakios: SpringBoard: clock_vibrancy=1, vibrant views left as iOS draws them\n");
+		return;
+	}
 	if (gpu_draws()) {
 		return;
 	}
