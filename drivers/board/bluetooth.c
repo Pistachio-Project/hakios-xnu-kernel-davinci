@@ -35,6 +35,8 @@
  * calibration: the chip's firmware files are read from the RAM disks.
  */
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
+#include <libkern/OSAtomic.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
@@ -535,6 +537,83 @@ extern volatile uint32_t hakios_screen_dark;    /* backlight.c */
 static uint64_t rx_grow_after;
 static uint32_t bt_idle_on = 1, bt_idle_dark_ms = 50;
 
+/*
+ * The idle wait on the engine's interrupt (boot-arg bt_wcn_irq, default 1; 0 keeps the sleeps above). The engine's own SPI (the vendor
+ * DT's qupv3_se3_4uart: interrupts-extended = <&pdc GIC_SPI 604 0>, the second entry TLMM 41 its RX wake) is attached at the handover. It is
+ * enabled (S_IRQ_EN: RX_FIFO_LAST, which the stale timer raises after the last byte of a burst, and RX_FIFO_WATERMARK) only while
+ * a first-byte wait sleeps; the handler switches it off again and wakes the waiter, so the level line never storms. The status is cleared before
+ * the enable and the FIFO looked at after the wait is set up: no byte is lost between. The wait's end is the caller's deadline (5 ms
+ * while the link is busy; board/bt_host.c asks for bt_host_idle_ms, 100, after some 200 ms of quiet) and the backstop: an interrupt that
+ * never comes leaves a 100 ms poll. bt_host's kick (a packet of bluetoothd's to send) ends it as well.
+ */
+#define BT_IRQ_SPI              604u            /* GIC SPI (intid 636) */
+#define BT_IRQ_BITS             ((1u << 26) | (1u << 27))
+/*
+ * SE_IRQ_EN (0xe1c): which of the engine's sources reach its line -- bit 0 DMA RX, 1 DMA TX, 2 the main sequencer (M), 3 the secondary
+ * (S, the receiver). uart_init() routes all four (0xf), with M_IRQ_EN 0x7fc0007f: every transmit's M_CMD_DONE would then raise the
+ * level line, which this handler does not clear (transmit() polls and clears it), and the line would storm (review, 2026-12-13).
+ * Only S is routed while the interrupt is attached; the status registers latch whatever the routing (transmit()'s polling is unchanged).
+ */
+#define BT_IRQ_ROUTE_S          0x8u
+extern void (*bt_host_kick)(void);
+extern volatile uint32_t bt_host_kicked;
+extern uint32_t bt_host_idle_ms;
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_detach(uint32_t intid);
+static bool irq_on, irq_wait;                   /* attached; the first-byte wait may sleep on it */
+static uint32_t irq_hits, irq_waits, irq_timeouts, irq_kicks;
+static uint64_t irq_said_us;
+static int irq_event;
+
+static void
+rx_irq_handler(__unused void *context, __unused uint32_t intid)
+{
+	wr(SE(0x644), 0);
+	wr(SE(0xe1c), BT_IRQ_ROUTE_S);  /* (one shot even after a uart_init() of a baud change: M and DMA off the line again) */
+	wr(SE(0x648), BT_IRQ_BITS);
+	(void)OSIncrementAtomic((volatile SInt32 *)&irq_hits);
+	thread_wakeup((event_t)&irq_event);
+}
+
+static void
+rx_kick(void)
+{
+	thread_wakeup((event_t)&irq_event);
+}
+
+/* sleep until a byte comes (its interrupt) or DEADLINE or a kick */
+static void
+rx_irq_block(uint64_t deadline)
+{
+	uint64_t now = now_us();
+	if (now >= deadline) {
+		return;
+	}
+	irq_waits++;
+	wr(SE(0xe1c), BT_IRQ_ROUTE_S);
+	wr(SE(0x648), BT_IRQ_BITS);
+	assert_wait_timeout((event_t)&irq_event, THREAD_UNINT, (uint32_t)(deadline - now), NSEC_PER_USEC);
+	wr(SE(0x644), BT_IRQ_BITS);
+	if ((rd(SE(0x804)) & 0x1ffffff) || bt_host_kicked) {
+		wr(SE(0x644), 0);
+		clear_wait(current_thread(), THREAD_AWAKENED);
+		return;
+	}
+	if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
+		irq_timeouts++;
+	}
+	wr(SE(0x644), 0);
+	if (bt_host_kicked) {
+		irq_kicks++;
+	}
+	now = now_us();
+	if (now - irq_said_us >= 5000000ull) {
+		irq_said_us = now;
+		hakios_say("bt-wcn: irq: SPI %u %u interrupts taken, %u waits, %u backstop timeouts, %u kicks\n", BT_IRQ_SPI, irq_hits, irq_waits,
+		    irq_timeouts, irq_kicks);
+	}
+}
+
 /* A byte from the controller: one the FIFO's last word still holds, else one that comes before DEADLINE (a clock in
  * microseconds; the tries left are a backstop for a clock that does not move). */
 static bool
@@ -589,6 +668,13 @@ receive_byte(uint8_t *byte, uint64_t deadline)
 			unsigned cap = (hakios_screen_dark != 0 ? bt_idle_dark_ms : 10) * 1000;
 
 			rx_poll_us = rx_poll_us * 2 > cap ? (rx_poll_us > cap ? rx_poll_us : cap) : rx_poll_us * 2;
+		}
+		if (irq_wait && irq_on) {
+			if (bt_host_kicked) {
+				return false;           /* (bluetoothd's packet waits for carry: rx_irq_block() would return at once, a spin to the deadline) */
+			}
+			rx_irq_block(deadline);
+			continue;
 		}
 		waitus(rx_poll_us);
 	}
@@ -2039,11 +2125,16 @@ bridge_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
 		}
 		rx_poll_us = BRIDGE_IDLE_POLL_US;
 		rx_grow_after = bt_idle_on != 0 ? now_us() + 20000 : 0;
+		irq_wait = irq_on;
 		first = receive_byte(&h4[0], deadline);
+		irq_wait = false;
 		rx_grow_after = 0;
 		rx_poll_us = 100;
 		if (!first) {
 			/* (an RX error comes back at once, not at the deadline: waited out here, so that the caller's loop does not spin on it) */
+			if (irq_on && bt_host_kicked) {
+				break;                  /* (bluetoothd has a packet for carry to send) */
+			}
 			if (now_us() < deadline) {
 				waitus(BRIDGE_IDLE_POLL_US);
 				continue;
@@ -2126,6 +2217,24 @@ handover(void)
 	tx_lost = false;
 	rx_left = 0;
 	handed = true;
+	{
+		uint32_t want = 1;
+
+		PE_parse_boot_argn("bt_wcn_irq", &want, sizeof(want));
+		if (want != 0) {
+			wr(SE(0x644), 0);
+			wr(SE(0xe1c), BT_IRQ_ROUTE_S);
+			if (gic_v3_spi_attach(BT_IRQ_SPI + 32, false, rx_irq_handler, NULL) == KERN_SUCCESS) {
+				irq_on = true;
+				bt_host_kick = rx_kick;
+				bt_host_idle_ms = 100;
+				hakios_say("bt-wcn: irq: the UART's SPI %u (intid %u) wakes the receive wait; backstop 5 ms busy, %u ms idle\n", BT_IRQ_SPI,
+				    BT_IRQ_SPI + 32, bt_host_idle_ms);
+			} else {
+				hakios_say("bt-wcn: irq: SPI %u could not be attached: the receive wait stays a poll\n", BT_IRQ_SPI);
+			}
+		}
+	}
 	for (unsigned tries = 0; tries < 120 && error == EAGAIN && !stopping; tries++) {
 		if (tries > 0) {
 			waitms(1000);
@@ -2134,6 +2243,12 @@ handover(void)
 	}
 	if (error != 0) {
 		handed = false;
+		if (irq_on) {
+			irq_on = false;
+			bt_host_kick = NULL;
+			bt_host_idle_ms = 5;
+			gic_v3_spi_detach(BT_IRQ_SPI + 32);
+		}
 		hakios_say("bt-wcn: handed to Darwin: NOT: board_bt_start says %d\n", error);
 		return false;
 	}
@@ -2233,6 +2348,9 @@ summary(void)
 	if (handed) {
 		hakios_say("bt-wcn: the controller is Darwin's from here on (%u packets sent, %u received so far, %u resyncs)\n", sent_packets, received_packets,
 		    resyncs);
+		if (irq_on) {
+			hakios_say("bt-wcn: irq: %u interrupts taken, %u waits, %u backstop timeouts, %u kicks\n", irq_hits, irq_waits, irq_timeouts, irq_kicks);
+		}
 	}
 	if (stopped_at != NULL) {
 		hakios_say("bt-wcn: stopped at: %s\n", stopped_at);
@@ -2469,6 +2587,8 @@ hakios_bluetooth_init(void)
 	 * firmware (the configuration changed in RAM for 115200 baud) and writes its address. At levels up to 3 all is powered down and put
 	 * back before the run ends; 4 does what 3 does and then hands the controller, left powered, to Darwin's bluetoothd (board/bt_host.c:
 	 * the service "bluetooth" with the address the chip has, the kernel control com.apple.uart.sk.bluetooth, a Skywalk channel). The Mi 9T's WCN3990 only.
+	 * bt_wcn_irq=0 (default 1): after the handover the idle wait for the controller's first byte sleeps on the UART engine's interrupt (SPI 604)
+	 * in place of the 1 ms to 50 ms polling sleeps, with a 5 ms (busy) or 100 ms (idle) backstop; "bt-wcn: irq:" lines every 5 s say how many interrupts came.
 	 * bt_wcn_scan=SECONDS at level 2, 3 or 4, after the chip's ROM or firmware answered: listen that long (30 at most) to LE advertisements
 	 * and then to a classic inquiry, and log the addresses and signal strengths heard (default 0: no scan).
 	 * bt_wcn_nvm=N how the chip's configuration file is treated at level 3: 0 (default) changes baud rate, in-band sleep and software

@@ -190,6 +190,26 @@ pipe_slot_init(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unus
 static void pipe_slot_fini(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_ring_t r,
     __unused channel_slot_t s, __unused uint32_t index) { }
 
+/*
+ * A controller driver whose receive wait ends early (on its UART's interrupt) sets bt_host_kick, and bt_host_idle_ms to
+ * the longest wait it can bear while the link is idle: bluetoothd's packets reach the controller only from carry, so
+ * carry is woken (bt_host_kick) when one is put into the line, and bt_host_kicked, set before that wake and cleared by
+ * carry before it takes the line, lets the driver see a put that came between the take and its wait (no wake is lost).
+ * Without them (the UART driver of bt_uart.c) the wait stays 5 ms.
+ */
+void (*bt_host_kick)(void);
+volatile uint32_t bt_host_kicked;
+uint32_t bt_host_idle_ms = 5;
+
+static void
+tx_kick(void)
+{
+	bt_host_kicked = 1;
+	if (bt_host_kick != NULL) {
+		bt_host_kick();
+	}
+}
+
 /* bytes bluetoothd wrote into the line for the controller; false when there is no room for them (they are dropped) */
 static bool
 tx_put_locked(const uint8_t *bytes, size_t length)
@@ -198,6 +218,7 @@ tx_put_locked(const uint8_t *bytes, size_t length)
 		tx_dropped += (uint32_t)length;
 		return false;
 	}
+	tx_kick();
 	return true;
 }
 
@@ -493,6 +514,7 @@ control_send(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context, mb
 		for (mbuf_t part = m; part != NULL; part = mbuf_next(part)) {
 			(void)bt_line_put(&tx_line, mbuf_data(part), (unsigned)mbuf_len(part));
 		}
+		tx_kick();
 	}
 	lck_mtx_unlock(&bt_host_lock);
 	mbuf_freem(m);
@@ -668,9 +690,13 @@ static uint8_t to_controller[BT_H4_MOST], from_controller[BT_H4_MOST], answer[30
 static void
 carry(__unused void *parameter, __unused wait_result_t result)
 {
+	unsigned idle_rounds = 0;                       /* receives in a row that brought nothing, nothing sent between */
+
 	for (;;) {
 		int length;
+		unsigned wait_ms = 5;
 
+		bt_host_kicked = 0;
 		/* what bluetoothd wrote: whole packets, to the controller or answered here */
 		for (;;) {
 			unsigned have;
@@ -692,6 +718,7 @@ carry(__unused void *parameter, __unused wait_result_t result)
 			if (n <= 0) {
 				break;
 			}
+			idle_rounds = 0;
 			if ((length = (int)bt_answer_here(to_controller, (unsigned)n, quirks, answer, sizeof(answer))) > 0) {
 				answered_here++;
 				/* the first 64 always, every command of a shape (opcode and parameters) not seen yet, an exact repeat
@@ -718,12 +745,19 @@ carry(__unused void *parameter, __unused wait_result_t result)
 		 * packets are not kept waiting: an LE scan in a busy place has the controller send reports back to back, and a
 		 * command to stop it would wait behind them */
 		length = 0;
-		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller), 5)) > 0; k++) {
+		if (idle_rounds >= 40 && bt_host_idle_ms > 5) {
+			wait_ms = bt_host_idle_ms;      /* (some 200 ms without a packet either way: a long wait, ended by the controller's interrupt or a kick) */
+		}
+		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller), wait_ms)) > 0; k++) {
 			received++;
+			idle_rounds = 0;
 			if ((length = (int)bt_rewrite(from_controller, (unsigned)length, quirks)) > 0) {
 				bt_trace_packet("from", from_controller, (unsigned)length);
 				deliver(from_controller, (unsigned)length);
 			}
+		}
+		if (length == 0 && idle_rounds < 1000000) {
+			idle_rounds++;
 		}
 		if (length < 0) {
 			/* a controller that fails at once (stopped, or out of step) would have this loop spin: wait a little */
