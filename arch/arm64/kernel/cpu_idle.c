@@ -9,6 +9,7 @@
 #include <kern/cpu_number.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <kern/simple_lock.h>
 #include <kern/misc_protos.h>
 #include <string.h>
 #include <machine/atomic.h>
@@ -70,15 +71,34 @@ hakios_cpu_cluster(int cpu)
  *    domain: "use-broadcast-timer"): the boot processor, which never suspends, looks every PM_WATCH_MS at the cores that are
  *    down past their deadline, wakes them with an interrupt and counts it; PM_LOST_LIMIT of those in a row and the deep states
  *    are off for good (the line says "TIMER LOST");
+ *  - the core's own timer does not survive the power-down, so before a core goes down its wake-up time (the deadline less the
+ *    state's exit latency) goes to a BROADCAST timer: frame 0 of the SoC's memory-mapped architected timer (DTS
+ *    timer@0x17c20000 "arm,armv7-timer-mem", frame@0x17c21000, physical-timer SPI 8 = INTID 40, the frame Linux uses for
+ *    its broadcast), in the always-on domain. Its one comparator holds the earliest wake-up of every core that is down; its
+ *    SPI is routed to the boot processor (which never suspends), whose handler sends the due cores an SGI (gic_v3_irq_signal)
+ *    and re-arms for the next. Only the frame's non-secure physical timer registers (CNTP_CVAL, CNTP_CTL) are written, and
+ *    only when CNTTIDR says the frame exists and CNTACR0 grants read-counter and write-physical-timer access to us;
+ *    otherwise the deep states stay as they were and the watch below finds what is lost;
  *  - the boot processor itself never goes deeper than WFI (it keeps the loader's return path and that watch).
  * Every 5 s a line "pm: idle": for each core the share of the time it spent in each state, the entries, how many came back
- * through the reset vector, how many were refused or came back at once.
+ * through the reset vector, how many were refused or came back at once, and a line "pm: idle: broadcast": how often the
+ * broadcast timer fired, how many cores it woke, how many wakes came more than PM_LATE_US past the deadline, the worst.
  */
 #define PM_STATES       4               /* 0 WFI, 1 pc, 2 rail-pc, 3 rail-pc with the cluster's l3-pc */
 #define PM_REFUSALS     3
 #define PM_WATCH_MS     4
 #define PM_SLACK_US     8000            /* how long past its deadline a down core is given before it is woken by hand */
 #define PM_LOST_LIMIT   5
+#define PM_LATE_US      2000            /* a wake this far past the deadline counts as late */
+#define PM_BC_CTL       0x17c20000ull   /* CNTCTLBase of the memory-mapped timer */
+#define PM_BC_FRAME     0x17c21000ull   /* CNTBase0 */
+#define PM_BC_SPI       40u             /* 32 + SPI 8: frame 0's physical timer */
+#define PM_BC_CNTTIDR   0x08
+#define PM_BC_CNTACR0   0x40
+#define PM_BC_CNTPCT    0x00
+#define PM_BC_CNTFRQ    0x10
+#define PM_BC_CVAL      0x20
+#define PM_BC_CTLREG    0x2c
 #define PM_REPORT_S     5
 #define PM_TYPE_POWER_DOWN      (1u << 30)
 #define PM_AFFINITY_SHIFT       24
@@ -99,7 +119,10 @@ static const char *const pm_state_names[PM_STATES] = { "wfi", "pc", "rail", "clu
 static struct pm_cpu {
 	volatile uint32_t state;        /* the state the core is in now (0: running or in WFI) */
 	volatile uint64_t deadline;     /* the next timer when it went down, UINT64_MAX: none */
+	volatile uint64_t wake_at;      /* when the broadcast timer is to wake it (deadline - exit latency), UINT64_MAX: none */
 	uint64_t entered_at;
+	uint64_t max_late_ticks;
+	uint32_t late, bwakes;
 	uint64_t ticks[PM_STATES];      /* all the time spent in each state (the report takes the difference) */
 	uint32_t entries[PM_STATES];
 	uint32_t resets, quick, refused, kicks, wakes;
@@ -114,7 +137,17 @@ static uint32_t pm_mode;                        /* boot-arg pm_idle */
 static volatile bool pm_ready, pm_broken;
 static uint64_t pm_ticks_per_us_x16;            /* (not 0 once ready) */
 
+/* the broadcast timer (frame 0 of the memory-mapped architected timer) */
+static volatile uint8_t *pm_bc_base;            /* CNTBase0; NULL: no broadcast timer */
+static int64_t pm_bc_off;                       /* frame counter - mach_absolute_time() */
+static uint64_t pm_bc_next = UINT64_MAX;        /* what the comparator is armed for (under pm_bc_lock) */
+static uint32_t pm_bc_fires;
+static simple_lock_data_t pm_bc_lock;
+
 extern void gic_v3_irq_signal(uint32_t phys_id);
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern bool gic_v3_spi_route_cpu(uint32_t intid, int cpu);
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void pe_init_fiq(void);
 extern int64_t psci_smp_suspend(uint32_t power_state, uint64_t entry, uint64_t context);
 extern int64_t psci_smp_feature(uint32_t function);
@@ -141,6 +174,11 @@ pm_account(struct pm_cpu *c, uint64_t now)
 	uint64_t spent = now - c->entered_at;
 	uint32_t state = c->state;
 
+	if (state != 0 && c->deadline != UINT64_MAX && now > c->deadline + pm_us_to_ticks(PM_LATE_US)) {
+		c->late++;
+		c->max_late_ticks = MAX(c->max_late_ticks, now - c->deadline);
+	}
+	c->wake_at = UINT64_MAX;
 	c->ticks[state] += spent;
 	if (state != 0 || spent != 0) {
 		uint64_t ns;
@@ -151,6 +189,101 @@ pm_account(struct pm_cpu *c, uint64_t now)
 	c->state = 0;
 	c->deadline = UINT64_MAX;
 	c->entered_at = now;
+}
+
+static inline void
+pm_bc_program(uint64_t at)      /* (pm_bc_lock held) */
+{
+	*(volatile uint64_t *)(pm_bc_base + PM_BC_CVAL) = (uint64_t)((int64_t)at + pm_bc_off);
+	*(volatile uint32_t *)(pm_bc_base + PM_BC_CTLREG) = 1;  /* enabled, not masked */
+	pm_bc_next = at;
+}
+
+/* A core about to go down: the comparator is to fire no later than its wake-up time. */
+static void
+pm_bc_arm(uint64_t wake_at)
+{
+	if (pm_bc_base == NULL || wake_at == UINT64_MAX) {
+		return;
+	}
+	simple_lock(&pm_bc_lock, LCK_GRP_NULL);
+	if (wake_at < pm_bc_next) {
+		pm_bc_program(wake_at);
+	}
+	simple_unlock(&pm_bc_lock);
+}
+
+/* The broadcast SPI, on the boot processor: wakes the cores that are due with an SGI, arms for the next. */
+static void
+pm_bc_fire(void *context __unused, uint32_t intid __unused)
+{
+	uint64_t now = mach_absolute_time(), next = UINT64_MAX;
+
+	simple_lock(&pm_bc_lock, LCK_GRP_NULL);
+	*(volatile uint32_t *)(pm_bc_base + PM_BC_CTLREG) = 0;  /* (the line is level: quiet the source first) */
+	pm_bc_fires++;
+	for (int cpu = 0; cpu <= ml_get_max_cpu_number(); cpu++) {
+		struct pm_cpu *c = &pm_cpu[cpu];
+		uint64_t wa = c->wake_at;
+
+		if (c->state == 0 || wa == UINT64_MAX || cpu_datap(cpu) == NULL) {
+			continue;
+		}
+		if (wa <= now + pm_us_to_ticks(30)) {
+			c->wake_at = UINT64_MAX;
+			c->bwakes++;
+			gic_v3_irq_signal(cpu_datap(cpu)->cpu_phys_id);
+		} else if (wa < next) {
+			next = wa;
+		}
+	}
+	pm_bc_next = UINT64_MAX;
+	if (next != UINT64_MAX) {
+		pm_bc_program(next);
+	}
+	simple_unlock(&pm_bc_lock);
+}
+
+/* From init: finds out whether the frame is ours to use, and takes its SPI. */
+static void
+pm_bc_init(void)
+{
+	volatile uint8_t *ctl, *frame;
+	uint32_t tidr, acr, freq;
+	uint64_t t0, pct, t1;
+
+	simple_lock_init(&pm_bc_lock, 0);
+	if ((ctl = (volatile uint8_t *)ml_io_map((vm_offset_t)PM_BC_CTL, 0x1000)) == NULL ||
+	    (frame = (volatile uint8_t *)ml_io_map((vm_offset_t)PM_BC_FRAME, 0x1000)) == NULL) {
+		pm_say("pm: idle: broadcast timer: cannot map the frame\n");
+		return;
+	}
+	tidr = *(volatile uint32_t *)(ctl + PM_BC_CNTTIDR);
+	acr = *(volatile uint32_t *)(ctl + PM_BC_CNTACR0);
+	if ((tidr & 1) == 0 || (acr & 0x21) != 0x21) {          /* frame 0 exists; RPCT (bit 0) and RWPT (bit 5) */
+		pm_say("pm: idle: broadcast timer: frame 0 not usable (CNTTIDR %#x, CNTACR0 %#x)\n", tidr, acr);
+		return;
+	}
+	freq = *(volatile uint32_t *)(frame + PM_BC_CNTFRQ);
+	if (freq != 0 && freq != gPEClockFrequencyInfo.timebase_frequency_hz) {
+		pm_say("pm: idle: broadcast timer: frame runs at %u Hz, the kernel's counter at %u\n", freq,
+		    (unsigned)gPEClockFrequencyInfo.timebase_frequency_hz);
+		return;
+	}
+	t0 = mach_absolute_time();
+	pct = *(volatile uint64_t *)(frame + PM_BC_CNTPCT);
+	t1 = mach_absolute_time();
+	pm_bc_off = (int64_t)pct - (int64_t)((t0 + t1) / 2);
+	*(volatile uint32_t *)(frame + PM_BC_CTLREG) = 0;
+	pm_bc_base = frame;
+	if (gic_v3_spi_attach(PM_BC_SPI, false, pm_bc_fire, NULL) != KERN_SUCCESS ||
+	    !gic_v3_spi_route_cpu(PM_BC_SPI, master_processor->cpu_id)) {
+		pm_bc_base = NULL;
+		pm_say("pm: idle: broadcast timer: SPI %u not attached\n", PM_BC_SPI);
+		return;
+	}
+	pm_say("pm: idle: broadcast timer: frame 0 at %#llx (CNTTIDR %#x, CNTACR0 %#x), SPI %u routed to cpu %d, counter offset %lld ticks\n",
+	    PM_BC_FRAME, tidr, acr, PM_BC_SPI, master_processor->cpu_id, (long long)pm_bc_off);
 }
 
 /*
@@ -217,7 +350,9 @@ hakios_idle_enter(cpu_data_t *cdp)
 		c->entries[want]++;
 		CleanPoC_DcacheRegion((vm_offset_t)cdp, sizeof(cpu_data_t));    /* (what the reset vector reads with the MMU off) */
 		__builtin_arm_dsb(DSB_SY);
+		c->wake_at = c->deadline == UINT64_MAX ? UINT64_MAX : c->deadline - pm_us_to_ticks(lv->exit_us);
 		c->state = want;
+		pm_bc_arm(c->wake_at);
 		status = psci_smp_suspend(power_state, ml_static_vtop((vm_offset_t)&LowResetVectorBase), 0);
 		/* here only when the core did not lose its context: an interrupt was pending, or the firmware said no */
 		now = mach_absolute_time();
@@ -259,7 +394,8 @@ pm_report(uint64_t *last_ticks, uint32_t *last_entries, uint64_t span)
 {
 	char line[420];
 	size_t at = 0;
-	uint32_t resets = 0, quick = 0, refused = 0, kicks = 0;
+	uint32_t resets = 0, quick = 0, refused = 0, kicks = 0, bwakes = 0, late = 0;
+	uint64_t max_late = 0;
 
 	for (int cpu = 0; cpu <= ml_get_max_cpu_number() && at < sizeof(line) - 90; cpu++) {
 		struct pm_cpu *c = &pm_cpu[cpu];
@@ -282,9 +418,15 @@ pm_report(uint64_t *last_ticks, uint32_t *last_entries, uint64_t span)
 		quick += c->quick;
 		refused += c->refused;
 		kicks += c->kicks;
+		bwakes += c->bwakes;
+		late += c->late;
+		max_late = MAX(max_late, c->max_late_ticks);
 	}
 	pm_say("pm: idle (mode %u, share of %us / entries):%s; resumed from reset %u, came back at once %u, refused %u, woken by hand %u%s\n",
 	    pm_mode, PM_REPORT_S, line, resets, quick, refused, kicks, pm_broken ? " TIMER LOST: deep states off" : "");
+	pm_say("pm: idle: broadcast: %s, fired %u, cores woken by it %u, late wakes (> %u us past the deadline) %u, worst %llu us\n",
+	    pm_bc_base != NULL ? "frame 0 armed" : "NO broadcast timer", pm_bc_fires, bwakes, PM_LATE_US, late,
+	    max_late * 16 / pm_ticks_per_us_x16);
 }
 
 static void
@@ -366,9 +508,11 @@ hakios_pm_idle_init(void)
 
 		pm_cpu[i].group = g == 1 ? 1 : 0;
 		pm_cpu[i].deadline = UINT64_MAX;
+		pm_cpu[i].wake_at = UINT64_MAX;
 		pm_cpu[i].ewma_ns = 0;      /* (a core that has not waited yet: WFI until it has) */
 	}
 	pm_mode = mode;
+	pm_bc_init();
 	if (kernel_thread_start(pm_watch_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "pm-idle");
 		thread_deallocate(thread);
