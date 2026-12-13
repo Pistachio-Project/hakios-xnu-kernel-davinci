@@ -90,6 +90,9 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-flash.dylib -framework Core
 $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"
 # the brightness slider and Auto-Brightness to the kernel's hw.backlight (any device: components/brightness/inject_brightness.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib -framework CoreFoundation -lobjc -Wl,-undefined,dynamic_lookup -o "$O/libhakios-brightness.dylib" "$RN/../components/brightness/inject_brightness.c"
+# Settings > Bluetooth: a failure alert that nobody saw no longer makes Settings ignore the pairing request
+# (components/bluetooth/inject_btpair.c; boot-arg bt_pair=0 leaves everything alone)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-btpair.dylib -lobjc -Wl,-undefined,dynamic_lookup -o "$O/libhakios-btpair.dylib" "$RN/../components/bluetooth/inject_btpair.c"
 # UIKit's feedback generators answered on the motor (components/haptic/inject_haptic.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-haptic.dylib -lobjc -o "$O/libhakios-haptic.dylib" "$RN/../components/haptic/inject_haptic.c"
 # chronod held until backboardd's window server answers other processes' display queries (components/display/inject_chronod.c)
