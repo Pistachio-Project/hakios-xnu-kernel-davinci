@@ -41,6 +41,7 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
+extern "C" int hakios_surface_drawn_event;      /* MiniIOMobileFramebuffer.cpp */
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 #include <sys/systm.h>
 
@@ -439,6 +440,11 @@ gpuRefusalSaid(void)
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
 #define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
 #define GPU_IRQ_BACKSTOP_US     2000            /* with the core's interrupt: a look anyway this often, should one be lost */
+/* Boot-arg gpu_backstop_us=N (default GPU_IRQ_BACKSTOP_US, 2000): with gpu_wait=1 and the core's interrupt on, how long a fence wait sleeps
+ * before it looks anyway. Since 1a1f379a (2026-12-11) this was MIN(2000, the poll interval) = 200 us, so every wait for the GPU, the
+ * presenter's included, woke every 200 us although the interrupt wakes it (155412: the presenter ran 4,100-5,200 times per 5 s, 250-400
+ * GPU waits of 7-13 ms each per 5 s). gpu_backstop_us=200: as in that run (the A/B). */
+static TUNABLE(uint32_t, gGPUBackstopUs, "gpu_backstop_us", GPU_IRQ_BACKSTOP_US);
 #define GPU_PUSH_AGAIN_MS       16              /* a surface is pushed out of the cache again for a submission this long after the last (4 ms was 8 MB a submission, 2.4 GB/s on the home screen; 100 ms left a writer that does not say so stale for a tenth of a second, black or old blocks that flicker: one frame) */
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
@@ -772,7 +778,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 		} else {
 			/* asleep: the wait is put down first and the core looked at again, so that an interrupt in between is not lost */
 			assert_wait_timeout((event_t) &gGPUFenceEvents[fence % GPU_FENCE_EVENTS], THREAD_UNINT, (gGPUWaitMode == 1 && hakios_gpu_irq_on()) ?
-			    MIN((uint32_t)GPU_IRQ_BACKSTOP_US, askUs) : askUs, NSEC_PER_USEC);
+			    (gGPUBackstopUs > askUs ? gGPUBackstopUs : askUs) : askUs, NSEC_PER_USEC);
 			if (hakios_gpu_done(fence)) {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			} else {
@@ -2414,6 +2420,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			if (b->surface != NULL && ((flags & (MSM_SUBMIT_BO_WRITE | GPU_SUBMIT_BO_TRACK)) != 0 ||
 			    (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
 				b->surface->drawn = request->fence;
+				thread_wakeup((event_t) &hakios_surface_drawn_event);   /* (fb_evwait: the presenter's stale-surface wait) */
 			}
 		}
 	}

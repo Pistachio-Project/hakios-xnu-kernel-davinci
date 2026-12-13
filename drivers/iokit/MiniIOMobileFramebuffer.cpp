@@ -235,6 +235,12 @@ static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
  * pollFlipSettle, which settles a pending flip from the submit path, has no equivalent here: this driver holds shownReading only
  * while it draws, and the scan-out flip settles through hakios_display_scanout_settle.) */
 static TUNABLE(uint32_t, gFlipSettle, "flip_settle", 1);
+/* boot-arg fb_evwait (default 1): the stale-surface wait of show() (flip_settle's 200 us poll) sleeps on an event that the GPU submit path
+ * (BoardGPU.cpp, where a surface gets its new `drawn`) wakes, with SWAP_NEW_MS as the only timer: the presenter runs when the surface is
+ * named, not every 200 us. That wait is rare: 0 stale swaps in every 5 s line of runs 133349/150152/155412/161112, so the presenter's
+ * ~1 kHz of wakes there were not this but gpuWait()'s 200 us backstop (BoardGPU.cpp, gpu_backstop_us). fb_evwait=0: the polls as before. */
+static TUNABLE(uint32_t, gFbEvWait, "fb_evwait", 1);
+extern "C" { int hakios_surface_drawn_event; }
 static TUNABLE(uint32_t, gSwapWait, "fb_swapwait", 0);
 #define SWAPWAIT_MS     20
 static inline unsigned
@@ -2737,7 +2743,26 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		if (slot < SHOWN_SLOTS && fShown[slot].drawn == s->drawn && s->drawn != 0) {
 			uint64_t waited = 0;
 
-			if (gFlipSettle != 0) {
+			if (gFbEvWait != 0) {
+				/* fb_evwait: asleep until the submit path names the surface again (the wait is put down before the look, so no wake is lost) */
+				uint64_t limit;
+
+				nanoseconds_to_absolutetime(SWAP_NEW_MS * NSEC_PER_MSEC, &limit);
+				limit += mach_absolute_time();
+				while (*(volatile uint32_t *) &s->drawn == fShown[slot].drawn) {
+					wait_result_t wr;
+
+					assert_wait_deadline((event_t) &hakios_surface_drawn_event, THREAD_UNINT, limit);
+					if (*(volatile uint32_t *) &s->drawn != fShown[slot].drawn) {
+						clear_wait(current_thread(), THREAD_AWAKENED);
+						break;
+					}
+					wr = thread_block(THREAD_CONTINUE_NULL);
+					if (wr == THREAD_TIMED_OUT) {
+						break;
+					}
+				}
+			} else if (gFlipSettle != 0) {
 				/* flip_settle: polled every 200 us, for the same SWAP_NEW_MS in all */
 				uint64_t waitedUs = 0;
 
