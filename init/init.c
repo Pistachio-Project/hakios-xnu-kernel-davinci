@@ -234,6 +234,54 @@ flash_root(const char *dev)
 			if ((jobs == NULL || strcmp(jobs, "0") != 0) && stat("/hakios/jobs", &jobs_st) == 0) {
 				check(bind_dir("/hakios/jobs", "/System/Library/LaunchDaemons"), "image_jobs=1: this image's launchd jobs");
 			}
+			/*
+			 * image_job_cache=1 (default 0): the job cache that goes with that list (/hakios/xpc, whole: Apple's other files in it
+			 * as they are, launchd.plist made by mkimage26.py write_job_cache from /hakios/jobs) over the system volume's
+			 * /System/Library/xpc. launchd takes its jobs from that cache (launchd_unsecure_cache=1: launchd_cache_loader), not from
+			 * LaunchDaemons, so a job only in /hakios/jobs (ALLOW=duetexpertd) is not loaded without it. Without /hakios/xpc/launchd.plist
+			 * the system volume's cache stays. One line says which cache is in use and how many jobs it holds.
+			 */
+			const char *jc = boot_arg("image_job_cache");
+			struct stat jc_st;
+			char count[16] = "?";
+
+			if (jc != NULL && strcmp(jc, "1") == 0) {
+				char magic[8] = { 0 };
+				int mf = open("/hakios/xpc/launchd.plist", O_RDONLY, 0);
+
+				/* (a binary plist, as plistlib writes it: anything else would end the boot in launchd_cache_loader) */
+				if (mf >= 0) {
+					if (read(mf, magic, sizeof(magic)) != (ssize_t)sizeof(magic)) {
+						magic[0] = 0;
+					}
+					close(mf);
+				}
+				if (stat("/hakios/xpc/launchd.plist", &jc_st) == 0 && jc_st.st_size > 0 &&
+				    memcmp(magic, "bplist00", sizeof(magic)) == 0) {
+					int cf = open("/hakios/xpc/launchd.plist.jobs", O_RDONLY, 0);
+					ssize_t cn = cf >= 0 ? read(cf, count, sizeof(count) - 1) : -1;
+
+					if (cf >= 0) {
+						close(cf);
+					}
+					count[cn > 0 ? cn : 0] = 0;
+					for (char *nl = count; *nl; nl++) {
+						if (*nl == '\n') {
+							*nl = 0;
+							break;
+						}
+					}
+					if (bind_dir("/hakios/xpc", "/System/Library/xpc")) {
+						printf("hakios: job cache: the small image's (/hakios/xpc/launchd.plist, %s jobs)\n", count[0] ? count : "?");
+					} else {
+						printf("hakios: job cache: the system volume's (bind of /hakios/xpc failed)\n");
+					}
+				} else {
+					printf("hakios: job cache: the system volume's (image_job_cache=1, but no binary /hakios/xpc/launchd.plist)\n");
+				}
+			} else {
+				printf("hakios: job cache: the system volume's (image_job_cache=0)\n");
+			}
 		}
 		return;
 	}

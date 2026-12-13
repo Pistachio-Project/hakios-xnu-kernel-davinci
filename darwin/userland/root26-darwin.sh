@@ -398,6 +398,16 @@ for job in $dropped; do
 done
 # A copy in this image too, for boot-arg image_jobs=1 (init/init.c): jobs changed without the system volume rewritten.
 rm -rf "$T/jobs" && cp -r "$J" "$T/jobs"
+# And the job cache made from that list (launchd takes its jobs from System/Library/xpc/launchd.plist, not from
+# LaunchDaemons: a job only in $T/jobs is never loaded): the whole xpc directory, as mkimage26.py's write_job_cache makes it
+# for the system image, for boot-arg image_job_cache=1 (init/init.c binds it over /System/Library/xpc). Needs Apple's
+# cache in $IOS/rootfs; without it no /hakios/xpc, and init keeps the system volume's cache.
+rm -rf "$T/xpc"
+if [ -f "$IOS/rootfs/System/Library/xpc/launchd.plist" ]; then
+	IOS="$IOS" python3 -I "$RN/tools/mkimage26.py" --job-cache "$T/jobs" "$T/xpc"
+else
+	echo "  no $IOS/rootfs/System/Library/xpc/launchd.plist: no job cache in the image (image_job_cache=1 does nothing)"
+fi
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
 # and ran DataMigrator, a progress bar on the screen in place of the lock screen. It is this build's own.
 #

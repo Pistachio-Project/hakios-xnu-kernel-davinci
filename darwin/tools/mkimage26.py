@@ -431,12 +431,16 @@ def angels_placed():
     return {name for name in os.listdir(src) if name.endswith('.plist')} if os.path.isdir(src) else set()
 
 
-def write_job_cache(jobs):
+def write_job_cache(jobs, dest=None):
     """
+    dest=DIR (darwin/userland/root26-darwin.sh, `mkimage26.py --job-cache JOBS DIR`): not the system image's work tree
+    but DIR, a whole xpc directory -- Apple's files next to it as they are, and the cache -- which init binds over
+    /System/Library/xpc with boot-arg image_job_cache=1. DIR/launchd.plist.jobs holds the number of jobs.
+
     System/Library/xpc/launchd.plist with our jobs. On a normal (not restore) boot launchd takes its jobs
     from this cache, which the boot task launchd_cache_loader hands it (RequireSuccess: without the file
     the boot ends). The cache is Apple's, with its LaunchDaemons replaced by ours; the boot-arg
-    launchd_unsecure_cache=/System/Library/xpc/launchd.plist has it taken without the .sig and AMFI's
+    launchd_unsecure_cache=1 (the number: the loader maps it to /System/Library/xpc/launchd.plist) has it taken without the .sig and AMFI's
     trust cache, which this kernel has not got.
     """
     with open(ROOT + '/System/Library/xpc/launchd.plist', 'rb') as f:
@@ -452,10 +456,25 @@ def write_job_cache(jobs):
             with open(os.path.join(jobs, name), 'rb') as f:
                 daemons[f'/System/Library/{where}/' + name] = plistlib.load(f)
     cache['LaunchDaemons'] = daemons
-    os.makedirs(os.path.join(WORK, 'System/Library/xpc'), exist_ok=True)
-    with open(os.path.join(WORK, 'System/Library/xpc/launchd.plist'), 'wb') as f:
+    if dest:
+        src = ROOT + '/System/Library/xpc'
+        shutil.rmtree(dest, ignore_errors=True)
+        os.makedirs(dest)
+        for name in sorted(os.listdir(src)):
+            if os.path.isfile(os.path.join(src, name)):
+                shutil.copy2(os.path.join(src, name), os.path.join(dest, name))
+        out = os.path.join(dest, 'launchd.plist')
+        if os.path.lexists(out):
+            os.remove(out)
+    else:
+        os.makedirs(os.path.join(WORK, 'System/Library/xpc'), exist_ok=True)
+        out = os.path.join(WORK, 'System/Library/xpc/launchd.plist')
+    with open(out, 'wb') as f:
         plistlib.dump(cache, f, fmt=plistlib.FMT_BINARY)
-    print(f'mkimage26: launchd job cache with {len(daemons)} jobs')
+    if dest:
+        with open(out + '.jobs', 'w') as f:
+            f.write(f'{len(daemons)}\n')
+    print(f'mkimage26: launchd job cache with {len(daemons)} jobs' + (f' in {dest}' if dest else ''))
 
 
 def main():
@@ -562,4 +581,9 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:2] == ['--job-cache']:
+        if len(sys.argv) != 4:
+            sys.exit('usage: mkimage26.py --job-cache JOBSDIR XPCDIR')
+        write_job_cache(sys.argv[2], sys.argv[3])
+    else:
+        main()
