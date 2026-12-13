@@ -87,6 +87,9 @@ static vm_offset_t ss_aop, ss_apss;     /* mapped: the records; the profile unit
 static struct hakios_smem ss_smem;
 static uint32_t ss_smem_phys, ss_aop_at;
 static uint32_t ss_item_at[SS_MASTERS];  /* where each master's item is in SMEM (0: not there) */
+static uint32_t ss_item_size[SS_MASTERS];
+static vm_offset_t ss_msgram, ss_stats_page;    /* mapped: the AOP's message RAM page, the page with the offset word */
+static uint32_t ss_offset_word;
 static volatile uint32_t ss_dark;
 static int ss_event;
 
@@ -216,10 +219,11 @@ static void
 ss_boot_line(const struct ss_snapshot *s)
 {
 	char line[360];
-	int at = snprintf(line, sizeof(line), "sleepstats: aop records at %#x", SS_AOP_BASE + ss_aop_at);
+	int at = snprintf(line, sizeof(line), "sleepstats: offset word (%#x) = %#x; aop records at %#x", SS_AOP_OFFSET_WORD, ss_offset_word,
+	    SS_AOP_BASE + ss_aop_at);
 
 	if (ss_aop == 0) {
-		at = snprintf(line, sizeof(line), "sleepstats: aop records unknown (offset word %#x not usable)", SS_AOP_OFFSET_WORD);
+		at = snprintf(line, sizeof(line), "sleepstats: offset word (%#x) = %#x: aop records unknown (not usable)", SS_AOP_OFFSET_WORD, ss_offset_word);
 	}
 	for (uint32_t i = 0; i < SS_AOP_RECORDS && ss_aop != 0; i++) {
 		at += snprintf(line + at, sizeof(line) - (size_t)at, " %s", s->aop[i].name);
@@ -228,11 +232,103 @@ ss_boot_line(const struct ss_snapshot *s)
 	    ss_smem_phys);
 	for (uint32_t i = 0; i < SS_MASTERS; i++) {
 		if (s->master[i].ok) {
-			at += snprintf(line + at, sizeof(line) - (size_t)at, " %s item %u v%#x at %#x;", ss_master[i].name, ss_master[i].item,
-			    s->master[i].version, ss_smem_phys + ss_item_at[i]);
+			at += snprintf(line + at, sizeof(line) - (size_t)at, " %s item %u v%#x at %#x (%u bytes) ent %llu ext %llu acc %llu;", ss_master[i].name,
+			    ss_master[i].item, s->master[i].version, ss_smem_phys + ss_item_at[i], ss_item_size[i], s->master[i].entered,
+			    s->master[i].exited, s->master[i].acc);
 		} else {
 			at += snprintf(line + at, sizeof(line) - (size_t)at, " %s unknown;", ss_master[i].name);
 		}
+	}
+	hakios_say("%s\n", line);
+}
+
+/* the lookups of one item, said: which partition (ours with the master, the global one) holds it, and how many items each has */
+static void
+ss_lookup_say(uint32_t i)
+{
+	uint32_t cl = 0, psize = 0, gcl = 0, gsize = 0, found, size = 0;
+	uint32_t part = hakios_smem_partition(&ss_smem, SS_HOST_APPS, ss_master[i].host, &cl, &psize);
+	uint32_t glob = hakios_smem_partition(&ss_smem, SMEM_GLOBAL, SMEM_GLOBAL, &gcl, &gsize);
+	struct smem_item list[2];
+	char present[96] = "";
+	int at = 0;
+
+	/* which of the items 600..620 each has (the master statistics' numbers lie in there) */
+	for (uint32_t it = 600; it <= 620; it++) {
+		bool in_p = part != 0 && hakios_smem_items_of(&ss_smem, part, cl, list, 1, it) != 0;
+		bool in_g = glob != 0 && hakios_smem_items_of(&ss_smem, glob, gcl, list, 1, it) != 0;
+
+		if ((in_p || in_g) && at < (int)sizeof(present) - 12) {
+			at += snprintf(present + at, sizeof(present) - (size_t)at, " %u%s%s", it, in_p ? "p" : "", in_g ? "g" : "");
+		}
+	}
+	found = hakios_smem_item(&ss_smem, SS_HOST_APPS, ss_master[i].host, ss_master[i].item, &size);
+	hakios_say("sleepstats: lookup %s item %u host %u: private partition %s %#x (%#x bytes), global %s %#x; item %s%s; of 600-620 present:%s\n",
+	    ss_master[i].name, ss_master[i].item, ss_master[i].host, part != 0 ? "at" : "none", part, psize, glob != 0 ? "at" : "none", glob,
+	    found != 0 ? "at " : "not there", "", at != 0 ? present : " none");
+	if (found != 0) {
+		hakios_say("sleepstats: lookup %s: item at %#x, %u bytes\n", ss_master[i].name, found, size);
+	}
+}
+
+static void
+ss_lookup(bool say_it)
+{
+	for (uint32_t i = 0; i < SS_MASTERS; i++) {
+		uint32_t size = 0, at;
+
+		if (ss_item_at[i] != 0) {
+			continue;
+		}
+		if (say_it) {
+			ss_lookup_say(i);
+		}
+		at = hakios_smem_item(&ss_smem, SS_HOST_APPS, ss_master[i].host, ss_master[i].item, &size);
+		/* (an item that is not 32 bytes is not this layout) */
+		if (at != 0 && size >= 32) {
+			ss_item_at[i] = at;
+			ss_item_size[i] = size;
+			if (!say_it) {
+				hakios_say("sleepstats: %s item %u appeared at %#x, %u bytes\n", ss_master[i].name, ss_master[i].item,
+				    ss_smem_phys + at, size);
+			}
+		}
+	}
+}
+
+/* the AOP's records: the offset word is read again until it is usable (the firmware may write it late) */
+static void
+ss_map_aop(void)
+{
+	uint32_t offset;
+
+	if (ss_aop != 0 || ss_stats_page == 0) {
+		return;
+	}
+	offset = ss_offset_word = rd(ss_stats_page + (SS_AOP_OFFSET_WORD & 0xfffu));
+	/* a word that is an address in the message RAM, not an offset into it, is taken as one */
+	if (offset >= SS_AOP_BASE && offset < SS_AOP_BASE + SS_AOP_MAX_OFFSET) {
+		offset -= SS_AOP_BASE;
+	}
+	if (offset != 0 && (offset & 3) == 0 && offset < SS_AOP_MAX_OFFSET) {
+		vm_offset_t page = ml_io_map((SS_AOP_BASE + offset) & ~0xfffu, 0x2000);
+
+		if (page != 0) {
+			ss_aop = page + ((SS_AOP_BASE + offset) & 0xfffu);
+			ss_aop_at = offset;
+		}
+	}
+}
+
+/* the first 0x40 bytes of a mapped block, as words */
+static void
+ss_dump(const char *what, uint32_t phys, vm_offset_t at)
+{
+	char line[200];
+	int n = snprintf(line, sizeof(line), "sleepstats: raw %s %#x:", what, phys);
+
+	for (uint32_t w = 0; at != 0 && w < 16; w++) {
+		n += snprintf(line + n, sizeof(line) - (size_t)n, " %08x", rd(at + w * 4));
 	}
 	hakios_say("%s\n", line);
 }
@@ -242,21 +338,10 @@ ss_map(void)
 {
 	const struct hakios_board *b = hakios_board();
 	uint32_t smem_size;
-	uint32_t offset = 0;
-	vm_offset_t word = ml_io_map(SS_AOP_OFFSET_WORD & ~0xfffu, 0x1000);
 
-	if (word != 0) {
-		offset = rd(word + (SS_AOP_OFFSET_WORD & 0xfffu));
-	}
-	/* a plausible offset only: a word the firmware has not set (0) or garbage is not followed */
-	if (offset != 0 && (offset & 3) == 0 && offset < SS_AOP_MAX_OFFSET) {
-		vm_offset_t page = ml_io_map((SS_AOP_BASE + offset) & ~0xfffu, 0x2000);
-
-		if (page != 0) {
-			ss_aop = page + ((SS_AOP_BASE + offset) & 0xfffu);
-			ss_aop_at = offset;
-		}
-	}
+	ss_stats_page = ml_io_map(SS_AOP_OFFSET_WORD & ~0xfffu, 0x1000);
+	ss_msgram = ml_io_map(SS_AOP_BASE, 0x1000);
+	ss_map_aop();
 	ss_apss = ml_io_map(SS_APSS_UNITS & ~0xfffu, 0x1000);
 	if (ss_apss != 0) {
 		ss_apss += SS_APSS_UNITS & 0xfffu;
@@ -265,15 +350,7 @@ ss_map(void)
 	smem_size = b->ipc.smem_size != 0 ? b->ipc.smem_size : SS_SMEM_DEFAULT_SIZE;
 	ss_smem.at = (const volatile uint8_t *)ml_io_map_wcomb(ss_smem_phys, smem_size);
 	ss_smem.size = ss_smem.at != NULL ? smem_size : 0;
-	for (uint32_t i = 0; i < SS_MASTERS; i++) {
-		uint32_t size = 0;
-
-		/* (an item that is not 32 bytes is not this layout) */
-		ss_item_at[i] = hakios_smem_item(&ss_smem, SS_HOST_APPS, ss_master[i].host, ss_master[i].item, &size);
-		if (size < 32) {
-			ss_item_at[i] = 0;
-		}
-	}
+	ss_lookup(true);
 }
 
 static void
@@ -285,6 +362,11 @@ ss_thread(void *arg __unused, wait_result_t w __unused)
 	ss_map();
 	ss_read(&was, NULL);
 	ss_boot_line(&was);
+	ss_dump("AOP msg RAM", SS_AOP_BASE, ss_msgram);
+	ss_dump("offset page", SS_AOP_OFFSET_WORD & ~0xfffu, ss_stats_page);
+	if (ss_aop != 0) {
+		ss_dump("AOP records", SS_AOP_BASE + ss_aop_at, ss_aop);
+	}
 	for (;;) {
 		bool tick;
 
@@ -298,6 +380,8 @@ ss_thread(void *arg __unused, wait_result_t w __unused)
 		if ((bool)ss_dark == dark && !tick) {
 			continue;       /* (a wake-up that changed nothing) */
 		}
+		ss_map_aop();
+		ss_lookup(false);
 		ss_read(&now, &was);
 		ss_say(ss_dark ? (dark ? "dark" : "dark enter") : "lit", &now, &was);
 		dark = ss_dark != 0;
