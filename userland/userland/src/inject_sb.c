@@ -461,7 +461,10 @@ static void
 plain_vibrancy(void)
 {
 	if (boot_arg_is_set("clock_vibrancy=1")) {
-		say("hakios: SpringBoard: clock_vibrancy=1, vibrant views left as iOS draws them\n");
+		/* the key an earlier boot set is in the restored /private/var (var_store), so take it out, not only leave it */
+		CFPreferencesSetAppValue(CFSTR("BSUIVibrancyEffectViewDisabled"), NULL, kCFPreferencesCurrentApplication);
+		CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
+		say("hakios: SpringBoard: clock_vibrancy=1, vibrant views left as iOS draws them (the saved switch removed)\n");
 		return;
 	}
 	if (gpu_draws()) {
