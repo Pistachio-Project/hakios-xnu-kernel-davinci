@@ -5207,15 +5207,90 @@ link_kick(void)
 	}
 }
 
+/*
+ *   boot-arg adsp_irq=0 (default 1)      the DSP's GLINK (SPI 170) and SMP2P (SPI 172) interrupts (sdmmagpie.dtsi: qcom,glink/adsp, qcom,smp2p-adsp)
+ *                   wake the link thread at once; once one has been seen the idle wait is at least 100 ms (the backstop), before that the
+ *                   old caps stay. The log's "adsp: link irq" line, every ~5 s, counts interrupts taken against waits that timed out
+ */
+#define ADSP_IRQ_GLINK_SPI 170
+#define ADSP_IRQ_SMP2P_SPI 172
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+static uint32_t link_irq_on = 1;
+static bool link_irq_attached;
+static volatile uint32_t link_irq_taken, link_irq_glink, link_irq_smp2p;
+static uint32_t link_waits_timed_out, link_waits_woken;
+/* (review, 2026-12-13) only the GLINK line lengthens the wait: SMP2P alone (it rings at the DSP's start) says nothing of the packets; and
+ * traffic found by LINK_IRQ_MISSES_MAX waits in a row that timed out (the interrupt did not say) gives the long wait up: the old caps */
+#define LINK_IRQ_MISSES_MAX 5
+static uint32_t link_irq_misses;
+static bool link_last_timed_out;
+
+static void
+link_irq_handler(__unused void *context, uint32_t intid)
+{
+	os_atomic_inc(&link_irq_taken, relaxed);
+	if (intid == ADSP_IRQ_GLINK_SPI + 32) {
+		os_atomic_inc(&link_irq_glink, relaxed);
+	} else {
+		os_atomic_inc(&link_irq_smp2p, relaxed);
+	}
+	link_kicked = true;     /* (also when the link thread itself is running: it must not sleep long over what just arrived) */
+	thread_wakeup((event_t)&link_kick_event);
+}
+
+static void
+link_irq_start(void)
+{
+	PE_parse_boot_argn("adsp_irq", &link_irq_on, sizeof(link_irq_on));
+	if (link_irq_on == 0 || link_idle_on == 0 || link_irq_attached) {
+		return;
+	}
+	kern_return_t a = gic_v3_spi_attach(ADSP_IRQ_GLINK_SPI + 32, true, link_irq_handler, NULL);
+	kern_return_t b = gic_v3_spi_attach(ADSP_IRQ_SMP2P_SPI + 32, true, link_irq_handler, NULL);
+	link_irq_attached = a == KERN_SUCCESS || b == KERN_SUCCESS;
+	printf("adsp: link irq: GLINK SPI %u %s, SMP2P SPI %u %s: the link thread waits on them (backstop 100 ms once one has fired)\n",
+	    ADSP_IRQ_GLINK_SPI, a == KERN_SUCCESS ? "attached" : "NOT attached", ADSP_IRQ_SMP2P_SPI, b == KERN_SUCCESS ? "attached" : "NOT attached");
+}
+
+static void
+link_irq_stats(void)
+{
+	static uint64_t next;
+	uint64_t now = now_us();
+
+	if (!link_irq_attached || now < next) {
+		return;
+	}
+	next = now + 5000000;
+	printf("adsp: link irq: %u interrupts (glink %u, smp2p %u), %u waits woken, %u timed out (backstop)%s\n", link_irq_taken, link_irq_glink,
+	    link_irq_smp2p, link_waits_woken, link_waits_timed_out, link_irq_taken == 0 ? ": never fired, the backstop polls" :
+	    link_irq_glink == 0 ? ": GLINK never fired, the old caps" : link_irq_misses >= LINK_IRQ_MISSES_MAX ? ": not trusted, the old caps" : "");
+}
+
 static void
 link_nap(uint32_t *idle_us, bool busy)
 {
 	uint32_t cap = (hakios_screen_dark != 0 ? (dark_pm_dsps_on ? DARK_PM_LINK_MS : link_idle_dark_ms) : link_idle_lit_ms) * 1000;
 
+	if (link_irq_attached && busy && link_irq_misses < LINK_IRQ_MISSES_MAX) {
+		if (!link_last_timed_out) {
+			link_irq_misses = 0;
+		} else if (link_irq_glink != 0 && ++link_irq_misses == LINK_IRQ_MISSES_MAX) {
+			printf("adsp: link irq: traffic found %u times in a row by a wait that timed out: the GLINK interrupt is not trusted, the old caps\n",
+			    LINK_IRQ_MISSES_MAX);
+		}
+	}
+	if (link_irq_attached && link_irq_glink != 0 && link_irq_misses < LINK_IRQ_MISSES_MAX && cap < 100000) {
+		cap = 100000;
+	}
+	link_irq_stats();
+
 	if (link_idle_on == 0 || cap <= 1000) {
 		sleep_us(1000);
 		return;
 	}
+	bool said = link_kicked;        /* (an interrupt or a kick came while the last look ran: what the next look finds was announced) */
+
 	if (busy || link_kicked) {
 		link_kicked = false;
 		*idle_us = 1000;
@@ -5226,7 +5301,14 @@ link_nap(uint32_t *idle_us, bool busy)
 	if (link_kicked) {
 		thread_wakeup((event_t)&link_kick_event);       /* (a kick between the look and the wait: wake ourselves) */
 	}
-	thread_block(THREAD_CONTINUE_NULL);
+	bool timed_out = thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT;
+
+	link_last_timed_out = timed_out && !said;
+	if (timed_out) {
+		link_waits_timed_out++;
+	} else {
+		link_waits_woken++;
+	}
 }
 
 static void
@@ -5251,6 +5333,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 
 	link_self = current_thread();
 	link_idle_args();
+	link_irq_start();
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	while (link_wanted) {

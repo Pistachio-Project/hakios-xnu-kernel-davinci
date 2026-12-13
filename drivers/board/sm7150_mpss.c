@@ -155,6 +155,7 @@ static uint32_t g_ev_log;        /* boot-arg mpss_log=1: every event in the kern
 static uint32_t g_glink_trace;   /* boot-arg glink_trace=1: a line for every data packet of the modem's link and every QRTR packet in it (default: the first 16 packets, then a count) */
 static uint32_t g_glink_data_seen;
 static uint32_t g_wifi_ps = 1;   /* boot-arg wifi_ps=0: the station's power save stays off (as before 2026-11-20) */
+static uint32_t g_mpss_irq = 1;  /* boot-arg mpss_irq=0: the modem's GLINK (SPI 449) and SMP2P (SPI 451) interrupts do not wake the modem poll loop (default 1: they do; the old 5 ms look stays as the backstop until one has fired) */
 
 static void
 ev(const char *format, ...)
@@ -8082,6 +8083,81 @@ sweet_dms_handle(const uint8_t *p, uint32_t len)
 	}
 }
 
+/*
+ * The modem's inbound interrupts (sdmmagpie.dtsi: qcom,glink/modem SPI 449, qcom,smp2p-modem SPI 451, both edge rising) wake the
+ * modem poll loop (sweet_poll_wait). The loop's tick (50 ms lit; the dark poll pace) is the backstop; until an interrupt has been
+ * seen the loop keeps its old 5 ms looks. Log: "mpss: irq" every ~5 s, interrupts taken against ticks that ran out.
+ */
+#define SWEET_IRQ_GLINK_SPI 449
+#define SWEET_IRQ_SMP2P_SPI 451
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+static char g_sweet_irq_event;
+static volatile uint32_t g_sweet_irq_flag, g_sweet_irq_taken, g_sweet_irq_glink, g_sweet_irq_smp2p;
+static uint32_t g_sweet_irq_woken, g_sweet_irq_timed_out;
+/* (review, 2026-12-13) only the GLINK line switches the 5 ms looks off (SMP2P alone rings at the modem's start and says nothing of the
+ * packets); a wait that timed out with packets waiting in the FIFO (the interrupt did not say) SWEET_IRQ_MISSES_MAX times in a row
+ * gives the interrupt up: the 5 ms looks again */
+#define SWEET_IRQ_MISSES_MAX 5
+static uint32_t g_sweet_irq_misses;
+static bool g_sweet_irq_attached;
+
+static void
+sweet_irq_handler(__unused void *context, uint32_t intid)
+{
+	os_atomic_inc(&g_sweet_irq_taken, relaxed);
+	os_atomic_inc(intid == SWEET_IRQ_GLINK_SPI + 32 ? &g_sweet_irq_glink : &g_sweet_irq_smp2p, relaxed);
+	g_sweet_irq_flag = 1;
+	thread_wakeup((event_t)&g_sweet_irq_event);
+}
+
+static void
+sweet_irq_start(void)
+{
+	if (g_mpss_irq == 0 || g_sweet_irq_attached) {
+		return;
+	}
+	kern_return_t a = gic_v3_spi_attach(SWEET_IRQ_GLINK_SPI + 32, true, sweet_irq_handler, NULL);
+	kern_return_t b = gic_v3_spi_attach(SWEET_IRQ_SMP2P_SPI + 32, true, sweet_irq_handler, NULL);
+	g_sweet_irq_attached = a == KERN_SUCCESS || b == KERN_SUCCESS;
+	hakios_say("mpss: irq: modem GLINK SPI %u %s, SMP2P SPI %u %s: the poll loop waits on them (backstop: its tick; 5 ms looks until one has fired)\n",
+	    SWEET_IRQ_GLINK_SPI, a == KERN_SUCCESS ? "attached" : "NOT attached", SWEET_IRQ_SMP2P_SPI, b == KERN_SUCCESS ? "attached" : "NOT attached");
+}
+
+/* Wait up to wait_us for the interrupt: true when it came (the flag is taken), false when the time ran out. */
+static bool
+sweet_irq_wait(uint32_t wait_us)
+{
+	assert_wait_timeout((event_t)&g_sweet_irq_event, THREAD_UNINT, wait_us, NSEC_PER_USEC);   /* (the wait is set up before the flag is looked at) */
+	if (g_sweet_irq_flag != 0) {
+		thread_wakeup((event_t)&g_sweet_irq_event);
+	}
+	wait_result_t r = thread_block(THREAD_CONTINUE_NULL);
+	bool came = g_sweet_irq_flag != 0;
+	g_sweet_irq_flag = 0;
+	if (r == THREAD_TIMED_OUT && !came) {
+		g_sweet_irq_timed_out++;
+		return false;
+	}
+	g_sweet_irq_woken++;
+	return true;
+}
+
+static void
+sweet_irq_stats(void)
+{
+	static uint64_t next;
+	uint64_t now = nt_us();
+
+	if (!g_sweet_irq_attached || now < next) {
+		return;
+	}
+	next = now + 5000000;
+	hakios_say("mpss: irq: %u interrupts (glink %u, smp2p %u), %u waits woken, %u ticks timed out (backstop)%s\n", g_sweet_irq_taken,
+	    g_sweet_irq_glink, g_sweet_irq_smp2p, g_sweet_irq_woken, g_sweet_irq_timed_out,
+	    g_sweet_irq_taken == 0 ? ": never fired, the 5 ms looks poll" : g_sweet_irq_glink == 0 ? ": GLINK never fired, the 5 ms looks poll" :
+	    g_sweet_irq_misses >= SWEET_IRQ_MISSES_MAX ? ": not trusted (packets found by timed-out waits), the 5 ms looks poll" : "");
+}
+
 static void
 sweet_glink_poll(void)
 {
@@ -8491,6 +8567,7 @@ mpss_run(void)
 			hakios_say("SWEET SMEM: mapped Partition 7 at %p (phys %#llx, sz %#x), Part 9 at %p (phys %#llx, sz %#x)\n",
 			    phdr, part_phys, part_size, phdr9, p9_phys, p9_size);
 
+			sweet_irq_start();
 			/* Fast poll loop: 50 ms ticks = 20 Hz */
 			for (int tick = 1;; tick = (tick >= 1000000) ? 201 : tick + 1) {      /* no end: the modem is polled for as long as the phone runs */
 				g_events_second = (uint32_t)(tick / 20);
@@ -8506,13 +8583,46 @@ mpss_run(void)
 				}
 				const int subs = slow ? (int)(50 / g_dark_poll_ms ? 50 / g_dark_poll_ms : 1) : 10;
 
-				for (int sub = 0; sub < subs; sub++) {
-					sleep_ms(slow ? g_dark_poll_ms : 5);
-					if (g_glink.ready && !g_modem_crashed) {
-						sweet_glink_poll();
-						sweet_tftp_pump();
+				if (g_sweet_irq_attached && g_sweet_irq_glink != 0 && g_sweet_irq_misses < SWEET_IRQ_MISSES_MAX) {
+					/* interrupt-driven: look when the modem rings, and at the latest at the end of the tick (what the looks of 5 ms took) */
+					const uint64_t tick_end = nt_us() + (uint64_t)subs * (slow ? g_dark_poll_ms : 5) * 1000;
+					bool more = false;      /* the last look moved the FIFO and left packets in it (32 a look at most): no wait */
+
+					for (uint64_t at = nt_us(); at < tick_end; at = nt_us()) {
+						if (!more) {
+							bool came = sweet_irq_wait((uint32_t)(tick_end - at));
+
+							if (g_glink.ready && g_glink.descs[3] != g_glink.descs[2]) {
+								if (came) {
+									g_sweet_irq_misses = 0;
+								} else if (++g_sweet_irq_misses == SWEET_IRQ_MISSES_MAX) {
+									hakios_say("mpss: irq: packets found %u times in a row by a wait that timed out: the GLINK interrupt is not trusted, 5 ms looks\n",
+									    SWEET_IRQ_MISSES_MAX);
+								}
+							}
+						}
+						more = false;
+						if (g_glink.ready && !g_modem_crashed) {
+							const uint32_t tail = g_glink.descs[2];
+
+							sweet_glink_poll();
+							sweet_tftp_pump();
+							more = g_glink.ready && g_glink.descs[2] != tail && g_glink.descs[3] != g_glink.descs[2];
+						}
+						if (g_sweet_irq_misses >= SWEET_IRQ_MISSES_MAX) {
+							break;
+						}
+					}
+				} else {
+					for (int sub = 0; sub < subs; sub++) {
+						sleep_ms(slow ? g_dark_poll_ms : 5);
+						if (g_glink.ready && !g_modem_crashed) {
+							sweet_glink_poll();
+							sweet_tftp_pump();
+						}
 					}
 				}
+				sweet_irq_stats();
 
 				if (g_modem_crashed || g_wlan_crashed) {
 					if (g_wlan_probe >= 8 && ++crash_ticks >= 40) {
@@ -8725,6 +8835,7 @@ hakios_mpss_sm7150_start(void)
 	PE_parse_boot_argn("wlan_dark_idle_ms", &g_dark_idle_ms, sizeof(g_dark_idle_ms));
 	PE_parse_boot_argn("wlan_scan_dark_s", &g_dark_scan_s, sizeof(g_dark_scan_s));
 	PE_parse_boot_argn("dark_pm", &g_dark_pm, sizeof(g_dark_pm));
+	PE_parse_boot_argn("mpss_irq", &g_mpss_irq, sizeof(g_mpss_irq));
 	if ((g_dark_pm & 1) != 0) {
 		/* the dark pace only (lit never reads these); a longer value given by hand stays */
 		if (g_dark_poll_ms < 100) g_dark_poll_ms = 100;
