@@ -121,12 +121,14 @@ say_when(const char *what)
 	    (unsigned long)(secs / 60 % 60), (unsigned long)(secs % 60), (unsigned)(usecs / 100000), up / 1000000, up / 100000 % 10);
 }
 
+static volatile bool reopening;         /* the idle path is being opened again (boot-arg audio_idle_close): no loader pauses */
+
 /* Time for the loader to note what has just been said, before something not yet seen to be harmless. */
 static void
 announce(const char *what)
 {
 	say("sound: %s\n", what);
-	if (pause_ms) {
+	if (pause_ms && !reopening) {
 		sleep_ms(pause_ms);
 	}
 }
@@ -989,6 +991,15 @@ static char feeder_event;               /* the feeder waits on it: a write done,
 static char watch_event;                /* the watcher rests on it while the amplifiers are off and nothing plays */
 static volatile bool feeder_parked;     /* no sound for sound_idle seconds: the periods the DSP gives back are not written again */
 static volatile uint32_t written_done, underflows, write_errors;
+/*
+ * boot-arg audio_idle_close=S (default 0: off; the MI2S boards only): S seconds after the feeder parked (and the amplifiers off) the
+ * path is closed -- the ASM stream, the ADM device path, the AFE port (0x100e6) and the MI2S bit clock -- so that the LPASS stops
+ * servicing a 48 kHz port. The first sound after it is written to the ring as always (darwin_sink never waits) and the feeder opens
+ * the path again, as at the start; the watcher starts the amplifiers only once it is open again.
+ */
+static volatile bool path_closed;               /* the idle path is closed (the periods stay mapped, the pins as they were) */
+static volatile uint64_t first_sound_us;        /* when the sound that unparked the feeder came (for the reopen's time) */
+static volatile uint64_t reopen_retry_us;       /* after a reopen that failed: no sound is taken before this (the sink drops it) */
 
 /* The DSP's events: the "done" of every write, and underflows. On the link's thread. */
 static bool
@@ -1059,13 +1070,16 @@ stream_on(void)
 	struct hakios_apr_answer answer;
 
 	announce("the DSP is given our periods (ASM), a device path to the port (ADM) and a stream routed to it (ASM)");
-	if (!command("our periods, mapped for the DSP", APR_SVC_ASM, 0, ASM_CMD_SHARED_MEM_MAP_REGIONS, &map, sizeof(map),
-	    ASM_CMDRSP_SHARED_MEM_MAP_REGIONS, &answer)) {
-		return false;
+	/* (the periods stay mapped while the idle path is closed, audio_idle_close: the reopen is the stream and the path only) */
+	if (!mapped) {
+		if (!command("our periods, mapped for the DSP", APR_SVC_ASM, 0, ASM_CMD_SHARED_MEM_MAP_REGIONS, &map, sizeof(map),
+		    ASM_CMDRSP_SHARED_MEM_MAP_REGIONS, &answer)) {
+			return false;
+		}
+		mapped = true;
+		map_handle = answer.words[0];
+		say("sound: our %u KB at %#llx are the DSP's handle %#x\n", BUFFER_BYTES / 1024, buffer_address, map_handle);
 	}
-	mapped = true;
-	map_handle = answer.words[0];
-	say("sound: our %u KB at %#llx are the DSP's handle %#x\n", BUFFER_BYTES / 1024, buffer_address, map_handle);
 	if (!command("a device path to the port: playback, no processing, 2 channels of 24 bits at 48 kHz", APR_SVC_ADM, PORT,
 	    ADM_CMD_DEVICE_OPEN_V5, &open, sizeof(open), ADM_CMDRSP_DEVICE_OPEN_V5, &answer)) {
 		return false;
@@ -1090,11 +1104,10 @@ stream_on(void)
 	       command("the session, run", APR_SVC_ASM, STREAM_PORT, ASM_SESSION_CMD_RUN_V2, run, sizeof(run), 0, NULL);
 }
 
+/* The stream and the device path closed, in the vendor's order (q6asm, then q6adm); the periods stay mapped. */
 static void
-stream_off(void)
+path_close(void)
 {
-	uint32_t handle = map_handle;
-
 	if (stream_open) {
 		command("the stream, closed", APR_SVC_ASM, STREAM_PORT, ASM_STREAM_CMD_CLOSE, NULL, 0, 0, NULL);
 		stream_open = false;
@@ -1103,6 +1116,14 @@ stream_off(void)
 		command("the device path, closed", APR_SVC_ADM, (uint16_t)copp, ADM_CMD_DEVICE_CLOSE_V5, NULL, 0, 0, NULL);
 		copp_open = false;
 	}
+}
+
+static void
+stream_off(void)
+{
+	uint32_t handle = map_handle;
+
+	path_close();
 	if (mapped) {
 		command("our periods, unmapped", APR_SVC_ASM, 0, ASM_CMD_SHARED_MEM_UNMAP_REGIONS, &handle, sizeof(handle), 0, NULL);
 		mapped = false;
@@ -1302,8 +1323,13 @@ darwin_sink(const int16_t *frames, uint32_t count)
 		if (!sound) {
 			return count;
 		}
+		if (path_closed && now_us() < reopen_retry_us) {
+			return count;           /* (the path could not be opened a moment ago: dropped, as the ring does on overflow) */
+		}
+		first_sound_us = now_us();
 		feeder_parked = false;
-		last_sound_us = now_us();
+		OSMemoryBarrier();      /* (seen before last_sound_us: idle_close() looks at feeder_parked, the watcher at last_sound_us) */
+		last_sound_us = first_sound_us;
 		thread_wakeup((event_t)&feeder_event);
 		sound = false;
 	}
@@ -1401,6 +1427,107 @@ period_fill_darwin(unsigned period)
 	hakios_cache_clean((uintptr_t)samples, (uintptr_t)samples + PERIOD_BYTES);
 }
 
+/*
+ * audio_idle_close: the path closed, on the feeder's thread, under sound_lock (take_down() takes it after the feeder has stopped).
+ * The speaker is off (guard_on is false, the amplifiers stopped when the watcher saw three seconds of silence) and stays as it is: the
+ * amplifier is not touched here or in the reopen. Sound that comes while this runs sets feeder_parked false: the close is given up
+ * before anything is sent.
+ */
+static void
+idle_close(uint32_t close_s, uint32_t *unsent)
+{
+	lck_mtx_lock(&sound_lock);
+	path_closed = true;             /* (before the look: the watcher does not start the amplifiers on a path closed or closing) */
+	OSMemoryBarrier();
+	if (!feeder_parked || guard_on || stopping || cut_off) {
+		path_closed = false;
+		lck_mtx_unlock(&sound_lock);
+		return;
+	}
+	path_close();
+	afe_off();
+	returned = 0;
+	*unsent = 0;
+	lck_mtx_unlock(&sound_lock);
+	say("sound: idle: path closed after %u s\n", close_s);
+}
+
+/* All of the path's flags down (a reopen that did not complete): what was opened is closed again, the periods stay mapped. */
+static void
+idle_reopen_undo(void)
+{
+	path_close();
+	afe_off();
+}
+
+/*
+ * The path opened again as at the start (the clock, the AFE's configuration and start, the ASM stream, the ADM path and its
+ * route; the periods are still mapped, the pins are as they were), then the periods written -- silence, as at the start: the sound
+ * waits in the ring, so it reaches the amplifiers (started by the watcher once this is done) behind the periods queued at the DSP.
+ * On the feeder's thread; the sink only queues (or drops, when the ring is full). Nothing here touches the amplifiers. False:
+ * not opened (said): everything opened is closed again and the caller rests until the next sound.
+ */
+static bool
+idle_reopen(uint32_t *unsent, uint32_t *sent, uint32_t *failed)
+{
+	uint64_t began = now_us();
+	bool ok;
+
+	lck_mtx_lock(&sound_lock);
+	reopening = true;
+	ok = !stopping && afe_on();
+	if (ok) {
+		sleep_ms(20);
+		say("sound: %s\n", tdm_clock_runs() ? "THE TDM CLOCK AND FRAME SYNC RUN at the pins" :
+		    "THE PINS DO NOT SHOW A RUNNING TDM CLOCK");
+		ok = stream_on();
+	}
+	if (!ok) {
+		idle_reopen_undo();
+		reopening = false;
+		reopen_retry_us = now_us() + 1000000;
+		lck_mtx_unlock(&sound_lock);
+		say("sound: idle: path NOT reopened after %llu ms (%s): closed again, the next sound after 1 s tries again\n",
+		    (now_us() - began) / 1000, stopping ? "the run is ending" : last_write);
+		return stopping;        /* (stopping: the loop ends; the path is closed, take_down() finds nothing open) */
+	}
+	reopening = false;
+	returned = 0;
+	*unsent = 0;
+	for (unsigned p = 0; p < PERIODS; p++) {
+		bzero((void *)(buffer + 4096 * p), PERIOD_BYTES);
+		hakios_cache_clean((uintptr_t)(buffer + 4096 * p), (uintptr_t)(buffer + 4096 * p) + PERIOD_BYTES);
+		if (period_write(p)) {
+			(*sent)++;
+		} else {
+			(*failed)++;
+			*unsent |= 1u << p;
+		}
+	}
+	/* (the silence that came into the ring while this was done goes: the sound is played from where it begins) */
+	{
+		uint32_t tail = ring_tail, head = ring_head;
+
+		while (tail != head) {
+			int32_t l = ring[2 * (tail % RING_FRAMES)], r = ring[2 * (tail % RING_FRAMES) + 1];
+
+			if (l > SILENCE || l < -SILENCE || r > SILENCE || r < -SILENCE) {
+				break;
+			}
+			tail++;
+		}
+		ring_tail = tail;
+		if (tail != head) {
+			last_sound_us = now_us();       /* (so the watcher starts the amplifiers for what waits) */
+			thread_wakeup((event_t)&watch_event);
+		}
+	}
+	path_closed = false;
+	lck_mtx_unlock(&sound_lock);
+	say("sound: idle: path reopened in %llu ms (first sound)\n", (now_us() - first_sound_us) / 1000);
+	return true;
+}
+
 static void
 feeder_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -1418,12 +1545,28 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 	 * boot-arg sound_idle=S (default 10; 0: never): after S seconds without sound (and the amplifiers off) the periods the DSP
 	 * gives back are not written again; the DSP idles on silence, and the first sound from Darwin (darwin_sink) starts the
 	 * writing again at once. boot-arg sound_wake=0 (default 1): the old 2 ms poll in place of waiting for the DSP's "done".
+	 *
+	 * boot-arg audio_idle_close=S (default 0: off; MI2S boards, needs sound_idle): S seconds after the feeder rests (the amplifiers off)
+	 * the ASM stream, the ADM device path, the AFE port (AFE_PORT_CMD_DEVICE_STOP) and the MI2S bit clock are closed, in that order;
+	 * the first sound after it opens them again as at the start (darwin_sink queues it meanwhile, never waits; the amplifiers are
+	 * started by the watcher only afterwards, and never touched by the close). Said: "sound: idle: path closed after S s" and
+	 * "sound: idle: path reopened in N ms (first sound)"; a reopen that fails is said, the path closed again, tried again at the next
+	 * sound after a second.
 	 */
-	uint32_t idle_s = 10, wake = 1;
-	uint64_t fed_from;
+	uint32_t idle_s = 10, wake = 1, close_s = 0;
+	uint64_t fed_from, parked_since = 0;
 
 	PE_parse_boot_argn("sound_idle", &idle_s, sizeof(idle_s));
 	PE_parse_boot_argn("sound_wake", &wake, sizeof(wake));
+	PE_parse_boot_argn("audio_idle_close", &close_s, sizeof(close_s));
+	if (close_s != 0 && (!mi2s || idle_s == 0)) {
+		say("sound: audio_idle_close=%u is not used: %s\n", close_s, !mi2s ? "only the MI2S boards" : "the feeder never rests (sound_idle=0)");
+		close_s = 0;
+	} else if (close_s != 0) {
+		say("sound: audio_idle_close=%u: the path is closed %u s after the feeder rests\n", close_s, close_s);
+	}
+	path_closed = false;
+	reopen_retry_us = 0;
 	feeder_parked = false;
 	fed_from = now_us();
 	returned = 0;
@@ -1457,8 +1600,23 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		if (idle_s != 0 && !feeder_parked && !guard_on && now > sounded && now - sounded > (uint64_t)idle_s * 1000000) {
 			feeder_parked = true;
+			parked_since = now;
 			ring_tail = ring_head;          /* (what is in the ring is silence) */
 			say("sound: no sound for %u s and the amplifiers off: the feeder rests until Darwin plays\n", idle_s);
+		}
+		if (feeder_parked && close_s != 0 && !path_closed && !cut_off && !guard_on && now > parked_since &&
+		    now - parked_since > (uint64_t)close_s * 1000000) {
+			idle_close(close_s, &unsent);
+			parked_since = now_us();
+		}
+		if (!feeder_parked && path_closed && !stopping) {
+			if (!idle_reopen(&unsent, &sent, &failed)) {
+				/* (back to rest: what was queued is dropped; the next sound after the back-off tries again) */
+				ring_tail = ring_head;
+				parked_since = now_us();
+				feeder_parked = true;
+			}
+			continue;
 		}
 		if (feeder_parked) {
 			/* (the periods the DSP gives back stay in `returned' and `unsent' until the sound comes) */
@@ -1574,6 +1732,7 @@ watch(void)
 		if (sounded > now) {
 			sounded = now;
 		}
+		OSMemoryBarrier();      /* (path_closed below is read after `sounded': pairs with idle_close() and darwin_sink()) */
 
 		if (hakios_audio_volume(&extra_now, &muted_now, &generation_now) && generation_now != generation) {
 			generation = generation_now;
@@ -1601,7 +1760,7 @@ watch(void)
 				guard_level(below + extra);
 			}
 		}
-		if (!on && !given_up && !muted && sounded != 0 && now - sounded < 100000) {
+		if (!on && !given_up && !muted && !path_closed && sounded != 0 && now - sounded < 100000) {
 			say_when("Darwin plays: the amplifiers are started");
 			starts++;
 			darwin_peak = 0;
