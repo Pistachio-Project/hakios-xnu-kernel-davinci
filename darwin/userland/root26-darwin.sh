@@ -13,6 +13,10 @@
 # MEDIATRACE=1 (default 0): the media tracer, libhakios-mediatrace.dylib (components/media/inject_mediatrace.m), built here and
 # inserted into com.apple.WebKit.GPU, mediaplaybackd and VoiceMemos, and the os_log of the media daemons on the console (see below).
 # MEDIATRACE=2: the same, with the probe HAKIOS_MT_POLICY0=1 in Safari's GPU process (long-form routeSharingPolicy 1 -> 0).
+# AVPLAYTEST=1 (default 0): avplaytest (components/media/avplaytest.m, with its 6 s tone avplaytest.m4a): AVPlayer and AVAudioPlayer cases, run
+# once 90 s after boot (AVPLAYTEST_DELAY=SECONDS) from the job list (etc/rc.jobs, as root: this image alone carries it), said on the
+# console as "hakios: avplaytest: ...". AVPLAYTEST=2: instead the launchd job com.hakios.avplaytest, as mobile (AVPLAYTEST_USER=root: root),
+# whose plist goes into $IOS/jobs26: it takes effect only with a system image made from that directory (mkimage26.py).
 # SHARE=1: an image that is going to somebody else, without the Wi-Fi network and this machine's ssh keys.
 # (pipefail: mkapfs.py's output goes through tail, which would otherwise hide a failed image)
 set -eo pipefail
@@ -145,6 +149,19 @@ if [ "${MEDIATRACE:-0}" != 0 ]; then
 	pac_strip "$T/lib/libhakios-mediatrace.dylib"
 	"$LDID" -S "$T/lib/libhakios-mediatrace.dylib"
 	echo "  media tracer: lib/libhakios-mediatrace.dylib"
+fi
+# AVPLAYTEST=1: the media test program and its sound (-53 dBFS), run by a job of its own (written below, after mkjobs.py)
+if [ "${AVPLAYTEST:-0}" != 0 ]; then
+	$DYN -fobjc-arc -framework Foundation -framework AVFoundation -framework CoreMedia -lobjc -o "$OBJ/avplaytest" "$RN/../components/media/avplaytest.m"
+	pac_strip "$OBJ/avplaytest"
+	cp "$OBJ/avplaytest" "$T/bin/avplaytest"
+	chmod 755 "$T/bin/avplaytest"
+	cp "$RN/../components/media/avplaytest.m4a" "$T/share/avplaytest.m4a"
+	chmod 644 "$T/share/avplaytest.m4a"
+	mkdir -p "$T/share/avplaytest"
+	cp -R "$RN/../components/media/hls/hls-aac" "$RN/../components/media/hls/hls-mp3" "$RN/../components/media/hls/tone.mp3" "$T/share/avplaytest/"
+	chmod -R a+rX "$T/share/avplaytest"
+	echo "  avplaytest: bin/avplaytest, share/avplaytest.m4a, share/avplaytest/ (hls-aac, hls-mp3, tone.mp3)"
 fi
 # (the test tweak's filter beside it: a scenario copies both into /var/jb/usr/lib/TweakInject, components/tweaks/tweak_test.c)
 cp "$RN/../components/tweaks/tweak_test.plist" "$T/lib/hakios-tweaktest.plist"
@@ -306,6 +323,25 @@ if [ "${MEDIATRACE:-0}" != 0 ]; then
 fi
 # shellcheck disable=SC2086  # (JOBS is a list of labels)
 (cd "$US" && ALLOW="audio bluetooth ${ALLOW:-}" ./mkjobs.py --rest "$S/rootfs" "$J" $JOBS)
+# AVPLAYTEST=2: the job that runs avplaytest once (RunAtLoad; the program itself waits AVPLAYTEST_DELAY s, 90 by default)
+if [ "${AVPLAYTEST:-0}" = 2 ]; then
+	python3 -I - "$J/com.hakios.avplaytest.plist" "${AVPLAYTEST_USER-mobile}" "${AVPLAYTEST_DELAY:-90}" <<'PY'
+import plistlib, sys
+job = {
+    'Label': 'com.hakios.avplaytest',
+    'ProgramArguments': ['/hakios/bin/avplaytest', sys.argv[3]],
+    'RunAtLoad': True,
+    'AbandonProcessGroup': True,
+    'StandardOutPath': '/dev/console',
+    'StandardErrorPath': '/dev/console',
+}
+if sys.argv[2]:
+    job['UserName'] = sys.argv[2]
+with open(sys.argv[1], 'wb') as f:
+    plistlib.dump(job, f)
+PY
+	echo "  job com.hakios.avplaytest (user ${AVPLAYTEST_USER-mobile}, after ${AVPLAYTEST_DELAY:-90} s)"
+fi
 for job in "$J"/*audiomxd* "$J"/*bluetoothd*; do
 	if [ -e "$job" ]; then echo "  job $(basename "$job")"; fi
 done
@@ -471,6 +507,10 @@ echo "/hakios/lib/liblocationd-silo.dylib locationd" >> $T/etc/inject.conf
 # chronod: held in its constructor until backboardd says its window server answers other processes' display
 # queries (else QuartzCore's query_displays() gives up after 5 s and abort()s; src: components/display/inject_chronod.c)
 echo "/hakios/lib/libhakios-chronod.dylib chronod" >> $T/etc/inject.conf
+# BlueTool: the job bluetoothd asks to boot its controller, which with bt_wcn=4 the kernel boots (drivers/board/bluetooth.c):
+# its "boot" and "init" answered by kern.hakios.bt_state, no hang on the missing AppleOLYHAL (src: darwin/userland/inject_bluetool.c;
+# it acts only in the process named BlueTool, and answers 1 at once when the kernel has no controller)
+echo "/hakios/lib/libhakios-bluetool.dylib BlueTool" >> $T/etc/inject.conf
 # MEDIATRACE=1: the media tracer in Safari's GPU process (the appex, com.apple.WebKit.GPU), mediaplaybackd and Voice Memos: the calls
 # that start audio and video there, with their results, on the console (src: components/media/inject_mediatrace.m)
 # MEDIATRACE=2: and the probe HAKIOS_MT_POLICY0=1 (the GPU process's long-form routeSharingPolicy 1 made 0), which the tracer reads from
@@ -604,7 +644,7 @@ cat > $T/etc/rc.jobs <<'EOF'
 EOF
 fi
 # (first: /private/var saved as the run ends, with boot-arg var_store=1; without it var_store ends at once)
-{ echo "/hakios/bin/var_store watch &"; echo "/hakios/bin/mem_test &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/hakios/bin/var_store watch &"; echo "/hakios/bin/mem_test &"; [ "${AVPLAYTEST:-0}" = 1 ] && echo "/hakios/bin/avplaytest ${AVPLAYTEST_DELAY:-90} &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.
