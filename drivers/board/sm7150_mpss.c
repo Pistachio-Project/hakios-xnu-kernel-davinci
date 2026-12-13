@@ -4240,6 +4240,7 @@ struct ujoin {
 static struct ujoin g_ujoin_new, g_ujoin;
 static volatile uint32_t g_ujoin_pending, g_ujoin_valid;
 static volatile uint32_t g_join_result;
+static uint64_t g_join_t0;                     /* when the station loop took up a join Settings asked for (0: none; the log's timings) */
 
 /* PMK = PBKDF2-HMAC-SHA1(passphrase, ssid, 4096, 32) */
 static void
@@ -5441,9 +5442,11 @@ static volatile uint32_t g_scan_req;
  *   mpss_dark_poll_ms (default 25; lit: 5)       the GLINK and TFTP look of mpss_thread
  *   wlan_dark_idle_ms (default 20; lit: 2)       the longest wait of the station loop when no frame came (doubling from 2 ms)
  *   wlan_scan_dark_s  (default 120; lit: 20)     how old the scan cache may be before a scan request starts a real scan
+ *   dark_pm (default 0)                          bitmask shared by the drivers; bit 0x1 = radios: while dark the modem poll is at least 100 ms and the
+ *                                                station loop wait at least 100 ms (mpss.c: link thread 250 ms); all as lit again on wake, nothing else changed
  */
 extern volatile uint32_t hakios_screen_dark;
-static uint32_t g_dark_poll_ms = 25, g_dark_idle_ms = 20, g_dark_scan_s = 120;
+static uint32_t g_dark_poll_ms = 25, g_dark_idle_ms = 20, g_dark_scan_s = 120, g_dark_pm;
 static uint64_t g_last_scan_us;
 /* protects wp.bss against the pruning in the service thread while the Apple80211 ioctls read it (allocated in ew_if_create) */
 static lck_mtx_t *g_bss_lock;
@@ -5528,6 +5531,21 @@ ew_a80211_event(uint32_t code, const void *payload, size_t plen)
 	km.event_code = code;
 	km.dv[0].data_length = sizeof(name);
 	km.dv[0].data_ptr = name;
+	if (code == 2 || code == 3 || code == 4 || code == 9) {
+		/* always on: the events wifid's join waits for (a handful per join), with the time and, where there is one, the outcome */
+		static unsigned said;
+
+		if (said++ < 300) {
+			uint32_t w[8] = { 0 };
+
+			if (payload != NULL) {
+				memcpy(w, payload, MIN(plen, sizeof(w)));
+			}
+			hakios_say("wifi-join: t=%llu ms: event %u posted to wifid (%zu bytes%s%u)\n", nt_us() / 1000, code, plen,
+			    code == 4 ? ", link down " : code == 9 && plen >= 0x218 ? ", result " : ", first word ",
+			    code == 9 && plen >= 0x218 ? ((const uint32_t *)payload)[0x214 / 4] : w[0]);
+		}
+	}
 	if (plen != 0) {                                /* (the payload after the name, as a second piece: Darwin 27's is 540 bytes) */
 		km.dv[1].data_length = (uint32_t)plen;
 		km.dv[1].data_ptr = __DECONST(void *, payload);
@@ -6208,7 +6226,18 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 			memcpy(&klen, a + 0x3c + k, 4);
 			memcpy(&cipher, a + 0x40 + k, 4);
 			ev("A80211: ASSOCIATE (%u bytes): name of %u bytes, key of %u bytes of kind %u", rq->req_len, slen, klen, cipher);
+			/* always on, once per join asked for: no name, no key */
+			uint32_t auth_word = 0;
+
+			if (k != 0) {
+				memcpy(&auth_word, a + 0xc, 4);
+			}
+			hakios_say("wifi-join: t=%llu ms: ASSOCIATE asked (%u bytes, %s layout): name of %u bytes, auth %#x, key of %u bytes of kind %u, "
+			    "link %s, pending %u\n", nt_us() / 1000, rq->req_len, k ? "Darwin 27" : "16.5", slen, auth_word, klen,
+			    cipher, up ? "up" : "down", g_ujoin_pending);
 			if (slen == 0 || slen > 32 || g_ujoin_pending) {
+				hakios_say("wifi-join: t=%llu ms: ASSOCIATE REFUSED (EINVAL): %s\n", nt_us() / 1000,
+				    g_ujoin_pending ? "the one before is not taken up yet" : "name length");
 				err = EINVAL;
 				break;
 			}
@@ -6220,6 +6249,8 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 			} else if (cipher == 6 && klen == 32) {
 				memcpy(g_ujoin_new.pmk, a + 0x48 + k, 32);
 			} else {
+				hakios_say("wifi-join: t=%llu ms: ASSOCIATE REFUSED (EINVAL): key of %u bytes of kind %u is neither a passphrase (10, 8..63) "
+				    "nor a PMK (6, 32)\n", nt_us() / 1000, klen, cipher);
 				memset(a, 0, sizeof(a));
 				err = EINVAL;
 				break;
@@ -7097,7 +7128,7 @@ wlan_station_loop(void)
 	uint32_t idle_ms = 2;
 
 	for (;;) {
-		bool found = false;
+		bool found = false, join_ok;
 		uint64_t next_mon;
 		uint64_t st_t, st_busy, st_rx, st_tx, st_rxb, st_txb, st_ent, st_drop;
 		unsigned st_loops, st_active;
@@ -7105,14 +7136,27 @@ wlan_station_loop(void)
 		if (g_wlan_crashed || g_modem_crashed) {
 			return;
 		}
+		g_join_t0 = 0;
 		if (g_ujoin_pending) {
 			g_ujoin_pending = 0;
 			g_ujoin = g_ujoin_new;
 			g_ujoin_valid = 1;
+			g_join_t0 = nt_us();
+			hakios_say("wifi-join: t=%llu ms: the station loop takes the join up\n", g_join_t0 / 1000);
 		}
 		for (unsigned att = 0; att < 4 && !found && !g_wlan_crashed && !g_modem_crashed; att++) {
 			if (att > 0 && g_ujoin_pending && !g_ujoin_valid) {
 				break;          /* a join Settings asked for came while this one (the stored network) went on: that one first */
+			}
+			/*
+			 * A join Settings asked for, with the network already in the scan cache (the idle loop scans every few seconds and
+			 * wifid's scans are answered from it): no new scan, which is several seconds of passive listening wifid does not wait for.
+			 * If the join then fails, the next attempt scans.
+			 */
+			if (att == 0 && g_join_t0 != 0 && wp.scan_done && wp.nbss != 0 && jn_read_conf() && jn_pick()) {
+				found = true;
+				hakios_say("wifi-join: t=%llu ms: the network is in the scan cache: no new scan\n", nt_us() / 1000);
+				break;
 			}
 			wp_scan();
 			wp_fault_check("scan");
@@ -7120,8 +7164,20 @@ wlan_station_loop(void)
 				break;
 			}
 			found = jn_read_conf() && jn_pick();
+			if (g_join_t0 != 0) {
+				hakios_say("wifi-join: t=%llu ms: scan %u, network %s\n", nt_us() / 1000, att + 1, found ? "found" : "not found");
+			}
 		}
-		if (!found || !jn_join()) {
+		{
+			bool joined = found && jn_join();
+
+			if (g_join_t0 != 0) {
+				hakios_say("wifi-join: t=%llu ms: station join %s (%llu ms after the request)\n", nt_us() / 1000,
+				    joined ? "done, keys installed" : "FAILED", (nt_us() - g_join_t0) / 1000);
+			}
+			join_ok = joined;
+		}
+		if (!join_ok) {
 			if (found && g_mode_demote < g_mode_max) {
 				g_mode_demote++;                /* the next try goes one step narrower (VHT80 -> VHT40 -> ... -> HT20) */
 				ev("EW: join failed at %s: the next try is limited to %s", jn_mode_name(jn.plan.mode), wlm_names[g_mode_max - g_mode_demote]);
@@ -8440,6 +8496,14 @@ mpss_run(void)
 				g_events_second = (uint32_t)(tick / 20);
 				/* (dark: two looks of 25 ms in the tick's 50 ms, not ten of 5) */
 				const bool slow = hakios_screen_dark != 0 && g_dark_poll_ms > 5;
+				if ((g_dark_pm & 1) != 0) {
+					static bool dpm_dark;
+					if ((hakios_screen_dark != 0) != dpm_dark) {
+						dpm_dark = hakios_screen_dark != 0;
+						hakios_say("dark_pm radios: %s: modem poll %u ms, station idle %u ms (lit: 5, 2); no hardware state changed, none to restore\n",
+						    dpm_dark ? "dark" : "wake, back to the lit pace", dpm_dark ? g_dark_poll_ms : 5, dpm_dark ? g_dark_idle_ms : 2);
+					}
+				}
 				const int subs = slow ? (int)(50 / g_dark_poll_ms ? 50 / g_dark_poll_ms : 1) : 10;
 
 				for (int sub = 0; sub < subs; sub++) {
@@ -8660,6 +8724,12 @@ hakios_mpss_sm7150_start(void)
 	PE_parse_boot_argn("mpss_dark_poll_ms", &g_dark_poll_ms, sizeof(g_dark_poll_ms));
 	PE_parse_boot_argn("wlan_dark_idle_ms", &g_dark_idle_ms, sizeof(g_dark_idle_ms));
 	PE_parse_boot_argn("wlan_scan_dark_s", &g_dark_scan_s, sizeof(g_dark_scan_s));
+	PE_parse_boot_argn("dark_pm", &g_dark_pm, sizeof(g_dark_pm));
+	if ((g_dark_pm & 1) != 0) {
+		/* the dark pace only (lit never reads these); a longer value given by hand stays */
+		if (g_dark_poll_ms < 100) g_dark_poll_ms = 100;
+		if (g_dark_idle_ms < 100) g_dark_idle_ms = 100;
+	}
 	PE_parse_boot_argn("glink_trace", &g_glink_trace, sizeof(g_glink_trace));
 	PE_parse_boot_argn("wifi_ps", &g_wifi_ps, sizeof(g_wifi_ps));
 	PE_parse_boot_argn("modem_lpm", &g_modem_lpm, sizeof(g_modem_lpm));
