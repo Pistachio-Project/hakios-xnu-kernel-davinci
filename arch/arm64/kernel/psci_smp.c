@@ -510,6 +510,20 @@ hakios_slow_cores(void)
 	return count;
 }
 
+/* is CPU (a cpu_number()) one of the slower cores: for statistics (who ran a woken thread) */
+int
+hakios_cpu_is_slow(int cpu)
+{
+	const ml_topology_info_t *topology = ml_get_topology_info();
+
+	for (unsigned i = 0; i < topology->num_cpus; i++) {
+		if ((int)topology->cpus[i].cpu_id == cpu) {
+			return topology->cpus[i].l2_access_penalty != 0;
+		}
+	}
+	return 0;
+}
+
 int
 hakios_bind_slow_core(unsigned n)
 {

@@ -39,8 +39,13 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <kern/clock.h>
+#include <kern/cpu_number.h>
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
+extern "C" int hakios_scanout_event;
+extern "C" int hakios_scanout_waiters;                  /* MiniIOMobileFramebuffer.cpp: asleep (or about to be) on hakios_scanout_event */
+extern "C" uint64_t hakios_scanout_changed_at;          /* MiniIOMobileFramebuffer.cpp: when what a waiter waits for last changed */
+extern "C" int hakios_cpu_is_slow(int cpu);             /* arch/arm64/kernel/psci_smp.c */             /* MiniIOMobileFramebuffer.cpp: woken where the display lets a surface go / finishes a copy */
 extern "C" int hakios_surface_drawn_event;      /* MiniIOMobileFramebuffer.cpp */
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 #include <sys/systm.h>
@@ -103,6 +108,45 @@ extern "C" uint64_t MiniIOMobileFramebufferSinceFlipUs(void);
  * each on average, 23 ms at most, none given up. gpu_scanout_wait=0: no wait (as before).
  */
 static TUNABLE(uint32_t, gGPUScanoutWait, "gpu_scanout_wait", 2);
+/* Boot-arg gpu_scanout_ev (default 1): the two submit-side waits for the display (a surface it is copying, a surface it still fetches) sleep
+ * on hakios_scanout_event, woken by MiniIOMobileFramebuffer.cpp where the display lets the surface go (TE latch or its 10 ms timer), takes a
+ * new flip or ends a copy, instead of polling every 50-100 us (~2000 wakes per 5 s). The wait is put down before the condition is looked at
+ * again; the existing limits (GPU_SHOWN_WAIT_MS, GPU_SCANOUT_*_MS) are the backstop, so a lost wake costs that limit, never a hang.
+ * Counted in the "scanout:" line (ev wakes / timeouts). gpu_scanout_ev=0: the polls as before. */
+static TUNABLE(uint32_t, gGPUScanoutEv, "gpu_scanout_ev", 1);
+static uint32_t gScanoutEvWakes, gScanoutEvTimeouts, gScanoutEvSpurious;
+/* after a wake: how long until the waiter ran (us, sum and most), and how many of the waiters then ran on a slower core */
+static uint64_t gScanoutEvLatSum, gScanoutEvLatMax;
+static uint32_t gScanoutEvOnSlow;
+
+/* a waiter counts itself in before the look that decides to sleep, and out when it is awake (the waker sees no waiter: no thread_wakeup) */
+static inline void
+scanoutEvEnter(void)
+{
+	__atomic_add_fetch(&hakios_scanout_waiters, 1, __ATOMIC_SEQ_CST);
+}
+
+static inline void
+scanoutEvLeave(void)
+{
+	__atomic_sub_fetch(&hakios_scanout_waiters, 1, __ATOMIC_SEQ_CST);
+}
+
+static void
+scanoutEvWoken(void)
+{
+	uint64_t now = mach_absolute_time(), at = hakios_scanout_changed_at, ns = 0;
+
+	gScanoutEvWakes++;
+	if (at != 0 && now > at) {
+		absolutetime_to_nanoseconds(now - at, &ns);
+	}
+	gScanoutEvLatSum += ns / 1000;
+	if (ns / 1000 > gScanoutEvLatMax) {
+		gScanoutEvLatMax = ns / 1000;
+	}
+	gScanoutEvOnSlow += hakios_cpu_is_slow(cpu_number()) != 0;
+}
 /* Boot-arg gpu_pool2=1 (default 0, off: davinci A/B/A/B 56.7 vs 57.15 fps, 1% low 14.9 vs 18.6): gpuWait()/scanout waits look every 50 us for 8 tries, every 100 us for 8 more,
  * then at the long interval; the kept-buffer pool is 96 buffers / 192 MB, from 16 KB up (earlier: flat wait; 48 / 160 MB / 256 KB). */
 static TUNABLE(uint32_t, gGPUPool2, "gpu_pool2", 0);
@@ -2102,7 +2146,11 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	 * lock let go meanwhile (MiniIOSurface shownReading). A copy takes some 10 ms at most; past GPU_SHOWN_WAIT_MS the
 	 * submission goes on all the same, as before.
 	 */
-	for (uint32_t waited = 0; waited < GPU_SHOWN_WAIT_MS * 10; waited++) {
+	uint64_t shownDeadline;
+
+	nanoseconds_to_absolutetime(GPU_SHOWN_WAIT_MS * NSEC_PER_MSEC, &shownDeadline);
+	shownDeadline += mach_absolute_time();
+	for (uint32_t waited = 0; gGPUScanoutEv != 0 ? mach_absolute_time() < shownDeadline : waited < GPU_SHOWN_WAIT_MS * 10; waited++) {
 		bool reading = false;
 
 		for (uint32_t i = 0; i < request->nr_bos && !reading; i++) {
@@ -2121,6 +2169,38 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		/* (flip_settle: a wait is counted once the first look again still finds the copy going on) */
 		if (gGPUFlipSettle != 0 ? waited == 1 : waited == 0) {
 			gGPUStat.shownWaits++;
+		}
+		if (gGPUScanoutEv != 0 && (gGPUFlipSettle == 0 || waited != 0)) {
+			/* asleep until the display ends its copy: the wait is down before the look again (lock held: buffer()), so no wake is lost.
+			 * (the held time is noted before the wait is put down: stallNote() may IOLog, which is not to run with a wait asserted) */
+			stallNote(STALL_LOCK_HELD, heldNs(heldFrom), fProcName);
+			heldFrom = mach_absolute_time();
+			scanoutEvEnter();
+			assert_wait_deadline((event_t) &hakios_scanout_event, THREAD_UNINT, shownDeadline);
+			bool again = false;
+
+			for (uint32_t i = 0; i < request->nr_bos && !again; i++) {
+				struct gpu_buffer * b = buffer(bos[i].handle);
+				uint32_t flags = bos[i].flags;
+
+				again = b != NULL && b->surface != NULL && b->surface->shownReading != 0 &&
+				    ((flags & MSM_SUBMIT_BO_WRITE) != 0 || (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0);
+			}
+			if (!again) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+				scanoutEvLeave();
+				continue;
+			}
+			IOLockUnlock(gGPULock);         /* (stallUnlock() without its note: taken above) */
+			wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
+			scanoutEvLeave();
+			stallLock(&heldFrom, fProcName);
+			if (wr == THREAD_TIMED_OUT) {
+				gScanoutEvTimeouts++;
+			} else {
+				scanoutEvWoken();
+			}
+			continue;
 		}
 		stallUnlock(heldFrom, fProcName);
 		if (gGPUFlipSettle == 0 || waited != 0) {
@@ -2180,7 +2260,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 
 		while ((worst == 2 && gGPUScanoutWait != 0) || (worst == 1 && gGPUScanoutWait >= 2)) {
 			uint64_t ns;
-			bool still = false;
+			bool still = false, evWoken = false;
 
 			absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
 			if (ns >= limit) {
@@ -2188,9 +2268,44 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 				break;
 			}
 			waited = true;
-			stallUnlock(heldFrom, fProcName);
-			delay_for_interval(gGPUPool2 != 0 && polls++ < 8 ? 50 : 100, NSEC_PER_USEC);
-			stallLock(&heldFrom, fProcName);
+			if (gGPUScanoutEv != 0) {
+				/* asleep until the display lets a surface go or the limit: the wait is down before the look again (lock held) */
+				uint64_t dl = began;
+				bool held = false;
+
+				nanoseconds_to_absolutetime(limit, &dl);
+				stallNote(STALL_LOCK_HELD, heldNs(heldFrom), fProcName);       /* (before the wait is down: it may IOLog) */
+				heldFrom = mach_absolute_time();
+				scanoutEvEnter();
+				assert_wait_deadline((event_t) &hakios_scanout_event, THREAD_UNINT, began + dl);
+				for (uint32_t i = 0; i < request->nr_bos && !held; i++) {
+					struct gpu_buffer * b = buffer(bos[i].handle);
+					uint32_t flags = bos[i].flags;
+
+					held = b != NULL && b->surface != NULL &&
+					    ((flags & MSM_SUBMIT_BO_WRITE) != 0 || (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0) &&
+					    MiniIOMobileFramebufferScanoutHolds(b->surface) >= worst;
+				}
+				if (!held) {
+					clear_wait(current_thread(), THREAD_AWAKENED);
+					scanoutEvLeave();
+					break;
+				}
+				IOLockUnlock(gGPULock);         /* (stallUnlock() without its note: taken above) */
+				wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
+				scanoutEvLeave();
+				stallLock(&heldFrom, fProcName);
+				if (wr == THREAD_TIMED_OUT) {
+					gScanoutEvTimeouts++;
+				} else {
+					scanoutEvWoken();
+					evWoken = true;
+				}
+			} else {
+				stallUnlock(heldFrom, fProcName);
+				delay_for_interval(gGPUPool2 != 0 && polls++ < 8 ? 50 : 100, NSEC_PER_USEC);
+				stallLock(&heldFrom, fProcName);
+			}
 			for (uint32_t i = 0; i < request->nr_bos && !still; i++) {
 				struct gpu_buffer * b = buffer(bos[i].handle);
 				uint32_t flags = bos[i].flags;
@@ -2202,6 +2317,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			if (!still) {
 				break;
 			}
+			gScanoutEvSpurious += evWoken;          /* (woken, and what it waits for is still there) */
 		}
 		if (waited) {
 			uint64_t ns;
@@ -2480,9 +2596,10 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		}
 		gScanoutHitCount = 0;
 		printf("HakiosGPU: scanout: %u submissions drew into the surface on the panel, %u into the one before it still held; %u of "
-		    "those waited (gpu_scanout_wait=%u), %llu us on average, %llu at most, %u gave up at %u ms\n", gGPUStat.heldWrites,
+		    "those waited (gpu_scanout_wait=%u), %llu us on average, %llu at most, %u gave up at %u ms; gpu_scanout_ev=%u: %u wakes (%u of them found the surface still held; the waiter ran %llu us after the change on average, %llu at most; %u on a slower core), %u timeouts\n", gGPUStat.heldWrites,
 		    gGPUStat.prevWrites, gGPUStat.prevWaits, gGPUScanoutWait, gGPUStat.prevWaits ? gGPUStat.prevWaited / gGPUStat.prevWaits / 1000 : 0,
-		    gGPUStat.prevWaitedMax / 1000, gGPUStat.prevTimeouts, GPU_SCANOUT_WAIT_MS);
+		    gGPUStat.prevWaitedMax / 1000, gGPUStat.prevTimeouts, GPU_SCANOUT_WAIT_MS, gGPUScanoutEv, gScanoutEvWakes, gScanoutEvSpurious,
+		    gScanoutEvWakes ? gScanoutEvLatSum / gScanoutEvWakes : 0, gScanoutEvLatMax, gScanoutEvOnSlow, gScanoutEvTimeouts);
 		IOLog("HakiosGPU: gpu memory: %lld buffers of all clients, %lld MB, of which %lld MB kept for reuse; pages free %u, wired %u (%u MB)\n", gAllBuffers,
 		    gAllBufferBytes >> 20, gAllKeptBytes >> 20, vm_page_free_count, vm_page_wire_count, (unsigned) (((uint64_t) vm_page_wire_count * PAGE_SIZE) >> 20));
 		{

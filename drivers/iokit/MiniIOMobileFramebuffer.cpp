@@ -241,6 +241,20 @@ static TUNABLE(uint32_t, gFlipSettle, "flip_settle", 1);
  * ~1 kHz of wakes there were not this but gpuWait()'s 200 us backstop (BoardGPU.cpp, gpu_backstop_us). fb_evwait=0: the polls as before. */
 static TUNABLE(uint32_t, gFbEvWait, "fb_evwait", 1);
 extern "C" { int hakios_surface_drawn_event; }
+/* The event BoardGPU's submit-side waits (gpu_scanout_ev) sleep on: woken where what they wait for changes -- the display lets a surface go
+ * (scanoutLetGo / scanoutRelease, on the TE latch or the 10 ms timer), takes a new one (show), or finishes copying one (shownReading back to 0). */
+extern "C" { int hakios_scanout_event; int hakios_scanout_waiters; uint64_t hakios_scanout_changed_at; }
+/* SCANOUT_WAKE() is called where the state a waiter waits for has just changed (never as a precaution: each wake makes every waiter take
+ * gGPULock and look again). hakios_scanout_changed_at: when that was, so that BoardGPU.cpp's waiters measure from the change and not from
+ * some later wake. hakios_scanout_waiters: how many are asleep or about to be (they count themselves in before the look that decides to
+ * sleep; the fence pairs with that, so a waiter that does not see the change is seen here): no waiter, no thread_wakeup(). */
+#define SCANOUT_WAKE() do { \
+	hakios_scanout_changed_at = mach_absolute_time(); \
+	__atomic_thread_fence(__ATOMIC_SEQ_CST); \
+	if (__atomic_load_n(&hakios_scanout_waiters, __ATOMIC_RELAXED) != 0) { \
+	        thread_wakeup((event_t) &hakios_scanout_event); \
+	} \
+} while (0)
 static TUNABLE(uint32_t, gSwapWait, "fb_swapwait", 0);
 #define SWAPWAIT_MS     20
 static inline unsigned
@@ -2195,6 +2209,7 @@ scanoutRelease(void)
 			MiniIOSurfaceDrop(held[i]);
 		}
 	}
+	SCANOUT_WAKE();
 }
 
 /*
@@ -2264,6 +2279,7 @@ scanoutLetGo(void)
 		gScanoutPrev = NULL;
 		MiniIOSurfaceKernelUse(previous, -1);
 		MiniIOSurfaceDrop(previous);
+		SCANOUT_WAKE();
 	}
 }
 
@@ -2654,12 +2670,17 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 
 	gScanoutKickAt = holdBegan;
 	gScanoutLatchSeenAt = 0;
+	bool prevDropped = gScanoutPrev != NULL;        /* (a surface not let go before is no longer held by anything: its waiters go on) */
+
 	gScanoutPrev = gScanoutHeld;
 	gScanoutHeld = MiniIOSurfaceCopy(s->sid);
 	if (gScanoutHeld != NULL) {
 		MiniIOSurfaceKernelUse(gScanoutHeld, 1);
 	}
-	scanoutLetGo();
+	scanoutLetGo();         /* (wakes the waiters if it lets the surface go) */
+	if (prevDropped) {
+		SCANOUT_WAKE();
+	}
 	if (gScanoutPrev != NULL) {
 		AbsoluteTime deadline;
 
@@ -2946,6 +2967,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fOver = true;
 		}
 		OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
+		SCANOUT_WAKE();
 	}
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
@@ -3034,6 +3056,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
 			drawLayer(s, src, dst);
 			OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
+			SCANOUT_WAKE();
 			if (layer == 0) {
 				recorded = s;   /* (recorded once the frame is in the panel's memory: see below) */
 			}
