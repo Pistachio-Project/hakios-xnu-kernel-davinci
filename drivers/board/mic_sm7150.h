@@ -375,4 +375,51 @@ mic937_tap_seen(const uint32_t *tone, unsigned windows, uint32_t *before, uint32
 	return *during >= 30 && *during >= 3 * *before;
 }
 
+
+/*
+ * The headphone jack (boot-arg jack=1): MBHC, the codec's multi-button headset control. Every number here is from the vendor's
+ * techpack/audio (reference/sm6150-audio/k/techpack/audio/asoc/codecs): wcd937x/wcd937x-registers.h (WCD937X_BASE_ADDRESS 0x3000),
+ * wcd937x/wcd937x-mbhc.c (the wcd_mbhc_registers table, mbhc_cb), wcd-mbhc-v2.c (wcd_mbhc_initialise(), wcd_mbhc_swch_irq_handler()),
+ * wcd-mbhc-adc.c (the ADC typing: wcd_measure_adc_continuous(), wcd_mbhc_get_plug_from_adc()) and sm6150.c (the thresholds: v_hs_max 1600).
+ * The phone's device tree: the sound node's qcom,msm-mbhc-hphl-swh = <1>, qcom,msm-mbhc-gnd-swh = <1>.
+ * The plug-detect interrupt is WCD937X_IRQ_MBHC_SW_DET (wcd937x.c: DIGITAL_INTR_STATUS_0 bit 0x10); here that status is read, with the
+ * switch level (RESULT_3 bit 4, wcd_swch_level_remove(): 1 = nothing in the jack), by polling.
+ */
+#define JACK937_ANA_MBHC_MECH           0x3014u         /* 0x80 L_DET_EN, 0x40 GND_DET_EN, 0x20 MECH_DETECTION_TYPE, 0x10 HPHL_PLUG_TYPE,
+                                                         * 0x08 GND_PLUG_TYPE, 0x04 HS_L_DET_PULL_UP_COMP_CTRL, 0x01 SW_HPH_LP_100K_TO_GND */
+#define JACK937_ANA_MBHC_ELECT          0x3015u         /* 0x80 FSM_EN, 0x70 BTN_ISRC_CTL, 0x06 ELECT_SCHMT_ISRC, 0x01 the mbhc bias */
+#define JACK937_ANA_MBHC_ZDET           0x3016u
+#define JACK937_ANA_MBHC_RESULT_3       0x3019u         /* 0x80 HPHL schmitt, 0x40 HPHR schmitt, 0x20 MIC schmitt, 0x10 SWCH_LEVEL_REMOVE, 0x08 HS comp, 0x07 button */
+#define JACK937_ANA_MICB2               0x3023u         /* 0x3f vout (1000 mV + 50 mV * n), 0xc0 enable (0x40) */
+#define JACK937_ANA_MICB2_RAMP          0x3024u         /* mbhc_micb_ramp_control(): 0x1c <- 0x0c, then 0x80 <- 0x80 */
+#define JACK937_MBHC_NEW_CTL_1          0x3120u         /* 0x80 the MBHC clock, 0x10 ADC_MODE, 0x08 ADC_EN, 0x04 DETECTION_DONE, 0x03 BTN_DBNC */
+#define JACK937_MBHC_NEW_CTL_2          0x3121u         /* 0x70 MUX_CTL (1 = IN2P), 0x03 HS_VREF */
+#define JACK937_MBHC_NEW_PLUG_DETECT    0x3122u         /* 0x0f INSREM_DBNC */
+#define JACK937_MBHC_NEW_ADC_RESULT     0x3126u
+#define JACK937_MBHC_NEW_INT_MECH_DET   0x31b1u         /* 0x1f HS_L_DET_PULL_UP_CTRL: 0x08 = 2.0 uA (HS_PULLUP_I_2P0_UA) */
+#define JACK937_INTR_STATUS_0           0x346eu         /* 0x10 IRQ_MBHC_SW_DET */
+#define JACK937_IRQ_SW_DET              0x10u
+#define JACK937_SWCH_LEVEL_REMOVE       0x10u
+#define JACK937_HS_VREF_VAL             2u              /* (v_hs_max 1600 - HS_VREF_MIN_VAL 1400) / 100 */
+#define JACK937_MICB2_VOUT              16u             /* micb2 1800 mV: (1800 - 1000) / 50 */
+#define JACK937_ADC_MICBIAS_MV          1800u           /* WCD_MBHC_ADC_MICBIAS_MV */
+#define JACK937_ADC_HPH_THRESHOLD_MV    75u             /* below: a headphone */
+#define JACK937_ADC_HS_THRESHOLD_MV     1700u           /* above: high impedance (line out); between: a headset. (the tree's default; violet uses 2550) */
+
+enum jack937_state { JACK937_UNPLUGGED, JACK937_HEADPHONE, JACK937_HEADSET, JACK937_HIGH_HPH };
+
+/* wcd_get_voltage_from_adc(): ADC_RESULT * 12.5 mV * micbias / 1.8 V */
+static inline uint32_t
+jack937_adc_mv(uint8_t adc, uint32_t micbias_mv)
+{
+	return (uint32_t)adc * 125u * micbias_mv / (JACK937_ADC_MICBIAS_MV * 10u);
+}
+
+/* wcd_mbhc_get_plug_from_adc() (the thresholds scale with the micbias; here it is 1800 mV) */
+static inline enum jack937_state
+jack937_type(uint32_t mv)
+{
+	return mv < JACK937_ADC_HPH_THRESHOLD_MV ? JACK937_HEADPHONE : mv > JACK937_ADC_HS_THRESHOLD_MV ? JACK937_HIGH_HPH : JACK937_HEADSET;
+}
+
 #endif

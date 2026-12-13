@@ -118,6 +118,7 @@
 #include <sys/board/audio.h>
 #include <sys/board/input.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
 #include <sys/uio.h>
 
 #include "kernel.h"
@@ -2813,6 +2814,122 @@ for_darwin(void)
 	}
 }
 
+/*
+ * boot-arg jack=1 (0 off, default; 1 detect; the WCD937x, with mic=0, 2 or 3; not mic=4; jack=2, route, is not written yet; jack_secs=N how long, default 60, at most 600): the headphone jack's plug detection, looked at for jack_secs seconds (default 60,
+ * at most 600) once the codec answers on SoundWire. The codec's MBHC is set up as the vendor's wcd_mbhc_initialise() does (the writes are read back; undo() takes them back by
+ * the codec's reset), then RESULT_3 (the switch level) and INTR_STATUS_0 (SW_DET) are read every 100 ms; on a change the raw bytes are said, and
+ * "jack: plugged (headphone|headset)" / "jack: unplugged": plugged is typed by the vendor's ADC measurement with MIC BIAS 2 on. The state is hw.audio.jack (0 unplugged,
+ * 1 headphone, 2 headset, -1 not watched). Nothing is routed: jack=2 (route the sound to the jack) is not written.
+ */
+static uint32_t jack;           /* boot-arg jack=N: 0 off, 1 detect (2 would route: not written; taken as 1) */
+static uint32_t jack_secs = 60; /* boot-arg jack_secs=N */
+static int jack_now = -1;
+
+SYSCTL_NODE(_hw, OID_AUTO, audio, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "audio");
+SYSCTL_INT(_hw_audio, OID_AUTO, jack, CTLFLAG_RD | CTLFLAG_LOCKED, &jack_now, 0, "headphone jack: -1 not watched, 0 unplugged, 1 headphone, 2 headset");
+
+/* wcd_mbhc_initialise(), with this phone's configuration (sm6150.c: no USB-C, no moisture, no ground detect) */
+static bool
+jack_init(void)
+{
+	return codec_bits(JACK937_MBHC_NEW_INT_MECH_DET, 0x1f, 0x08) &&             /* hph_pull_up_control_v2: 2.0 uA */
+	       codec_bits(JACK937_ANA_MBHC_MECH, 0x10, 0x10) &&                     /* HPHL_PLUG_TYPE = hphl_swh (1) */
+	       codec_bits(JACK937_ANA_MBHC_MECH, 0x08, 0x08) &&                     /* GND_PLUG_TYPE = gnd_swh (1) */
+	       codec_bits(JACK937_ANA_MBHC_MECH, 0x01, 0x01) &&                     /* SW_HPH_LP_100K_TO_GND */
+	       codec_bits(JACK937_ANA_MBHC_MECH, 0x04, 0x04) &&                     /* HS_L_DET_PULL_UP_COMP_CTRL */
+	       codec_bits(JACK937_ANA_MBHC_MECH, 0x80, 0x80) &&                     /* L_DET_EN */
+	       codec_bits(JACK937_MBHC_NEW_PLUG_DETECT, 0x0f, 9) &&                 /* INSREM_DBNC: 256 ms */
+	       codec_bits(JACK937_MBHC_NEW_CTL_1, 0x03, 2) &&                       /* BTN_DBNC: 16 ms */
+	       codec_bits(JACK937_ANA_MICB2_RAMP, 0x1c, 0x0c) && codec_bits(JACK937_ANA_MICB2_RAMP, 0x80, 0x80) &&   /* micb ramp */
+	       codec_bits(JACK937_ANA_MBHC_ELECT, 0x01, 0x01) &&                    /* mbhc_bias */
+	       codec_bits(JACK937_MBHC_NEW_CTL_1, 0x80, 0x80) &&                    /* clk_setup */
+	       codec_bits(JACK937_MBHC_NEW_CTL_2, 0x03, JACK937_HS_VREF_VAL);       /* wcd_program_hs_vref() */
+}
+
+/*
+ * wcd_measure_adc_continuous() with MIC BIAS 2 on (wcd937x_micbias_control(MICB_ENABLE)): the voltage on the jack's microphone pin, mV.
+ * Taken after the plug is seen, and the bias and the FSM put back off. 0 if a write failed.
+ */
+static uint32_t
+jack_measure_mv(void)
+{
+	uint8_t adc = 0;
+	uint32_t mv;
+
+	if (!codec_bits(WCD_CDC_DIG_CLK_CTL, 0xe0, 0xe0) || !codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) ||
+	    !codec_bits(WCD_MICB2_TEST_CTL_2, 0x01, 0x01) || !codec_bits(JACK937_ANA_MICB2, 0x3f, JACK937_MICB2_VOUT) ||
+	    !codec_bits(JACK937_ANA_MICB2, 0xc0, 0x40)) {
+		return 0;
+	}
+	sleep_ms(20);
+	if (!codec_bits(JACK937_ANA_MBHC_ELECT, 0x06, 0x00) || !codec_bits(JACK937_MBHC_NEW_CTL_1, 0x10, 0x10) ||
+	    !codec_bits(JACK937_MBHC_NEW_CTL_1, 0x08, 0x00) || !codec_bits(JACK937_ANA_MBHC_ELECT, 0x80, 0x00) ||
+	    !codec_bits(JACK937_MBHC_NEW_CTL_2, 0x70, 0x10) || !codec_bits(JACK937_ANA_MBHC_ELECT, 0x80, 0x80) ||
+	    !codec_bits(JACK937_MBHC_NEW_CTL_1, 0x08, 0x08)) {
+		return 0;
+	}
+	for (int i = 0; i < 3; i++) {
+		sleep_ms(3);
+		if (!swr_read(codec_device, JACK937_MBHC_NEW_ADC_RESULT, &adc)) {
+			break;
+		}
+	}
+	(void)codec_bits(JACK937_MBHC_NEW_CTL_1, 0x08, 0x00);
+	(void)codec_bits(JACK937_ANA_MBHC_ELECT, 0x80, 0x00);
+	(void)codec_bits(JACK937_ANA_MICB2, 0xc0, 0x00);
+	mv = jack937_adc_mv(adc, JACK937_ADC_MICBIAS_MV);
+	say("jack: ADC %#04x = %u mV on the microphone pin\n", adc, mv);
+	return mv == 0 ? 1 : mv;
+}
+
+static void
+jack_watch(void)
+{
+	uint8_t last = 0xff, r3, st, mech = 0;
+	int plugged = -1;
+
+	if (!jack_init()) {
+		say("jack: the MBHC could not be set up: not watched\n");
+		return;
+	}
+	say("jack: MBHC set up as wcd_mbhc_initialise() does; watching for %u s (RESULT_3 %#x, INTR_STATUS_0 %#x: SW_DET 0x10)\n", jack_secs,
+	    JACK937_ANA_MBHC_RESULT_3, JACK937_INTR_STATUS_0);
+	for (unsigned ms = 0; ms < jack_secs * 1000 && !stopping && !broken; ms += 100) {
+		if (!swr_read(codec_device, JACK937_ANA_MBHC_RESULT_3, &r3) || !swr_read(codec_device, JACK937_INTR_STATUS_0, &st) ||
+		    !swr_read(codec_device, JACK937_ANA_MBHC_MECH, &mech)) {
+			say("jack: a read failed: stopped\n");
+			break;
+		}
+		if (r3 != last) {
+			int now = (r3 & JACK937_SWCH_LEVEL_REMOVE) ? 0 : 1;
+
+			say("jack: RESULT_3 %#04x (switch level %s), INTR_STATUS_0 %#04x (SW_DET %s), MECH %#04x\n", r3,
+			    now ? "plug in" : "removed", st, (st & JACK937_IRQ_SW_DET) ? "pending" : "clear", mech);
+			if (now != plugged) {
+				plugged = now;
+				if (!now) {
+					jack_now = JACK937_UNPLUGGED;
+					say("jack: unplugged\n");
+				} else {
+					uint32_t mv;
+					enum jack937_state t;
+
+					sleep_ms(300);  /* (the insertion's debounce, then the typing) */
+					mv = jack_measure_mv();
+					t = mv ? jack937_type(mv) : JACK937_HEADPHONE;
+					jack_now = (int)t;
+					say("jack: plugged (%s)\n", mv == 0 ? "typing failed, taken as headphone" : t == JACK937_HEADSET ? "headset" :
+					    t == JACK937_HIGH_HPH ? "high impedance, taken as headphone" : "headphone");
+				}
+			}
+			last = r3;
+		}
+		sleep_ms(100);
+	}
+	jack_now = -1;
+	say("jack: not watched any more\n");
+}
+
 static void
 mic_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -2835,7 +2952,12 @@ mic_thread(__unused void *parameter, __unused wait_result_t result)
 				say("mic: the clocks were not all given: the blocks are not touched\n");
 			}
 		} else {
-			bool done = path_up() && (level < 3 || listen(false));
+			bool done = path_up();
+
+			if (done && jack && wcd937x) {
+				jack_watch();
+			}
+			done = done && (level < 3 || listen(false));
 
 			say("mic: %s; last: %s\n", !done || broken ? "STOPPED" : level >= 3 ? "listened" : "done", last_write);
 		}
@@ -2893,8 +3015,21 @@ hakios_mic_dsp_up(void)
 {
 	thread_t thread;
 
+	PE_parse_boot_argn("jack", &jack, sizeof(jack));
+	PE_parse_boot_argn("jack_secs", &jack_secs, sizeof(jack_secs));
+	jack_secs = jack_secs < 1 ? 1 : jack_secs > 600 ? 600 : jack_secs;
 	if (!PE_parse_boot_argn("mic", &level, sizeof(level)) || level == 0) {
-		return;
+		if (jack == 0) {
+			return;
+		}
+		level = 2;              /* (jack=N alone: the codec brought up to answer, then watched, then undone) */
+	}
+	if (level == 4 && jack) {
+		say("jack: not watched with mic=4 (the codec is up only while Darwin records)\n");
+		jack = 0;
+	}
+	if (jack >= 2) {
+		say("jack=%u: routing the sound to the jack is not written: detecting only\n", jack);
 	}
 	wcd937x = false;
 	if (!hakios_board_has(HAKIOS_HAS_MIC_WCD938X)) {
