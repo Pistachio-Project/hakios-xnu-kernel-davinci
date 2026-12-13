@@ -57,6 +57,51 @@ static struct bt_ring rx_ring_queue = { rx_bytes, sizeof(rx_bytes), 0, 0 };
 static uint32_t answered_seen[512];     /* hashes of the commands answered, for the log */
 static uint32_t tx_dropped, rx_dropped, answered_here, sent, received;
 
+/*
+ * Boot-arg bt_trace=1 (default 0): every HCI packet between bluetoothd and the controller in the log, but for the
+ * bulk ones (LE advertising reports, Number Of Completed Packets, and ACL data past L2CAP signalling and SMP): what
+ * pairing, connecting and encryption do step by step. At most 64 lines a second; the ones left out are counted.
+ */
+static uint32_t bt_trace;
+static uint64_t bt_trace_second;
+static uint32_t bt_trace_lines, bt_trace_skipped;
+
+static void
+bt_trace_packet(const char *way, const uint8_t *p, unsigned n)
+{
+	char hex[3 * 40 + 4];
+	uint64_t now;
+
+	if (bt_trace == 0 || n < 2) {
+		return;
+	}
+	if (p[0] == 4 && n >= 4 && (p[1] == 0x13 || (p[1] == 0x3e && (p[3] == 0x02 || p[3] == 0x0d)))) {
+		return;                 /* Number Of Completed Packets; LE (extended) advertising reports */
+	}
+	if (p[0] == 2) {        /* ACL: L2CAP signalling (CID 1, LE 5) and SMP (CID 6, BR/EDR 7) only */
+		unsigned cid = n >= 9 ? (unsigned)p[7] | ((unsigned)p[8] << 8) : 0;
+
+		if (cid != 1 && cid != 5 && cid != 6 && cid != 7) {
+			return;
+		}
+	}
+	now = mach_absolute_time() / 24000000;  /* seconds: the 19.2 MHz counter is close enough for a limit */
+	if (now != bt_trace_second) {
+		if (bt_trace_skipped != 0) {
+			say("bt: trace: %u packets left out in the second before\n", bt_trace_skipped);
+		}
+		bt_trace_second = now;
+		bt_trace_lines = 0;
+		bt_trace_skipped = 0;
+	}
+	if (++bt_trace_lines > 64) {
+		bt_trace_skipped++;
+		return;
+	}
+	bt_hex(hex, sizeof(hex), p, n, 40);
+	say("bt: trace %s %u: %s\n", way, n, hex);
+}
+
 /* ---- the Skywalk pipe -------------------------------------------------------------------------------------- */
 
 static nexus_controller_t pipe_controller;
@@ -661,7 +706,7 @@ carry(__unused void *parameter, __unused wait_result_t result)
 					    answered_here, bt_opcode(to_controller, (unsigned)n), n > 4 ? n - 4 : 0, params, length, length - 7, reply);
 				}
 				deliver(answer, (unsigned)length);
-			} else if (controller->send(to_controller, (unsigned)n) == 0) {
+			} else if ((bt_trace_packet("to", to_controller, (unsigned)n), controller->send(to_controller, (unsigned)n)) == 0) {
 				sent++;
 			} else {
 				lck_mtx_lock(&bt_host_lock);
@@ -676,6 +721,7 @@ carry(__unused void *parameter, __unused wait_result_t result)
 		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller), 5)) > 0; k++) {
 			received++;
 			if ((length = (int)bt_rewrite(from_controller, (unsigned)length, quirks)) > 0) {
+				bt_trace_packet("from", from_controller, (unsigned)length);
 				deliver(from_controller, (unsigned)length);
 			}
 		}
@@ -706,6 +752,7 @@ board_bt_start(const struct board_bt_controller *given)
 	}
 	quirks = BT_Q_DEFAULT;
 	PE_parse_boot_argn("bt_quirks", &quirks, sizeof(quirks));
+	PE_parse_boot_argn("bt_trace", &bt_trace, sizeof(bt_trace));
 	quirks |= given->required_quirks;
 	if ((error = nodes_make()) != 0) {
 		return error;
