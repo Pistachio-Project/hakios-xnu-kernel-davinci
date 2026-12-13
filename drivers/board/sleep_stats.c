@@ -49,7 +49,7 @@
 #define SS_AOP_OFFSET_WORD      0x0c3f0004u     /* ... and the word in it that says where the records are */
 #define SS_AOP_RECORDS          3u
 #define SS_AOP_RECORD_SIZE      32u
-#define SS_AOP_MAX_OFFSET       0x000f0000u     /* (the message RAM's 1 MiB less the page the offset word is in) */
+#define SS_AOP_MAX_OFFSET       0x000fff00u     /* (inside the message RAM's 1 MiB; on davinci the word reads 0xf0048: the records sit in the offset word's own page) */
 #define SS_APSS_UNITS           0x0b221200u     /* qcom,rpmh-master-stats@b221200 */
 #define SS_APSS_UNIT_DIST       0x14u
 #define SS_APSS_SIZE            0x60u
