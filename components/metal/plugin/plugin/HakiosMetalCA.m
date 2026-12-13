@@ -4553,6 +4553,12 @@ hm_own_cache_dir(const char *dir)
 
 /* profile 0's own maxVertexAmplificationCount is 1 */
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count <= 1; }
+/*
+ * One sample, as metal_driver.m answers (nothing here resolves a multisample texture). Unanswered, the forward
+ * returned zeros -- no for every count, 1 included -- and MercuryPosterExtension (the iOS 27 hero wallpaper) drew
+ * nothing (davinci 2026-12-14). -supportsTextureSampleCount: is _MTLDevice's tail call into this one.
+ */
+- (BOOL)supportsSampleCount:(NSUInteger)count { return count == 1; }
 
 /* No render target here is rotated: the RB writes rows as they lie, and a turned framebuffer is drawn upright and laid
  * in by the 2D engine (-newTextureWithDescriptor:iosurface:plane:). backboardd does not ask this before it makes one --
