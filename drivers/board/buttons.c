@@ -27,8 +27,7 @@
  * two registers 60 times a second, and a key has changed when two looks in a row say so. A key
  * that reads as held before it has ever been seen released is not believed (a pin that is not
  * what it was taken for must not become a volume key held down for the whole session).
- * By default no interrupt is used and the keys are looked at 60 times a second. Boot-arg buttons_irq=1 (default 0, see
- * "Interrupts" at the end of this file for why it is not yet on) takes the PMIC's interrupt instead: the thread sleeps up
+ * Boot-arg buttons_irq (default 1; 0: no interrupt, the keys looked at 60 times a second) takes the PMIC's interrupt: the thread sleeps up
  * to 100 ms and is woken by the arbiter's line (GIC SPI 481), with the 16 ms look kept while a key is changing or held.
  *
  * The mapping: the phone has what the iPhone X has, whose user space runs here -- a side button
@@ -484,7 +483,7 @@ pin_input(void)
 	volume_up.last = !(status & GPIO_LEVEL);
 }
 
-/* ---- interrupts (boot-arg buttons_irq=1) --------------------------------------------------------- */
+/* ---- interrupts (default on) ---------------------------------------------------------------------- */
 
 /*
  * Why this is believed to work, from Android's own device tree for this SoC (kernel_xiaomi_sm6150, sm6150.dtsi and
@@ -524,12 +523,12 @@ extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler
 extern void gic_v3_spi_mask(uint32_t intid);
 extern void gic_v3_spi_unmask(uint32_t intid);
 
-static uint32_t irq_want = 0;           /* boot-arg buttons_irq */
+static uint32_t irq_want = 1;           /* boot-arg buttons_irq */
 static bool irq_on, irq_attached;
 static vm_offset_t pon_chan, pin_chan;  /* this system's write channels of the two peripherals */
 static uint8_t pon_mask, pin_mask;      /* the interrupt bits of each that are ours */
 static uint32_t irq_flag, irq_event;
-static uint64_t irq_count;
+static uint64_t irq_count, irq_timeouts;   /* interrupts taken / backstop (100 ms) timeouts */
 
 static void
 irq_handler(__unused void *context, __unused uint32_t intid)
@@ -666,6 +665,9 @@ irq_wait(uint32_t ms)
 		thread_block(THREAD_CONTINUE_NULL);
 	}
 	woken = __atomic_exchange_n(&irq_flag, 0, __ATOMIC_SEQ_CST) != 0;
+	if (!woken) {
+		irq_timeouts++;
+	}
 	if (woken) {
 		if (pon_mask != 0) {
 			spmi_write(pon_chan, REG_INT_LATCHED_CLR, pon_mask);
@@ -698,10 +700,10 @@ static void
 say_summary(void)
 {
 	printf("buttons: so far %u presses of power, %u of volume up, %u of volume down; now%s%s%s%s; %llu reads of the bus, "
-	    "%llu us each (the longest %llu), %llu failed; %llu interrupts\n", power.presses, volume_up.presses, volume_down.presses,
+	    "%llu us each (the longest %llu), %llu failed; %llu interrupts, %llu backstop timeouts\n", power.presses, volume_up.presses, volume_down.presses,
 	    power.down ? " power" : "", volume_up.down ? " volume-up" : "", volume_down.down ? " volume-down" : "",
 	    (power.down || volume_up.down || volume_down.down) ? " held" : " none held", bus.reads,
-	    bus.reads ? bus.total_ns / bus.reads / 1000 : 0, bus.longest_ns / 1000, bus.failed, irq_count);
+	    bus.reads ? bus.total_ns / bus.reads / 1000 : 0, bus.longest_ns / 1000, bus.failed, irq_count, irq_timeouts);
 }
 
 static void

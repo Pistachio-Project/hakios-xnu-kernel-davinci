@@ -745,7 +745,8 @@ static bool powered;                    /* bring-up has begun to change things: 
  * and a core kept out of its idle state; 100 ms is 10 wakes a second. The periodic jobs (the watchdog every 5 s, the once a
  * second latch-less look, the minute's line) go by the clock (crossed()), not by the number of wakes. While the interrupt is in
  * doubt (a latched edge with no interrupt seen, irq_doubt) the 8 ms sleep is kept, so that giving the interrupt up costs no
- * latency.
+ * latency. With a finger down (2026-12-13) the same switch makes the sleep between reports POLL_MS (8 ms) instead of FAST_POLL_US
+ * (2 ms): each report is an interrupt that wakes the thread at once, the sleep is only the backstop (2 ms again while in doubt).
  */
 #define IRQ_SAFETY_MS           100
 static volatile bool dark_slow;         /* hakios_gt9889_dark(): the screen is dark (backlight.c, dark_wakers=1): a finger down is still polled fast */
@@ -771,7 +772,8 @@ extern void gic_v3_spi_mask(uint32_t intid);
 extern void gic_v3_spi_unmask(uint32_t intid);
 extern void gic_v3_spi_state(uint32_t intid, uint32_t *flags, uint64_t *route);
 
-static uint32_t irq_pending, irq_event, irq_storm;
+static uint32_t irq_pending, irq_event, irq_storm, irq_stat_silent;
+static uint64_t irq_timeouts;
 static uint64_t irq_at_us, irq_count, irq_spurious, irq_reported;
 
 static void
@@ -868,7 +870,28 @@ irq_sleep(uint32_t us)
 		clear_wait(current_thread(), THREAD_AWAKENED);
 		return;
 	}
-	thread_block(THREAD_CONTINUE_NULL);
+	if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
+		irq_timeouts++;         /* the backstop ran out: no interrupt came (idle, or a lost one) */
+	}
+}
+
+/* every ~5 s, once something happened: interrupts taken against backstop timeouts (the log proves the interrupt fires) */
+static void
+irq_stats(void)
+{
+	static uint64_t last_us, last_c, last_t;
+	uint64_t now = now_us(), c = __atomic_load_n(&irq_count, __ATOMIC_SEQ_CST);
+
+	if (!irq_attached || now - last_us < 5000000) {
+		return;
+	}
+	last_us = now;
+	if (c != last_c || (irq_timeouts != last_t && last_c == 0 && c == 0 && irq_stat_silent++ == 0)) {
+		say("gt9889: touch_irq: %llu interrupts (+%llu), %llu backstop timeouts (+%llu), spurious %llu%s\n", c, c - last_c, irq_timeouts,
+		    irq_timeouts - last_t, __atomic_load_n(&irq_spurious, __ATOMIC_SEQ_CST), irq_mode ? "" : " (given up: latch polled)");
+	}
+	last_c = c;
+	last_t = irq_timeouts;
 }
 
 static void
@@ -1613,13 +1636,16 @@ gt9889_thread(__unused void *parameter, __unused wait_result_t result)
 			break;
 		}
 		done();
+		irq_stats();
 		{
 			uint64_t slept = lat_on ? now_us() : 0, want_us = POLL_MS * 1000;
 
 			if (fingers_down() != 0 && !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
 				want_us = FAST_POLL_US;
 				if (irq_mode) {
-					irq_sleep(FAST_POLL_US);
+					/* each report is an interrupt: the 8 ms look is only the backstop (the wake is at once) */
+					want_us = irq_slow_want == 1 && !__atomic_load_n(&irq_doubt, __ATOMIC_SEQ_CST) ? POLL_MS * 1000 : FAST_POLL_US;
+					irq_sleep((uint32_t)want_us);
 				} else {
 					sleep_us(FAST_POLL_US);
 				}
