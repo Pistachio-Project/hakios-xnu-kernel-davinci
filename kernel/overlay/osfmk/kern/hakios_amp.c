@@ -604,22 +604,29 @@ static uint32_t ui_mode;
 static char ui_names[64] = "backboardd,SpringBoard";
 
 static bool
-ui_name_match(const char *n)
+name_in_list(const char *list, const char *n, bool prefix_ok)
 {
 	size_t nl = n ? strlen(n) : 0;
 
-	for (const char *p = ui_names; nl && *p;) {
+	for (const char *p = list; nl && *p;) {
 		const char *e = p;
 
 		while (*e && *e != ',') {
 			e++;
 		}
-		if ((size_t)(e - p) == nl && strncmp(n, p, nl) == 0) {
+		/* (prefix_ok: a process name is cut at 15-16 characters, "iconservicesagent" is "iconservicesage") */
+		if (((size_t)(e - p) == nl || (prefix_ok && nl >= 15 && (size_t)(e - p) > nl)) && strncmp(n, p, nl) == 0) {
 			return true;
 		}
 		p = *e ? e + 1 : e;
 	}
 	return false;
+}
+
+static bool
+ui_name_match(const char *n)
+{
+	return name_in_list(ui_names, n, false);
 }
 
 /*
@@ -807,12 +814,136 @@ spin_update(pset_id_t e_pset, thread_t *bind, unsigned int nbind)
 	spin_now_n = 0;
 }
 
+/*
+ * Boot-arg amp_icons_e=1 (default 0, off; needs the look, amp_look=1, and amp_lesser=1): while a critical UI process (the
+ * amp_ui_names: backboardd, SpringBoard) is busy -- its threads used at least 1/ICON_BUSY_PART of a core over the last look --
+ * the threads of the processes named by amp_lesser_names (default iconservicesagent; a,b,c, matched like amp_ui_names but a
+ * name cut at 15-16 characters by the kernel matches too, e.g. iconservicesagent,chronod) are soft-bound to the E cluster
+ * (thread_soft_bind_pset_id, as amp_spin does): they run on the A55s only, never on an A76 the UI could use. Let go when the
+ * UI has been idle for ICON_IDLE_LOOKS looks in a row (1 s), so icon rendering at rest keeps all cores. Only timeshare threads
+ * that are not bound to a processor or pset, and not of a UI task, are touched; placement only, nothing else changes.
+ * Every 5 s a line says how much of the lesser tasks' time ran on E and on P (the sampler's counts, ms):
+ *
+ *   amp: icons: iconservicesagent P ms x E ms y (sampled) | UI busy looks b/n bound now/total
+ */
+static uint32_t icons_e;
+static char lesser_names[64] = "iconservicesagent";
+#define ICON_MAX        16
+#define ICON_BUSY_PART  10
+#define ICON_IDLE_LOOKS 2
+static thread_t icon_bound[ICON_MAX];
+static uint32_t icon_bound_n, icon_bound_total, icon_looks, icon_busy_looks;
+static uint32_t icon_idle = ICON_IDLE_LOOKS;    /* (idle until a look has seen the UI busy: nothing bound at the first look) */
+static bool icon_ui_busy;
+static uint64_t icon_ui_prev, icon_ui_at;
+
+static bool
+icon_bound_has(thread_t th)
+{
+	for (unsigned int i = 0; i < ICON_MAX; i++) {
+		if (icon_bound[i] == th) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* After the walk, no lock held: decide busy from the UI threads' run time, then bind the candidates or let go of the bound */
+static void
+icon_update(pset_id_t e_pset, uint64_t ui_run, thread_t *cand, unsigned int ncand)
+{
+	uint64_t at = mach_absolute_time();
+	bool busy = false;
+
+	if (icon_ui_at != 0 && ui_run >= icon_ui_prev) {
+		busy = (ui_run - icon_ui_prev) * ICON_BUSY_PART >= at - icon_ui_at;
+	}
+	icon_ui_prev = ui_run;
+	icon_ui_at = at;
+	icon_looks++;
+	icon_busy_looks += busy;
+	icon_idle = busy ? 0 : icon_idle + 1;
+	icon_ui_busy = busy || icon_idle < ICON_IDLE_LOOKS;
+
+	for (unsigned int i = 0; i < ICON_MAX; i++) {
+		thread_t th = icon_bound[i];
+
+		if (th == THREAD_NULL) {
+			continue;
+		}
+		if (!icon_ui_busy || !th->active) {
+			if (th->active && th->th_bound_pset_id == e_pset) {
+				(void)thread_soft_bind_pset_id(th, THREAD_BOUND_PSET_NONE, THREAD_UNBIND);
+			}
+			thread_deallocate(th);
+			icon_bound[i] = THREAD_NULL;
+			icon_bound_n--;
+		}
+	}
+	for (unsigned int k = 0; k < ncand; k++) {
+		thread_t th = cand[k];
+		unsigned int i;
+
+		for (i = 0; i < ICON_MAX && icon_bound[i] != THREAD_NULL; i++) {
+		}
+		if (!icon_ui_busy || i == ICON_MAX || th->th_bound_pset_id != THREAD_BOUND_PSET_NONE ||
+		    thread_soft_bind_pset_id(th, e_pset, 0) != KERN_SUCCESS) {
+			thread_deallocate(th);
+			continue;
+		}
+		icon_bound[i] = th;
+		icon_bound_n++;
+		icon_bound_total++;
+	}
+}
+
+/* Every 5 s, from the amp thread before report_top() clears the samples */
+static void
+report_icons(void)
+{
+	char line[200], name[20] = "";
+	uint64_t p = 0, e = 0;
+	bool found = false;
+	task_t t;
+
+	if (!icons_e) {
+		return;
+	}
+	lck_mtx_lock(&tasks_threads_lock);
+	queue_iterate(&tasks, t, task_t, tasks) {
+		const char *n = task_best_name(t);
+
+		if (t == kernel_task || !name_in_list(lesser_names, n, true)) {
+			continue;
+		}
+		if (!found) {
+			strlcpy(name, n, sizeof(name));
+			found = true;
+		}
+		for (unsigned int i = 0; i < AMP_TASKS && samp[i].task != TASK_NULL; i++) {
+			if (samp[i].task == t) {
+				for (int b = 0; b < TH_BUCKET_SCHED_MAX; b++) {
+					p += samp[i].n[0][b];
+					e += samp[i].n[1][b];
+				}
+			}
+		}
+	}
+	lck_mtx_unlock(&tasks_threads_lock);
+	snprintf(line, sizeof(line), "amp: icons: %s P ms %llu E ms %llu (sampled) | UI busy looks %u/%u bound %u/%u\n", found ? name : "(no such task)",
+	    p * samp_unit_us / 1000, e * samp_unit_us / 1000, icon_busy_looks, icon_looks, icon_bound_n, icon_bound_total);
+	icon_looks = icon_busy_looks = 0;
+	amp_say(line);
+}
+
 static void
 ui_policy_apply(void)
 {
 	static struct { struct thread_group *tg; bool ui; bool named; } tgs[AMP_TGS + AMP_TGS_SPARE];
-	thread_t spin_bind[SPIN_MAX];
-	unsigned int dropped = 0, nbind = 0;
+	thread_t spin_bind[SPIN_MAX], icon_cand[ICON_MAX];
+	unsigned int dropped = 0, nbind = 0, ncand = 0;
+	uint64_t icon_ui_run = 0;
+	bool icons = icons_e && lesser_on;
 	unsigned int n = 0;
 	pset_id_t e_pset = PSET_ID_INVALID, p_pset = PSET_ID_INVALID;
 	bool spin = spin_on && lesser_on;
@@ -837,6 +968,9 @@ ui_policy_apply(void)
 		/* by name only (backboardd, SpringBoard, the other amp_ui_names), not the foreground app or a boosted receiver: those are UI for placement, not "critical" */
 		bool named = hk_ui_critical && ui_name_match(task_best_name(t));
 		thread_t th;
+		/* amp_icons_e: the critical UI's run time, and the lesser tasks' threads (not of a UI task) */
+		bool icon_ui = icons && ui_name_match(task_best_name(t));
+		bool icon_less = icons && !ui && name_in_list(lesser_names, task_best_name(t), true);
 
 		task_lock(t);
 		queue_iterate(&t->threads, th, thread_t, task_threads) {
@@ -857,6 +991,13 @@ ui_policy_apply(void)
 			    th->th_bound_pset_id == THREAD_BOUND_PSET_NONE;
 			thread_unlock(th);
 			splx(s);
+			if (icon_ui) {
+				icon_ui_run += recount_thread_time_mach(th);
+			}
+			if (icon_less && movable && ncand < ICON_MAX && !icon_bound_has(th)) {
+				thread_reference(th);
+				icon_cand[ncand++] = th;
+			}
 			if (spin) {
 				thread_t b = spin_note(th, th->thread_id, depressed, movable);
 
@@ -944,6 +1085,9 @@ ui_policy_apply(void)
 	}
 	if (spin) {
 		spin_update(e_pset, spin_bind, nbind);
+	}
+	if (icons || icon_bound_n) {
+		icon_update(e_pset, icon_ui_run, icon_cand, ncand);
 	}
 }
 
@@ -1459,6 +1603,7 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 		if (samp_ms) {
 			rt_fix_window();
 			bzero(fixthr, sizeof(fixthr));
+			report_icons();
 			report_top(now - then);
 		}
 		if (ktop_on) {
@@ -1495,6 +1640,8 @@ hakios_amp_start(void)
 	PE_parse_boot_argn("amp_pwait", &pwait_on, sizeof(pwait_on));
 	PE_parse_boot_argn("amp_look", &look_on, sizeof(look_on));
 	PE_parse_boot_argn("amp_lesser", &lesser_on, sizeof(lesser_on));
+	PE_parse_boot_argn("amp_icons_e", &icons_e, sizeof(icons_e));
+	PE_parse_boot_argn("amp_lesser_names", lesser_names, sizeof(lesser_names));
 	PE_parse_boot_argn("amp_spin", &spin_on, sizeof(spin_on));
 	PE_parse_boot_argn("amp_fixthr_ms", &fixthr_ms, sizeof(fixthr_ms));
 	PE_parse_boot_argn("amp_rt_cap", &rt_cap_on, sizeof(rt_cap_on));
