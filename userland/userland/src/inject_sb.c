@@ -2426,6 +2426,173 @@ home_screen_keep_visible(void)
 
 
 /*
+ * Widget pages' icon views and widget stacks kept alive across swipes (boot-arg sb_keep_widgets=1; default off:
+ * a workaround ported from telegdyd's fork, 293dc600 with the order of fa2e6ec6; not yet measured here). 27.2 only.
+ * When Today View or a Home Screen page with widgets swipes off screen SpringBoardHome recycles its icon views
+ * (-[SBIconListView setCellVisibility:visibleGridCellIndexes:prefetchedGridCellIndexes:] with a visibility of
+ * not-visible or no visible cells), -[SBHWidgetStackViewController _updateWidgetViewsWithAnimationUpdateMode:] removes
+ * the child widget containers and hosts while (_appearState == 0 && !forcesVisible), and setContentVisibility: /
+ * setPresentationMode: put the stacks to not-visible / Static (a snapshot, unarchived again on the way back), so the
+ * widgets are made again on each return. Four hooks, only on an attached, unpurged list whose iconLocation is Today
+ * View, its overlay, or the root (with widgets):
+ *   - setCellVisibility: a hide of a list that has widgets is made a show of the cells already there (visibility 0, no
+ *     index sets);
+ *   - forcesVisible: YES for a stack inside such a list;
+ *   - setContentVisibility: (a value >= 2 when it is <= 1) and setPresentationMode: (not Live when Live) of such a
+ *     stack are skipped, while the UI is unlocked.
+ * The four IMPs are 24B119's (SpringBoardHome), each checked by replace_method; the hooks go in before home_screen_pages
+ * (sb_pages=1), whose own replacement of setCellVisibility: then calls this one as its original.
+ * Each hook says its first change and every 256th: "hakios: sb_keep_widgets: NAME changed N".
+ */
+#if defined(HAKIOS_IOS27)
+static void (*original_kw_cells)(id, SEL, unsigned long, id, id);
+static BOOL (*original_kw_forces)(id, SEL);
+static void (*original_kw_content)(id, SEL, unsigned long);
+static void (*original_kw_mode)(id, SEL, unsigned long);
+static Class kw_list_class;
+static unsigned kw_changed[4];
+
+static void
+kw_count(int which)
+{
+	static const char *const names[4] = { "setCellVisibility", "forcesVisible", "setContentVisibility", "setPresentationMode" };
+	unsigned n = ++kw_changed[which];
+
+	if (n == 1 || n % 256 == 0) {
+		say("hakios: sb_keep_widgets: %s changed %u\n", names[which], n);
+	}
+}
+
+static bool
+kw_widget_location(id location)
+{
+	const char *name = location != NULL ? text_of(location) : "";
+
+	return strcmp(name, "SBIconLocationTodayView") == 0 || strcmp(name, "SBIconLocationTodayViewOverlay") == 0 ||
+	    strcmp(name, "SBIconLocationRoot") == 0 || strcmp(name, "SBIconLocationRootWithWidgets") == 0;
+}
+
+static bool
+kw_kept_list(id list)
+{
+	return !SEND(BOOL, list, "isPurged") && SEND(id, list, "superview") != NULL &&
+	    kw_widget_location(SEND(id, list, "iconLocation"));
+}
+
+/* the kept list a widget stack's view is in (the nearest SBIconListView above it), or nil */
+static id
+kw_list_of(id stack)
+{
+	id view = SEND(id, stack, "viewIfLoaded");
+
+	for (int depth = 0; view != NULL && depth < 24; depth++) {
+		if (SEND1(BOOL, view, "isKindOfClass:", Class, kw_list_class)) {
+			return kw_kept_list(view) ? view : NULL;
+		}
+		view = SEND(id, view, "superview");
+	}
+	return NULL;
+}
+
+static bool
+kw_ui_locked(void)
+{
+	static Class cls;
+	id manager;
+
+	if (cls == NULL) {
+		cls = objc_getClass("SBLockScreenManager");
+	}
+	manager = cls != NULL ? ((id (*)(Class, SEL))objc_msgSend)(cls, sel_registerName("sharedInstance")) : NULL;
+	return manager == NULL || SEND(BOOL, manager, "isUILocked");
+}
+
+static void
+kw_set_cell_visibility(id self, SEL selector, unsigned long visibility, id visible, id prefetched)
+{
+	if (visibility != 0 && kw_kept_list(self) && SEND(BOOL, self, "containsWidget")) {
+		bool hiding = visibility == 2 || (visibility == 1 && (visible == NULL || SEND(unsigned long, visible, "count") == 0) &&
+		    (prefetched == NULL || SEND(unsigned long, prefetched, "count") == 0));
+
+		if (!hiding || SEND(unsigned long, self, "numberOfDisplayedIconViews") > 0) {
+			kw_count(0);
+			visibility = 0;
+			visible = prefetched = NULL;
+		}
+	}
+	original_kw_cells(self, selector, visibility, visible, prefetched);
+}
+
+static BOOL
+kw_forces_visible(id self, SEL selector)
+{
+	if (original_kw_forces(self, selector)) {
+		return YES;
+	}
+	if (kw_list_of(self) != NULL) {
+		kw_count(1);
+		return YES;
+	}
+	return NO;
+}
+
+static void
+kw_set_content_visibility(id self, SEL selector, unsigned long visibility)
+{
+	if (visibility >= 2 && SEND(unsigned long, self, "contentVisibility") <= 1 && !kw_ui_locked() && kw_list_of(self) != NULL) {
+		kw_count(2);
+		return;
+	}
+	original_kw_content(self, selector, visibility);
+}
+
+static void
+kw_set_presentation_mode(id self, SEL selector, unsigned long mode)
+{
+	if (mode != 0 && SEND(unsigned long, self, "presentationMode") == 0 && !kw_ui_locked() && kw_list_of(self) != NULL) {
+		kw_count(3);
+		return;
+	}
+	original_kw_mode(self, selector, mode);
+}
+#endif
+
+static void
+keep_widget_icon_views(void)
+{
+#if defined(HAKIOS_IOS27)
+	bool cells, forces, content, mode;
+	Class stack = objc_getClass("SBHWidgetStackViewController");
+
+	if (!boot_arg_is_set("sb_keep_widgets=1")) {
+		return;
+	}
+	kw_list_class = objc_getClass("SBIconListView");
+	if (kw_list_class == NULL || stack == NULL || !class_respondsToSelector(kw_list_class, sel_registerName("containsWidget")) ||
+	    !class_respondsToSelector(kw_list_class, sel_registerName("numberOfDisplayedIconViews")) ||
+	    !class_respondsToSelector(kw_list_class, sel_registerName("isPurged")) ||
+	    !class_respondsToSelector(stack, sel_registerName("viewIfLoaded")) ||
+	    !class_respondsToSelector(stack, sel_registerName("contentVisibility")) ||
+	    !class_respondsToSelector(stack, sel_registerName("presentationMode"))) {
+		say("hakios: sb_keep_widgets: SBIconListView / SBHWidgetStackViewController are not what they were; left alone\n");
+		return;
+	}
+	cells = replace_method("SBIconListView", "setCellVisibility:visibleGridCellIndexes:prefetchedGridCellIndexes:",
+	    0x1c5e23080UL, (IMP)kw_set_cell_visibility, (IMP *)&original_kw_cells);
+	say("hakios: sb_keep_widgets: -[SBIconListView setCellVisibility:...] %s\n", cells ? "hooked" : "NOT hooked");
+	forces = replace_method("SBHWidgetStackViewController", "forcesVisible", 0x1c604ffe0UL, (IMP)kw_forces_visible,
+	    (IMP *)&original_kw_forces);
+	say("hakios: sb_keep_widgets: -[SBHWidgetStackViewController forcesVisible] %s\n", forces ? "hooked" : "NOT hooked");
+	content = replace_method("SBHWidgetStackViewController", "setContentVisibility:", 0x1c604acfcUL,
+	    (IMP)kw_set_content_visibility, (IMP *)&original_kw_content);
+	say("hakios: sb_keep_widgets: -[SBHWidgetStackViewController setContentVisibility:] %s\n", content ? "hooked" : "NOT hooked");
+	mode = replace_method("SBHWidgetStackViewController", "setPresentationMode:", 0x1c604ad20UL, (IMP)kw_set_presentation_mode,
+	    (IMP *)&original_kw_mode);
+	say("hakios: sb_keep_widgets: -[SBHWidgetStackViewController setPresentationMode:] %s\n", mode ? "hooked" : "NOT hooked");
+#endif
+}
+
+/*
  * Control Center's status bar kept between presentations (boot-arg sb_ccreuse; default on, sb_ccreuse=0 off).
  * Every present costs the main thread a fresh CCUIStatusBar: -[CCUIHeaderPocketView setMode:orientationHint:] (27.2:
  * 0x226c3e3e4) returns at once when the mode is unchanged; else it removes and releases the old header background view and
@@ -2839,6 +3006,10 @@ hakios_springboard_init(void)
 	display_link_rates();
 	clock_sweep_off();
 	focus_updates_off();
+	/* (the cache's slide first: replace_method compares Apple's address by it; and the keep before home_screen_pages,
+	 * whose replacement of setCellVisibility: then goes on to this one) */
+	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
+	keep_widget_icon_views();
 	home_screen_pages();
 	library_pods_gate();
 	widget_host_idempotent();
@@ -2865,7 +3036,6 @@ hakios_springboard_init(void)
 	 * would go with it, holding exactly the sentence we wanted.
 	 */
 	setvbuf(stdout, NULL, _IONBF, 0);
-	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
 	activation = replace_method("SBLockdownManager", "_setupActivationState", 0x1c4bc8dfcUL, (IMP)setup_activation_state,
 	    NULL);
 	_dyld_register_func_for_add_image(image_added);         /* Siri's orb, whose framework comes late */
