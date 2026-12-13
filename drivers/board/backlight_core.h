@@ -207,6 +207,7 @@ bl_step(uint32_t now, uint32_t target)
  * the extra word not).
  */
 #define DCS_SET_DISPLAY_BRIGHTNESS      0x51
+#define DSI_DT_DCS_SHORT_WRITE_0        0x05    /* (no parameter: the display-off 0x28, sleep-in 0x10, sleep-out 0x11, display-on 0x29) */
 #define DSI_DT_DCS_SHORT_WRITE_1        0x15
 #define DSI_DT_DCS_LONG_WRITE           0x39
 #define DSI_CMD_LAST                    0x80

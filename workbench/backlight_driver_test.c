@@ -110,6 +110,12 @@ model_trigger(void)
 			model_error("short write that is not 0x51");
 		}
 		m.sent[m.sent_n++ % 4096] = b[1];
+	} else if (type == 0x05) {
+		/* the panel-sleep commands (panel_sleep=1): display-off, sleep-in, sleep-out, display-on, with nothing after the command */
+		if ((b[0] != 0x28 && b[0] != 0x10 && b[0] != 0x11 && b[0] != 0x29) || b[1] != 0) {
+			model_error("DCS short write 0 that is not one of 0x28, 0x10, 0x11, 0x29");
+		}
+		m.sent[m.sent_n++ % 4096] = 0x10000u | b[0];
 	} else {
 		model_error("neither a DCS short nor a long write");
 	}
@@ -235,6 +241,21 @@ ml_io_map(vm_offset_t phys, vm_size_t size __unused)
 /* ---- the driver, and the board table it reads (arch/arm64/boot/dts/, through tools/boards.py) -------------- */
 
 #include "board/board.c"
+
+/* what backlight.c calls in the other drivers: counted here */
+#ifndef TUNABLE
+#define TUNABLE(type, var, name, def) type var = def        /* (the driver says static before it) */
+#endif
+static unsigned pm_screen_calls, pm_screen_last_off, wakers_dark, wakers_lit, autorefresh_stops, autorefresh_restores;
+static unsigned button_presses;
+void hakios_pm_screen(bool off) { pm_screen_calls++; pm_screen_last_off = off; }
+bool hakios_cmdpanel_dark(bool dark) { if (dark) { autorefresh_stops++; } else { autorefresh_restores++; } return true; }
+void hakios_buttons_dark(bool dark) { if (dark) { wakers_dark++; } else { wakers_lit++; } }
+void hakios_gt9889_dark(bool dark) { (void)dark; }
+void hakios_thermal_dark(bool dark) { (void)dark; }
+void hakios_adsp_dark(bool dark) { (void)dark; }
+void hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y) { (void)finger; (void)x; (void)y; if (type == 4) { button_presses++; } }
+
 #define HAKIOS_MMIO_TEST 1
 #include "board/backlight.c"
 
@@ -844,6 +865,102 @@ display_power(void)
 	CHECK(m.errors == 0, "%s", m.error);
 }
 
+/* the screen-off power state: the clock caps and wakers told at once; the panel's own part (panel_sleep=1) and the autorefresh in the thread */
+static void
+dark_state(void)
+{
+	unsigned i, at;
+	bool order_ok = false;
+
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=600 panel_sleep=1";
+	hakios_backlight_init();
+	WAIT_FOR(last_sent() == bl_level_to_raw(600, 1, 2047), 1000);
+	set("power", 0);
+	CHECK(pm_screen_calls == 1 && pm_screen_last_off && wakers_dark == 1, "caps and wakers told at once: %u %u %u", pm_screen_calls,
+	    pm_screen_last_off, wakers_dark);
+	WAIT_FOR(m.sent_n >= 3 && last_sent() == 0x10010, 3000);
+	settle();
+	/* brightness 0, then display-off, then sleep-in */
+	at = m.sent_n;
+	CHECK(at >= 3 && m.sent[at - 1] == 0x10010 && m.sent[at - 2] == 0x10028 && m.sent[at - 3] == 0, "dark order: %#x %#x %#x", m.sent[at - 3],
+	    m.sent[at - 2], m.sent[at - 1]);
+	CHECK(autorefresh_stops == 1, "the autorefresh stopped once: %u", autorefresh_stops);
+	/* lit: sleep-out, display-on, the autorefresh back, then the light */
+	set("power", 1);
+	WAIT_FOR(m.sent_n > at + 2 && last_sent() == bl_level_to_raw(600, 1, 2047), 4000);
+	settle();
+	CHECK(pm_screen_calls == 2 && !pm_screen_last_off && wakers_lit == 1, "lit told: %u %u %u", pm_screen_calls, pm_screen_last_off, wakers_lit);
+	for (i = at; i + 2 < m.sent_n; i++) {
+		order_ok = order_ok || (m.sent[i] == 0x10011 && m.sent[i + 1] == 0x10029 && m.sent[i + 2] == bl_level_to_raw(600, 1, 2047));
+	}
+	CHECK(order_ok, "wake order: sleep-out, display-on, the light");
+	CHECK(autorefresh_restores == 1, "the autorefresh back once: %u", autorefresh_restores);
+	/* dark again, and the run's end while asleep: the panel is woken for the loader */
+	set("power", 0);
+	WAIT_FOR(last_sent() == 0x10010, 3000);
+	settle();
+	autorefresh_restores = 0;
+	hakios_backlight_quiesce();
+	CHECK(autorefresh_restores == 1, "the autorefresh restored at the run's end");
+	CHECK(m.sent_n >= 3 && last_sent() == 0x133 && m.sent[m.sent_n - 2] == 0x10029 && m.sent[m.sent_n - 3] == 0x10011,
+	    "the loader gets an awake, lit panel: %#x %#x %#x", m.sent[m.sent_n - 3], m.sent[m.sent_n - 2], last_sent());
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* the default: no panel commands (panel_sleep is off), the autorefresh and the caps still follow the display */
+static void
+dark_state_default(void)
+{
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=600";
+	hakios_backlight_init();
+	WAIT_FOR(last_sent() == bl_level_to_raw(600, 1, 2047), 1000);
+	set("power", 0);
+	WAIT_FOR(last_sent() == 0, 1000);
+	settle();
+	CHECK(last_sent() == 0 && autorefresh_stops == 1 && pm_screen_calls == 1, "dark, no panel command: %#x %u %u", last_sent(), autorefresh_stops, pm_screen_calls);
+	set("power", 1);
+	WAIT_FOR(autorefresh_restores == 1, 2000);
+	CHECK(autorefresh_restores == 1, "restored when lit");
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* the switches: fb_dark=0 leaves the autorefresh, dark_wakers=0 the pollers */
+static void
+dark_state_switches(void)
+{
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=600 fb_dark=0 dark_wakers=0";
+	hakios_backlight_init();
+	WAIT_FOR(last_sent() == bl_level_to_raw(600, 1, 2047), 1000);
+	set("power", 0);
+	WAIT_FOR(last_sent() == 0, 1000);
+	settle();
+	CHECK(autorefresh_stops == 0 && wakers_dark == 0 && pm_screen_calls == 1, "%u %u %u", autorefresh_stops, wakers_dark, pm_screen_calls);
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* screen_off_test=T:D presses the side button, and when Darwin does not answer forces the display itself */
+static void
+off_test(void)
+{
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=600 screen_off_test=0:5";
+	hakios_backlight_init();
+	WAIT_FOR(button_presses >= 1, 3000);
+	CHECK(button_presses == 1, "the side button pressed: %u", button_presses);
+	WAIT_FOR(logged("FORCED hw.backlight.power=0"), 30000);
+	WAIT_FOR(get("raw") == 0, 3000);
+	CHECK(get("raw") == 0 && logged("FORCED hw.backlight.power=0"), "forced dark after 15 s with nobody to answer");
+	WAIT_FOR(button_presses >= 2, 20000);
+	CHECK(button_presses == 2, "pressed again after the hold: %u", button_presses);
+	WAIT_FOR(logged("FORCED hw.backlight.power=1"), 30000);
+	WAIT_FOR(get("raw") != 0, 3000);
+	CHECK(get("raw") != 0 && logged("FORCED hw.backlight.power=1"), "forced lit");
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
 static void
 soft_power(void)
 {
@@ -914,7 +1031,8 @@ main(int argc, char **argv)
 		{ "lit_again_after_a_failed_send", lit_again_after_a_failed_send }, { "dark_once_told", dark_once_told },
 		{ "quiesce_after_broken", quiesce_after_broken }, { "controller_error", controller_error },
 		{ "soft_unknown_board", soft_unknown_board }, { "asked_just_before_it_sleeps", asked_just_before_it_sleeps }, { "automatic", automatic_brightness },
-		{ "display_power", display_power }, { "soft_power", soft_power },
+		{ "display_power", display_power }, { "dark_state", dark_state }, { "dark_state_default", dark_state_default },
+		{ "dark_state_switches", dark_state_switches }, { "off_test", off_test }, { "soft_power", soft_power },
 		{ "backend_from_boot_arg", backend_from_boot_arg }, { "incomplete_profile", incomplete_profile }, { "no_controller", no_controller },
 		{ "no_range", no_range }, { "lowest_is_dark", lowest_is_dark }, { "one_byte_too_few", one_byte_too_few },
 		{ "least_significant_first", least_significant_first }, { "held_by_the_thermal_cap", held_by_the_thermal_cap },

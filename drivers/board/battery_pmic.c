@@ -5,7 +5,7 @@
  * charge state that were frozen. The boot-arg battery_native turns it on (below): to hand the PMIC's figures to iOS, or only
  * to look. battery.c does the handing over (hakios_battery_report_source()); this file reads, and works out what is to be said.
  *
- * THIS DRIVER ONLY READS. No charger register, no fuel gauge register and no SDAM byte is written: no charging
+ * THIS DRIVER ONLY READS. (The one write to the charger, chg_hold=1's USB input suspend, is board/chg_hold.c's.) No charger register, no fuel gauge register and no SDAM byte is written: no charging
  * configuration, no hold bit, no ADC request. Only the arbiter's command word, which a read of the observer needs, is
  * written (hakios_spmi_read()); this file never names hakios_spmi_write() or hakios_spmi_map_write()
  * (workbench/battery_pmic_test.c looks, and checks that no peripheral was written to).
@@ -64,6 +64,10 @@
 #include "log.h"
 
 HAKIOS_DEFINE_SAY(true)
+
+/* chg_hold=1 (board/chg_hold.c, which writes; this file never does): each look's averages, and the start once the charger is known */
+extern void hakios_chg_hold_window(int avg_uv, int avg_ua, unsigned window_ms, int soc_tenths, int t_dc, bool plugged);
+extern void hakios_chg_hold_init(void);
 
 #include "mmio.h"
 #include "spmi.h"
@@ -517,6 +521,9 @@ look(long long sum_uv, long long sum_ua, unsigned samples, unsigned window_ms)
 		    state.usb_type, state.usb_current_ua / 1000, state.status, present,
 		    st.reporting && st.mode == 1 ? "native" : st.mode == 2 ? "uefi (look only)" : "uefi", st.looks, st.failures);
 	}
+	if (st.charger_ok) {
+		hakios_chg_hold_window(avg_uv, avg_ua, window_ms, st.shown_tenths, st.t_dc, external);
+	}
 	return true;
 }
 
@@ -538,6 +545,7 @@ give_up(const char *why)
 static void
 native_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	hakios_thread_prefer_e(HK_E_POLL, "battery pmic");
 	uint64_t last = mach_absolute_time();
 	long long sum_uv = 0, sum_ua = 0;
 	unsigned samples = 0, window_ms = 0;
@@ -769,6 +777,9 @@ hakios_battery_pmic_init(void)
 	say("battery: native: %s: samples every %d ms, a look every %d s\n", mode == 1 ?
 	    "iOS is given the PMIC's battery, and the snapshot if this stops" : "looking only: iOS keeps the snapshot", SAMPLE_MS,
 	    LOOK_MS / 1000);
+	if (st.charger_ok) {
+		hakios_chg_hold_init();         /* (boot-arg chg_hold: the one writer of the charger, in its own file) */
+	}
 	if (kernel_thread_start(native_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	} else {

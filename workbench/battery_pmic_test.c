@@ -48,6 +48,15 @@ static int bus_held;
 void hakios_spmi_lock(void) { __atomic_fetch_add(&bus_held, 1, __ATOMIC_RELAXED); }
 void hakios_spmi_unlock(void) { __atomic_fetch_sub(&bus_held, 1, __ATOMIC_RELAXED); }
 
+/* board/chg_hold.c (the one writer of the charger, tested by chg_hold_test.c): here only counted, and it is never started */
+static unsigned chg_hold_windows, chg_hold_inits;
+void hakios_chg_hold_window(int avg_uv, int avg_ua, unsigned window_ms, int soc_tenths, int t_dc, bool plugged)
+{
+	(void)avg_uv; (void)avg_ua; (void)window_ms; (void)soc_tenths; (void)t_dc; (void)plugged;
+	chg_hold_windows++;
+}
+void hakios_chg_hold_init(void) { chg_hold_inits++; }
+
 /* what battery.c would be handed */
 #define KERNEL 1
 #include <sys/board/input.h>

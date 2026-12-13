@@ -2137,10 +2137,12 @@ static volatile bool gpu_pm_low;
 static uint32_t gpu_pm_event;
 static uint32_t gpu_pm_on, gpu_pm_idle_ms = 80, gpu_pm_floor = 4;
 static bool gpu_pm_dark;
+static volatile bool gpu_screen_dark;           /* the screen is dark (a618_gpu_pm_screen): the sampling threads look less often */
 /*
  * NAP (boot-arg gpu_nap_ms=N; default 0: off): N ms after the last submission is done the core is asked for its lowest level
  * (gpu_nap_low, folded into gpu_level_apply), and a618_gpu_submit puts it back, synchronously, before the work reaches the ring.
  */
+static TUNABLE(uint32_t, gpu_nap_dark_ms, "gpu_nap_dark_ms", 500);   /* the nap thread's look while the screen is dark; 0: as lit */
 static TUNABLE(uint32_t, gpu_nap_ms, "gpu_nap_ms", 8);   /* default 8 since 2026-12-09 (davinci A/B: no fps cost; gpu_nap_ms=0 turns it off) */
 static volatile bool gpu_nap_low;
 static uint32_t gpu_nap_event;
@@ -3646,7 +3648,7 @@ gpu_clock_thread(__unused void *arg, __unused wait_result_t result)
 		for (int i = 0; i < 500; i++) {
 			uint64_t now, age;
 
-			sleep_ms(10);
+			sleep_ms(gpu_screen_dark ? 100 : 10);   /* (the measuring thread: ten times less often for a dark screen) */
 			if (!gpu_kept) {
 				(void)thread_terminate(current_thread());
 				thread_block(THREAD_CONTINUE_NULL);
@@ -4196,6 +4198,8 @@ gpu_nap_thread(__unused void *arg, __unused wait_result_t result)
 
 		if (gpu_nap_low) {
 			wait_ms = 1000;         /* (a submission wakes the core itself; this is for the log line) */
+		} else if (gpu_nap_dark_ms != 0 && gpu_screen_dark && wait_ms < gpu_nap_dark_ms) {
+			wait_ms = gpu_nap_dark_ms;      /* (a dark screen: at the lowest level already; look less often) */
 		}
 		clock_interval_to_deadline(wait_ms, NSEC_PER_MSEC, &deadline);
 		assert_wait_deadline((event_t)&gpu_nap_event, THREAD_UNINT, deadline);
@@ -4239,9 +4243,13 @@ void
 a618_gpu_pm_screen(bool off)
 {
 	gpu_pm_dark = off;
-	if (gpu_pm_on && gpu_kept) {
+	gpu_screen_dark = off;
+	if (gpu_kept) {
+		/* (pm_gpu=0, the default: no governor thread, but the dark screen's lowest level and the top again when lit all the same) */
 		gpu_pm_set(off ? 1 : gpu_speed, mach_absolute_time());
-		thread_wakeup((event_t)&gpu_pm_event);
+		if (gpu_pm_on) {
+			thread_wakeup((event_t)&gpu_pm_event);
+		}
 	}
 }
 

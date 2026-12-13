@@ -158,6 +158,7 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -2112,6 +2113,8 @@ glink_room(void)
 }
 
 /* A message into our queue, in two pieces, padded to eight bytes; then our mark, and the DSP's doorbell. */
+static void link_kick(void);
+
 static bool
 glink_put(const void *first, uint32_t first_length, const void *second, uint32_t second_length)
 {
@@ -2127,6 +2130,7 @@ glink_put(const void *first, uint32_t first_length, const void *second, uint32_t
 	smem_poke(glink.descriptor + GLINK_OUR_HEAD, glink_queue_after(head, padded, glink.ours_size));
 	hakios_barrier();
 	wr(ipcc.base + IPCC_SEND, IPCC_WPSS << 16 | IPCC_GLINK);
+	link_kick();
 	glink.said++;
 	return true;
 }
@@ -2742,6 +2746,7 @@ qrtr_lookup(struct hakios_qrtr_port *port, uint32_t service, uint32_t version, u
 			port->lookups[l].instance = instance != 0 ? (version & 0xff) | instance << 8 : 0;
 			port->lookups[l].asked = true;
 			port->lookups[l].fresh = true;
+			link_kick();
 			error = 0;
 		}
 	}
@@ -2777,32 +2782,84 @@ static const struct hakios_qrtr_ops qrtr_ops = { .open = qrtr_open, .send = qrtr
 /* ---- the link's thread -------------------------------------------------------------------------------- */
 
 static volatile bool link_wanted, link_runs;
+
 /*
- * Until the DSP may have said something. Nothing tells us today, so: a millisecond. This is the
- * one function to change when the doorbells' interrupt can be taken (the end of this file): it
- * then blocks until the handler has seen a ring of the DSP's.
+ * The link thread's idle backoff. Nothing interrupts it (the doorbells' interrupt is not taken), so it looked every millisecond for ever.
+ * Now each look that finds nothing doubles the wait to a cap -- 8 ms while lit, 50 ms while dark -- and any traffic (or a send or a
+ * lookup from another thread, which kicks it awake) puts it back to 1 ms at once.
+ *   boot-arg link_idle=0 (default 1)     the old fixed millisecond
+ *   boot-arg link_idle_ms=N (default 50) the longest wait while dark; link_idle_lit_ms=N (default 8) while lit
  */
+extern volatile uint32_t hakios_screen_dark;    /* backlight.c: hakios_dark_wakers() */
+static uint32_t link_idle_on = 1, link_idle_dark_ms = 50, link_idle_lit_ms = 8;
+static char link_kick_event;
+static volatile bool link_kicked;
+static thread_t link_self;
+
 static void
-link_wait(void)
+link_kick(void)
 {
-	sleep_us(1000);
+	if (link_idle_on != 0 && current_thread() != link_self) {
+		link_kicked = true;
+		thread_wakeup((event_t)&link_kick_event);
+	}
+}
+
+static void
+link_nap(uint32_t *idle_us, bool busy)
+{
+	uint32_t cap = (hakios_screen_dark != 0 ? link_idle_dark_ms : link_idle_lit_ms) * 1000;
+
+	if (link_idle_on == 0 || cap <= 1000) {
+		sleep_us(1000);
+		return;
+	}
+	if (busy || link_kicked) {
+		link_kicked = false;
+		*idle_us = 1000;
+	} else {
+		*idle_us = *idle_us * 2 > cap ? cap : *idle_us * 2;
+	}
+	assert_wait_timeout((event_t)&link_kick_event, THREAD_UNINT, *idle_us, NSEC_PER_USEC);
+	if (link_kicked) {
+		thread_wakeup((event_t)&link_kick_event);       /* (a kick between the look and the wait: wake ourselves) */
+	}
+	thread_block(THREAD_CONTINUE_NULL);
+}
+
+static void
+link_idle_args(void)
+{
+	PE_parse_boot_argn("link_idle", &link_idle_on, sizeof(link_idle_on));
+	PE_parse_boot_argn("link_idle_ms", &link_idle_dark_ms, sizeof(link_idle_dark_ms));
+	PE_parse_boot_argn("link_idle_lit_ms", &link_idle_lit_ms, sizeof(link_idle_lit_ms));
 }
 
 /* Everything the DSP says once it runs: its SMP2P item, its queue, and from that the datagrams, handed on from here. */
 static void
 link_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	hakios_thread_prefer_e(HK_E_WIFI, "wifi link");
 	struct smp2p words, last;
 	struct glink_packet *packet;
 	bool gave_up = false;
 
+	uint32_t idle_us = 1000, heard = glink.heard;
+	bool busy = false;
+
+	link_self = current_thread();
+	link_idle_args();
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	while (link_wanted) {
-		link_wait();
+		busy = busy || glink.heard != heard;
+		heard = glink.heard;
+		link_nap(&idle_us, busy);
+		busy = false;
 		doorbells();
 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
 			last = words;
+			busy = true;
 			dsp_listen(&words);
 			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
 				gave_up = true;
@@ -2825,6 +2882,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			if (packet == NULL) {
 				break;
 			}
+			busy = true;
 			lck_mtx_lock(&qrtr_calling);
 			qrtr_input(packet->data, packet->length);
 			lck_mtx_unlock(&qrtr_calling);

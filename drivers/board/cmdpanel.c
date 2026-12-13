@@ -24,6 +24,7 @@
  * From the Pixel 4a's Darwin 16.5 port (devices/sunfish/drivers/gpu/hakios.cmdpanel.c), where it ran on the phone.
  */
 #include <kern/startup.h>
+#include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
@@ -82,6 +83,45 @@ static vm_offset_t tlmm;
 
 void hakios_cmdpanel_init(void);
 int hakios_cmdpanel_te_level(void);
+bool hakios_cmdpanel_dark(bool dark);
+void hakios_cmdpanel_lock(void);
+void hakios_cmdpanel_unlock(void);
+bool hakios_cmdpanel_is_dark(void);
+
+/*
+ * The screen off (backlight.c, fb_dark=1 by default): the autorefresh stopped while the display is dark, restored when it is lit. With it
+ * running a command-mode panel is sent a frame at every tear pulse, 60 times a second, from DDR, for a screen nobody sees (the Pixel 4a's
+ * dark panel in autorefresh cost 600 mA: docs/PORTING-NOTES.md). Only what this file started or found running is touched: the
+ * pingpongs' PP_AUTOREFRESH and the INTF's, each saved as it was and written back as it was. A frame Darwin finishes meanwhile is
+ * not sent; the first tear pulse after the restore sends the latest one. Not touched on the way back to the loader: backlight.c's
+ * quiesce restores before the loader draws.
+ */
+static vm_offset_t cp_pp, cp_ib;                /* set once autorefresh is on (panel_autorefresh=1 or 2) */
+static uint32_t cp_saved_pp[PP_BLOCKS], cp_saved_ib;
+static bool cp_stopped;
+static volatile bool cp_dark;                   /* the autorefresh is stopped for the dark screen: nobody else turns it on (adreno.c scanout_kick_ar) */
+#define CP_DRAIN_LIMIT_US       30000u
+static LCK_GRP_DECLARE(cp_lock_group, "hakios-cmdpanel");
+static LCK_MTX_DECLARE(cp_lock, &cp_lock_group);
+
+/* One at a time with the display driver's per-frame kick of the autorefresh (adreno.c): it takes this, reads is_dark(), and writes only when lit. */
+void
+hakios_cmdpanel_lock(void)
+{
+	lck_mtx_lock(&cp_lock);
+}
+
+void
+hakios_cmdpanel_unlock(void)
+{
+	lck_mtx_unlock(&cp_lock);
+}
+
+bool
+hakios_cmdpanel_is_dark(void)
+{
+	return cp_dark;
+}
 
 
 static uint32_t
@@ -262,9 +302,86 @@ hakios_cmdpanel_init(void)
 		hakios_say("cmdpanel: pingpong %u: autorefresh %#x -> %#x%s\n", n, was, now,
 		    level < 0 ? " (a look)" : (now & AUTOREFRESH_ENABLE) ? "" : " (DID NOT TAKE: the screen will not follow)");
 	}
+	if (found != 0 && level > 0) {
+		cp_pp = pp;
+		cp_ib = board->display.intf != 0 ? ml_io_map(board->display.intf, 0x300) : 0;
+	}
 	if (found == 0) {
 		hakios_say("cmdpanel: no pingpong does tear checks: the panel was not left in command mode, nothing done\n");
 	}
+}
+
+static bool cp_set_dark(bool dark);
+
+bool
+hakios_cmdpanel_dark(bool dark)
+{
+	bool result;
+
+	if (cp_pp == 0) {
+		return false;
+	}
+	lck_mtx_lock(&cp_lock);
+	result = cp_set_dark(dark);
+	lck_mtx_unlock(&cp_lock);
+	return result;
+}
+
+static bool
+cp_set_dark(bool dark)
+{
+	if (dark) {
+		bool any = false;
+
+		if (cp_stopped) {
+			return true;
+		}
+		for (unsigned n = 0; n < PP_BLOCKS; n++) {
+			vm_offset_t block = cp_pp + n * PP_STRIDE;
+
+			cp_saved_pp[n] = 0;
+			if ((rd(block + PP_TEAR_CHECK_EN) & 1u) && (rd(block + PP_AUTOREFRESH) & AUTOREFRESH_ENABLE)) {
+				cp_saved_pp[n] = rd(block + PP_AUTOREFRESH);
+				wr(block + PP_AUTOREFRESH, 0);
+				any = true;
+			}
+		}
+		cp_saved_ib = 0;
+		if (cp_ib != 0 && (rd(cp_ib + INTF_TEAR_AUTOREFRESH_CONFIG) & AUTOREFRESH_ENABLE)) {
+			cp_saved_ib = rd(cp_ib + INTF_TEAR_AUTOREFRESH_CONFIG);
+			wr(cp_ib + INTF_TEAR_AUTOREFRESH_CONFIG, 0);
+			any = true;
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+		if (cp_saved_ib != 0) {
+			/* (a transfer that began is let end, as scanout_kick_ar does before it touches the autorefresh) */
+			const uint32_t vdisplay = arg("panel_vdisplay", 2340);
+			uint32_t line, waited = 0;
+
+			while ((line = rd(cp_ib + INTF_TEAR_LINE_COUNT) & 0xffff) > 0 && line < vdisplay && waited < CP_DRAIN_LIMIT_US) {
+				spin_us(50);
+				waited += 50;
+			}
+		}
+		cp_stopped = any;
+		cp_dark = any;
+		return any;
+	}
+	if (!cp_stopped) {
+		return true;
+	}
+	for (unsigned n = 0; n < PP_BLOCKS; n++) {
+		if (cp_saved_pp[n] != 0) {
+			wr(cp_pp + n * PP_STRIDE + PP_AUTOREFRESH, cp_saved_pp[n]);
+		}
+	}
+	if (cp_saved_ib != 0) {
+		wr(cp_ib + INTF_TEAR_AUTOREFRESH_CONFIG, cp_saved_ib);
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	cp_stopped = false;
+	cp_dark = false;
+	return true;
 }
 
 /* As early as the device tree is there: the console's first lines are on the screen only once this has run. */

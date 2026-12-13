@@ -4733,17 +4733,24 @@ static void scanout_kick(void);
 static uint32_t scanout_kick_mode = 1;  /* boot-arg fb_kick */
 static bool scanout_kick_read;
 
+/* cmdpanel.c: the dark screen's stop of the autorefresh (fb_dark): the per-frame restart below must not turn it on again */
+extern void hakios_cmdpanel_lock(void);
+extern void hakios_cmdpanel_unlock(void);
+extern bool hakios_cmdpanel_is_dark(void);
+
 static void
 scanout_kick_ar(void)
 {
 	uint32_t vdisplay = scanout.panel_h;
 	bool ar, trigger;
 
+	hakios_cmdpanel_lock();
+
 	if (!scanout_kick_read) {
 		scanout_kick_read = true;
 		PE_parse_boot_argn("fb_kick", &scanout_kick_mode, sizeof(scanout_kick_mode));
 	}
-	trigger = scanout_kick_mode != 0 && scanout_irq_wait && te_intf != 0;
+	trigger = scanout_kick_mode != 0 && scanout_irq_wait && te_intf != 0 && !hakios_cmdpanel_is_dark();
 	ar = trigger && (rd(te_intf + TE_INTF_AUTOREFRESH) & 0x80000000u);   /* (as Qualcomm's: the drain only if it is on) */
 	if (ar) {
 		uint64_t began = mach_absolute_time(), ns;
@@ -4768,6 +4775,7 @@ scanout_kick_ar(void)
 		wr(te_intf + TE_INTF_AUTOREFRESH, 0x80000001u);         /* trigger_start: the autorefresh again, with the frame count */
 		__asm__ volatile ("dsb sy" ::: "memory");
 	}
+	hakios_cmdpanel_unlock();
 }
 
 /* ctl0's flush of vig0; the display takes it over at the next frame start and then clears the bit (scanout.pend: not seen yet) */

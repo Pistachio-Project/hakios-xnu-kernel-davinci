@@ -748,6 +748,14 @@ static bool powered;                    /* bring-up has begun to change things: 
  * latency.
  */
 #define IRQ_SAFETY_MS           100
+static volatile bool dark_slow;         /* hakios_gt9889_dark(): the screen is dark (backlight.c, dark_wakers=1): a finger down is still polled fast */
+
+void hakios_gt9889_dark(bool dark);
+void
+hakios_gt9889_dark(bool dark)
+{
+	dark_slow = dark;
+}
 static uint32_t irq_slow_want = 1;      /* boot-arg touch_irq_slow */
 static uint32_t irq_doubt;              /* a latched edge was seen without its interrupt: keep the short sleep until it is explained */
 
@@ -1625,10 +1633,10 @@ gt9889_thread(__unused void *parameter, __unused wait_result_t result)
 				if (irq_mode && !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
 					bool slow = irq_slow_want == 1 && !__atomic_load_n(&irq_doubt, __ATOMIC_SEQ_CST);
 
-					want_us = slow ? IRQ_SAFETY_MS * 1000 : POLL_MS * 1000;
+					want_us = slow ? (dark_slow ? IRQ_SAFETY_MS * 5 : IRQ_SAFETY_MS) * 1000 : POLL_MS * 1000;
 					irq_sleep((uint32_t)want_us);
 				} else {
-					wait_ms(POLL_MS);
+					wait_ms(dark_slow ? POLL_MS * 4 : POLL_MS);     /* (dark: 32 ms, 31 looks a second instead of 125) */
 				}
 				/* the tick counts 8 ms of the clock: a 100 ms sleep is 12 of them (an early wake counts as one, as before) */
 				ticks = (now_us() - t0) / (POLL_MS * 1000);

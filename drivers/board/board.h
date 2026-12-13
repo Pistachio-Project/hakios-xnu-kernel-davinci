@@ -530,4 +530,16 @@ extern const unsigned hakios_feature_count;
 /* Says in the log which board this is and what it has; called once while the system starts. */
 void hakios_board_init(void);
 
+/*
+ * Kernel threads of the drivers that are not on the input -> render -> present path ask the scheduler for the E cluster (the A55
+ * cores) with hakios_thread_prefer_e(group, name) as the first thing they do (osfmk/kern/hakios_amp.c; boot-arg ebind=MASK, a bit per
+ * group, default 15, ebind=0 off). Without an E cluster (no amp=1) it does nothing.
+ */
+#define HK_E_ADSP       1u      /* the audio DSP's link, fastrpc (sensors) and battery manager threads */
+#define HK_E_MODEM      2u      /* the modem's links and keep-alive */
+#define HK_E_WIFI       4u      /* Wi-Fi's link thread */
+#define HK_E_POLL       8u      /* battery, thermal, haptic and IMU service loops */
+#define HK_E_AUDIO      16u     /* the audio feeder (opt-in: ebind=31) */
+void hakios_thread_prefer_e(unsigned int group, const char *what);
+
 #endif /* _HAKIOS_BOARD_H */

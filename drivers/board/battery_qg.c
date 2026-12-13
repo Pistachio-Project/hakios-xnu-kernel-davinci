@@ -128,6 +128,7 @@ qg_sample(int *mv, int *ma)
 static void
 qg_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	hakios_thread_prefer_e(HK_E_POLL, "battery qg");
 	int64_t sum_ma = 0, sum_mv = 0;
 	int lo = 0, hi = 0;
 	unsigned window = 0;

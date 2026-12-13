@@ -613,6 +613,7 @@ serve(void)
 static void
 haptic_ldo_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	hakios_thread_prefer_e(HK_E_POLL, "haptic ldo");
 	say("haptic_ldo: level %u: %s\n", level, level == 1 ? "a look, reading only" : level == 2 ? "the motor on once" :
 	    "the motor for Darwin");
 	if (!hakios_spmi_map(&arb)) {

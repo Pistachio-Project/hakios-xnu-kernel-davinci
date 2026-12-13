@@ -62,6 +62,7 @@ BATTERY
 F:	drivers/board/battery.c
 F:	drivers/board/battery_core.h
 F:	drivers/board/battery_pmic.c
+F:	drivers/board/chg_hold.c
 F:	drivers/board/battery_qg.c
 F:	drivers/board/battery_soc_core.h
 F:	drivers/board/battery_profile_davinci.h

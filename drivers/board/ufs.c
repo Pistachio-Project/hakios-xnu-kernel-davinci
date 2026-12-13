@@ -173,6 +173,14 @@ static uint64_t ufs_lun_offset[BLOCK_MAX_PARTS];
 static bool ufs_native_mapped;
 static uint32_t ufs_native_luns;                /* how many units are mapped (LUN 0..n-1) */
 static volatile bool ufs_native_on;
+
+/* cpufreq.c's dark screen: this kernel's own driver serves the flash, so the loader's core waits for no request */
+bool hakios_ufs_native_active(void);
+bool
+hakios_ufs_native_active(void)
+{
+	return ufs_native_on;
+}
 static uint64_t ufs_native_fallbacks, ufs_mailbox_refused;
 
 static LCK_GRP_DECLARE(ufs_lck_grp, "hakios-ufs");

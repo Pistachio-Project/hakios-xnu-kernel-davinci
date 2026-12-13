@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "fakekernel.h"
+volatile uint32_t hakios_screen_dark;      /* backlight.c's: the link threads, the UFS watcher and the bridge read it */
 /* the PMIC arbiter of the survey of the supplies (the driver has a spmi_channel() of its own: the model's by another name) */
 #define spmi_channel model_channel
 #include "spmi_model.h"

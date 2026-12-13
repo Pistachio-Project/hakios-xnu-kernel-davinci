@@ -595,6 +595,7 @@ hakios_battery_loader_snapshot(int *soc_percent, int *voltage_mv, int *current_m
 static void
 battery_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	hakios_thread_prefer_e(HK_E_POLL, "battery");
 	for (unsigned tick = 0;; tick++) {
 		battery_poll();
 		(void)battery_quiet();  /* (said here too: nothing else may ask) */

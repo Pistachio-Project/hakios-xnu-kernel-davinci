@@ -52,6 +52,19 @@
  *   bl_auto=1          automatic brightness from the start
  *   bl_floor=N         backend soft: what is kept of a pixel at level 0, of 256 (default 24)
  *
+ * Screen off (hw.backlight.power 0), each piece with its own boot-arg (and pm_screen_cpu / _ddr / _gpu, pm_e_dark, pm_dark_look_ms in
+ * cpufreq.c, th_dark_period_ms in thermal.c):
+ *
+ *   pm_screen=0           (default 1) none of the clock caps below (cpufreq.c: the processors, the small cluster; ddr.c; the GPU)
+ *   fb_dark=0             (default 1) the display engine's autorefresh is stopped while dark and restored lit (cmdpanel.c): a
+ *                         command-mode panel is otherwise sent a frame at every tear pulse, 60 times a second, from DDR
+ *   panel_sleep=1         (default 0) DCS display-off (0x28) then sleep-in (0x10, 120 ms) when dark; sleep-out (0x11), 120 ms,
+ *                         display-on (0x29) when lit again. The order the panel's own device tree gives (dsi-panel-ss-fhd-ea-f10-cmd.dtsi:
+ *                         qcom,mdss-dsi-off-command "28 00", "10 00" delay 0x78); not on by default because the wake has not been seen
+ *                         on this phone (the panel's init registers are assumed to survive sleep-in, as on every Samsung DDIC we know)
+ *   dark_wakers=0         (default 1) buttons, touch, thermal and the plug watch look less often while dark
+ *   screen_off_test=T:D   side button pressed T s after boot (the way iOS gets it), D s later pressed again: see below
+ *
  * Adding a device: backlight { } in its arch/arm64/boot/dts/NAME/board.dts -- the panel's
  * qcom,mdss-dsi-bl-min-level / -max-level, qcom,mdss-dsi-bl-inverted-dbv (MSB first), the panel's mode --
  * and in its SoC's file the DSI controller (mdss_dsi0 "dsi_ctrl") and the display clock controller's
@@ -69,6 +82,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include <sys/board/input.h>      /* hakios_touch_post(): the side button of screen_off_test */
 
 #include "kernel.h"
 #include "backlight_core.h"
@@ -199,6 +213,12 @@ static bool broken;                             /* backend dcs: something went w
 static uint32_t unsent;                         /* backend dcs: commands not sent in time, one after another */
 static bool error_said;                         /* backend dcs: the controller's error said, for the commands since */
 static int poke;                                /* the thread's wait channel */
+static volatile uint32_t power_changes;         /* how many times hw.backlight.power went to or from 0 (the power meter's windows, chg_hold.c) */
+static bool panel_sleep_wanted;                 /* boot-arg panel_sleep (default 0) */
+static bool panel_asleep;                       /* sleep-in was sent and sleep-out has not been */
+static uint32_t fb_dark_wanted = 1;             /* boot-arg fb_dark (default 1) */
+static uint32_t dark_wakers_wanted = 1;         /* boot-arg dark_wakers (default 1) */
+static bool fb_paused;                          /* the autorefresh was stopped by this file (cmdpanel.c has the saved values) */
 static void (*soft_redraw)(void);
 
 static volatile uint32_t pokes;                 /* how many times it was poked: what a turn of the thread read may be older */
@@ -524,6 +544,74 @@ apply(uint32_t level)
 }
 
 /*
+ * The screen-off power state's panel part, run by the backlight thread (never by the sysctl: a panel command waits). Dark: the display
+ * engine's autorefresh stopped (fb_dark), then, with panel_sleep=1, display-off and sleep-in; lit: sleep-out, 120 ms, display-on,
+ * then the autorefresh back, then the light (the thread's own apply). Every step said once.
+ */
+extern bool hakios_cmdpanel_dark(bool dark);            /* cmdpanel.c: true when the autorefresh was stopped / restored */
+
+static bool
+dcs_command0(uint8_t command)
+{
+	uint32_t words[2] = { (uint32_t)command | (uint32_t)DSI_DT_DCS_SHORT_WRITE_0 << 16 | (uint32_t)DSI_CMD_LAST << 24, 0 };
+
+	if (profile.backend != BL_DCS || dsi == 0) {
+		return false;
+	}
+	return dcs_send_words(words, 2, 4, 0x20000u | command);
+}
+
+static void
+panel_wait_ms(uint32_t ms, bool may_block)
+{
+	if (may_block) {
+		delay_for_interval(ms, NSEC_PER_MSEC);
+	} else {
+		delay(ms * 1000);       /* (the run's end: interrupts off, nothing may sleep) */
+	}
+}
+
+static void
+screen_dark_enter(void)
+{
+	if (profile.backend != BL_DCS || broken) {
+		return;
+	}
+	if (fb_dark_wanted != 0 && !profile.video_mode) {
+		fb_paused = hakios_cmdpanel_dark(true);
+	}
+	if (panel_sleep_wanted) {
+		bool off = dcs_command0(0x28), sleep = off && dcs_command0(0x10);
+
+		panel_asleep = off;     /* (display-off sent: wake sends the whole way back, a sleep-out to a panel that is awake does nothing) */
+		if (sleep) {
+			panel_wait_ms(120, true);
+		}
+		say("backlight: dark: panel display-off %s, sleep-in %s%s\n", off ? "sent" : "NOT SENT", sleep ? "sent" : "NOT SENT",
+		    fb_paused ? "; autorefresh stopped" : "");
+	} else if (fb_paused) {
+		say("backlight: dark: display engine autorefresh stopped (fb_dark)\n");
+	}
+}
+
+static void
+screen_dark_leave(bool may_block)
+{
+	if (panel_asleep) {
+		bool out = dcs_command0(0x11), on;
+
+		panel_wait_ms(120, may_block);
+		on = dcs_command0(0x29);
+		panel_asleep = !(out && on);
+		say("backlight: lit: panel sleep-out %s, display-on %s\n", out ? "sent" : "NOT SENT", on ? "sent" : "NOT SENT");
+	}
+	if (fb_paused) {
+		fb_paused = !hakios_cmdpanel_dark(false);
+		say("backlight: lit: display engine autorefresh %s\n", fb_paused ? "NOT RESTORED" : "restored");
+	}
+}
+
+/*
  * The display off: the panel dark (a DSI panel at brightness 0: black, and back at once; the software light:
  * every pixel black). Not the panel's display-off command, which would need its power-on sequence again.
  * False, as apply()'s, when the panel could not be told.
@@ -566,7 +654,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 {
 	uint32_t now = user_level << 10;        /* in 1024ths of a level */
 	uint32_t reference_mlx = ambient_mlx, target = automatic ? bl_auto_target(ambient_mlx, auto_offset) : user_level;
-	bool dark = false;
+	bool dark = false, entered = false;
 	bool behind = !apply(user_level);       /* the panel not told what `now' is: to be tried again */
 
 	for (;;) {
@@ -583,6 +671,10 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			/* dark once the panel was told; until then tried again every tick (no use once broken) */
 			if (!dark) {
 				dark = apply_dark();
+				if (dark && !entered) {
+					entered = true;
+					screen_dark_enter();
+				}
 			}
 			behind = true;                  /* lit again at once, where it was, when it is switched on */
 			if (dark || broken) {
@@ -598,6 +690,11 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			continue;
 		}
 		dark = false;
+		if (entered) {
+			entered = false;
+			screen_dark_leave(true);
+			behind = true;
+		}
 
 		if (by_hand) {
 			target = want;
@@ -686,6 +783,67 @@ hakios_als_report(uint32_t millilux, const char *source)
 
 extern void hakios_pm_screen(bool off);
 
+/* the screen-off power state, the parts that are not the panel's: the clock caps (cpufreq.c, ddr.c, adreno) and the wakers */
+extern void hakios_buttons_dark(bool dark);     /* buttons.c: polled every 32 ms, not 16 */
+extern void hakios_gt9889_dark(bool dark);      /* gt9889.c: 32 ms or 500 ms (interrupt) between looks, a finger down still fast */
+extern void hakios_thermal_dark(bool dark);     /* thermal.c: a look every 5 s, not 1 s */
+extern void hakios_adsp_dark(bool dark);        /* adsp.c: the USB port looked at every 2 s, not 500 ms */
+
+volatile uint32_t hakios_screen_dark;          /* 1 while dark with dark_wakers=1: the link threads (adsp.c, mpss.c, wifi.c) back off further */
+
+static void
+hakios_dark_wakers(bool dark)
+{
+	hakios_screen_dark = dark ? 1 : 0;
+	hakios_buttons_dark(dark);
+	hakios_gt9889_dark(dark);
+	hakios_thermal_dark(dark);
+	hakios_adsp_dark(dark);
+}
+
+static void
+screen_power_changed(bool off)
+{
+	hakios_pm_screen(off);                  /* (pm_screen=0 turns the clock caps off: cpufreq.c) */
+	if (dark_wakers_wanted != 0) {
+		hakios_dark_wakers(off);
+	}
+}
+
+/*
+ * Every change of the display's power goes through here, one at a time: the change of `power` and the caps it brings (the processors', the
+ * memory's, the GPU's, the wakers') are one step, so that a dark and a lit that overlap (the sysctl of Darwin and the test's own) cannot
+ * leave a lit screen with the memory and the GPU at their lowest.
+ */
+static LCK_MTX_DECLARE(power_lock, &bl_lock_group);
+
+static void
+set_power(uint32_t value)
+{
+	lck_mtx_lock(&power_lock);
+	{
+		const uint32_t was = power;
+
+		power = value;
+		if ((was == 0) != (value == 0)) {
+			power_changes++;
+			screen_power_changed(value == 0);
+		}
+	}
+	lck_mtx_unlock(&power_lock);
+}
+
+/* for the power meter (chg_hold.c): the display's state, and how many times it went to or from dark */
+uint32_t hakios_backlight_power(uint32_t *changes);
+uint32_t
+hakios_backlight_power(uint32_t *changes)
+{
+	if (changes != NULL) {
+		*changes = power_changes;
+	}
+	return power;
+}
+
 SYSCTL_NODE(_hw, OID_AUTO, backlight, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the panel's light");
 
 static int
@@ -713,8 +871,7 @@ sysctl_level SYSCTL_HANDLER_ARGS
 		}
 		automatic = value;
 	} else if (arg1 == &power) {
-		power = value > 2 ? 1 : value;
-		hakios_pm_screen(power == 0);   /* (pm_screen=1: cpufreq.c) */
+		set_power(value > 2 ? 1 : value);
 	} else if (arg1 == &ambient_mlx) {
 		ambient_mlx = value;
 		ambient_source = "virtual";
@@ -754,6 +911,88 @@ SYSCTL_PROC(_hw_backlight, OID_AUTO, backend, CTLTYPE_STRING | CTLFLAG_RD | CTLF
 SYSCTL_PROC(_hw_backlight, OID_AUTO, als, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 1, sysctl_names, "A",
     "where the light readings come from");
 
+/*
+ * boot-arg screen_off_test=T:D (default none): an automatic screen-off test, no person needed. T seconds after boot the side button is
+ * pressed (a button event posted as the buttons' driver posts one, so Darwin goes through its real display-off: SpringBoard locks, the
+ * display mode goes Off and inject_backlight.c writes hw.backlight.power 0); when the display is dark it stays so D seconds; then the side
+ * button is pressed again and the display lights. If Darwin has not answered 15 s after a press (not yet up, a call or alarm holding the
+ * screen) the kernel turns hw.backlight.power itself and says so: the clock caps and wakers then act, but iOS keeps drawing (the line
+ * says "forced"), so such a window is not a locked phone's. The power meter (chg_hold.c) separates the windows by screen state.
+ */
+static uint32_t test_at_s, test_hold_s;
+
+static void
+test_press(const char *what)
+{
+	hakios_touch_post(HAKIOS_BUTTON_DOWN, HAKIOS_BUTTON_LOCK, 0, 0);
+	delay_for_interval(150, NSEC_PER_MSEC);
+	hakios_touch_post(HAKIOS_BUTTON_UP, HAKIOS_BUTTON_LOCK, 0, 0);
+	say("screen_off_test: side button pressed (%s), display power now %u\n", what, power);
+}
+
+static uint64_t
+uptime_s(void)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / NSEC_PER_SEC;
+}
+
+/* wait up to `limit` s for the display to be dark (`dark`) or lit; the seconds it took, or -1 */
+static int
+test_wait(bool dark, unsigned limit)
+{
+	for (unsigned ms = 0; ms < limit * 1000; ms += 100) {
+		if ((power == 0) == dark) {
+			return (int)(ms / 1000);
+		}
+		delay_for_interval(100, NSEC_PER_MSEC);
+	}
+	return (power == 0) == dark ? (int)limit : -1;
+}
+
+static void
+test_force(uint32_t value)
+{
+	set_power(value);
+	bl_poke();
+}
+
+static void
+screen_off_test_thread(__unused void *argument, __unused wait_result_t result)
+{
+	int took;
+	uint64_t dark_at;
+
+	while (uptime_s() < test_at_s) {
+		delay_for_interval(500, NSEC_PER_MSEC);
+	}
+	say("screen_off_test: %llu s after boot: display off for %u s, then on\n", (unsigned long long)uptime_s(), test_hold_s);
+	test_press("off");
+	took = test_wait(true, 15);
+	if (took < 0) {
+		say("screen_off_test: Darwin did not turn the display off in 15 s: FORCED hw.backlight.power=0 (iOS keeps drawing)\n");
+		test_force(0);
+	} else {
+		say("screen_off_test: display dark after %d s (Darwin's own display-off)\n", took);
+	}
+	dark_at = uptime_s();
+	while (uptime_s() < dark_at + test_hold_s) {
+		delay_for_interval(250, NSEC_PER_MSEC);
+	}
+	test_press("on");
+	took = test_wait(false, 15);
+	if (took < 0) {
+		say("screen_off_test: Darwin did not light the display in 15 s: FORCED hw.backlight.power=1\n");
+		test_force(1);
+	} else {
+		say("screen_off_test: display lit after %d s\n", took);
+	}
+	say("screen_off_test: done: the display was dark from %llu s to about %llu s after boot\n", (unsigned long long)dark_at,
+	    (unsigned long long)(uptime_s() - (uint64_t)MAX(took, 0)));
+}
+
 /* ---- start and end ------------------------------------------------------------------------------- */
 
 void
@@ -771,6 +1010,28 @@ hakios_backlight_init(void)
 	}
 	if (PE_parse_boot_argn("bl_floor", &value, sizeof(value))) {
 		soft_floor = value > 256 ? 256 : value;
+	}
+	if (PE_parse_boot_argn("panel_sleep", &value, sizeof(value))) {
+		panel_sleep_wanted = value != 0;
+	}
+	PE_parse_boot_argn("fb_dark", &fb_dark_wanted, sizeof(fb_dark_wanted));
+	PE_parse_boot_argn("dark_wakers", &dark_wakers_wanted, sizeof(dark_wakers_wanted));
+	{
+		char spec[24];
+
+		if (PE_parse_boot_arg_str("screen_off_test", spec, sizeof(spec))) {
+			char *colon = NULL;
+			unsigned long at = strtoul(spec, &colon, 10), hold = colon != NULL && *colon == ':' ? strtoul(colon + 1, NULL, 10) : 0;
+			thread_t test;
+
+			test_at_s = (uint32_t)at;
+			test_hold_s = (uint32_t)hold;
+			if (hold >= 5 && hold <= 3600 && at <= 86400 && kernel_thread_start(screen_off_test_thread, NULL, &test) == KERN_SUCCESS) {
+				thread_deallocate(test);
+			} else {
+				say("backlight: screen_off_test=%s: want T:D, D from 5 to 3600 seconds: no test\n", spec);
+			}
+		}
 	}
 	say("backlight: board %s, backend %s%s, level %u%s\n", profile.board, bl_backend_names[profile.backend],
 	    mode == 1 ? " (backlight=1: looking only)" : "", user_level, automatic ? ", automatic" : "");
@@ -813,6 +1074,9 @@ hakios_backlight_init(void)
 void
 hakios_backlight_quiesce(void)
 {
+	if (profile.backend == BL_DCS) {
+		screen_dark_leave(false);       /* (a panel put to sleep, or its autorefresh stopped, is woken first: the loader needs the frames) */
+	}
 	if (profile.backend != BL_DCS || profile.raw_restore == 0) {
 		return;
 	}

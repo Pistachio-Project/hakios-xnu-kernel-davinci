@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "fakekernel.h"
+volatile uint32_t hakios_screen_dark;      /* backlight.c's: the link threads, the UFS watcher and the bridge read it */
 
 /* what the driver says, kept where logged() looks */
 void loader_log_putc(char c);

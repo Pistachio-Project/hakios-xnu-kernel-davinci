@@ -181,6 +181,8 @@ thread_deallocate(thread_t thread)
 	}
 }
 void thread_set_thread_name(thread_t thread __unused, const char *name __unused) {}
+/* (the drivers' kernel threads ask for the E cluster, hakios_thread_prefer_e() of board.h: there is none here) */
+void hakios_thread_prefer_e(unsigned int group __unused, const char *what __unused) {}
 
 /* ---- devices: the nodes drivers make, by name ---- */
 
@@ -968,7 +970,29 @@ PE_parse_boot_argn(const char *name, void *value, int size)
 bool
 PE_parse_boot_arg_str(const char *name, char *value, int size)
 {
-	return PE_parse_boot_argn(name, value, size);
+	size_t n = strlen(name);
+
+	/* always the text, as the kernel's does (PE_parse_boot_argn() makes a number of one that starts with a digit) */
+	for (const char *a = boot_args; *a != 0;) {
+		const char *end = strchr(a, ' ');
+		size_t length = end ? (size_t)(end - a) : strlen(a);
+
+		if (length > n && strncmp(a, name, n) == 0 && a[n] == '=') {
+			size_t vlen = length - n - 1;
+
+			if (vlen > (size_t)size - 1) {
+				vlen = (size_t)size - 1;
+			}
+			memcpy(value, a + n + 1, vlen);
+			value[vlen] = 0;
+			return true;
+		}
+		a += length;
+		while (*a == ' ') {
+			a++;
+		}
+	}
+	return false;
 }
 
 /* sysctl: a table by name ("_hw_backlight.level") */

@@ -65,6 +65,7 @@ bool hakios_battery_went_quiet(void);  /* its temperature was known in this run 
 /* one transfer at a time through the PMIC arbiter for this system (bsd/dev/board/buttons.c) */
 void hakios_spmi_lock(void);
 void hakios_spmi_unlock(void);
+bool hakios_spmi_trylock(void);        /* for the run's end, where a stopped processor may hold it: the caller gives up after a while */
 /*
  * How the battery is, as the audio DSP's battery manager says (bsd/dev/board/adsp.c, with adsp=1):
  * handed to bsd/dev/board/battery.c, which keeps it for the sysctls kern.hakios.battery_* and

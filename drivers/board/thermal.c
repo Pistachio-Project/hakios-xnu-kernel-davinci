@@ -334,6 +334,14 @@ hakios_thermal_group_hottest(uint32_t d)
 	return (domains && d < TH_DOMAINS && cpu_mask[d] != 0) ? dhot[d] : hottest;
 }
 
+/* the hottest sensor now, tenths of a degree (TH_NONE, below -2000: not read yet): for the charger hold's limit (chg_hold.c) */
+int32_t hakios_thermal_hottest(void);
+int32_t
+hakios_thermal_hottest(void)
+{
+	return hottest;
+}
+
 int32_t
 hakios_thermal_trip(void)
 {
@@ -342,6 +350,8 @@ hakios_thermal_trip(void)
 
 #define PERIOD_MS       1000
 static uint32_t period_ms = PERIOD_MS;          /* boot-arg th_period_ms (100 to 10000) */
+static uint32_t dark_period_ms = 5000;          /* boot-arg th_dark_period_ms: the look's period while the screen is dark (never below period_ms) */
+static volatile bool dark_looks;                /* hakios_dark_wakers() (backlight.c, dark_wakers=1) */
 
 static int poke;
 
@@ -416,6 +426,7 @@ domain_steps(bool *held_groups, bool *held_gpu)
 static void
 th_thread(__unused void *argument, __unused wait_result_t result)
 {
+	hakios_thread_prefer_e(HK_E_POLL, "thermal");
 	uint32_t looks = 0, said_step = 0;
 	bool held_for_silence = false;          /* (said once each time it begins) */
 	bool held_groups = false, held_gpu = false;
@@ -481,8 +492,19 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 			say("thermal: hottest sensor %s C%s\n", tenths_text(t, degrees, sizeof(degrees)),
 			    mode >= 2 ? "" : " (thermal=1: looking only)");
 		}
-		assert_wait_timeout(&poke, THREAD_UNINT, period_ms, NSEC_PER_MSEC);
+		assert_wait_timeout(&poke, THREAD_UNINT, dark_looks && dark_period_ms > period_ms ? dark_period_ms : period_ms, NSEC_PER_MSEC);
 		thread_block(THREAD_CONTINUE_NULL);
+	}
+}
+
+/* the screen went dark or lit: the sensors are looked at less often while dark (a lit screen wakes the thread at once) */
+void hakios_thermal_dark(bool dark);
+void
+hakios_thermal_dark(bool dark)
+{
+	dark_looks = dark;
+	if (!dark) {
+		thread_wakeup(&poke);
 	}
 }
 
@@ -577,6 +599,9 @@ hakios_thermal_init(void)
 	}
 	if (PE_parse_boot_argn("th_critical", &value, sizeof(value))) {
 		policy.critical = value;
+	}
+	if (PE_parse_boot_argn("th_dark_period_ms", &value, sizeof(value)) && value >= 100 && value <= 30000) {
+		dark_period_ms = (uint32_t)value;
 	}
 	if (PE_parse_boot_argn("th_period_ms", &value, sizeof(value)) && value >= 100 && value <= 10000) {
 		period_ms = (uint32_t)value;

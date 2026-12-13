@@ -570,6 +570,7 @@ static struct gov_group {
 	uint32_t want;                  /* what the load asks for, before the caps */
 	bool was_boosted;               /* the last look was inside a boost */
 	bool foreign;                   /* a core of the group is the boot loader's: the load of it is not seen */
+	bool hold_top;                  /* ... and gov_loader_group=0: it stays at its top row while lit (pm_e_dark: governed while dark) */
 	uint64_t boosts, looks_pm;
 } gov[CPUFREQ_GROUPS];
 static bool gov_on;
@@ -624,7 +625,7 @@ gov_set(struct gov_group *g, uint32_t row)
 #define PM_DOWN_LOOKS           12              /* (x PARK_MS: ~100 ms of calm before a step down: slow down) */
 #define PM_JUMP_BUSY            75
 #define PM_HEADROOM_PCT         150             /* the speed asked for is 1.5 x what the busiest core used: it runs at ~65% at most */
-#define PM_SCREEN_OFF_MS        25
+#define PM_SCREEN_OFF_MS        25              /* (the park thread's look while dark is now pm_dark_look_ms, default 100) */
 extern bool hakios_ddr_pm_on(void);
 extern void hakios_ddr_pm_look(uint32_t mean, uint32_t big, bool touch, bool gpu);
 extern uint32_t hakios_adreno_idle_ms(void);
@@ -644,7 +645,12 @@ extern int32_t hakios_thermal_trip(void);
 extern uint64_t hakios_touch_last;      /* input.c */
 static volatile bool pm_screen_off;     /* pm_screen=1 and the display is dark (hakios_cpufreq_screen()) */
 static uint64_t pm_boost_until;         /* (absolute time) a boost asked for by hakios_cpufreq_screen(), on the screen's coming on */
-static uint32_t pm_screen_mode;         /* boot-arg pm_screen */
+static uint32_t pm_screen_mode = 1;     /* boot-arg pm_screen (default 1 since the screen-off work: 0 turns every cap below off) */
+static uint32_t pm_screen_cpu = 1, pm_screen_ddr = 1, pm_screen_gpu = 1;   /* boot-args pm_screen_cpu / _ddr / _gpu: each part of it */
+static uint32_t pm_e_dark = 1;          /* boot-arg pm_e_dark: while dark the small cluster with the loader's core is governed by its load (see gov_look) */
+static uint32_t pm_dark_look_ms = 100;  /* boot-arg pm_dark_look_ms: how often the park thread looks while dark (it looks every PARK_MS lit) */
+static bool pm_dark_seen, pm_dark_ddr, pm_dark_gpu;
+extern bool hakios_ufs_native_active(void);     /* ufs.c: this kernel's own driver serves the flash: the loader's core has no request to wait for */
 
 /* the lowest row of the group whose frequency is at least PCT percent of its top */
 static uint32_t
@@ -791,6 +797,12 @@ gov_start(void)
 	PE_parse_boot_argn("pm_boost_ms", &pm_boost_ms, sizeof(pm_boost_ms));
 	PE_parse_boot_argn("pm_foreign_pct", &pm_foreign_pct, sizeof(pm_foreign_pct));
 	PE_parse_boot_argn("pm_screen", &pm_screen_mode, sizeof(pm_screen_mode));
+	PE_parse_boot_argn("pm_screen_cpu", &pm_screen_cpu, sizeof(pm_screen_cpu));
+	PE_parse_boot_argn("pm_screen_ddr", &pm_screen_ddr, sizeof(pm_screen_ddr));
+	PE_parse_boot_argn("pm_screen_gpu", &pm_screen_gpu, sizeof(pm_screen_gpu));
+	PE_parse_boot_argn("pm_e_dark", &pm_e_dark, sizeof(pm_e_dark));
+	PE_parse_boot_argn("pm_dark_look_ms", &pm_dark_look_ms, sizeof(pm_dark_look_ms));
+	pm_dark_look_ms = MIN(MAX(pm_dark_look_ms, 8u), 1000u);
 	if (pm_gov) {
 		on = 1;
 		thermal = 0;            /* (the limiter hands its rows over: hakios_cpufreq_pm_cap()) */
@@ -813,10 +825,12 @@ gov_start(void)
 		struct gov_group *g = &gov[d];
 		uint32_t top_khz = 0;
 
-		if (had[d] == 0 || (had[d] != board->cpufreq.domain_cores[d] && !pm_gov && !(gov_thermal_active && gov_loader_group))) {
-			continue;               /* (none of ours, or a core of the loader's in it, unless gov_loader_group=1) */
+		if (had[d] == 0 || (had[d] != board->cpufreq.domain_cores[d] && !pm_gov &&
+		    !(gov_thermal_active && (gov_loader_group || (pm_e_dark && pm_screen_mode && pm_screen_cpu))))) {
+			continue;               /* (none of ours, or a core of the loader's in it, unless gov_loader_group=1 or the dark screen's pm_e_dark) */
 		}
 		g->foreign = had[d] != board->cpufreq.domain_cores[d];
+		g->hold_top = g->foreign && !gov_loader_group && !pm_gov;
 		g->cap = UINT32_MAX;
 		g->base = domain_map(d);
 		if (g->base == 0) {
@@ -838,7 +852,8 @@ gov_start(void)
 		gov_on = true;
 		printf("cpufreq: group %u (cores %#x) by its load%s: %u rows, %u to %u MHz%s\n", d, g->cores,
 		    pm_gov ? " (pm_gov=1)" : gov_thermal_active ? " (gov_thermal=1: under thermal's ceiling, hint floor held)" : "",
-		    g->rows, g->khz[0] / 1000, g->khz[g->top] / 1000, g->foreign ? ", a core of the loader's: held at no less than pm_foreign_pct" : "");
+		    g->rows, g->khz[0] / 1000, g->khz[g->top] / 1000, g->hold_top ? ", a core of the loader's: at its top row while lit, governed by its load while the screen is dark (pm_e_dark)" :
+		    g->foreign ? ", a core of the loader's: held at no less than pm_foreign_pct" : "");
 	}
 }
 
@@ -874,11 +889,24 @@ gov_look(const uint32_t *busy)
 			want = g->top;
 		}
 		if (gov_thermal_active) {
+			/*
+			 * The dark screen (pm_screen_cpu): the big group at its lowest row, a small group of the kernel's alone at half of its top; the
+			 * small group with the loader's core (pm_e_dark, and this kernel's own flash driver: the loader's core waits for no request)
+			 * is governed by its load with no floor for that core, instead of held at its top row.
+			 */
+			const bool dark = pm_screen_off, free_e = dark && g->foreign && pm_e_dark != 0 && hakios_ufs_native_active();
+
+			if (g->hold_top && !free_e) {
+				want = g->top;
+			}
+			if (dark && !g->foreign) {
+				want = MIN(want, d == 0 ? pm_row_at_pct(g, 50) : 0);
+			}
 			/* the interface moves: not below the floor; and never above thermal's ceiling, which has the last word */
-			if (moving) {
+			if (moving && !dark) {
 				want = MAX(want, pm_row_at_pct(g, MIN(gov_hint_pct, 100u)));
 			}
-			if (g->foreign) {
+			if (g->foreign && !free_e && !g->hold_top) {
 				/* the loader's core, spinning on the flash's requests, is not seen: pm_foreign_pct at least */
 				want = MAX(want, pm_row_at_pct(g, MIN(pm_foreign_pct, 100u)));
 			}
@@ -1062,40 +1090,60 @@ hakios_pm_screen(bool off)
 {
 	uint64_t now = mach_absolute_time(), ticks, since;
 
-	if (pm_screen_mode == 0 || off == pm_screen_off) {
+	if (pm_screen_mode == 0 || off == pm_dark_seen) {
 		return;
 	}
+	pm_dark_seen = off;
 	if (off) {
-		pm_screen_off = true;
-		screen_off_since = now;
-		lck_mtx_lock(&gov_lock);
-		for (uint32_t d = 0; pm_gov && gov_on && d < CPUFREQ_GROUPS; d++) {
-			if (gov[d].base != 0) {
-				pm_apply(&gov[d], false);
+		if (pm_screen_cpu) {
+			pm_screen_off = true;
+			lck_mtx_lock(&gov_lock);
+			for (uint32_t d = 0; pm_gov && gov_on && d < CPUFREQ_GROUPS; d++) {
+				if (gov[d].base != 0) {
+					pm_apply(&gov[d], false);
+				}
 			}
+			lck_mtx_unlock(&gov_lock);
 		}
-		lck_mtx_unlock(&gov_lock);
-		hakios_ddr_pm_screen(true);
-		hakios_adreno_pm_screen(true);
-		tell("pm: screen: dark: the clocks capped, the small cores only, the memory and the GPU at their lowest\n");
+		screen_off_since = now;
+		if (pm_screen_ddr) {
+			hakios_ddr_pm_screen(true);
+			pm_dark_ddr = true;
+		}
+		if (pm_screen_gpu) {
+			hakios_adreno_pm_screen(true);
+			pm_dark_gpu = true;
+		}
+		tell("pm: screen: dark: processors %s (the small cluster %s), memory %s, GPU %s\n", pm_screen_cpu ? "capped, the small cores only" : "unchanged",
+		    pm_screen_cpu && pm_e_dark ? "with the loader's core governed by its load" : "as before", pm_dark_ddr ? "at its lowest vote" : "unchanged",
+		    pm_dark_gpu ? "at its lowest level" : "unchanged");
 		return;
 	}
 	nanoseconds_to_absolutetime(300 * NSEC_PER_MSEC, &ticks);
 	pm_boost_until = now + ticks;
 	pm_screen_off = false;
 	lck_mtx_lock(&gov_lock);
-	for (uint32_t d = 0; pm_gov && gov_on && d < CPUFREQ_GROUPS; d++) {
-		if (gov[d].base != 0) {
+	for (uint32_t d = 0; gov_on && d < CPUFREQ_GROUPS; d++) {
+		if (gov[d].base != 0 && pm_gov) {
 			gov[d].want = gov[d].top;
 			pm_apply(&gov[d], true);
+		} else if (gov[d].base != 0 && gov[d].hold_top) {
+			gov_set(&gov[d], MIN(gov[d].cap, gov[d].top));  /* (the loader's group back at its top row at once) */
+			gov[d].down_looks = gov[d].down_most = 0;
 		}
 	}
 	lck_mtx_unlock(&gov_lock);
 	if (park_big != 0 && park_big != park_all) {
 		sched_perfcontrol_update_recommended_cores(park_all);
 	}
-	hakios_ddr_pm_screen(false);
-	hakios_adreno_pm_screen(false);
+	if (pm_dark_ddr) {
+		hakios_ddr_pm_screen(false);
+		pm_dark_ddr = false;
+	}
+	if (pm_dark_gpu) {
+		hakios_adreno_pm_screen(false);
+		pm_dark_gpu = false;
+	}
 	absolutetime_to_nanoseconds(now - screen_off_since, &since);
 	tell("pm: screen: lit again after %llu ms: top rows asked for, every core recommended\n", since / NSEC_PER_MSEC);
 }
@@ -1134,7 +1182,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 	park_all = all;
 	park_big = big;
 
-	if (!parking && !gov_on && !pm_screen_mode && !pm_ddr_on) {
+	if (!parking && !gov_on && !pm_ddr_on) {
 		return;
 	}
 	nanoseconds_to_absolutetime(10 * NSEC_PER_SEC, &ten);
@@ -1148,7 +1196,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		uint64_t now, least = 100;
 		uint32_t busy_of[32] = { 0 };
 
-		delay_for_interval(pm_screen_off ? PM_SCREEN_OFF_MS : PARK_MS, NSEC_PER_MSEC);
+		delay_for_interval(pm_screen_off ? pm_dark_look_ms : PARK_MS, NSEC_PER_MSEC);
 		now = mach_absolute_time();
 		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
 			uint64_t idle = 0, busy;
@@ -1259,7 +1307,7 @@ park_start(void)
 
 	PE_parse_boot_argn("park_small", &on, sizeof(on));
 	park_wanted = on != 0;
-	if ((park_wanted || gov_on || pm_screen_mode || hakios_ddr_pm_on()) && kernel_thread_start(park_thread, NULL, &thread) == KERN_SUCCESS) {
+	if ((park_wanted || gov_on || hakios_ddr_pm_on()) && kernel_thread_start(park_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
 }

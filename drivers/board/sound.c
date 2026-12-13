@@ -75,6 +75,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <libkern/OSAtomic.h>
@@ -984,6 +985,9 @@ static volatile bool stopping;          /* the run is ending: whatever plays sto
 static bool mapped, copp_open, stream_open;
 static uint32_t map_handle, copp;
 static volatile uint32_t returned;      /* the periods the DSP has said it is done with (a bit each) */
+static char feeder_event;               /* the feeder waits on it: a write done, or sound after a rest (sound_wake=0: sleeps 2 ms instead) */
+static char watch_event;                /* the watcher rests on it while the amplifiers are off and nothing plays */
+static volatile bool feeder_parked;     /* no sound for sound_idle seconds: the periods the DSP gives back are not written again */
 static volatile uint32_t written_done, underflows, write_errors;
 
 /* The DSP's events: the "done" of every write, and underflows. On the link's thread. */
@@ -999,6 +1003,7 @@ events(uint8_t service, __unused uint16_t port, uint32_t opcode, uint32_t token,
 		}
 		OSIncrementAtomic((volatile SInt32 *)&written_done);
 		OSBitOrAtomic(1u << (token & 31), &returned);
+		thread_wakeup((event_t)&feeder_event);
 		return true;
 	}
 	if (opcode == APR_BASIC_RSP_RESULT && (token & WRITE_TOKEN)) {
@@ -1006,6 +1011,7 @@ events(uint8_t service, __unused uint16_t port, uint32_t opcode, uint32_t token,
 		OSIncrementAtomic((volatile SInt32 *)&write_errors);
 		OSIncrementAtomic((volatile SInt32 *)&written_done);
 		OSBitOrAtomic(1u << (token & 31), &returned);
+		thread_wakeup((event_t)&feeder_event);
 		return true;
 	}
 	if (opcode == ASM_SESSION_EVENT_RX_UNDERFLOW) {
@@ -1286,6 +1292,21 @@ darwin_sink(const int16_t *frames, uint32_t count)
 	uint32_t head = ring_head, room = RING_FRAMES - (head - ring_tail), taken = count < room ? count : room;
 	bool sound = false;
 
+	if (feeder_parked) {
+		/* (the feeder rests: silence is dropped, as it would have been played; the first sound wakes it, and is kept below) */
+		for (uint32_t i = 0; i < count * 2 && !sound; i++) {
+			int32_t v = frames[i];
+
+			sound = (v < 0 ? -v : v) > SILENCE;
+		}
+		if (!sound) {
+			return count;
+		}
+		feeder_parked = false;
+		last_sound_us = now_us();
+		thread_wakeup((event_t)&feeder_event);
+		sound = false;
+	}
 	for (uint32_t i = 0; i < taken; i++) {
 		int16_t left = frames[2 * i], right = frames[2 * i + 1];
 		uint32_t l = left < 0 ? (uint32_t)-(int32_t)left : (uint32_t)left, r = right < 0 ? (uint32_t)-(int32_t)right : (uint32_t)right;
@@ -1302,6 +1323,7 @@ darwin_sink(const int16_t *frames, uint32_t count)
 	darwin_frames += taken;
 	if (sound) {
 		last_sound_us = now_us();
+		thread_wakeup((event_t)&watch_event);
 	}
 	return taken;
 }
@@ -1382,6 +1404,7 @@ period_fill_darwin(unsigned period)
 static void
 feeder_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	hakios_thread_prefer_e(HK_E_AUDIO, "audio feeder");
 	uint32_t sent = 0, failed = 0;
 	/*
 	 * The periods whose write could not be sent (the link found no room at the DSP for five seconds, say): the DSP
@@ -1391,6 +1414,18 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 	 */
 	uint32_t unsent = 0;
 
+	/*
+	 * boot-arg sound_idle=S (default 10; 0: never): after S seconds without sound (and the amplifiers off) the periods the DSP
+	 * gives back are not written again; the DSP idles on silence, and the first sound from Darwin (darwin_sink) starts the
+	 * writing again at once. boot-arg sound_wake=0 (default 1): the old 2 ms poll in place of waiting for the DSP's "done".
+	 */
+	uint32_t idle_s = 10, wake = 1;
+	uint64_t fed_from;
+
+	PE_parse_boot_argn("sound_idle", &idle_s, sizeof(idle_s));
+	PE_parse_boot_argn("sound_wake", &wake, sizeof(wake));
+	feeder_parked = false;
+	fed_from = now_us();
 	returned = 0;
 	for (unsigned p = 0; p < PERIODS; p++) {
 		period_fill_darwin(p);
@@ -1415,6 +1450,25 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 			guard_periods = 0;
 		}
 		was_on = guard_on;
+		uint64_t sounded = last_sound_us, now = now_us();
+
+		if (sounded < fed_from) {
+			sounded = fed_from;             /* (counted from the feeder's start: no sound yet is not "long ago") */
+		}
+		if (idle_s != 0 && !feeder_parked && !guard_on && now > sounded && now - sounded > (uint64_t)idle_s * 1000000) {
+			feeder_parked = true;
+			ring_tail = ring_head;          /* (what is in the ring is silence) */
+			say("sound: no sound for %u s and the amplifiers off: the feeder rests until Darwin plays\n", idle_s);
+		}
+		if (feeder_parked) {
+			/* (the periods the DSP gives back stay in `returned' and `unsent' until the sound comes) */
+			assert_wait_timeout((event_t)&feeder_event, THREAD_UNINT, 500, NSEC_PER_MSEC);
+			if (!feeder_parked || stopping) {
+				thread_wakeup((event_t)&feeder_event);
+			}
+			thread_block(THREAD_CONTINUE_NULL);
+			continue;
+		}
 		if (back != 0) {
 			OSBitAndAtomic(~back, &returned);
 		}
@@ -1432,7 +1486,15 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 				}
 			}
 		}
-		sleep_ms(2);
+		if (wake == 0 || unsent != 0) {
+			sleep_ms(2);
+		} else {
+			assert_wait_timeout((event_t)&feeder_event, THREAD_UNINT, 10, NSEC_PER_MSEC);
+			if (returned != 0 || stopping) {
+				thread_wakeup((event_t)&feeder_event);  /* (one came back meanwhile) */
+			}
+			thread_block(THREAD_CONTINUE_NULL);
+		}
 	}
 	say("sound: the feeder stops: %u periods written (%u could not be sent), %u given back (%u with an error), %u underflows; "
 	    "from Darwin %llu frames came, %llu went to the DSP, %llu were dropped (the amplifiers given up on), %llu of silence "
@@ -1493,6 +1555,9 @@ watch(void)
 	uint64_t last_look = 0, last_monitor = 0;
 	uint32_t starts = 0, changes = 0, generation = 0, extra = 0, monitor = 0, monitor_looks = 0;
 
+	uint32_t watch_rest = 1;                /* boot-arg sound_watch_rest=0 (default 1): look every 5 ms for ever, as before */
+
+	PE_parse_boot_argn("sound_watch_rest", &watch_rest, sizeof(watch_rest));
 	guard_level(below);                     /* (from the first sample on: see guard_off()) */
 
 	while (!stopping) {
@@ -1592,7 +1657,16 @@ watch(void)
 				}
 			}
 		}
-		sleep_ms(5);
+		if (watch_rest != 0 && !on && !given_up && now > sounded && now - sounded > 1000000) {
+			/* the amplifiers off and no sound for a second: darwin_sink() wakes this when some comes (volume changes within 100 ms) */
+			assert_wait_timeout((event_t)&watch_event, THREAD_UNINT, 100, NSEC_PER_MSEC);
+			if (last_sound_us != sounded || stopping) {
+				thread_wakeup((event_t)&watch_event);
+			}
+			thread_block(THREAD_CONTINUE_NULL);
+		} else {
+			sleep_ms(5);
+		}
 	}
 	guard_off(true);
 	say("sound: the watcher stops; the amplifiers were started %u times, Darwin set the volume %u times%s\n", starts, changes,

@@ -190,6 +190,7 @@ static uint32_t pm_ddr, pm_ddr_vote[PM_DDR_LEVELS] = { 2048, 8192, 0x3fff };
 static uint32_t pm_ddr_level = PM_DDR_LEVELS - 1, pm_ddr_quiet, pm_ddr_changes, pm_ddr_failed;
 static uint64_t pm_ddr_at, pm_ddr_ticks[PM_DDR_LEVELS], pm_ddr_said;
 static bool pm_ddr_screen_off;
+static uint32_t ddr_base_vote = 0x3fff;       /* what the start voted (ddr_raise): given back when the screen is lit with pm_ddr=0 */
 static LCK_GRP_DECLARE(pm_ddr_lock_group, "hakios-ddr-pm");
 static LCK_MTX_DECLARE(pm_ddr_lock, &pm_ddr_lock_group);
 
@@ -200,6 +201,9 @@ ddr_raise(void)
 	const char *problem;
 
 	PE_parse_boot_argn("ddr_vote", &vote, sizeof(vote));
+	if (vote != 0 && vote <= 0x3fff) {
+		ddr_base_vote = vote;
+	}
 	ddr_mc0 = cmd_db_address("MC0");
 	ddr_sh0 = cmd_db_address("SH0");
 	ddr_acv = cmd_db_address("ACV");
@@ -332,6 +336,16 @@ hakios_ddr_pm_screen(bool off)
 	if (hakios_ddr_pm_on()) {
 		pm_ddr_quiet = 0;
 		pm_ddr_set(off ? 0 : PM_DDR_LEVELS - 1, mach_absolute_time());
+	} else if (ddr_voted) {
+		/* (pm_ddr=0, the default: the vote stays where the start put it, but for the dark screen: pm_ddr_lo while dark, what it was when lit) */
+		const char *problem;
+
+		hakios_rpmh_lock();
+		problem = ddr_vote(off ? pm_ddr_vote[0] : ddr_base_vote);
+		hakios_rpmh_unlock();
+		if (problem != NULL && strcmp(problem, RPMH_SAYS_NO_ANSWER) != 0) {
+			tell("ddr: the dark screen's vote %u was not taken\n", off ? pm_ddr_vote[0] : ddr_base_vote);
+		}
 	}
 	lck_mtx_unlock(&pm_ddr_lock);
 }

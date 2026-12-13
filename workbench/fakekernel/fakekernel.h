@@ -58,6 +58,7 @@ typedef struct fake_lock lck_mtx_t;
 #define LCK_SPIN_DECLARE(lock, group)   struct fake_lock lock = { PTHREAD_MUTEX_INITIALIZER }
 #define lck_spin_lock(lock)             pthread_mutex_lock(&(lock)->mutex)
 #define lck_spin_unlock(lock)           pthread_mutex_unlock(&(lock)->mutex)
+#define lck_spin_try_lock(lock)         (pthread_mutex_trylock(&(lock)->mutex) == 0)
 #define LCK_MTX_DECLARE(lock, group)    struct fake_lock lock = { PTHREAD_MUTEX_INITIALIZER }
 #define lck_mtx_lock(lock)              pthread_mutex_lock(&(lock)->mutex)
 #define lck_mtx_unlock(lock)            pthread_mutex_unlock(&(lock)->mutex)

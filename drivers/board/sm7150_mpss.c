@@ -31,6 +31,7 @@
 #include <sys/uio.h>
 #include <sys/vnode.h>
 #include <sys/kauth.h>
+#include <sys/proc.h>
 #include <kern/startup.h>
 #include <kern/thread_call.h>
 #include <kern/thread.h>
@@ -5435,6 +5436,14 @@ struct sweet_a80211req {
  * and jn.bss is found again.
  */
 static volatile uint32_t g_scan_req;
+/*
+ * The screen-dark pace of the modem threads (backlight.c: hakios_screen_dark). Boot-args, each 0 = as lit:
+ *   mpss_dark_poll_ms (default 25; lit: 5)       the GLINK and TFTP look of mpss_thread
+ *   wlan_dark_idle_ms (default 20; lit: 2)       the longest wait of the station loop when no frame came (doubling from 2 ms)
+ *   wlan_scan_dark_s  (default 120; lit: 20)     how old the scan cache may be before a scan request starts a real scan
+ */
+extern volatile uint32_t hakios_screen_dark;
+static uint32_t g_dark_poll_ms = 25, g_dark_idle_ms = 20, g_dark_scan_s = 120;
 static uint64_t g_last_scan_us;
 /* protects wp.bss against the pruning in the service thread while the Apple80211 ioctls read it (allocated in ew_if_create) */
 static lck_mtx_t *g_bss_lock;
@@ -5686,6 +5695,121 @@ ew_a80211_scanrec(uint8_t out[1160], unsigned k)
 	}
 }
 
+/*
+ * Boot-arg wifi_scanlog=1: what wifid asks of the radio and what it is given, a line for each scan request and for each reading of the
+ * results (at most one a second after the first 8 of each, which are said whatever the boot-arg): the request's shape as Apple80211's
+ * SCAN_REQ lays it out (scan type 1 asking, 2 listening only, 3 fast; phy mode; the dwell; the channels, first four; the networks asked for
+ * by name; the flags; never a name or a network's bytes), the word map of the request's start (0 for zero, a number for a word under
+ * 0x1000, x for anything else: Darwin 27's request is 72 bytes longer than 16.5's, and where its fields moved is read from this),
+ * what the radio did with it (a scan asked for, or the cache answered) and how many records SCAN_RESULT handed out before its EIO.
+ * The first 3 requests also say the asker. Said with hakios_say(), so it is in the log whatever mpss_log is.
+ */
+static bool g_scanlog_armed;                    /* a request said its line: the reading that follows says its own */
+static bool g_scanlog_reading;                  /* SCAN_RESULT has begun a reading and has not come to its EIO */
+static bool g_scanlog_reading_said;
+static unsigned g_scanlog_handed;               /* records handed out in this reading */
+static unsigned g_scanlog_reads_said, g_scanlog_scans_said;
+static uint64_t g_scanlog_last_us;
+
+static bool
+ew_scanlog_turn(unsigned *said)
+{
+	static uint32_t wanted = 2;
+	uint64_t now = nt_us();
+
+	if (wanted == 2) {
+		wanted = 0;
+		PE_parse_boot_argn("wifi_scanlog", &wanted, sizeof(wanted));
+	}
+	if (*said < 8) {
+		(*said)++;
+		g_scanlog_last_us = now;
+		return true;
+	}
+	if (wanted == 0 || now - g_scanlog_last_us < 1000000ull) {
+		return false;
+	}
+	(*said)++;
+	g_scanlog_last_us = now;
+	return true;
+}
+
+/* a SCAN_REQ (set) as it arrives: the line for it, if it is its turn; the result of the request is said by ew_scanlog_request_done() */
+static bool
+ew_scanlog_request(const struct sweet_a80211req *rq, char *line, size_t room)
+{
+	uint8_t head[0x80];
+	uint32_t w[8], channels[12], count;
+	uint64_t flags = 0;
+	uint32_t names = 0;
+	char who[20] = "?", map[160];
+	size_t at = 0, got = MIN((size_t)rq->req_len, sizeof(head));
+	bool say = ew_scanlog_turn(&g_scanlog_scans_said);
+
+	if (!say) {
+		return false;
+	}
+	bzero(head, sizeof(head));
+	bzero(channels, sizeof(channels));
+	proc_selfname(who, sizeof(who));
+	if (got == 0 || rq->req_data == 0 || copyin((user_addr_t)rq->req_data, head, got) != 0) {
+		snprintf(line, room, "wifi: scan request by %s: %u bytes, not readable", who, rq->req_len);
+		return true;
+	}
+	/* (16.5's layout, which the fields of Darwin 27's start have kept to: version 0, bss type 4, bssid 8, ssid length 0x10, scan type 0x34,
+	 * phy mode 0x38, dwell 0x3c (16 bits), rest 0x40, channel count 0x44, channels 0x48 of three words) */
+	memcpy(&w[0], head + 0x10, 4);
+	memcpy(&w[1], head + 0x34, 4);
+	memcpy(&w[2], head + 0x38, 4);
+	w[3] = (uint32_t)head[0x3c] | ((uint32_t)head[0x3d] << 8);
+	memcpy(&w[4], head + 0x44, 4);
+	count = w[4];
+	for (unsigned i = 0; i < 4 && 0x48 + 12 * i + 12 <= got; i++) {
+		memcpy(&channels[3 * i], head + 0x48 + 12 * i, 12);
+	}
+	if (rq->req_len >= 0x1320) {
+		(void)copyin((user_addr_t)rq->req_data + 0x1308, &flags, sizeof(flags));
+		(void)copyin((user_addr_t)rq->req_data + 0x1318, &names, sizeof(names));
+	}
+	map[0] = 0;
+	if (g_scanlog_scans_said <= 3) {
+		for (size_t off = 0; off + 4 <= got && at + 8 < sizeof(map); off += 4) {
+			uint32_t v;
+
+			memcpy(&v, head + off, 4);
+			at += v == 0 ? snprintf(map + at, sizeof(map) - at, " 0") : v < 0x1000 ?
+			    snprintf(map + at, sizeof(map) - at, " %u", v) : snprintf(map + at, sizeof(map) - at, " x");
+		}
+	}
+	snprintf(line, room, "wifi: scan request by %s: %u bytes, type %u, phy %#x, dwell %u ms, %u channels (first %u/%#x %u/%#x), "
+	    "%u names, a name of %u bytes, flags %#llx%s%s", who, rq->req_len, w[1], w[2], w[3], count, channels[1], channels[2], channels[4],
+	    channels[5], names, w[0], (unsigned long long)flags, map[0] != 0 ? ", words:" : "", map);
+	return true;
+}
+
+static void
+ew_scanlog_reading(uint32_t index, bool have)
+{
+	if (!g_scanlog_reading) {
+		g_scanlog_reading = true;
+		g_scanlog_handed = 0;
+		g_scanlog_reading_said = g_scanlog_armed || ew_scanlog_turn(&g_scanlog_reads_said);
+		g_scanlog_armed = false;
+	}
+	if (have) {
+		g_scanlog_handed++;
+		return;
+	}
+	if (g_scanlog_reading_said) {
+		char who[20] = "?";
+
+		proc_selfname(who, sizeof(who));
+		hakios_say("wifi: scan results read by %s: %u handed out, then EIO at index %u (%u networks cached)\n", who, g_scanlog_handed,
+		    index, wp.nbss);
+	}
+	g_scanlog_reading = false;
+}
+
 static int
 ew_a80211(bool set, struct sweet_a80211req *rq)
 {
@@ -5884,15 +6008,25 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 	case 10:                                                /* SCAN_REQ (set): start over with the results; SCAN_DONE (event 10) */
 		if (set) {
 			static unsigned nscan;
+			char said[300];
+			bool say = ew_scanlog_request(rq, said, sizeof(said));
+			bool fresh = up && nt_us() - g_last_scan_us >= (hakios_screen_dark != 0 && g_dark_scan_s != 0 ? g_dark_scan_s : 20) * 1000000ull;
 
 			if (nscan++ < 40) {
 				ev("A80211: scan request #%u (%u networks cached)", nscan, wp.nbss);
 			}
 			err = 0;
-			if (up && nt_us() - g_last_scan_us >= 20000000ull) {
+			/* (whatever the request names -- channels, names, a scan that only listens, flags -- the radio scans every channel it has and
+			 * the cache is what is read afterwards: one answer for every kind of scan) */
+			if (fresh) {
 				g_scan_req = 1;                         /* the service loop scans and then posts SCAN_DONE */
 			} else {
 				ew_a80211_event(10, NULL, 0);           /* the cache is fresh enough (or there is no service loop to scan for us) */
+			}
+			if (say) {
+				g_scanlog_armed = true;
+				hakios_say("%s -> %s (%u networks cached, %s)\n", said, fresh ? "a scan is asked for of the service loop" :
+				    "answered from the cache, SCAN_DONE posted", wp.nbss, up ? "joined" : "not joined");
 			}
 		}
 		break;
@@ -5912,6 +6046,7 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 				ew_a80211_scanrec(out, idx);
 			}
 			BSS_UNLOCK();
+			ew_scanlog_reading(idx, have);
 			if (have) {
 				rq->req_val = idx + 1;
 				err = ew_a80211_out(rq, out, sizeof(out));
@@ -6143,8 +6278,18 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 			ev("A80211: %s %u len %u -> %d val %u", set ? "set" : "get", rq->req_type, rq->req_len, err, rq->req_val);
 		}
 		if (i == nseen && nseen < 128) {
+			static uint32_t scanlog = 2;
+
 			seen[nseen++] = key;
 			ev("A80211: %s type %u len %u val %u -> %d", set ? "set" : "get", rq->req_type, rq->req_len, rq->req_val, err);
+			if (scanlog == 2) {
+				scanlog = 0;
+				PE_parse_boot_argn("wifi_scanlog", &scanlog, sizeof(scanlog));
+			}
+			if (scanlog) {                          /* (wifi_scanlog=1: a request kind met for the first time, and what became of it, in the log) */
+				hakios_say("wifi: first %s of type %u (%s), %u bytes, value %u -> %d\n", set ? "set" : "get", rq->req_type,
+				    err == EOPNOTSUPP ? "NOT HANDLED" : "handled", rq->req_len, rq->req_val, err);
+			}
 		}
 	}
 	return err;
@@ -6949,6 +7094,7 @@ wlan_station_loop(void)
 	bool hist_done = false;
 	unsigned rc_phase = 0;
 	uint64_t rc_next = nt_us() + 3000000, rc_at = 0;
+	uint32_t idle_ms = 2;
 
 	for (;;) {
 		bool found = false;
@@ -7098,10 +7244,16 @@ wlan_station_loop(void)
 			if (ew.rx_frames + ew.tx_frames != act0) {
 				st_active++;
 				st_busy += nt_us() - t_loop;
+				idle_ms = 2;
 				delay_for_interval(200, 1000);          /* traffic: look again in 200 us (was a flat 2 ms: 32 frames per pass at most) */
 			} else {
 				st_busy += nt_us() - t_loop;
-				sleep_ms(2);
+				if (hakios_screen_dark != 0 && g_dark_idle_ms > 2) {
+					idle_ms = idle_ms * 2 > g_dark_idle_ms ? g_dark_idle_ms : idle_ms * 2;     /* (dark: 2, 4, 8, 16, 20 ms) */
+				} else {
+					idle_ms = 2;
+				}
+				sleep_ms(idle_ms);
 			}
 			if (nt_us() >= next_mon) {
 				uint8_t c[16];
@@ -8286,8 +8438,12 @@ mpss_run(void)
 			/* Fast poll loop: 50 ms ticks = 20 Hz */
 			for (int tick = 1;; tick = (tick >= 1000000) ? 201 : tick + 1) {      /* no end: the modem is polled for as long as the phone runs */
 				g_events_second = (uint32_t)(tick / 20);
-				for (int sub = 0; sub < 10; sub++) {
-					sleep_ms(5);
+				/* (dark: two looks of 25 ms in the tick's 50 ms, not ten of 5) */
+				const bool slow = hakios_screen_dark != 0 && g_dark_poll_ms > 5;
+				const int subs = slow ? (int)(50 / g_dark_poll_ms ? 50 / g_dark_poll_ms : 1) : 10;
+
+				for (int sub = 0; sub < subs; sub++) {
+					sleep_ms(slow ? g_dark_poll_ms : 5);
 					if (g_glink.ready && !g_modem_crashed) {
 						sweet_glink_poll();
 						sweet_tftp_pump();
@@ -8401,6 +8557,7 @@ mpss_restart_cleanup(void)
 static void
 mpss_thread(void *arg, wait_result_t result)
 {
+	hakios_thread_prefer_e(HK_E_MODEM, "modem mpss");
 #pragma unused(arg, result)
 	for (;;) {
 		if (g_wlan_probe >= 8) {
@@ -8500,6 +8657,9 @@ hakios_mpss_sm7150_start(void)
 	started = true;
 	PE_parse_boot_argn("wlanprobe", &g_wlan_probe, sizeof(g_wlan_probe));
 	PE_parse_boot_argn("mpss_log", &g_ev_log, sizeof(g_ev_log));
+	PE_parse_boot_argn("mpss_dark_poll_ms", &g_dark_poll_ms, sizeof(g_dark_poll_ms));
+	PE_parse_boot_argn("wlan_dark_idle_ms", &g_dark_idle_ms, sizeof(g_dark_idle_ms));
+	PE_parse_boot_argn("wlan_scan_dark_s", &g_dark_scan_s, sizeof(g_dark_scan_s));
 	PE_parse_boot_argn("glink_trace", &g_glink_trace, sizeof(g_glink_trace));
 	PE_parse_boot_argn("wifi_ps", &g_wifi_ps, sizeof(g_wifi_ps));
 	PE_parse_boot_argn("modem_lpm", &g_modem_lpm, sizeof(g_modem_lpm));

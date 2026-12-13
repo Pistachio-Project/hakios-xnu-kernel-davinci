@@ -2038,11 +2038,19 @@ hc_watch_once(void)
 	hc_say("ufs: native: take_back seen: nothing in flight, cache %s: quiet\n", hc_wr_syncs != 0 ? "synchronized" : "(nothing was written)");
 }
 
+/* boot-arg ufs_native_watch_dark_ms=N (default 100; 0: no change): the look while the screen is dark (backlight.c); the loader waits 3 s for the answer */
+extern volatile uint32_t hakios_screen_dark;
+static uint32_t hc_watch_dark_ms = 100;
+
 static void
 hc_watcher(__unused void *arg, __unused wait_result_t wr)
 {
+	PE_parse_boot_argn("ufs_native_watch_dark_ms", &hc_watch_dark_ms, sizeof(hc_watch_dark_ms));
+	if (hc_watch_dark_ms > 1000) {
+		hc_watch_dark_ms = 1000;
+	}
 	for (;;) {
-		IOSleep(hc_watch_ms);
+		IOSleep(hakios_screen_dark != 0 && hc_watch_dark_ms > hc_watch_ms ? hc_watch_dark_ms : hc_watch_ms);
 		hc_watch_once();
 	}
 }

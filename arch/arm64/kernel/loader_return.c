@@ -68,11 +68,13 @@ extern void hakios_ft5x06_quiesce(void);
 extern void hakios_gt9889_quiesce(void);
 extern void hakios_torch_quiesce(void);
 extern void hakios_backlight_quiesce(void);
+extern void hakios_chg_hold_quiesce(void);
 extern void hakios_thermal_quiesce(void);
 extern void hakios_scmi_perf_quiesce(void);
 extern void hakios_camera_quiesce(void);
 extern void hakios_mic_quiesce(void);
 extern void hakios_bt_uart_quiesce(void);
+extern void hakios_bluetooth_quiesce(void);
 extern void hakios_ufs_quiesce(void);
 extern void hakios_ufs_close(void);
 extern void hakios_virtio_net_quiesce(void);
@@ -637,11 +639,14 @@ loader_return(void)
 	(void) ml_set_interrupts_enabled(FALSE);
 	/* (a panic in one of them comes back here: the rest is not tried again, the loader is gone back to) */
 	if (quiescing) {
+		hakios_chg_hold_quiesce();      /* (again, idempotent: the first may have been cut short, and the USB input is not to stay suspended) */
 		loader_jump(0, 0);
 		return;
 	}
 	quiescing = true;
+	hakios_chg_hold_quiesce();      /* first of all: the charger's USB input given back (chg_hold=1), before any quiesce that could hang */
 	hakios_bt_uart_quiesce();     /* Bluetooth enable low and its power/clock votes dropped */
+	hakios_bluetooth_quiesce();   /* the Mi 9T's WCN3990 (bt_wcn=4 keeps it powered for Darwin): UART stopped, rails and votes dropped, spinning only */
 	hakios_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
 	hakios_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
 	hakios_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */

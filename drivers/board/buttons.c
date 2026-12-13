@@ -97,10 +97,25 @@ hakios_spmi_lock(void)
 	lck_spin_lock(&spmi_lock);
 }
 
+bool
+hakios_spmi_trylock(void)
+{
+	return lck_spin_try_lock(&spmi_lock);
+}
+
 void
 hakios_spmi_unlock(void)
 {
 	lck_spin_unlock(&spmi_lock);
+}
+
+static volatile bool dark_slow;         /* hakios_buttons_dark(): the screen is dark (backlight.c, dark_wakers=1) */
+
+void hakios_buttons_dark(bool dark);
+void
+hakios_buttons_dark(bool dark)
+{
+	dark_slow = dark;
 }
 
 struct peripheral {
@@ -797,7 +812,8 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 				safety = false;
 			}
 		} else {
-			delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+			/* (dark screen, nothing held: twice as slow, 32 ms; INT_LATCHED would catch shorter presses but latches nothing until the interrupts are enabled, which is a write) */
+			delay_for_interval(dark_slow && !keys_busy() ? POLL_MS * 2 : POLL_MS, NSEC_PER_MSEC);
 		}
 	}
 out:
