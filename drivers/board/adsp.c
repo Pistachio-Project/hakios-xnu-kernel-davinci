@@ -273,6 +273,16 @@ option(const char *name)
  *                   plain ambient_light never answered on the davinci; its events count as light);
  *                   default 0x3ffff, all)
  *   adsp_see_stream=MASK the data types streamed at level 2 (the same bits; default 3, accel and gyro, plus the bits adsp_see_env says: 0x1f on the davinci, with mag, ambient_light and proximity -- those last two are started on change; always looked up too)
+ *   see_trim=1           (default 1; 0 off) with adsp_see=2, do not start the calibrated magnetometer (mag_cal: 0 events in the baseline run
+ *                   logs/210956-run.log; the raw mag serves Darwin) and, of the two light streams, only ambient_light_cal_strm (both
+ *                   reach hakios_als_report alike, see_env_sample() slots 3 and 17; the baseline had 3456 events from the calibrated
+ *                   one, 34 from ambient_light): ambient_light is not started. Logs "adsp: see: see_trim=1: streams trimmed: ..."
+ *   see_dark=N           (default 2; 0 off) with adsp_see=2, the sensor streams while the screen is dark (hakios_adsp_dark from the
+ *                   backlight only sets a flag and kicks the link thread, which does the work): 1 stops them (DEL_CLIENT, as the run's end
+ *                   does, without closing Darwin's motion state) and on wake looks the sensors up and configures them again; 2 sends the
+ *                   stream configurations again with a batch period of see_dark_batch_ms and the normal ones on wake. Logs "adsp: see:
+ *                   dark: streams stopped|batched", "adsp: see: lit: streams back (N SENT ...)" and "adsp: see: lit: events in the 5 s ..."
+ *   see_dark_batch_ms=N  the batch period of see_dark=2, milliseconds, 100 to 60000 (default 5000)
  *   adsp_see_log=N       how many of each sensor's first events are written to the log in full (default 8)
  *   adsp_see_stats=N     how many one-second statistics lines of the streams are written to the log, at most (default 20)
  *   adsp_see_hid=N       give what the DSP's accelerometer and gyroscope say to Darwin (needs adsp_see=2 with accel, and gyro for
@@ -307,6 +317,7 @@ static struct {
 	uint32_t see, see_rate, see_types, see_stream, see_log, see_stats;      /* the sensors' client (adsp_see) */
 	uint32_t see_als_hz, see_mag_cal;                                       /* the light sensor's rate (0: on change), the calibrated magnetometer wanted */
 	uint32_t see_env;                                                       /* ... and the other sensors (adsp_see_env) */
+	uint32_t see_dark, see_dark_batch_ms, see_trim;                         /* see_dark (0 off, 1 stop, 2 batch), its batch period, see_trim */
 	uint32_t see_hid, see_hid_ms, see_hid_flip;                             /* ... and what Darwin is given of it (adsp_see_hid) */
 } fix;
 
@@ -388,6 +399,40 @@ fixes_read(void)
 	PE_parse_boot_argn("adsp_see_mag_cal", &fix.see_mag_cal, sizeof(fix.see_mag_cal));
 	fix.see_stream = 3 | ((fix.see_env & 1) ? 8 | (1u << 17) : 0) | ((fix.see_env & 2) ? 16 : 0) | ((fix.see_env & 4) ? 4 | (fix.see_mag_cal ? (1u << 16) : 0) : 0);
 	PE_parse_boot_argn("adsp_see_stream", &fix.see_stream, sizeof(fix.see_stream));
+	fix.see_trim = 1;                                       /* (default on: davinci 2026-12-13, light and brightness unchanged) */
+	PE_parse_boot_argn("see_trim", &fix.see_trim, sizeof(fix.see_trim));
+	if (fix.see_trim != 0 && fix.see >= 2) {
+		/*
+		 * Trimmed: the calibrated magnetometer (0 events in the baseline run: the raw one serves Darwin), and one of the two light
+		 * streams. Both light streams reach the backlight alike (see_env_sample() gives slots 3 and 17 to env_als -> hakios_als_report),
+		 * and the baseline run had 3456 events from ambient_light_cal_strm against 34 from ambient_light: the calibrated one stays,
+		 * the other is dropped, but only if the calibrated one is asked for.
+		 */
+		uint32_t before = fix.see_stream;
+
+		fix.see_stream &= ~(1u << 16);
+		if ((fix.see_stream & (1u << 17)) != 0) {
+			fix.see_stream &= ~8u;       /* (SEE_ALS) */
+		}
+		printf("adsp: see: see_trim=%u: streams trimmed: %s%s%s(streamed %#x -> %#x)\n", fix.see_trim,
+		    (before & (1u << 16)) ? "mag_cal (0 events in the baseline), " : "",
+		    (before & ~fix.see_stream & 8u) ? "ambient_light (ambient_light_cal_strm feeds the backlight), " : "",
+		    before == fix.see_stream ? "none, " : "", before, fix.see_stream);
+	}
+	fix.see_dark = 2;                                       /* (default batch: every stream back on wake; mode 1 lost the light) */
+	PE_parse_boot_argn("see_dark", &fix.see_dark, sizeof(fix.see_dark));
+	fix.see_dark = fix.see_dark > 2 ? 2 : fix.see_dark;
+	fix.see_dark_batch_ms = 5000;
+	PE_parse_boot_argn("see_dark_batch_ms", &fix.see_dark_batch_ms, sizeof(fix.see_dark_batch_ms));
+	fix.see_dark_batch_ms = fix.see_dark_batch_ms < 100 ? 100 : fix.see_dark_batch_ms > 60000 ? 60000 : fix.see_dark_batch_ms;
+	if (fix.see_dark != 0 && fix.see < 2) {
+		printf("adsp: see: see_dark=%u is not taken: it needs adsp_see=2\n", fix.see_dark);
+		fix.see_dark = 0;
+	}
+	if (fix.see_dark != 0) {
+		printf("adsp: see: see_dark=%u: while the screen is dark the sensor streams are %s\n", fix.see_dark, fix.see_dark == 1 ?
+		    "stopped (DEL_CLIENT) and looked up and configured again on wake" : "batched, and the normal configurations sent on wake");
+	}
 	fix.see_log = 8;
 	PE_parse_boot_argn("adsp_see_log", &fix.see_log, sizeof(fix.see_log));
 	fix.see_stats = 20;
@@ -2908,6 +2953,12 @@ static struct see_client see;
 static LCK_MTX_DECLARE(see_lock, &adsp_lock_group);     /* the link's thread (the datagrams) against the run's end */
 static uint32_t see_seen;                               /* datagrams of the service, the first 20 in hex */
 static struct see_hid see_hid;                          /* what Darwin is given of them (adsp_see_hid), under see_lock */
+/* (see_dark's state, below at adsp_see_dark_poll()) */
+static volatile bool see_want_dark;             /* hakios_adsp_dark(): what the backlight wants */
+static bool see_dark_applied;                   /* the link thread's: the streams are in their dark state */
+static uint32_t see_wake_phase;                 /* 0 nothing to report, 1 waiting for the configurations, 2 waiting to count events */
+static uint32_t see_wake_base, see_wake_expected, see_wake_events[SEE_TYPES];
+static uint64_t see_wake_deadline_us;
 static bool see_hid_told;                               /* the first sample given is in the log */
 
 /*
@@ -3065,6 +3116,8 @@ adsp_see_service(uint32_t node, uint32_t port, bool up)
 	}
 	lck_mtx_lock(&see_lock);
 	if (up) {
+		see_dark_applied = false;       /* (a service that has come up starts from scratch: see_dark's state is applied again) */
+		see_wake_phase = 0;
 		see_server_up(&see, node, port, now_us());
 	} else if (see.state == SEE_RUNNING && node == see.node && (port == 0 || port == see.port)) {     /* (port 0: the node's BYE) */
 		see_server_down(&see);
@@ -3127,6 +3180,99 @@ adsp_see_end(bool tell_dsp)
 		error = qrtr_out_packet(QRTR_DEL_CLIENT, QRTR_PORT_SEE, node, QRTR_CONTROL, &gone, sizeof(gone));
 		printf("adsp: see: the DSP is told the client has gone (DEL_CLIENT): %s\n", error == 0 ? "SENT" : "NOT SENT");
 	}
+}
+
+/*
+ * Boot-arg see_dark=1|2 (0 off; 2, batch, the default): the dark screen and the sensor streams. hakios_adsp_dark() (the backlight's call) only
+ * sets see_want_dark and kicks the link thread; the link thread (adsp_see_dark_poll(), once per round) does the work, so the backlight
+ * call never waits on a send. 1: DEL_CLIENT, as adsp_see_end() sends it (without hakios_motion_close()); on wake the SUIDs are asked for
+ * again and each SUID event brings its configuration. 2: the stream configurations are sent again with a batch period of
+ * see_dark_batch_ms (default 5000), and the normal ones on wake. The log lines: "see: dark: streams stopped|batched", "see: lit:
+ * streams back (N SENT)", and a few seconds later "see: lit: events since wake".
+ */
+
+static void
+adsp_see_dark_poll(void)
+{
+	bool want = see_want_dark;
+	uint64_t now;
+	bool streaming = false;
+	uint32_t node = 0, n = 0;
+
+	if (fix.see_dark == 0) {
+		return;
+	}
+	now = now_us();
+	lck_mtx_lock(&see_lock);
+	if (see.state != SEE_RUNNING) {
+		lck_mtx_unlock(&see_lock);
+		return;
+	}
+	if (want != see_dark_applied) {
+		if (want && ((see_wake_phase == 1 && now < see_wake_deadline_us) || now - see.began_us < 4000000ull)) {
+			lck_mtx_unlock(&see_lock);      /* (the configurations are still going out: dark is applied once they have) */
+			return;
+		}
+		see_wake_phase = 0;
+		see_dark_applied = want;
+		if (want && fix.see_dark == 1) {
+			node = see.node;
+			streaming = see.streaming;
+			see_streams_dropped(&see);
+		} else if (want) {
+			n = see_resend_configs(&see, fix.see_dark_batch_ms * 1000u);
+		} else if (fix.see_dark == 1) {
+			see_restart_streams(&see);
+			see_wake_expected = (uint32_t)__builtin_popcount(see.stream_mask);
+			see_wake_base = see.configs_sent;
+		} else {
+			n = see_resend_configs(&see, 0);
+			see_wake_expected = n;
+			see_wake_base = see.configs_sent - n;
+		}
+		if (!want) {
+			for (unsigned i = 0; i < SEE_TYPES; i++) {
+				see_wake_events[i] = see.slot[i].events;
+			}
+			see_wake_phase = 1;
+			see_wake_deadline_us = now + 3000000ull;
+		}
+		lck_mtx_unlock(&see_lock);
+		if (want && fix.see_dark == 1) {
+			int error = 1;
+
+			if (streaming) {
+				struct qrtr_control gone = { .command = QRTR_DEL_CLIENT, .words = { QRTR_US, QRTR_PORT_SEE } };
+
+				error = qrtr_out_packet(QRTR_DEL_CLIENT, QRTR_PORT_SEE, node, QRTR_CONTROL, &gone, sizeof(gone));
+			}
+			printf("adsp: see: dark: streams stopped (see_dark=1; DEL_CLIENT: %s)\n", !streaming ? "nothing was streaming" :
+			    error == 0 ? "SENT" : "NOT SENT");
+		} else if (want) {
+			printf("adsp: see: dark: streams batched (see_dark=2: %u configurations re-sent, batch period %u ms)\n", n,
+			    fix.see_dark_batch_ms);
+		}
+		return;
+	}
+	if (!want && see_wake_phase == 1 && ((uint32_t)(see.configs_sent - see_wake_base) >= see_wake_expected ||
+	    now >= see_wake_deadline_us)) {
+		printf("adsp: see: lit: streams back (%u SENT, %u expected)\n", see.configs_sent - see_wake_base, see_wake_expected);
+		see_wake_phase = 2;
+		see_wake_deadline_us = now + 5000000ull;
+	} else if (!want && see_wake_phase == 2 && now >= see_wake_deadline_us) {
+		char text[256];
+		size_t at = 0;
+
+		text[0] = 0;
+		for (unsigned i = 0; i < SEE_TYPES && at < sizeof(text) - 24; i++) {
+			if ((see.stream_mask & (1u << i)) != 0) {
+				at += (size_t)snprintf(text + at, sizeof(text) - at, " %s=%u", see_type_name[i], see.slot[i].events - see_wake_events[i]);
+			}
+		}
+		printf("adsp: see: lit: events in the 5 s after the streams came back:%s\n", text);
+		see_wake_phase = 0;
+	}
+	lck_mtx_unlock(&see_lock);
 }
 
 /* A datagram to one of our ports; true if one is. From the link's thread. */
@@ -5020,6 +5166,10 @@ hakios_adsp_dark(bool dark)
 		parsed = true;
 	}
 	adsp_dark = dark;
+	if (fix.see_dark != 0 && see_want_dark != dark) {
+		see_want_dark = dark;
+		link_kick();            /* (the sensor streams are the link thread's to stop or start: not from the backlight's call) */
+	}
 	if ((dark_pm & 2) != 0 && dark != dark_pm_dsps_on) {
 		dark_pm_dsps_on = dark;
 		tell("dark_pm dsps: %s: fastrpc wait %u ms, glink idle cap %u ms, battmgr port look every 8 rounds (was 50/50/4); sensor streams untouched\n",
@@ -5341,6 +5491,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		heard = glink.heard;
 		link_nap(&idle_us, busy);
 		busy = false;
+		adsp_see_dark_poll();
 		doorbells();
 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
 			last = words;

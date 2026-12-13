@@ -608,6 +608,7 @@ struct see_client {
 	uint32_t stats_done, datagrams, bad, unknown_shown, sent, send_failed, other_data_types;
 	bool stat_started;
 	bool streaming;                 /* some configuration has gone out: a DEL_CLIENT is due at the end */
+	uint32_t configs_sent;          /* configurations (513 / 514) that went out, all told (the dark-screen restart counts them) */
 	struct see_slot slot[SEE_TYPES];
 	/* the way out: a QMI message to the service; 0 if it went */
 	int (*send)(void *context, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length);
@@ -656,22 +657,12 @@ see_send(struct see_client *c, const uint8_t *message, uint32_t length, int *err
 	}
 }
 
-/* The service has appeared (QRTR's NEW_SERVER): ask the SUID sensor for every data type wanted. Once until it has gone. */
+/* Ask the SUID sensor for every data type wanted (the service is known: node and port set). */
 static inline void
-see_server_up(struct see_client *c, uint32_t node, uint32_t port, uint64_t now_us)
+see_lookup_all(struct see_client *c)
 {
 	uint8_t message[128];
 
-	if (c->state != SEE_WAITING) {
-		return;
-	}
-	c->state = SEE_RUNNING;
-	c->node = node;
-	c->port = port;
-	c->began_us = now_us;
-	c->stat_started = false;
-	printf("adsp: see: THE SENSORS' SERVICE (400) IS THERE at node %u port %u: level %u, looking up %#x, streaming %#x at %u Hz\n",
-	    node, port, c->level, c->lookup_mask, c->stream_mask, c->rate_hz);
 	for (unsigned i = 0; i < SEE_TYPES; i++) {
 		struct see_slot *s = &c->slot[i];
 		uint32_t length;
@@ -692,6 +683,23 @@ see_server_up(struct see_client *c, uint32_t node, uint32_t port, uint64_t now_u
 		}
 		s->asked = true;
 	}
+}
+
+/* The service has appeared (QRTR's NEW_SERVER): ask the SUID sensor for every data type wanted. Once until it has gone. */
+static inline void
+see_server_up(struct see_client *c, uint32_t node, uint32_t port, uint64_t now_us)
+{
+	if (c->state != SEE_WAITING) {
+		return;
+	}
+	c->state = SEE_RUNNING;
+	c->node = node;
+	c->port = port;
+	c->began_us = now_us;
+	c->stat_started = false;
+	printf("adsp: see: THE SENSORS' SERVICE (400) IS THERE at node %u port %u: level %u, looking up %#x, streaming %#x at %u Hz\n",
+	    node, port, c->level, c->lookup_mask, c->stream_mask, c->rate_hz);
+	see_lookup_all(c);
 }
 
 /* The service has gone (DEL_SERVER, BYE, the link down): back to waiting, the SUIDs forgotten, the counts kept. */
@@ -782,11 +790,91 @@ see_stats(struct see_client *c, uint64_t now_us)
 	c->stat_us = now_us;
 }
 
+/*
+ * The configuration of slot I: a stream at its rate (513, with BATCH_US as the batch period; 0 = no batching) or the start of an
+ * on-change sensor (514, which has no batch; with BATCH_US != 0 it is not sent). 0 if it went, else an error (-1: nothing to send).
+ */
+static inline int
+see_send_config(struct see_client *c, unsigned i, uint32_t batch_us, bool *on_change_out, uint32_t *hz_out)
+{
+	struct see_slot *s = &c->slot[i];
+	uint8_t message[128];
+	uint32_t length, hz = (i == 2 || i == 16) && c->rate_hz > SEE_MAG_RATE_MAX ? SEE_MAG_RATE_MAX : (i == 3 || i == 17) &&
+	    c->als_hz != 0 ? c->als_hz : c->rate_hz;
+	bool on_change = (SEE_ON_CHANGE & (1u << i)) != 0 || (i == 3 && c->als_hz == 0);
+	int error = -1;
+
+	*on_change_out = on_change;
+	*hz_out = hz;
+	if (on_change && batch_us != 0) {
+		return -1;
+	}
+	s->transaction = ++c->transaction;
+	length = on_change ? see_build_onchange_request(message, sizeof(message), s->transaction, s->suid_low, s->suid_high) :
+	    see_build_config_request(message, sizeof(message), s->transaction, s->suid_low, s->suid_high, see_f32_of(hz), batch_us);
+	if (length == 0) {
+		return -1;
+	}
+	see_send(c, message, length, &error);
+	if (error == 0) {
+		c->configs_sent++;
+	}
+	return error;
+}
+
+/*
+ * The dark screen, batch mode: the stream configurations of every slot that is configured, sent again with BATCH_US as the batch
+ * period (0 puts the normal ones back). The on-change sensors are left alone. Returns how many went out.
+ */
+static inline uint32_t
+see_resend_configs(struct see_client *c, uint32_t batch_us)
+{
+	uint32_t sent = 0;
+
+	for (unsigned i = 0; i < SEE_TYPES; i++) {
+		bool on_change;
+		uint32_t hz;
+
+		if (!c->slot[i].configured || !c->slot[i].have) {
+			continue;
+		}
+		if ((SEE_ON_CHANGE & (1u << i)) != 0 || (i == 3 && c->als_hz == 0)) {
+			continue;
+		}
+		if (see_send_config(c, i, batch_us, &on_change, &hz) == 0) {
+			sent++;
+		}
+	}
+	return sent;
+}
+
+/* The dark screen, stop mode, after the DEL_CLIENT: the DSP has dropped every stream, so nothing is configured any more. */
+static inline void
+see_streams_dropped(struct see_client *c)
+{
+	for (unsigned i = 0; i < SEE_TYPES; i++) {
+		c->slot[i].configured = false;
+	}
+	c->streaming = false;
+}
+
+/* The lit screen, stop mode: forget the SUIDs and ask for them again; each SUID event then brings its configuration. */
+static inline void
+see_restart_streams(struct see_client *c)
+{
+	for (unsigned i = 0; i < SEE_TYPES; i++) {
+		struct see_slot *s = &c->slot[i];
+
+		s->asked = s->have = s->configured = s->answered = false;
+	}
+	c->streaming = false;
+	see_lookup_all(c);
+}
+
 static inline void
 see_handle_suid_event(struct see_client *c, const struct see_event *e)
 {
 	struct see_suid_event suid;
-	uint8_t message[128];
 
 	if (!see_parse_suid_event(e->payload, e->size, &suid)) {
 		printf("adsp: see: a SUID event that does not parse (%u bytes)\n", e->size);
@@ -795,7 +883,6 @@ see_handle_suid_event(struct see_client *c, const struct see_event *e)
 	}
 	for (unsigned i = 0; i < SEE_TYPES; i++) {
 		struct see_slot *s = &c->slot[i];
-		uint32_t length;
 		int error;
 
 		if (strcmp(suid.data_type, see_type_name[i]) != 0) {
@@ -811,18 +898,10 @@ see_handle_suid_event(struct see_client *c, const struct see_event *e)
 		printf("adsp: see: SENSOR \"%s\": SUID %016llx%016llx (%u of them)\n", suid.data_type, (unsigned long long)s->suid_high,
 		    (unsigned long long)s->suid_low, suid.count);
 		if (c->level >= 2 && (c->stream_mask & (1u << i)) != 0 && !s->configured) {
-			s->transaction = ++c->transaction;
-			uint32_t hz = (i == 2 || i == 16) && c->rate_hz > SEE_MAG_RATE_MAX ? SEE_MAG_RATE_MAX : (i == 3 || i == 17) && c->als_hz != 0 ?
-			    c->als_hz : c->rate_hz;
-			bool on_change = (SEE_ON_CHANGE & (1u << i)) != 0 || (i == 3 && c->als_hz == 0);
+			bool on_change;
+			uint32_t hz;
 
-			length = on_change ? see_build_onchange_request(message, sizeof(message), s->transaction, s->suid_low,
-			    s->suid_high) : see_build_config_request(message, sizeof(message), s->transaction, s->suid_low, s->suid_high,
-			    see_f32_of(hz), 0);
-			if (length == 0) {
-				return;
-			}
-			see_send(c, message, length, &error);
+			error = see_send_config(c, i, 0, &on_change, &hz);
 			if (on_change) {
 				printf("adsp: see: \"%s\" is asked to report on change (514): %s\n", suid.data_type, error == 0 ? "SENT" :
 				    "NOT SENT");
