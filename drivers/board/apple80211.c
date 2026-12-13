@@ -32,6 +32,7 @@
  * 1 success, 21 "invalid PMK" (a wrong passphrase), 9 a timeout, 2 anything else.
  */
 #include <kern/kalloc.h>
+#include <kern/clock.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
@@ -243,6 +244,35 @@ static LCK_GRP_DECLARE(apple80211_lock_group, "hakios-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
 static uint32_t join_result;                    /* of the last join Darwin asked for: 0 while it runs, then Apple80211's number */
+
+/*
+ * Boot-arg wifi_scanlog=1: a line for each scan request (type, channel count and the first channels, names asked for, flags, what was
+ * done with it) and for each reading of the results (how many records were handed out before the EIO), at most one a second after the
+ * first 8 of each, which are said whatever the boot-arg. Never a name or a network's bytes.
+ */
+static unsigned scanlog_requests, scanlog_readings;     /* said so far */
+static unsigned scanlog_handed;                         /* records handed out since the list was last started */
+static bool scanlog_reading_said;
+static uint64_t scanlog_last;
+
+static bool
+scanlog_turn(unsigned *said)
+{
+	static uint32_t wanted = 2;
+	uint64_t now = mach_absolute_time();
+
+	if (wanted == 2) {
+		wanted = 0;
+		PE_parse_boot_argn("wifi_scanlog", &wanted, sizeof(wanted));
+	}
+	absolutetime_to_nanoseconds(now, &now);
+	if (*said < 8 || (wanted != 0 && now - scanlog_last >= 1000000000ull)) {
+		(*said)++;
+		scanlog_last = now;
+		return true;
+	}
+	return false;
+}
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
@@ -461,6 +491,23 @@ get(struct apple80211req *request)
 		lck_mtx_unlock(&apple80211_lock);
 		there = hakios_sta_heard(index, bss);
 		error = there ? give_network(request, bss) : EIO;
+		if (index == 0) {
+			lck_mtx_lock(&apple80211_lock);
+			scanlog_handed = 0;
+			scanlog_reading_said = scanlog_turn(&scanlog_readings);
+			lck_mtx_unlock(&apple80211_lock);
+		}
+		if (there && error == 0) {
+			lck_mtx_lock(&apple80211_lock);
+			scanlog_handed++;
+			lck_mtx_unlock(&apple80211_lock);
+		} else if (!there && scanlog_reading_said) {
+			char who[20] = "?";
+
+			proc_selfname(who, sizeof(who));
+			hakios_say("apple80211: scan results read by %s: %u handed out, then EIO at index %u\n", who, scanlog_handed, index);
+			scanlog_reading_said = false;
+		}
 		kfree_data(bss, sizeof(*bss));
 		return error;
 	}
@@ -573,9 +620,25 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	snprintf(said, said_size, " (a scan: type %u, %u channels of which %u are not the radio's, %u ms on each, a name of %u bytes, "
 	    "%u more names, flags %#llx)", asked->scan_type, asked->channel_count, unknown, asked->dwell_ms, asked->ssid_length,
 	    asked->name_count, (unsigned long long)asked->flags);
-	if (asked->channel_count != 0 && asked->channel_count <= 64 && what->frequency_count == 0) {
-		error = EINVAL;                 /* (nothing of what is asked for is a channel of this radio's) */
-	} else {
+	/*
+	 * (a list of which none is a channel of this radio's -- 5 GHz or DFS channels, 6 GHz, on a 2.4 GHz radio -- was refused with
+	 * EINVAL, and the asker, a background scan of wifid's, heard nothing at all: it is scanned over every channel the radio has,
+	 * as for no list (frequency_count stays 0); of a list with some channels of ours only those are scanned)
+	 */
+	if (scanlog_turn(&scanlog_requests)) {
+		char who[20] = "?";
+		unsigned shown = asked->channel_count < 4 ? asked->channel_count : 4;
+
+		proc_selfname(who, sizeof(who));
+		hakios_say("apple80211: scan request by %s: type %u (%s), phy %#x, %u channels (first %u/%#x %u/%#x), of which %u are not the "
+		    "radio's -> %u scanned%s, %u names, a name of %u bytes, flags %#llx, dwell %u ms\n", who, asked->scan_type,
+		    asked->scan_type == 1 ? "asking" : asked->scan_type == 2 ? "listening" : "other", asked->phy_mode,
+		    asked->channel_count, shown > 0 ? asked->channels[0].channel : 0, shown > 0 ? asked->channels[0].flags : 0,
+		    shown > 1 ? asked->channels[1].channel : 0, shown > 1 ? asked->channels[1].flags : 0, unknown,
+		    what->frequency_count, what->frequency_count == 0 ? " (0: every channel)" : "",
+		    asked->name_count, asked->ssid_length, (unsigned long long)asked->flags, asked->dwell_ms);
+	}
+	{
 		/*
 		 * (the list being read is not started again here: what it holds stays until the scan is over, and whoever is
 		 * reading it -- the asker itself, maybe -- reads on; the scan's end starts it again)

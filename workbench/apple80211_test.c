@@ -99,6 +99,9 @@ printed_has(const char *text)
 #define set apple80211_set
 #define printf driver_printf
 #include "board/apple80211.c"
+/* (apple80211.c hands a board that lists the WCN3990 to sm7150_mpss.c; this test's board lists none) */
+bool hakios_board_has(uint32_t feature) { (void)feature; return false; }
+errno_t hakios_sm7150_apple80211_ioctl(u_long command, void *data) { (void)command; (void)data; return EOPNOTSUPP; }
 #undef get
 #undef set
 #undef printf
@@ -381,9 +384,12 @@ scan_request(void)
 
 	scan.channel_count = 1;
 	scan.channels[0] = (struct apple80211_channel) { 1, 0, 0 };
-	CHECK(request(true, 10, &scan, sizeof(scan), NULL) == EINVAL, "only a channel the radio has not");
+	/* (a list with no channel of the radio's, 5 GHz or DFS or 6 GHz on a 2.4 GHz radio, was refused and the background scan heard nothing:
+	 * it is scanned over every channel there is) */
+	CHECK(request(true, 10, &scan, sizeof(scan), NULL) == 0, "only a channel the radio has not: asked");
+	CHECK(asked_scan.frequency_count == 0, "... and every channel scanned: %u", asked_scan.frequency_count);
 	CHECK(request(true, 10, &scan, sizeof(scan) - 1, NULL) == EINVAL, "a request cut short");
-	CHECK(scans == 3, "nothing refused reached the station: %u", scans);
+	CHECK(scans == 4, "only the request cut short did not reach the station: %u", scans);
 }
 
 /* channels by number alone, with no band said: 1 to 14 are 2.4 GHz (14 is 2484 MHz), the rest 5 GHz up to 196; 6 GHz none */

@@ -1094,6 +1094,149 @@ static int var_kept_fresh;
  * sync that sticks (a lock, the flash) holds only it and never init's boot. It never exits and never writes anything
  * but what sync() causes; at the run's end the kernel does a bounded sync of its own (var_hfs_sync_ms, drivers/board/ufs.c).
  */
+/*
+ * Where wifid keeps what it knows: the files that say "which Wi-Fi networks are known", looked at from the data volume's syncer every
+ * WIFI_STORE_EVERY seconds, and only changes said (boot-arg wifi_store_log=0 turns it off). iOS 26/27's wifid keeps its known networks in
+ * preferences of the system -- /private/var/preferences/com.apple.wifi.known-networks.plist, com.apple.wifi.plist,
+ * com.apple.wifi.syncable-networks.plist (CFPreferences, through cfprefsd), and a network's passphrase in the keychain as an AirPort item
+ * (/private/var/Keychains/keychain-2.db, written by securityd). A run that joins a network by hand and then says
+ *   wifi_store: NEW /private/var/preferences/com.apple.wifi.known-networks.plist (N bytes, ...)    -- the plist was written
+ *   wifi_store: CHANGED /private/var/Keychains/keychain-2.db-wal ...                                 -- an item went into the keychain
+ * has written both and what is missing is on the next boot's side; without those lines wifid or securityd never wrote them, and the
+ * logs of wifid's os_log (CONSOLE_LOG=wifid, LOGGING_DEBUG="com.apple.wifi com.apple.corewifi", boot-arg exec_env=wifid:OS_ACTIVITY_DT_MODE=1)
+ * say why. The directory listings go by name only (a file with "wifi", "airport" or "known-networks" in it, and the keychain's
+ * directory whole): never what a file holds.
+ */
+#define WIFI_STORE_EVERY        10
+#define WIFI_STORE_MAX          64
+
+static struct {
+	char path[160];
+	off_t size;
+	long mtime;
+	int seen;
+} wifi_store[WIFI_STORE_MAX];
+
+static int
+wifi_store_has(const char *name, const char *needle)
+{
+	size_t n = strlen(needle);
+
+	for (; *name != 0; name++) {
+		if (strncmp(name, needle, n) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int
+wifi_store_name_matches(const char *name, int whole)
+{
+	static const char *const words[] = { "wifi", "WiFi", "Wi-Fi", "airport", "AirPort", "known-networks", "wlan", NULL };
+
+	for (unsigned i = 0; !whole && words[i] != NULL; i++) {
+		if (wifi_store_has(name, words[i])) {
+			return 1;
+		}
+	}
+	return whole;
+}
+
+static void
+wifi_store_note(const char *path, int first)
+{
+	struct stat st;
+	int i, free_at = -1;
+
+	if (lstat(path, &st) != 0) {
+		return;
+	}
+	for (i = 0; i < WIFI_STORE_MAX; i++) {
+		if (wifi_store[i].path[0] == 0) {
+			free_at = free_at < 0 ? i : free_at;
+		} else if (strcmp(wifi_store[i].path, path) == 0) {
+			break;
+		}
+	}
+	if (i == WIFI_STORE_MAX) {
+		if (free_at < 0 || strlen(path) >= sizeof(wifi_store[0].path)) {
+			return;
+		}
+		strcpy(wifi_store[free_at].path, path);
+		wifi_store[free_at].size = st.st_size;
+		wifi_store[free_at].mtime = (long)st.st_mtimespec.tv_sec;
+		wifi_store[free_at].seen = 1;
+		printf("wifi_store: %s %s (%lld bytes, mtime %ld, mode 0x%x, owner %d)\n", first ? "PRESENT AT BOOT" : "NEW", path,
+		    (long long)st.st_size, (long)st.st_mtimespec.tv_sec, st.st_mode & 07777, (int)st.st_uid);
+		return;
+	}
+	wifi_store[i].seen = 1;
+	if (wifi_store[i].size != st.st_size || wifi_store[i].mtime != (long)st.st_mtimespec.tv_sec) {
+		printf("wifi_store: CHANGED %s (%lld -> %lld bytes, mtime %ld)\n", path, (long long)wifi_store[i].size, (long long)st.st_size,
+		    (long)st.st_mtimespec.tv_sec);
+		wifi_store[i].size = st.st_size;
+		wifi_store[i].mtime = (long)st.st_mtimespec.tv_sec;
+	}
+}
+
+static void
+wifi_store_directory(const char *dir, int whole, int first)
+{
+	char buf[4096], path[160];
+	off_t position = 0;
+	ssize_t n;
+	int fd = open(dir, O_RDONLY | O_DIRECTORY, 0);
+
+	if (fd < 0) {
+		return;
+	}
+	while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+		for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
+			const char *name = ((struct dirent *)(buf + at))->d_name;
+
+			if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || !wifi_store_name_matches(name, whole) ||
+			    strlen(dir) + strlen(name) + 2 > sizeof(path)) {
+				continue;
+			}
+			memcpy(path, dir, strlen(dir));
+			path[strlen(dir)] = '/';
+			strcpy(path + strlen(dir) + 1, name);
+			wifi_store_note(path, first);
+		}
+	}
+	close(fd);
+}
+
+static void
+wifi_store_look(int first)
+{
+	static const char *const named[] = {
+		"/private/var/preferences/com.apple.wifi.known-networks.plist", "/private/var/preferences/com.apple.wifi.plist",
+		"/private/var/preferences/com.apple.wifi.syncable-networks.plist",
+		"/private/var/preferences/SystemConfiguration/com.apple.wifi.plist",
+		"/private/var/preferences/SystemConfiguration/preferences.plist", "/private/var/Keychains/keychain-2.db",
+		"/private/var/Keychains/keychain-2.db-wal", "/private/var/Keychains/keychain-2.db-shm", NULL
+	};
+
+	for (unsigned i = 0; named[i] != NULL; i++) {
+		wifi_store_note(named[i], first);
+	}
+	wifi_store_directory("/private/var/preferences", 0, first);
+	wifi_store_directory("/private/var/preferences/SystemConfiguration", 0, first);
+	wifi_store_directory("/private/var/Keychains", 1, first);
+	wifi_store_directory("/private/var/root/Library/Preferences", 0, first);
+	wifi_store_directory("/private/var/mobile/Library/Preferences", 0, first);
+	for (int i = 0; i < WIFI_STORE_MAX; i++) {
+		struct stat st;
+
+		if (wifi_store[i].path[0] != 0 && lstat(wifi_store[i].path, &st) != 0 && wifi_store[i].seen) {
+			printf("wifi_store: GONE %s\n", wifi_store[i].path);
+			wifi_store[i].path[0] = 0;
+		}
+	}
+}
+
 static void
 start_hfs_syncer(void)
 {
@@ -1111,12 +1254,23 @@ start_hfs_syncer(void)
 		return;
 	}
 	if (pid == 0) {
+		const char *log = boot_arg("wifi_store_log");
+		int look = log == NULL || parse_number(log, 10) != 0, since = 0;
+
 		chdir("/");
+		if (look) {
+			wifi_store_look(1);
+		}
 		for (;;) {
 			for (int i = 0; i < seconds; i++) {
 				usleep(1000000);
 			}
 			(void)mini_syscall(36 /* SYS_sync: libmini has no sync() */, 0, 0, 0, 0, 0, 0);
+			since += seconds;
+			if (look && since >= WIFI_STORE_EVERY) {
+				since = 0;
+				wifi_store_look(0);
+			}
 		}
 	}
 	printf("  the data volume is synced every %d s (process %d; var_hfs_sync=0 turns it off)\n", seconds, pid);
