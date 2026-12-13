@@ -29,6 +29,22 @@
  *   hakios: bt-pair: showAlert: <class> presented=<0/1> window=<0/1> ...
  *   hakios: bt-pair: after the request: _sspAlert=<...> _alert=<...>
  *
+ * The cause of that alert is not a failure worth reporting: a phone has none of the services an iPhone connects to, so
+ * bluetoothd answers the tap with result 305 ("no profile") a few milliseconds before it starts the pairing. A stock
+ * iPhone shows a paired phone like that as "Not Connected", with no alert. So -[BTAlert showAlertWithResult:] is replaced
+ * as well, for the result 305 (the NSNumber of BluetoothErrorKey) only:
+ *
+ *   - the device is paired: no alert at all, the BTAlert is dropped from _alert;
+ *   - the device is not paired yet: the alert is held for 3 s. Meanwhile the pairing request drops the held BTAlert as
+ *     above (the pairing alert is the one that shows); once 3 s have passed, if that BTAlert is still the controller's
+ *     _alert (no request, no pairing completed) it is shown as before, so a real failure is still reported, and if the
+ *     device has become paired by then it is dropped. The check is of the identity of _alert, so a held alert and a later
+ *     pairing alert cannot both end up in it.
+ *
+ *   hakios: bt-pair: connect-failed alert (result 305) for a paired device: not shown
+ *   hakios: bt-pair: connect-failed alert (result 305) for an unpaired device: held for 3 s ...
+ *   hakios: bt-pair: held alert <...>: shown / dropped (...)
+ *
  * Nothing else is touched. A class or a method that is not there, or whose types are not the expected ones, is left alone
  * and said so on standard error. The bundle is loaded when Settings opens the pane: the class is looked for again once an
  * image is loaded, on the main queue (the Objective-C runtime tells of a new image with its own lock held, and looking a
@@ -52,7 +68,10 @@ extern id objc_retain(id);
 
 typedef void (*handler_fn)(id, SEL, id);
 
-static handler_fn original_auth, original_show;
+extern id objc_loadWeakRetained(id *);
+
+static handler_fn original_auth, original_show, original_result;
+static Ivar delegate_ivar;
 static int mode = 1;
 static Ivar alert_ivar, ssp_ivar;
 static Class uialert_class;
@@ -173,8 +192,132 @@ show_alert(id self, SEL cmd, id controller)
 	}
 }
 
+/* the object in an ivar of BTAlert that answers -paired: the device */
+static id
+device_of(id alert)
+{
+	for (Class cls = object_getClass(alert); cls != NULL; cls = class_getSuperclass(cls)) {
+		unsigned count = 0;
+		Ivar *list = class_copyIvarList(cls, &count);
+
+		for (unsigned i = 0; i < count; i++) {
+			const char *type = ivar_getTypeEncoding(list[i]);
+
+			if (type != NULL && type[0] == '@') {
+				id value = object_getIvar(alert, list[i]);
+
+				if (value != NULL && SEND(bool (*)(id, SEL, SEL), value, "respondsToSelector:", sel_registerName("paired"))) {
+					free(list);
+					return value;
+				}
+			}
+		}
+		free(list);
+	}
+	return NULL;
+}
+
+/* the BTSDevicesController of a BTAlert (a weak reference: +1 on the result), and its _alert slot */
+static id
+owner_of(id alert)
+{
+	id *weak = delegate_ivar ? slot(alert, delegate_ivar) : (id *)((char *)alert + 8);
+
+	return objc_loadWeakRetained(weak);
+}
+
+#define HOLD_SECONDS 3
+
+struct held {
+	id alert, result;
+};
+
+/* the held alert's turn (main queue): shown if nothing has dealt with it, dropped if something has */
+static void
+held_due(void *context)
+{
+	struct held *held = context;
+	id owner = owner_of(held->alert);
+	id *alert_slot = owner ? slot(owner, alert_ivar) : NULL;
+	id device = device_of(held->alert);
+	bool paired = device != NULL && SEND(bool (*)(id, SEL), device, "paired");
+	char line[200];
+
+	if (alert_slot != NULL && *alert_slot == held->alert) {
+		if (paired) {
+			snprintf(line, sizeof(line), "hakios: bt-pair: held alert %p: the device is paired now: dropped, not shown\n", (void *)held->alert);
+			say(line);
+			*alert_slot = NULL;
+			objc_release(held->alert);      /* (the controller's reference; ours is given back below) */
+		} else {
+			snprintf(line, sizeof(line), "hakios: bt-pair: held alert %p: no pairing in %d s: shown\n", (void *)held->alert, HOLD_SECONDS);
+			say(line);
+			original_result(held->alert, sel_registerName("showAlertWithResult:"), held->result);
+		}
+	} else {
+		snprintf(line, sizeof(line), "hakios: bt-pair: held alert %p: no longer the controller's _alert (the pairing request took it): dropped\n",
+		    (void *)held->alert);
+		say(line);
+	}
+	if (owner != NULL) {
+		objc_release(owner);
+	}
+	objc_release(held->alert);
+	objc_release(held->result);
+	free(held);
+}
+
+static void
+show_alert_with_result(id self, SEL cmd, id result)
+{
+	bool number = result != NULL && uialert_class != NULL &&
+	    SEND(bool (*)(id, SEL, SEL), result, "respondsToSelector:", sel_registerName("unsignedIntValue"));
+	unsigned code = number ? SEND(unsigned (*)(id, SEL), result, "unsignedIntValue") : 0;
+	id device = number ? device_of(self) : NULL;
+	bool paired = device != NULL && SEND(bool (*)(id, SEL), device, "paired");
+	char line[200];
+
+	if (mode == 0 || !number || code != 305 || device == NULL) {
+		if (mode != 0) {
+			snprintf(line, sizeof(line), "hakios: bt-pair: connect alert result %u (%s): shown as before\n", code,
+			    !number ? "not a number" : device == NULL ? "no device" : "not 305");
+			say(line);
+		}
+		original_result(self, cmd, result);
+		return;
+	}
+	if (paired) {
+		id owner = owner_of(self);
+		id *alert_slot = owner ? slot(owner, alert_ivar) : NULL;
+
+		say("hakios: bt-pair: connect-failed alert (result 305) for a paired device: not shown\n");
+		if (alert_slot != NULL && *alert_slot == self) {
+			*alert_slot = NULL;
+			objc_release(self);
+		}
+		if (owner != NULL) {
+			objc_release(owner);
+		}
+		return;
+	}
+	{
+		struct held *held = malloc(sizeof(*held));
+
+		if (held == NULL) {
+			original_result(self, cmd, result);
+			return;
+		}
+		held->alert = objc_retain(self);
+		held->result = objc_retain(result);
+		snprintf(line, sizeof(line), "hakios: bt-pair: connect-failed alert (result 305) for an unpaired device: held for %d s (%p)\n",
+		    HOLD_SECONDS, (void *)self);
+		say(line);
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, HOLD_SECONDS * NSEC_PER_SEC), dispatch_get_main_queue(), held, held_due);
+	}
+}
+
 static bool
-hook_one(Class cls, const char *selector, const char *types, IMP ours, handler_fn *original)
+hook_one(Class cls, const char *class_name, const char *selector, const char *types, IMP ours, handler_fn *original)
 {
 	Method method = class_getInstanceMethod(cls, sel_registerName(selector));
 	const char *found = method ? method_getTypeEncoding(method) : NULL;
@@ -190,14 +333,14 @@ hook_one(Class cls, const char *selector, const char *types, IMP ours, handler_f
 	}
 	stripped[n] = '\0';
 	if (method == NULL || strcmp(stripped, types) != 0) {
-		snprintf(line, sizeof(line), "hakios: bt-pair: -[BTSDevicesController %s]: %s (%s): LEFT ALONE\n", selector,
+		snprintf(line, sizeof(line), "hakios: bt-pair: -[%s %s]: %s (%s): LEFT ALONE\n", class_name, selector,
 		    method ? "other types" : "not there", found ? found : "-");
 		say(line);
 		return false;
 	}
 	*original = (handler_fn)method_getImplementation(method);
 	method_setImplementation(method, ours);
-	snprintf(line, sizeof(line), "hakios: bt-pair: -[BTSDevicesController %s] replaced (mode %d)\n", selector, mode);
+	snprintf(line, sizeof(line), "hakios: bt-pair: -[%s %s] replaced (mode %d)\n", class_name, selector, mode);
 	say(line);
 	return true;
 }
@@ -220,8 +363,16 @@ hook(void)
 		say("hakios: bt-pair: BTSDevicesController has no _alert (or no UIAlertController): LEFT ALONE\n");
 		return;
 	}
-	hook_one(cls, "authenticationRequestHandler:", "v@:@", (IMP)authentication_request, &original_auth);
-	hook_one(cls, "showAlert:", "v@:@", (IMP)show_alert, &original_show);
+	hook_one(cls, "BTSDevicesController", "authenticationRequestHandler:", "v@:@", (IMP)authentication_request, &original_auth);
+	hook_one(cls, "BTSDevicesController", "showAlert:", "v@:@", (IMP)show_alert, &original_show);
+	{
+		Class btalert = objc_getClass("BTAlert");
+
+		delegate_ivar = btalert ? class_getInstanceVariable(btalert, "_delegate") : NULL;
+		if (btalert != NULL) {
+			hook_one(btalert, "BTAlert", "showAlertWithResult:", "v@:@", (IMP)show_alert_with_result, &original_result);
+		}
+	}
 }
 
 static bool hook_queued;                /* a look on the main queue is asked for and has not begun */
