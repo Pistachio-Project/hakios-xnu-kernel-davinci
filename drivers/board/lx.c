@@ -189,6 +189,7 @@ struct lx_thread {
 static void
 lx_thread_runs(void *parameter, __unused wait_result_t result)
 {
+	hakios_thread_prefer_e(HK_E_WIFI, "wifi driver thread");
 	struct lx_thread start = *(struct lx_thread *)parameter;
 
 	kfree_type(struct lx_thread, parameter);
@@ -325,6 +326,7 @@ static uint64_t lx_queue_dropped;
 static void
 lx_queue_runs(__unused void *parameter, __unused wait_result_t result)
 {
+	hakios_thread_prefer_e(HK_E_WIFI, "wifi rx queue");
 	for (;;) {
 		struct lx_frame *frame;
 
@@ -439,6 +441,8 @@ extern void gic_v3_spi_mask(uint32_t intid);
 extern void gic_v3_spi_unmask(uint32_t intid);
 extern void gic_v3_spi_detach(uint32_t intid);
 extern uint64_t gic_v3_spi_count(uint32_t intid);
+extern bool gic_v3_spi_route_cpu(uint32_t intid, int cpu);
+extern int hakios_amp_irq_cpu(void);
 
 #define LX_VECTORS      32
 
@@ -465,6 +469,7 @@ lx_irq_arrived(__unused void *context, uint32_t intid)
 static void
 lx_irq_runs(__unused void *parameter, __unused wait_result_t result)
 {
+	hakios_thread_prefer_e(HK_E_WIFI, "wifi irq");
 	for (;;) {
 		uint32_t pending;
 
@@ -535,6 +540,14 @@ lx_os_irq_attach(unsigned vector, void (*function)(void *), void *argument)
 		lx_vector[vector].attached = false;
 		lck_mtx_unlock(&lx_irq_lock);
 		return kr == KERN_NAME_EXISTS ? EBUSY : EINVAL;
+	}
+	/* the radio's interrupts are no business of the A76 pair (amp.c: boot-arg irq_e=0 leaves them where the attach put them) */
+	{
+		int cpu = hakios_amp_irq_cpu();
+
+		if (cpu >= 0) {
+			(void)gic_v3_spi_route_cpu(lx_irq_first + vector, cpu);
+		}
 	}
 	gic_v3_spi_mask(lx_irq_first + vector);
 	return 0;

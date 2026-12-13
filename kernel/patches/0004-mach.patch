@@ -1900,10 +1900,19 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  /*
   * thread_invoke
   *
-@@ -3021,6 +3199,10 @@ thread_invoke(
+@@ -3021,6 +3199,19 @@ thread_invoke(
  	commpage_update_mach_approximate_time(ctime);
  #endif
  
++	{
++		/* amp_pwait (hakios_amp.c): the run-queue wait of the one thread that puts frames on the panel */
++		extern thread_t hakios_amp_wait_thread;
++		extern void hakios_amp_wait_note(uint64_t ticks);
++
++		if (__improbable(hakios_amp_wait_thread == thread) && ctime >= thread->last_made_runnable_time) {
++			hakios_amp_wait_note(ctime - thread->last_made_runnable_time);
++		}
++	}
 +	if (__improbable(hk_wake_trace) && thread->sched_pri >= HK_WT_MIN_PRI && !(thread->state & TH_IDLE)) {
 +		hk_wt_check_run(thread, ctime);
 +	}
@@ -1911,7 +1920,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  	if (ctime < thread->last_made_runnable_time) {
  		panic("Non-monotonic time: invoke at 0x%llx, runnable at 0x%llx",
  		    ctime, thread->last_made_runnable_time);
-@@ -3428,6 +3610,24 @@ thread_csw_callout(
+@@ -3428,6 +3619,24 @@ thread_csw_callout(
  }
  
  
@@ -1936,7 +1945,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  /*
   *	thread_dispatch:
   *
-@@ -3632,6 +3832,7 @@ thread_dispatch(
+@@ -3632,6 +3841,7 @@ thread_dispatch(
  			}
  
  			thread->computation_metered += (processor->last_dispatch - thread->computation_epoch);
@@ -1944,7 +1953,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  
  			if (!(thread->state & TH_WAIT)) {
  				/*
-@@ -4634,6 +4835,10 @@ processor_setrun(
+@@ -4634,6 +4844,10 @@ processor_setrun(
  		}
  	}
  

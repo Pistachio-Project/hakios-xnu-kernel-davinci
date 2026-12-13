@@ -340,6 +340,46 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 	return KERN_SUCCESS;
 }
 
+/*
+ * Routes an attached SPI to processor `cpu` instead of the one that attached it (for the interrupts of the radio and the like,
+ * which belong on an A55; call it right after the attach, it leaves the line enabled: hakios_amp_irq_cpu() of osfmk/kern/hakios_amp.c says which, boot-arg irq_e=0: none). Masked while the
+ * route changes. False when the processor is not known or the line is not attached.
+ */
+bool gic_v3_spi_route_cpu(uint32_t intid, int cpu);
+bool
+gic_v3_spi_route_cpu(uint32_t intid, int cpu)
+{
+	cpu_data_t *cdp;
+	uint64_t route;
+
+	if (gicd_base == 0 || cpu < 0 || cpu > ml_get_max_cpu_number() || intid < GIC_INTID_SPI_MIN || intid > gic_intid_most ||
+	    (cdp = cpu_datap(cpu)) == NULL) {
+		return false;
+	}
+	route = cdp->cpu_phys_id & 0xffffff;
+	simple_lock(&gic_spi_lock, LCK_GRP_NULL);       /* (against attach and detach of the table's slots, and another route) */
+	{
+		bool attached = false, was_enabled;
+
+		for (unsigned i = 0; i < GIC_SPI_MOST && !attached; i++) {
+			attached = gic_spi[i].intid == intid;
+		}
+		if (!attached) {
+			simple_unlock(&gic_spi_lock);
+			return false;
+		}
+		was_enabled = (gic_read32(gicd_base + GICD_ISENABLER(intid / 32)) & (1u << (intid % 32))) != 0;
+		gic_v3_spi_mask(intid);
+		*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = route;
+		gic_distributor_settle();
+		if (was_enabled) {
+			gic_v3_spi_unmask(intid);       /* (as it was: a line that was masked is not enabled by a route) */
+		}
+	}
+	simple_unlock(&gic_spi_lock);
+	return true;
+}
+
 /* ... and gives it back: disabled, nothing pending, and no handler of it running when this returns. */
 void
 gic_v3_spi_detach(uint32_t intid)
@@ -368,6 +408,38 @@ gic_v3_spi_count(uint32_t intid)
 		}
 	}
 	return 0;
+}
+
+/*
+ * For the amp= statistics ("amp: spis"): the n-th attached interrupt, its count so far and the logical number of the processor it is routed to (the out parameter is still called aff0)
+ * (attach routes it to the processor the attaching thread ran on). False past the last.
+ */
+bool gic_v3_spi_info(unsigned int n, uint32_t *intid, uint64_t *count, uint32_t *aff0);
+bool
+gic_v3_spi_info(unsigned int n, uint32_t *intid, uint64_t *count, uint32_t *aff0)
+{
+	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
+		uint32_t id = gic_spi[i].intid;
+
+		if (id != 0 && n-- == 0) {
+			*intid = id;
+			*count = gic_spi[i].count;
+			/* (not Aff0: on a DynamIQ cluster, the Kryo 470's, that is 0 for every core, the core number is in Aff1: the logical processor) */
+			const uint64_t route = *(volatile uint64_t *)(gicd_base + GICD_IROUTER(id)) & 0xffffff;
+
+			*aff0 = (uint32_t)(route & 0xff);
+			for (int cpu = 0; cpu <= ml_get_max_cpu_number(); cpu++) {
+				cpu_data_t *cdp = cpu_datap(cpu);
+
+				if (cdp != NULL && (cdp->cpu_phys_id & 0xffffff) == route) {
+					*aff0 = (uint32_t)cpu;
+					break;
+				}
+			}
+			return true;
+		}
+	}
+	return false;
 }
 
 static void

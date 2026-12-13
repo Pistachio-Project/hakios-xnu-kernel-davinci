@@ -44,12 +44,14 @@ extern uint32_t hk_ui_critical;         /* boot-arg ui_critical (sched_clutch.c)
 extern _Atomic uint64_t hakios_amp_ui_displace, hakios_amp_ui_spill_n;
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 extern void loader_log_line(const char *line);
+extern bool gic_v3_spi_info(unsigned int n, uint32_t *intid, uint64_t *count, uint32_t *aff0);
+#define GIC_SPI_REPORT  16
 void hakios_amp_start(void);
 
 #define AMP_PERIOD_MS   5000
 #define KT_MAX          512             /* kernel threads whose run time is remembered between two lines */
 #define KT_TOP          10
-#define KT_BT           6
+#define KT_BT           8
 #define AMP_THREADS     64              /* threads of a process remembered between two lines */
 
 static const char *const bucket_name[TH_BUCKET_SCHED_MAX] = {
@@ -224,6 +226,21 @@ report_ksamp(void)
 	}
 	snprintf(line + at, sizeof(line) - at, "\n");
 	amp_say(line);
+
+	/* the device interrupts (SPIs) taken by our drivers: GIC id, arrivals in the 5 s, and the Aff0 of the processor each is routed to */
+	{
+		static uint64_t spi_before[GIC_SPI_REPORT];
+		uint32_t id, aff;
+		uint64_t cnt;
+
+		at = snprintf(line, sizeof(line), "amp: spis");
+		for (unsigned int n = 0; n < GIC_SPI_REPORT && gic_v3_spi_info(n, &id, &cnt, &aff) && at < (int)sizeof(line) - 40; n++) {
+			at += snprintf(line + at, sizeof(line) - at, " %u:%llu@cpu%u", id, (unsigned long long)(cnt - spi_before[n]), aff);
+			spi_before[n] = cnt;
+		}
+		snprintf(line + at, sizeof(line) - at, "\n");
+		amp_say(line);
+	}
 }
 
 /*
@@ -426,6 +443,84 @@ report_ktop(void)
 		snprintf(line + at, sizeof(line) - at, "\n");
 		amp_say(line);
 	}
+}
+
+/*
+ * The presenter's run-queue wait: the thread "frames to the panel" (MiniIOMobileFramebuffer.cpp), which puts every frame on the
+ * panel, is hard-bound to one A55 and was seen only on E. thread_invoke() (sched_prim.c) calls hakios_amp_wait_note() with the time
+ * from the thread's last being made runnable to its running again, when hakios_amp_wait_thread is that thread; one line each 5 s:
+ *
+ *   amp: presenter tid T cpu C ran N times, runnable wait us avg A max M, over 100 us X, over 500 us Y, over 2 ms Z
+ *
+ * A high max or Y/Z with the E cores busy means it waits for its core (other E work, an interrupt) and belongs on a P core;
+ * all near zero means it does not. Costs three atomic adds in the switch of this one thread. Switch: boot-arg amp_pwait=0.
+ */
+static uint32_t pwait_on = 1;
+thread_t hakios_amp_wait_thread;
+static _Atomic uint64_t pw_n, pw_sum, pw_max, pw_100, pw_500, pw_2000;
+static _Atomic uint32_t pw_cpu;
+
+void hakios_amp_wait_note(uint64_t ticks);
+void
+hakios_amp_wait_note(uint64_t ticks)
+{
+	uint64_t ns, us;
+
+	absolutetime_to_nanoseconds(ticks, &ns);
+	us = ns / 1000;
+	os_atomic_add(&pw_n, 1, relaxed);
+	os_atomic_add(&pw_sum, us, relaxed);
+	os_atomic_max(&pw_max, us, relaxed);
+	if (us > 100) {
+		os_atomic_add(&pw_100, 1, relaxed);
+	}
+	if (us > 500) {
+		os_atomic_add(&pw_500, 1, relaxed);
+	}
+	if (us > 2000) {
+		os_atomic_add(&pw_2000, 1, relaxed);
+	}
+	os_atomic_store(&pw_cpu, (uint32_t)cpu_number(), relaxed);
+}
+
+static void
+report_presenter(void)
+{
+	char line[200];
+	uint64_t n, sum, mx, a, b, c;
+
+	if (hakios_amp_wait_thread == THREAD_NULL) {
+		thread_t t;
+
+		task_lock(kernel_task);
+		queue_iterate(&kernel_task->threads, t, thread_t, task_threads) {
+			char nm[MAXTHREADNAMESIZE];
+
+			if (get_bsdthread_info(t) == NULL) {
+				continue;
+			}
+			bzero(nm, sizeof(nm));
+			bsd_getthreadname(get_bsdthread_info(t), nm);
+			if (strcmp(nm, "frames to the panel") == 0) {
+				thread_reference(t);
+				hakios_amp_wait_thread = t;
+				break;
+			}
+		}
+		task_unlock(kernel_task);
+		return;
+	}
+	n = os_atomic_xchg(&pw_n, 0, relaxed);
+	sum = os_atomic_xchg(&pw_sum, 0, relaxed);
+	mx = os_atomic_xchg(&pw_max, 0, relaxed);
+	a = os_atomic_xchg(&pw_100, 0, relaxed);
+	b = os_atomic_xchg(&pw_500, 0, relaxed);
+	c = os_atomic_xchg(&pw_2000, 0, relaxed);
+	snprintf(line, sizeof(line), "amp: presenter tid %llu cpu %u ran %llu times, runnable wait us avg %llu max %llu, over 100 us %llu, "
+	    "over 500 us %llu, over 2 ms %llu\n", (unsigned long long)hakios_amp_wait_thread->thread_id, os_atomic_load(&pw_cpu, relaxed),
+	    (unsigned long long)n, (unsigned long long)(n ? sum / n : 0), (unsigned long long)mx, (unsigned long long)a,
+	    (unsigned long long)b, (unsigned long long)c);
+	amp_say(line);
 }
 
 /* is this task still there; if so its name, pid and role (the tasks lock held) */
@@ -914,6 +1009,140 @@ find_psets(pset_id_t *e_pset, pset_id_t *p_pset)
 	return *e_pset != PSET_ID_INVALID && *p_pset != PSET_ID_INVALID;
 }
 
+/*
+ * Our own driver threads that are not on the input -> render -> present path go to the E cluster (the A55 cores): they poll or
+ * wake a thousand times a second (the audio DSP's link thread sleeps 1 ms in a loop, the sensor and modem links likewise) and
+ * kernel threads run above every user thread, so on an A76 each wake took the core from the window server and kept it out of
+ * idle. logs/024832-run.log (ui_bench=2), by the ktop lines: kernel_task 25.5 s on P in 240 s, of which the adsp link thread 5.5 s,
+ * the sound feeder 3.8, fastrpc 1.7, mpss 1.2 and the rest of the 1 ms pollers; and the interrupts of the A76 pair 15-30 thousand
+ * a 5 s against 0.5-5 thousand on each A55. The thread calls itself (first thing in its function):
+ *
+ *   hakios_thread_prefer_e(HK_E_xxx, "what");     -> "amp: ebind: 'what' tid T soft-bound to the E cluster"
+ *
+ * A soft bind to the E pset (as amp_rt_cap and amp_spin do): the thread runs on any A55, never on an A76 while it is bound.
+ * Does nothing without an E cluster (no amp=1). Boot-arg ebind=MASK: a bit per group of board.h (HK_E_*), default 15 (the ADSP, the
+ * modem, Wi-Fi and the pollers: battery, thermal, haptic, IMU); 16 (the audio feeder: audio is not UI but a
+ * late period is heard) is opt-in; ebind=0 leaves every thread where the scheduler put it.
+ */
+static uint32_t ebind_mask = 15;
+static bool ebind_parsed;
+static _Atomic uint32_t ebind_lines;
+#define EBIND_PENDING 24
+static _Atomic(thread_t) ebind_pending[EBIND_PENDING];   /* threads that asked before an A55 was up, bound by ebind_flush() (the amp thread) */
+
+/* is a processor of the pset up (running or idle): a thread bound to a pset with none would wait for one */
+static bool
+pset_has_cpu_up(pset_id_t id)
+{
+	for (int cpu = 0; cpu <= ml_get_max_cpu_number() && cpu < MAX_CPUS; cpu++) {
+		processor_t pr = processor_array[cpu];
+
+		if (pr != PROCESSOR_NULL && pr->processor_set == pset_array[id] &&
+		    (pr->state == PROCESSOR_RUNNING || pr->state == PROCESSOR_IDLE)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+ebind_say(thread_t th, const char *what)
+{
+	char line[120];
+
+	if (os_atomic_inc_orig(&ebind_lines, relaxed) < 48) {
+		snprintf(line, sizeof(line), "amp: ebind: '%s' tid %llu soft-bound to the E cluster\n", what, (unsigned long long)th->thread_id);
+		amp_say(line);
+	}
+}
+
+void hakios_thread_prefer_e(unsigned int group, const char *what);
+void
+hakios_thread_prefer_e(unsigned int group, const char *what)
+{
+	pset_id_t e_pset, p_pset;
+	thread_t self = current_thread();
+
+	if (!ebind_parsed) {
+		PE_parse_boot_argn("ebind", &ebind_mask, sizeof(ebind_mask));
+		ebind_parsed = true;
+	}
+	if ((ebind_mask & group) == 0 || !find_psets(&e_pset, &p_pset) || self->th_bound_pset_id != THREAD_BOUND_PSET_NONE ||
+	    self->bound_processor != PROCESSOR_NULL) {
+		return;
+	}
+	if (!pset_has_cpu_up(e_pset)) {
+		/* (early in the boot: the A55 cores come up after the first drivers' threads) the amp thread binds it when one is */
+		thread_reference(self);
+		for (unsigned int i = 0; i < EBIND_PENDING; i++) {
+			thread_t none = THREAD_NULL;
+
+			if (os_atomic_cmpxchg(&ebind_pending[i], none, self, relaxed)) {
+				return;
+			}
+		}
+		thread_deallocate(self);
+		return;
+	}
+	if (thread_soft_bind_pset_id(self, e_pset, 0) == KERN_SUCCESS) {
+		ebind_say(self, what);
+	}
+}
+
+/*
+ * The A55 that device interrupts of no concern to the picture (the Wi-Fi radio's) are routed to (gic_v3_spi_route_cpu(); the
+ * driver asks after attaching): the last A55 that is up, never CPU 2, where the presenter is bound. -1: none. Boot-arg
+ * irq_e=0 leaves the Wi-Fi radio's interrupts on the processor that attached them (default on).
+ * An SPI otherwise goes to the processor that attached it, which is an A76 when the attaching thread ran there.
+ */
+int hakios_amp_irq_cpu(void);
+int
+hakios_amp_irq_cpu(void)
+{
+	static uint32_t irq_e = 1;
+	static bool parsed;
+	pset_id_t e_pset, p_pset;
+
+	if (!parsed) {
+		PE_parse_boot_argn("irq_e", &irq_e, sizeof(irq_e));
+		parsed = true;
+	}
+	if (irq_e == 0 || !find_psets(&e_pset, &p_pset)) {
+		return -1;
+	}
+	for (int cpu = ml_get_max_cpu_number() < MAX_CPUS ? ml_get_max_cpu_number() : MAX_CPUS - 1; cpu >= 3; cpu--) {
+		processor_t pr = processor_array[cpu];
+
+		if (pr != PROCESSOR_NULL && pr->processor_set == pset_array[e_pset] &&
+		    (pr->state == PROCESSOR_RUNNING || pr->state == PROCESSOR_IDLE)) {
+			return cpu;
+		}
+	}
+	return -1;
+}
+
+static void
+ebind_flush(void)
+{
+	pset_id_t e_pset, p_pset;
+
+	if (!find_psets(&e_pset, &p_pset) || !pset_has_cpu_up(e_pset)) {
+		return;
+	}
+	for (unsigned int i = 0; i < EBIND_PENDING; i++) {
+		thread_t th = os_atomic_xchg(&ebind_pending[i], THREAD_NULL, relaxed);
+
+		if (th == THREAD_NULL) {
+			continue;
+		}
+		if (th->active && th->th_bound_pset_id == THREAD_BOUND_PSET_NONE && th->bound_processor == PROCESSOR_NULL &&
+		    thread_soft_bind_pset_id(th, e_pset, 0) == KERN_SUCCESS) {
+			ebind_say(th, "a thread that asked at boot");
+		}
+		thread_deallocate(th);
+	}
+}
+
 static uint32_t
 fixthr_ms_of(uint64_t tid, int e)
 {
@@ -1238,6 +1467,10 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 		if (ksamp_on && samp_ms) {
 			report_ksamp();
 		}
+		if (pwait_on) {
+			report_presenter();
+		}
+		ebind_flush();
 		then = now;
 	}
 }
@@ -1259,6 +1492,7 @@ hakios_amp_start(void)
 	PE_parse_boot_argn("amp_samp", &samp_ms, sizeof(samp_ms));
 	PE_parse_boot_argn("amp_ktop", &ktop_on, sizeof(ktop_on));
 	PE_parse_boot_argn("amp_ksamp", &ksamp_on, sizeof(ksamp_on));
+	PE_parse_boot_argn("amp_pwait", &pwait_on, sizeof(pwait_on));
 	PE_parse_boot_argn("amp_look", &look_on, sizeof(look_on));
 	PE_parse_boot_argn("amp_lesser", &lesser_on, sizeof(lesser_on));
 	PE_parse_boot_argn("amp_spin", &spin_on, sizeof(spin_on));
