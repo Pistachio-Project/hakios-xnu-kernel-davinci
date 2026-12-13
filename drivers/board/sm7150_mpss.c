@@ -8072,9 +8072,9 @@ sweet_wlfw_pump(void)
 #define DMS_SET_OPERATING_MODE  0x002e
 #define DMS_GET_OPERATING_MODE  0x002d
 static uint32_t g_modem_lpm = 1, g_dms_sent, g_dms_node, g_dms_port;
-/* boot-arg dms_lpm=1 (default 0): the modem in FTM (2) or online (0) is set to LPM (1), offline (3) if refused, then the mode read again; once per modem boot.
+/* boot-arg dms_lpm=1 (default 1; 0 off; davinci 2026-12-13: dark 1429 -> 1295/1300 mW, Wi-Fi unaffected, though the mode still reads 2): the modem in FTM (2) or online (0) is set to LPM (1), offline (3) if refused, then the mode read again; once per modem boot.
  * g_dms_lpm_phase: 0 not started, 1 SET LPM asked, 2 SET offline asked, 3 re-read asked, 4 done. WLAN is its own PD on the Q6; DMS only touches the cellular radio. */
-static uint32_t g_dms_lpm, g_dms_lpm_phase;
+static uint32_t g_dms_lpm = 1, g_dms_lpm_phase;
 static bool g_dms_known;
 
 /* (noted when the modem announces it; asked at 90 s of the modem's life, by the 1 Hz loop, where the log keeps it) */
