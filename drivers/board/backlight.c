@@ -51,6 +51,15 @@
  *   bl_level=N         the level at boot (default 600)
  *   bl_auto=0 or 1     automatic brightness from the start (default 1; Darwin's Auto-Brightness switch then follows it; 0: by hand)
  *   bl_floor=N         backend soft: what is kept of a pixel at level 0, of 256 (default 24)
+ *   als_smooth=0 or 1  (default 1) calm automatic brightness: the light sensor's readings are filtered (a spike-proof average)
+ *                      and the panel follows a change of the light only after it held for a while; 0: every reading acted on at once
+ *   als_tau_up_ms=N    als_smooth: the filter's time constant when the light rises (default 1500)
+ *   als_tau_down_ms=N  als_smooth: ... when it falls (default 3000)
+ *   als_hyst=N         als_smooth: how far the filtered light must be from the last one acted on, in 256ths of a stop
+ *                      (log2; default 80, about a quarter: 25 %), besides the dwell below
+ *   als_hold_up_ms=N   als_smooth: how long a brighter light must hold beyond that (default 1500)
+ *   als_hold_down_ms=N als_smooth: how long a dimmer light must hold (default 4000)
+ *   als_log_ms=N       als_smooth: while the light changes, a line "backlight: als raw .. filtered .. reported .." at most this often (default 3000; 0 none)
  *
  * Screen off (hw.backlight.power 0), each piece with its own boot-arg (and pm_screen_cpu / _ddr / _gpu, pm_e_dark, pm_dark_look_ms in
  * cpufreq.c, th_dark_period_ms in thermal.c):
@@ -205,6 +214,19 @@ static volatile uint32_t thermal_cap = BL_LEVEL_MAX;    /* the most the panel ma
 static volatile int32_t auto_offset;            /* the user's move of the curve */
 static volatile uint32_t ambient_mlx = 300000;  /* the light around, thousandths of a lux (an office until told) */
 static const char *ambient_source = "virtual";
+static volatile uint32_t ambient_filt_mlx = 300000;     /* als_smooth: the filtered light, what the thread follows */
+static TUNABLE(uint32_t, als_smooth, "als_smooth", 1);
+static TUNABLE(uint32_t, als_tau_up_ms, "als_tau_up_ms", 1500);
+static TUNABLE(uint32_t, als_tau_down_ms, "als_tau_down_ms", 3000);
+static TUNABLE(uint32_t, als_hyst, "als_hyst", 80);
+static TUNABLE(uint32_t, als_hold_up_ms, "als_hold_up_ms", 1500);
+static TUNABLE(uint32_t, als_hold_down_ms, "als_hold_down_ms", 4000);
+static TUNABLE(uint32_t, als_log_ms, "als_log_ms", 3000);
+static uint64_t als_last_ns;                            /* the last reading's time */
+static volatile bool als_fresh;
+static bool als_have;                                   /* a reading was filtered already */
+static uint32_t als_reported_mlx = 300000;                       /* what the thread last acted on (for the log) */
+static uint32_t als_raw_mlx;
 static volatile uint32_t shown_level;           /* on the panel now, 0 to 1000 */
 static volatile uint32_t shown_raw;
 static volatile uint32_t soft_dim = 256;        /* backend soft: what the display driver keeps of a pixel */
@@ -661,11 +683,30 @@ apply_dark(void)
 
 #define TICK_MS         50
 
+/* the light the thread works from: the filtered one (als_smooth) or the last reading as it came */
+static uint32_t
+als_in(void)
+{
+	return als_smooth ? ambient_filt_mlx : ambient_mlx;
+}
+
+/* als_smooth: is the filtered light further than als_hyst (256ths of a stop) from the one last acted on? */
+static bool
+als_off_reference(uint32_t millilux, uint32_t reference_millilux)
+{
+	uint32_t a = bl_log2_lux_q8(millilux), b = bl_log2_lux_q8(reference_millilux);
+
+	return (a > b ? a - b : b - a) > als_hyst;
+}
+
 static void
 bl_thread(__unused void *argument, __unused wait_result_t result)
 {
 	uint32_t now = user_level << 10;        /* in 1024ths of a level */
-	uint32_t reference_mlx = ambient_mlx, target = automatic ? bl_auto_target(ambient_mlx, auto_offset) : user_level;
+	uint32_t reference_mlx = als_in(), target = automatic ? bl_auto_target(reference_mlx, auto_offset) : user_level;
+	int32_t seen_offset = auto_offset;
+	uint64_t moved_since = 0;       /* als_smooth: when the filtered light first stood off the reference (0: it does not) */
+	int moved_dir = 0;
 	bool dark = false, entered = false;
 	bool behind = !apply(user_level);       /* the panel not told what `now' is: to be tried again */
 
@@ -675,7 +716,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		 * middle of a turn is not seen as two different things in it (the change pokes the thread,
 		 * and the next turn sees it).
 		 */
-		uint32_t seen = pokes, on = power, cap = thermal_cap, lux = ambient_mlx, goal, want;
+		uint32_t seen = pokes, on = power, cap = thermal_cap, lux = als_in(), goal, want;
 		bool by_hand = automatic == 0;
 
 		want = by_hand ? user_level : bl_auto_target(lux, auto_offset);
@@ -710,10 +751,40 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 
 		if (by_hand) {
 			target = want;
-		} else if (bl_lux_moved(lux, reference_mlx) || (want > target ? want - target : target - want) > 20) {
-			/* a real change of the light (not a flicker), or the user's own move of the curve */
+		} else if (auto_offset != seen_offset || als_fresh) {
+			/* the user's own move of the curve: at once */
+			seen_offset = auto_offset;
+			als_fresh = false;
+			als_reported_mlx = lux;
 			reference_mlx = lux;
 			target = want;
+			moved_since = 0;
+		} else if (!als_smooth) {
+			if (bl_lux_moved(lux, reference_mlx)) {
+				reference_mlx = lux;
+				target = want;
+			}
+		} else if (!als_off_reference(lux, reference_mlx)) {
+			moved_since = 0;        /* back within the band: a flicker, forgotten */
+		} else {
+			int dir = lux > reference_mlx ? 1 : -1;
+			uint64_t ns;
+
+			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+			if (moved_since == 0 || dir != moved_dir) {
+				moved_since = ns ? ns : 1;
+				moved_dir = dir;
+			} else if (ns - moved_since >= (uint64_t)(dir > 0 ? als_hold_up_ms : als_hold_down_ms) * 1000000ull) {
+				/* a step that held: followed (the panel ramps there, bl_step()) */
+				reference_mlx = lux;
+				target = want;
+				moved_since = 0;
+				als_reported_mlx = lux;
+				if (als_log_ms) {
+					printf("backlight: als step: raw %u.%03u filtered %u.%03u reported %u.%03u lux -> level %u\n", als_raw_mlx / 1000,
+					    als_raw_mlx % 1000, lux / 1000, lux % 1000, lux / 1000, lux % 1000, want);
+				}
+			}
 		}
 		goal = on == 2 && target > BL_DIMMED_MAX ? BL_DIMMED_MAX : target;
 		goal = goal > cap ? cap : goal;
@@ -784,8 +855,46 @@ hakios_backlight_set_cap(uint32_t level)
 void
 hakios_als_report(uint32_t millilux, const char *source)
 {
+	bool new_source = ambient_source != source;
+
 	ambient_mlx = millilux;
 	ambient_source = source;
+	als_raw_mlx = millilux;
+	if (als_smooth) {
+		/*
+		 * A moving average in 1/1000 lux, a time constant per direction (the eye minds a dark screen more than a bright
+		 * one), and a reading cannot move it by more than a factor of 2.5 either way: the ALS sees the panel's own light and
+		 * a hand, a spike of the sensor is not the room. The first reading is taken as it is.
+		 */
+		uint64_t ns, dt, hi, lo;
+		uint32_t f = ambient_filt_mlx, in = millilux, tau;
+		static uint64_t log_ns;
+
+		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+		if (!als_have || new_source) {
+			f = in;
+			als_fresh = true;       /* the first light is acted on at once */
+		} else {
+			dt = (ns - als_last_ns) / 1000000ull;
+			dt = dt > 60000 ? 60000 : dt;
+			hi = (uint64_t)f * 5 / 2 + 1000;
+			lo = (uint64_t)f * 2 / 5;
+			in = in > hi ? (uint32_t)hi : in < lo ? (uint32_t)lo : in;
+			tau = in > f ? als_tau_up_ms : als_tau_down_ms;
+			f = (uint32_t)(((uint64_t)f * tau + (uint64_t)in * dt) / (tau + dt ? tau + dt : 1));
+		}
+		als_have = true;
+		als_last_ns = ns;
+		if (als_log_ms && f != ambient_filt_mlx && ns - log_ns >= (uint64_t)als_log_ms * 1000000ull &&
+		    als_off_reference(f, als_reported_mlx)) {
+			log_ns = ns;
+			printf("backlight: als raw %u.%03u filtered %u.%03u reported %u.%03u lux\n", millilux / 1000, millilux % 1000,
+			    f / 1000, f % 1000, als_reported_mlx / 1000, als_reported_mlx % 1000);
+		}
+		ambient_filt_mlx = f;
+	} else {
+		ambient_filt_mlx = millilux;
+	}
 	if (automatic) {
 		bl_poke();
 	}
@@ -800,6 +909,7 @@ extern void hakios_buttons_dark(bool dark);     /* buttons.c: polled every 32 ms
 extern void hakios_gt9889_dark(bool dark);      /* gt9889.c: 32 ms or 500 ms (interrupt) between looks, a finger down still fast */
 extern void hakios_thermal_dark(bool dark);     /* thermal.c: a look every 5 s, not 1 s */
 extern void hakios_adsp_dark(bool dark);        /* adsp.c: the USB port looked at every 2 s, not 500 ms */
+extern void hakios_sleep_stats_dark(bool dark); /* sleep_stats.c: the SoC's sleep counters said at the change and every 5 s while dark */
 
 volatile uint32_t hakios_screen_dark;          /* 1 while dark with dark_wakers=1: the link threads (adsp.c, mpss.c, wifi.c) back off further */
 
@@ -811,6 +921,7 @@ hakios_dark_wakers(bool dark)
 	hakios_gt9889_dark(dark);
 	hakios_thermal_dark(dark);
 	hakios_adsp_dark(dark);
+	hakios_sleep_stats_dark(dark);
 }
 
 static void
@@ -874,7 +985,7 @@ sysctl_level SYSCTL_HANDLER_ARGS
 		user_level = value;
 		if (automatic) {
 			/* by hand while automatic: the curve moves by the difference */
-			auto_offset = (int32_t)value - (int32_t)bl_auto_level(ambient_mlx);
+			auto_offset = (int32_t)value - (int32_t)bl_auto_level(als_in());
 		}
 	} else if (arg1 == &automatic) {
 		value = value != 0;
@@ -886,6 +997,9 @@ sysctl_level SYSCTL_HANDLER_ARGS
 		set_power(value > 2 ? 1 : value);
 	} else if (arg1 == &ambient_mlx) {
 		ambient_mlx = value;
+		ambient_filt_mlx = value;       /* (set by hand: taken as it is, not filtered, and acted on at once) */
+		als_have = false;
+		als_fresh = true;
 		ambient_source = "virtual";
 	}
 	bl_poke();
