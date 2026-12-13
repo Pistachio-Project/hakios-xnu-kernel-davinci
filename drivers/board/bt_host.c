@@ -17,6 +17,15 @@
  * iOS built on it (frxncyyy/ios-denniz, piece 0721), both Apple Public Source License 2.0, as is this file.
  *
  * bt_quirks=BITS: what is answered or changed (board/bt_hci.h, default BT_Q_DEFAULT).
+ * bt_sco_probe=1 (default 0): log only, no change in what is carried (H4 type 3, SCO/eSCO data, goes both ways whether
+ *   it is on or not: bt_h4_length/bt_h4_from_host and both drivers' send and receive take it). On: the type-3 packets
+ *   counted in each direction (dropped ones too) and logged every 5 s while there were some; the Connection Request
+ *   (0x04) for a SCO/eSCO link, Synchronous Connection Complete (0x2c) and Changed (0x2d) events with handle, link type,
+ *   air mode, rx/tx packet lengths and status; the commands about voice (Setup/Accept/Reject Synchronous Connection,
+ *   Enhanced ones, Read/Write Voice Setting, Write Synchronous Flow Control Enable, Read Buffer Size, Read Local
+ *   Features / Supported Commands) with the controller's answer, and every distinct vendor command bluetoothd sends
+ *   (answered here, never sent) marked when its opcode is one of Broadcom's SCO/PCM/I2S/WBS ones, with what we answer.
+ *   "bt: sco: " lines.
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -100,6 +109,263 @@ bt_trace_packet(const char *way, const uint8_t *p, unsigned n)
 	}
 	bt_hex(hex, sizeof(hex), p, n, 40);
 	say("bt: trace %s %u: %s\n", way, n, hex);
+}
+
+/*
+ * bt_sco_probe=1: see the header comment. Everything below is called from carry() alone (no lock), and only logs.
+ */
+static uint32_t bt_sco_probe;
+static uint32_t sco_to, sco_from, sco_to_bytes, sco_from_bytes, sco_to_failed, sco_from_dropped;      /* since the last report */
+static uint32_t sco_to_all, sco_from_all;
+static uint64_t sco_report_ns;
+static uint32_t sco_lines;                       /* lines of everything but the 5 s report: at most SCO_LINES_MOST */
+static uint32_t sco_vendor_seen[256];
+static uint16_t sco_handles[4];                  /* handles of the synchronous links seen (0: free) */
+static uint8_t sco_link[4], sco_air[4];
+#define SCO_LINES_MOST 400
+
+static bool
+sco_line_ok(void)
+{
+	if (sco_lines >= SCO_LINES_MOST) {
+		return false;
+	}
+	if (++sco_lines == SCO_LINES_MOST) {
+		say("bt: sco: line limit reached, no more but the 5 s counts\n");
+	}
+	return true;
+}
+
+/* Broadcom's commands about the SCO path, PCM and WBS (Android's bt_vendor / hcidefs.h; bluetoothd's BD_VSC_WRITE_PCM_PARAM,
+ * SET_SCO_PATH, WRITE_I2SPCM_INTF, ENA_WBS, DYN_VOICE_ROUTE_CHANGE are not decoded to opcodes yet: the list below is a guess to
+ * mark by, every other vendor command is logged too) */
+static const char *
+sco_vendor_name(uint16_t op)
+{
+	switch (op) {
+	case 0xfc1c: return "Write_SCO_PCM_Int_Param";
+	case 0xfc1d: return "Read_SCO_PCM_Int_Param";
+	case 0xfc1e: return "Write_PCM_Data_Format_Param";
+	case 0xfc1f: return "Read_PCM_Data_Format_Param";
+	case 0xfc6d: return "Write_PCM_Data_Format_Param (new)";
+	case 0xfc6e: return "Write_I2SPCM_Interface_Param";
+	case 0xfc7e: return "Enable_WBS (Broadcom)";
+	case 0xfc7f: return "Enable_WBS_Modified";
+	case 0xfc28: return "Write_SCO_Route_Path";
+	default: return NULL;
+	}
+}
+
+static const char *
+sco_std_name(uint16_t op)
+{
+	switch (op) {
+	case 0x0428: return "Setup_Synchronous_Connection";
+	case 0x0429: return "Accept_Synchronous_Connection_Request";
+	case 0x042a: return "Reject_Synchronous_Connection_Request";
+	case 0x043d: return "Enhanced_Setup_Synchronous_Connection";
+	case 0x043e: return "Enhanced_Accept_Synchronous_Connection_Request";
+	case 0x0c25: return "Read_Voice_Setting";
+	case 0x0c26: return "Write_Voice_Setting";
+	case 0x0c2e: return "Read_Synchronous_Flow_Control_Enable";
+	case 0x0c2f: return "Write_Synchronous_Flow_Control_Enable";
+	case 0x1002: return "Read_Local_Supported_Commands";
+	case 0x1003: return "Read_Local_Supported_Features";
+	case 0x1005: return "Read_Buffer_Size";
+	default: return NULL;
+	}
+}
+
+static unsigned
+sco_slot(uint16_t handle)
+{
+	for (unsigned i = 0; i < 4; i++) {
+		if (sco_handles[i] == handle) {
+			return i;
+		}
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		if (sco_handles[i] == 0) {
+			sco_handles[i] = handle;
+			return i;
+		}
+	}
+	return 0;
+}
+
+/* every 5 s, while there were type-3 packets in that time */
+static void
+sco_probe_report(void)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	if (ns - sco_report_ns < 5000000000ull) {
+		return;
+	}
+	sco_report_ns = ns;
+	if (sco_to != 0 || sco_from != 0 || sco_to_failed != 0 || sco_from_dropped != 0) {
+		say("bt: sco: 5 s: %u SCO packets (%u bytes) to the controller, %u from it (%u bytes); %u not sent, %u not delivered; in all %u to, %u from\n",
+		    sco_to, sco_to_bytes, sco_from, sco_from_bytes, sco_to_failed, sco_from_dropped, sco_to_all, sco_from_all);
+		sco_to = sco_from = sco_to_bytes = sco_from_bytes = sco_to_failed = sco_from_dropped = 0;
+	}
+}
+
+/* one packet bluetoothd wrote (answered here: ANSWER, ALEN) */
+static void
+sco_probe_to(const uint8_t *p, unsigned n, const uint8_t *answer_event, int alen, bool sent_ok)
+{
+	uint16_t op;
+	char hex[3 * 24 + 4], rep[3 * 24 + 4];
+
+	if (p[0] == BT_H4_SCO) {
+		sco_to++;
+		sco_to_all++;
+		sco_to_bytes += n;
+		if (!sent_ok) {
+			sco_to_failed++;
+		}
+		return;
+	}
+	if (p[0] != BT_H4_COMMAND) {
+		return;
+	}
+	op = bt_opcode(p, n);
+	if ((op >> 10) == 0x3f) {
+		const char *name = sco_vendor_name(op);
+		uint32_t h = bt_command_hash(p, n);
+
+		if (bt_seen_before(sco_vendor_seen, 256, h) || !sco_line_ok()) {
+			return;
+		}
+		bt_hex(hex, sizeof(hex), p + 4, n > 4 ? n - 4 : 0, 24);
+		if (alen > 7) {
+			bt_hex(rep, sizeof(rep), answer_event + 7, (unsigned)alen - 7, 24);
+		} else {
+			rep[0] = 0;
+		}
+		say("bt: sco: vendor command %#06x [%s] %s: %u parameter bytes [%s], %s, reply %d bytes, status %#x, data [%s]\n", op,
+		    name != NULL ? "SCO/PCM/WBS candidate" : "other", name != NULL ? name : "", n - 4, hex,
+		    alen > 0 ? "answered here (not sent)" : "sent to the controller", alen, alen > 6 ? answer_event[6] : 0u, rep);
+		return;
+	}
+	if (sco_std_name(op) != NULL && sco_line_ok()) {
+		bt_hex(hex, sizeof(hex), p + 4, n > 4 ? n - 4 : 0, 24);
+		say("bt: sco: command %#06x %s: [%s] %s\n", op, sco_std_name(op), hex,
+		    alen > 0 ? "answered here" : sent_ok ? "sent to the controller" : "NOT sent (send failed)");
+	}
+}
+
+static void
+sco_probe_decode_commands(const uint8_t *p, unsigned n)
+{
+	/* the reply: 04 0e len 01 02 10 status, 64 octets (Core Vol 4 E 6.27). The octets that hold the voice commands' bits, logged raw
+	 * (decode by hand against the spec's table of the version in use) */
+	if (n >= 7 + 64) {
+		say("bt: sco: Read_Local_Supported_Commands as bluetoothd sees it: octet 10 %#04x (sync flow control), octet 16 %#04x, octet 29 %#04x "
+		    "(Enhanced Setup/Accept Synchronous Connection), octet 30 %#04x, octet 32 %#04x\n", p[7 + 10], p[7 + 16], p[7 + 29], p[7 + 30], p[7 + 32]);
+	}
+}
+
+/* one whole packet for bluetoothd (after bt_rewrite: what it sees) */
+static void
+sco_probe_from(const uint8_t *p, unsigned n)
+{
+	if (n < 2) {
+		return;
+	}
+	if (p[0] == BT_H4_SCO) {
+		sco_from++;
+		sco_from_all++;
+		sco_from_bytes += n;
+		if (sco_from_all == 1 && sco_line_ok()) {
+			char hex[3 * 24 + 4];
+
+			bt_hex(hex, sizeof(hex), p, n, 24);
+			say("bt: sco: the first SCO packet from the controller: %u bytes [%s]: voice IS carried over HCI\n", n, hex);
+		}
+		return;
+	}
+	if (p[0] != BT_H4_EVENT || n < 3) {
+		return;
+	}
+	switch (p[1]) {
+	case 0x04:      /* Connection Request: bdaddr(6) class(3) link type(1) */
+		if (n >= 13 && p[12] != 1 && sco_line_ok()) {
+			say("bt: sco: Connection Request for a %s link from %02x:%02x:%02x:%02x:%02x:%02x\n", p[12] == 0 ? "SCO" : p[12] == 2 ? "eSCO" : "?",
+			    p[8], p[7], p[6], p[5], p[4], p[3]);
+		}
+		break;
+	case 0x05:      /* Disconnection Complete: status(1) handle(2) reason(1) */
+		if (n >= 7) {
+			uint16_t handle = (uint16_t)((p[4] | p[5] << 8) & 0xfff);
+
+			for (unsigned i = 0; i < 4; i++) {
+				if (sco_handles[i] == handle && sco_line_ok()) {
+					say("bt: sco: synchronous link handle %#x disconnected: status %#x reason %#x (%u packets to the controller, %u from it, in all)\n",
+					    handle, p[3], p[6], sco_to_all, sco_from_all);
+					sco_handles[i] = 0;
+				}
+			}
+		}
+		break;
+	case 0x2c:      /* Synchronous Connection Complete: status(1) handle(2) bdaddr(6) link type(1) tx interval(1) retx window(1) rx len(2) tx len(2) air mode(1) */
+		if (n >= 20 && sco_line_ok()) {
+			uint16_t handle = (uint16_t)(p[4] | p[5] << 8);
+			unsigned slot = sco_slot(handle);
+
+			sco_link[slot] = p[12];
+			sco_air[slot] = p[19];
+			say("bt: sco: Synchronous Connection Complete: status %#x handle %#x link type %u (%s) air mode %u (%s) rx packet %u tx packet %u "
+			    "tx interval %u retx window %u peer %02x:%02x:%02x:%02x:%02x:%02x\n", p[3], handle, p[12],
+			    p[12] == 0 ? "SCO" : p[12] == 2 ? "eSCO" : "other", p[19],
+			    p[19] == 0 ? "u-law" : p[19] == 1 ? "A-law" : p[19] == 2 ? "CVSD" : p[19] == 3 ? "transparent data (mSBC)" : "?",
+			    p[15] | p[16] << 8, p[17] | p[18] << 8, p[13], p[14], p[11], p[10], p[9], p[8], p[7], p[6]);
+		}
+		break;
+	case 0x2d:      /* Synchronous Connection Changed: status(1) handle(2) tx interval(1) retx window(1) rx len(2) tx len(2) */
+		if (n >= 12 && sco_line_ok()) {
+			uint16_t handle = (uint16_t)(p[4] | p[5] << 8);
+			unsigned slot = sco_slot(handle);
+
+			say("bt: sco: Synchronous Connection Changed: status %#x handle %#x link type %u air mode %u (from the Complete event) "
+			    "rx packet %u tx packet %u tx interval %u retx window %u\n", p[3], handle, sco_link[slot], sco_air[slot],
+			    p[8] | p[9] << 8, p[10] | p[11] << 8, p[6], p[7]);
+		}
+		break;
+	case 0x0e:      /* Command Complete: packets(1) opcode(2) status(1) ... */
+		if (n >= 7) {
+			uint16_t op = (uint16_t)(p[4] | p[5] << 8);
+
+			if (op == 0x1002) {
+				sco_probe_decode_commands(p, n);
+			} else if (sco_std_name(op) != NULL && sco_line_ok()) {
+				char hex[3 * 24 + 4];
+
+				bt_hex(hex, sizeof(hex), p + 7, n - 7, 24);
+				say("bt: sco: Command Complete for %#06x %s: status %#x, data [%s]\n", op, sco_std_name(op), p[6], hex);
+				if (op == 0x1005 && n >= 7 + 8 && p[6] == 0) {
+					say("bt: sco: Read_Buffer_Size: ACL packets of %u bytes x %u, SCO packets of %u bytes x %u (a SCO length or count of 0 would say "
+					    "no SCO over HCI)\n", p[7] | p[8] << 8, p[10] | p[11] << 8, p[9], p[12] | p[13] << 8);
+				} else if (op == 0x1003 && n >= 7 + 8 && p[6] == 0) {
+					say("bt: sco: LMP features: SCO link %u, HV2 %u, HV3 %u, CVSD %u, eSCO link %u, EV4 %u, EV5 %u\n", (p[8] >> 3) & 1,
+					    (p[8] >> 4) & 1, (p[8] >> 5) & 1, p[9] & 1, (p[10] >> 7) & 1, p[11] & 1, (p[11] >> 1) & 1);
+				}
+			}
+		}
+		break;
+	case 0x0f:      /* Command Status: status(1) packets(1) opcode(2) */
+		if (n >= 7) {
+			uint16_t op = (uint16_t)(p[5] | p[6] << 8);
+
+			if (sco_std_name(op) != NULL && sco_line_ok()) {
+				say("bt: sco: Command Status for %#06x %s: status %#x\n", op, sco_std_name(op), p[3]);
+			}
+		}
+		break;
+	default:
+		break;
+	}
 }
 
 /* ---- the Skywalk pipe -------------------------------------------------------------------------------------- */
@@ -331,6 +597,9 @@ deliver(const uint8_t *packet, unsigned length)
 	lck_mtx_lock(&bt_host_lock);
 	if (!channel_open || !bt_ring_put(&rx_ring_queue, packet, length)) {
 		rx_dropped++;
+		if (bt_sco_probe != 0 && packet[0] == BT_H4_SCO) {
+			sco_from_dropped++;
+		}
 	} else if (rx_ring != NULL) {
 		(void)kern_channel_notify(rx_ring, 0);
 	}
@@ -732,13 +1001,22 @@ carry(__unused void *parameter, __unused wait_result_t result)
 					say("bt: answered here #%u: command %#06x, %d parameter bytes [%s], reply %d bytes, %d after the status [%s]\n",
 					    answered_here, bt_opcode(to_controller, (unsigned)n), n > 4 ? n - 4 : 0, params, length, length - 7, reply);
 				}
+				if (bt_sco_probe != 0) {
+					sco_probe_to(to_controller, (unsigned)n, answer, length, true);
+				}
 				deliver(answer, (unsigned)length);
 			} else if ((bt_trace_packet("to", to_controller, (unsigned)n), controller->send(to_controller, (unsigned)n)) == 0) {
 				sent++;
+				if (bt_sco_probe != 0) {
+					sco_probe_to(to_controller, (unsigned)n, NULL, 0, true);
+				}
 			} else {
 				lck_mtx_lock(&bt_host_lock);
 				tx_dropped += (unsigned)n;
 				lck_mtx_unlock(&bt_host_lock);
+				if (bt_sco_probe != 0) {
+					sco_probe_to(to_controller, (unsigned)n, NULL, 0, false);
+				}
 			}
 		}
 		/* what the controller says, a few milliseconds' wait at most and a few packets at most, so that bluetoothd's
@@ -753,8 +1031,14 @@ carry(__unused void *parameter, __unused wait_result_t result)
 			idle_rounds = 0;
 			if ((length = (int)bt_rewrite(from_controller, (unsigned)length, quirks)) > 0) {
 				bt_trace_packet("from", from_controller, (unsigned)length);
+				if (bt_sco_probe != 0) {
+					sco_probe_from(from_controller, (unsigned)length);
+				}
 				deliver(from_controller, (unsigned)length);
 			}
+		}
+		if (bt_sco_probe != 0) {
+			sco_probe_report();
 		}
 		if (length == 0 && idle_rounds < 1000000) {
 			idle_rounds++;
@@ -787,6 +1071,10 @@ board_bt_start(const struct board_bt_controller *given)
 	quirks = BT_Q_DEFAULT;
 	PE_parse_boot_argn("bt_quirks", &quirks, sizeof(quirks));
 	PE_parse_boot_argn("bt_trace", &bt_trace, sizeof(bt_trace));
+	PE_parse_boot_argn("bt_sco_probe", &bt_sco_probe, sizeof(bt_sco_probe));
+	if (bt_sco_probe != 0) {
+		say("bt: sco: probe on (bt_sco_probe=%u): SCO packets counted, voice commands and events logged; nothing changed\n", bt_sco_probe);
+	}
 	quirks |= given->required_quirks;
 	if ((error = nodes_make()) != 0) {
 		return error;
