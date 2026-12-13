@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "fakekernel.h"
+volatile uint32_t hakios_screen_dark;      /* backlight.c's: the link threads, the UFS watcher and the bridge read it */
 
 extern char log_text[];
 
@@ -142,6 +143,15 @@ hakios_motion_push(const int32_t mg[3], const int32_t rate[3], bool publish)
 	}
 }
 void hakios_motion_close(void) { test_motion.closed++; }
+/* backlight.c's light-sensor input, as adsp_see_env's light gives it */
+static struct { unsigned count; uint32_t mlx; char source[8]; } test_als;
+void
+hakios_als_report(uint32_t millilux, const char *source)
+{
+	test_als.count++;
+	test_als.mlx = millilux;
+	snprintf(test_als.source, sizeof(test_als.source), "%s", source);
+}
 /*
  * FastRPC's memory (board/sound.c's, behind the SMMU): a piece of the host's, 64 KB at a made-up address the test maps back from
  * (the DSP's view of it is test_dsp_address; what a "DSP" in a scenario reads and writes it by). A scenario sets how many

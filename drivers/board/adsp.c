@@ -88,6 +88,7 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <os/atomic_private.h>
@@ -100,6 +101,7 @@
 #include <sys/dirent.h>
 #include <sys/stat.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
 #include <sys/uio.h>
 #include <sys/uio_internal.h>
 #include <sys/board/input.h>
@@ -267,9 +269,10 @@ option(const char *name)
  *                   link) tells it the client has gone
  *   adsp_see_rate=N      the sample rate of the streams, whole Hz, 1 to 400 (default 50)
  *   adsp_see_types=MASK  the data types looked up at level 1 (a bit each, from bit 0: accel gyro mag ambient_light proximity
- *                   device_orient gravity rotv game_rv geomag_rv ori pickup tilt sig_motion pedometer sensor_temperature;
- *                   default 0xffff, all)
- *   adsp_see_stream=MASK the data types streamed at level 2 (the same bits; default 3, accel and gyro; always looked up too)
+ *                   device_orient gravity rotv game_rv geomag_rv ori pickup tilt sig_motion pedometer sensor_temperature mag_cal (bit 16) ambient_light_cal_strm (bit 17, Xiaomi's light stream, which the
+ *                   plain ambient_light never answered on the davinci; its events count as light);
+ *                   default 0x3ffff, all)
+ *   adsp_see_stream=MASK the data types streamed at level 2 (the same bits; default 3, accel and gyro, plus the bits adsp_see_env says: 0x1f on the davinci, with mag, ambient_light and proximity -- those last two are started on change; always looked up too)
  *   adsp_see_log=N       how many of each sensor's first events are written to the log in full (default 8)
  *   adsp_see_stats=N     how many one-second statistics lines of the streams are written to the log, at most (default 20)
  *   adsp_see_hid=N       give what the DSP's accelerometer and gyroscope say to Darwin (needs adsp_see=2 with accel, and gyro for
@@ -279,6 +282,16 @@ option(const char *name)
  *                   state: 1 the orientation, the samples and the rates through backboardd's HID services, 2 ... and the orientation
  *                   straight into backboardd's orientation manager (imu.c's head says why, and which sysctls). orientation_hid=0,
  *                   motion_hid=0 and gyro_hid=0 keep their meaning
+ *   adsp_see_env=MASK    give the DSP's other sensors to the phone, a bit each (default 7 where adsp_see is 2 by default, the davinci;
+ *                   0 elsewhere unless set): 1 the light sensor (ambient_light, on change) to the backlight (hakios_als_report, which
+ *                   bl_auto=1 turns into the panel's level), 2 the proximity sensor (on change) to Darwin's HID as a proximity
+ *                   service (hw.sensors.prox), 4 the magnetometer (streamed at most 20 Hz, put out every adsp_see_hid_ms) to Darwin's
+ *                   HID as a compass service (hw.sensors.mag). Each also needs its adsp_see_stream bit (2 mag, 3 ambient_light,
+ *                   4 proximity; the default adsp_see_stream is 3 plus the bits of this mask, so 0x1f). adsp_see_env=0 gives none
+ *   adsp_see_als_hz=N    the rate the light sensor (the TCS3701) is asked to stream at (513), 1 to 50, default 5; 0 asks on change (514), which
+ *                   that sensor never answered on the davinci (logs/134610-run.log: 514 sent, no event)
+ *   adsp_see_mag_cal=N   1 (default): the magnetometer given to Darwin is the DSP's calibrated one ("mag_cal", from sns_mag_cal), the raw one
+ *                   until that speaks; 0: the raw one only (it reads about 220 uT on the davinci: an offset, no Earth's field)
  *   adsp_see_hid_ms=N    the least time between two samples put out for Darwin, in milliseconds, 20 to 1000 (default 100: 10 a
  *                   second, which is what backboardd's library takes); every sample, 50 a second, still feeds the orientation
  *   adsp_see_hid_flip=MASK  turn the sign of one of the accelerometer's axes back, a bit each (1 x, 2 y, 4 z), if a tilt on the phone
@@ -292,6 +305,8 @@ static struct {
 	bool chan, qmi, tftp, smp2p;
 	uint32_t tftp_instance, restart, fastrpc, fastrpc_error;
 	uint32_t see, see_rate, see_types, see_stream, see_log, see_stats;      /* the sensors' client (adsp_see) */
+	uint32_t see_als_hz, see_mag_cal;                                       /* the light sensor's rate (0: on change), the calibrated magnetometer wanted */
+	uint32_t see_env;                                                       /* ... and the other sensors (adsp_see_env) */
 	uint32_t see_hid, see_hid_ms, see_hid_flip;                             /* ... and what Darwin is given of it (adsp_see_hid) */
 } fix;
 
@@ -362,9 +377,16 @@ fixes_read(void)
 	fix.see = fix.see > 2 ? 2 : fix.see;
 	fix.see_rate = 50;
 	PE_parse_boot_argn("adsp_see_rate", &fix.see_rate, sizeof(fix.see_rate));
-	fix.see_types = 0xffff;
+	fix.see_types = 0x3ffff;
 	PE_parse_boot_argn("adsp_see_types", &fix.see_types, sizeof(fix.see_types));
-	fix.see_stream = 3;
+	fix.see_env = fix.see >= 2 ? 7 : 0;
+	PE_parse_boot_argn("adsp_see_env", &fix.see_env, sizeof(fix.see_env));
+	fix.see_env &= 7;
+	fix.see_als_hz = 5;
+	PE_parse_boot_argn("adsp_see_als_hz", &fix.see_als_hz, sizeof(fix.see_als_hz));
+	fix.see_mag_cal = 1;
+	PE_parse_boot_argn("adsp_see_mag_cal", &fix.see_mag_cal, sizeof(fix.see_mag_cal));
+	fix.see_stream = 3 | ((fix.see_env & 1) ? 8 | (1u << 17) : 0) | ((fix.see_env & 2) ? 16 : 0) | ((fix.see_env & 4) ? 4 | (fix.see_mag_cal ? (1u << 16) : 0) : 0);
 	PE_parse_boot_argn("adsp_see_stream", &fix.see_stream, sizeof(fix.see_stream));
 	fix.see_log = 8;
 	PE_parse_boot_argn("adsp_see_log", &fix.see_log, sizeof(fix.see_log));
@@ -2140,6 +2162,8 @@ glink_room(void)
 	           glink.ours_size);
 }
 
+static void link_kick(void);
+
 static bool
 glink_put(const void *first, uint32_t first_length, const void *second, uint32_t second_length)
 {
@@ -2155,6 +2179,7 @@ glink_put(const void *first, uint32_t first_length, const void *second, uint32_t
 	smem_poke(glink.descriptor + GLINK_OUR_HEAD, glink_queue_after(head, padded, glink.ours_size));
 	hakios_barrier();
 	ring_dsp(IPCC_GLINK);
+	link_kick();
 	glink.said++;
 	return true;
 }
@@ -2871,6 +2896,11 @@ fixes_read_see_hid(void)
 		printf("adsp: the sensors' samples are given to Darwin (adsp_see_hid=%u): at most every %u ms, flip mask %#x%s\n", fix.see_hid,
 		    fix.see_hid_ms, fix.see_hid_flip & 7, fix.see_hid >= 2 ? ", and the orientation straight to backboardd" : "");
 	}
+	if (fix.see_env != 0) {
+		printf("adsp: the DSP's other sensors are given to the phone (adsp_see_env=%u): %s%s%s\n", fix.see_env,
+		    (fix.see_env & 1) ? "light to the backlight (hakios_als_report), " : "", (fix.see_env & 2) ? "proximity to Darwin's HID, " : "",
+		    (fix.see_env & 4) ? "magnetometer to Darwin's HID" : "");
+	}
 }
 
 
@@ -2879,6 +2909,98 @@ static LCK_MTX_DECLARE(see_lock, &adsp_lock_group);     /* the link's thread (th
 static uint32_t see_seen;                               /* datagrams of the service, the first 20 in hex */
 static struct see_hid see_hid;                          /* what Darwin is given of them (adsp_see_hid), under see_lock */
 static bool see_hid_told;                               /* the first sample given is in the log */
+
+/*
+ * The other sensors (adsp_see_env; sensors_see_hid.h's see_env says what they are made of): kept here for the three sysctls
+ * of hw.sensors that backboardd's library reads (userland/userland/src/hid_sensors.h) and for the log, under see_lock.
+ * The light goes straight on to the backlight (backlight.c).
+ */
+extern void hakios_als_report(uint32_t millilux, const char *source);
+static struct see_env see_env;
+static uint32_t env_als_n, env_als_mlx, env_prox_n, env_prox_near, env_mag_n;
+static uint64_t env_als_time, env_prox_time, env_mag_time;
+static int32_t env_mag_nt[3];
+
+static void
+env_als(__unused void *context, uint32_t millilux)
+{
+	env_als_n++;
+	env_als_mlx = millilux;
+	env_als_time = mach_absolute_time();
+	if (env_als_n <= 5 || (env_als_n <= 60 && env_als_n % 10 == 0)) {
+		printf("adsp: see: LIGHT #%u: %u.%03u lux, given to the backlight (hakios_als_report \"see\")\n", env_als_n,
+		    millilux / 1000, millilux % 1000);
+	}
+	hakios_als_report(millilux, "see");
+}
+
+static void
+env_prox(__unused void *context, bool near, bool first)
+{
+	env_prox_n++;
+	env_prox_near = near;
+	env_prox_time = mach_absolute_time();
+	printf("adsp: see: PROXIMITY %s%s (change #%u)\n", near ? "NEAR" : "FAR", first ? " (the first reading)" : "", env_prox_n);
+}
+
+static void
+env_mag(__unused void *context, const int32_t nano_tesla[3])
+{
+	env_mag_n++;
+	for (unsigned i = 0; i < 3; i++) {
+		env_mag_nt[i] = nano_tesla[i];
+	}
+	env_mag_time = mach_absolute_time();
+	if (env_mag_n <= 3 || env_mag_n == 100) {
+		printf("adsp: see: MAGNETOMETER #%u: %d %d %d nT on Darwin's axes\n", env_mag_n, nano_tesla[0], nano_tesla[1], nano_tesla[2]);
+	}
+}
+
+/* hw.sensors.als "N TIME MILLILUX", .prox "N TIME NEAR", .mag "N TIME X Y Z" (nano-tesla): one reading each, whole */
+static int
+sysctl_env_text SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg2)
+	char text[96];
+
+	lck_mtx_lock(&see_lock);
+	if (arg1 == &env_als_n) {
+		snprintf(text, sizeof(text), "%u %llu %u", env_als_n, (unsigned long long)env_als_time, env_als_mlx);
+	} else if (arg1 == &env_prox_n) {
+		snprintf(text, sizeof(text), "%u %llu %u", env_prox_n, (unsigned long long)env_prox_time, env_prox_near);
+	} else {
+		snprintf(text, sizeof(text), "%u %llu %d %d %d", env_mag_n, (unsigned long long)env_mag_time, env_mag_nt[0],
+		    env_mag_nt[1], env_mag_nt[2]);
+	}
+	lck_mtx_unlock(&see_lock);
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+
+/* hw.sensors.prox_hid and .mag_hid: 1 while that sensor is asked for, wanted by adsp_see_env, and the DSP's service is up */
+static int
+sysctl_env_flag SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1)
+	int on;
+	unsigned slot = arg2 == SEE_ENV_PROX ? 4 : 2;
+
+	lck_mtx_lock(&see_lock);
+	on = (fix.see_env & (uint32_t)arg2) != 0 && see.state == SEE_RUNNING && see.slot[slot].configured;
+	lck_mtx_unlock(&see_lock);
+	return SYSCTL_OUT(req, &on, sizeof(on));
+}
+
+SYSCTL_DECL(_hw_sensors);
+SYSCTL_PROC(_hw_sensors, OID_AUTO, als, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, &env_als_n, 0, sysctl_env_text, "A",
+    "the DSP's light sensor's latest reading: its number, the time (mach_absolute_time), thousandths of a lux");
+SYSCTL_PROC(_hw_sensors, OID_AUTO, prox, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, &env_prox_n, 0, sysctl_env_text, "A",
+    "the DSP's proximity sensor's latest change: its number, the time (mach_absolute_time), 1 near, 0 far");
+SYSCTL_PROC(_hw_sensors, OID_AUTO, mag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, &env_mag_n, 0, sysctl_env_text, "A",
+    "the DSP's magnetometer's latest sample: its number, the time (mach_absolute_time), x y z in nano-tesla on Darwin's axes");
+SYSCTL_PROC(_hw_sensors, OID_AUTO, prox_hid, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, SEE_ENV_PROX, sysctl_env_flag, "I",
+    "1 while backboardd's library is to make a proximity service from hw.sensors.prox (adsp_see_env bit 1)");
+SYSCTL_PROC(_hw_sensors, OID_AUTO, mag_hid, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, SEE_ENV_MAG, sysctl_env_flag, "I",
+    "1 while backboardd's library is to make a compass service from hw.sensors.mag (adsp_see_env bit 2)");
 
 /* (the motion state's: a spin lock's stores; the link's thread never waits for Darwin's side) */
 static void
@@ -2891,7 +3013,12 @@ see_hid_push(__unused void *context, const int32_t mg[3], const int32_t *rate, b
 static void
 see_sink(__unused void *context, unsigned slot, const struct see_sample *sample, __unused uint64_t timestamp)
 {
-	see_hid_sample(&see_hid, slot, sample, now_us());
+	if (fix.see_env != 0) {
+		see_env_sample(&see_env, slot, sample, now_us());
+	}
+	if (fix.see_hid != 0) {
+		see_hid_sample(&see_hid, slot, sample, now_us());
+	}
 	if (!see_hid_told && see_hid.put_out != 0) {
 		see_hid_told = true;
 		printf("adsp: see: the first sample is given to Darwin (adsp_see_hid=%u); its orientation, samples and rates are in imu.c's "
@@ -2914,9 +3041,16 @@ adsp_see_prepare(void)
 	}
 	lck_mtx_lock(&see_lock);
 	see_init(&see, fix.see, fix.see_rate, fix.see_types, fix.see_stream, fix.see_log, fix.see_stats, see_out, NULL);
+	see.als_hz = fix.see_als_hz > 50 ? 50 : fix.see_als_hz;
 	see_seen = 0;
 	if (fix.see_hid != 0) {
 		see_hid_init(&see_hid, fix.see_hid_ms, fix.see_hid_flip & 7, see_hid_push, NULL);
+	}
+	if (fix.see_env != 0) {
+		see_env_init(&see_env, fix.see_env, fix.see_hid_ms, fix.see_hid_flip & 7, env_als, env_prox, env_mag, NULL);
+		see_env.prefer_cal = fix.see_mag_cal != 0;
+	}
+	if (fix.see_hid != 0 || fix.see_env != 0) {
 		see_set_sink(&see, see_sink, NULL);
 	}
 	lck_mtx_unlock(&see_lock);
@@ -2977,6 +3111,11 @@ adsp_see_end(bool tell_dsp)
 	if (fix.see_hid != 0 && see_hid.accel_events != 0) {
 		printf("adsp: see: for Darwin: %u accelerometer events, %u put out (%u with the gyroscope's rates), %u gyroscope events, %u "
 		    "refused as absurd\n", see_hid.accel_events, see_hid.put_out, see_hid.rates_attached, see_hid.gyro_events, see_hid.rejected);
+	}
+	if (fix.see_env != 0 && (see_env.als_events | see_env.prox_events | see_env.mag_events) != 0) {
+		printf("adsp: see: for the phone: light %u events (%u mlx last), proximity %u events, %u changes (%s), magnetometer %u events, "
+		    "%u put out, %u refused\n", see_env.als_events, env_als_mlx, see_env.prox_events, see_env.prox_changes,
+		    env_prox_near ? "near" : "far", see_env.mag_events, see_env.mag_put_out, see_env.rejected);
 	}
 	lck_mtx_unlock(&see_lock);
 	if (tell_dsp && fix.see_hid != 0) {
@@ -3193,6 +3332,14 @@ rpc_marshal(uint8_t *memory, uint64_t dsp, uint32_t capacity, const struct rpc_a
  * link is down), ETIMEDOUT, ECANCELED (the host's side is being stopped). wait_ms 0: for as long as it takes (the listener's
  * next2). The memory of the call is rpc.memory, read again for the out arguments after the answer.
  */
+/*
+ * boot-arg fastrpc_wake=0 (default 1): the listener polls every 2 ms as before. 1: it waits on rpc_event, 10 ms at most while lit and
+ * fastrpc_dark_ms (default 50) while dark; the answer wakes it at once.
+ */
+extern volatile uint32_t hakios_screen_dark;    /* backlight.c */
+static char rpc_event;
+static uint32_t rpc_wake_on = 1, rpc_dark_ms = 50;
+
 static int
 rpc_invoke(uint32_t handle, uint32_t sc, uint32_t pid, uint32_t tid, const struct rpc_arg *args, unsigned count, uint32_t offsets[],
     uint32_t wait_ms, int32_t *retval)
@@ -3258,7 +3405,16 @@ rpc_invoke(uint32_t handle, uint32_t sc, uint32_t pid, uint32_t tid, const struc
 			error = ETIMEDOUT;
 			break;
 		}
-		sleep_ms(wait_ms == 0 ? 2 : 1);
+		if (wait_ms == 0 && rpc_wake_on != 0) {
+			/* the listener's next2, waiting for the DSP's request: not every 2 ms; the answer wakes it (fastrpc_input) */
+			assert_wait_timeout((event_t)&rpc_event, THREAD_UNINT, hakios_screen_dark != 0 ? rpc_dark_ms : 10, NSEC_PER_MSEC);
+			if (__atomic_load_n(&rpc.answered, __ATOMIC_ACQUIRE) || !rpc.wanted) {
+				thread_wakeup((event_t)&rpc_event);
+			}
+			thread_block(THREAD_CONTINUE_NULL);
+		} else {
+			sleep_ms(wait_ms == 0 ? 2 : 1);
+		}
 	}
 	/* (the answer, if it still comes, is let go of; the memory stays given to the DSP until the thread's end says otherwise) */
 	__atomic_store_n(&rpc.waiting, 0, __ATOMIC_RELEASE);
@@ -3291,6 +3447,7 @@ fastrpc_input(const uint8_t *data, uint32_t length)
 		rpc.retval = response.retval;
 		__atomic_store_n(&rpc.waiting, 0, __ATOMIC_RELEASE);
 		__atomic_store_n(&rpc.answered, true, __ATOMIC_RELEASE);
+		thread_wakeup((event_t)&rpc_event);
 	} else {
 		rpc.loose++;
 	}
@@ -4177,6 +4334,9 @@ frs_register(uint32_t offsets[])
 static void
 fastrpc_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	PE_parse_boot_argn("fastrpc_wake", &rpc_wake_on, sizeof(rpc_wake_on));
+	PE_parse_boot_argn("fastrpc_dark_ms", &rpc_dark_ms, sizeof(rpc_dark_ms));
+	hakios_thread_prefer_e(HK_E_ADSP, "adsp fastrpc");
 	uint32_t offsets[4], tgid = RPC_PID;
 	int32_t retval = 0;
 	uint64_t began = now_us();
@@ -4379,6 +4539,7 @@ fastrpc_stop(void)
 		return;
 	}
 	rpc.wanted = false;
+	thread_wakeup((event_t)&rpc_event);
 	for (unsigned ms = 0; ms < 3000 && rpc.runs; ms++) {
 		sleep_ms(1);
 	}
@@ -4836,9 +4997,19 @@ battmgr_charge_uah(uint32_t raw)
 	return (uint32_t)((raw + charge_counter_divisor / 2ull) / charge_counter_divisor);
 }
 
+static volatile bool adsp_dark;         /* hakios_adsp_dark(): the screen is dark (backlight.c, dark_wakers=1) */
+
+void hakios_adsp_dark(bool dark);
+void
+hakios_adsp_dark(bool dark)
+{
+	adsp_dark = dark;
+}
+
 static void
 battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	hakios_thread_prefer_e(HK_E_ADSP, "adsp battmgr");
 	struct plug_watch watch;
 	uint32_t look_ms = PLUG_LOOK_MS_DEFAULT;
 
@@ -4930,13 +5101,15 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		 * when a round after such a change is due (board/plug_watch_core.h)
 		 */
 		plug_watch_round(&watch, good ? usb != 0 : -1);
-		for (unsigned ms = 0, next_look = look_ms; ms < BATTMGR_SECONDS * 1000 && battmgr.wanted && glink.up; ms += 50) {
-			sleep_ms(50);
-			if (look_ms != 0 && ms + 50 >= next_look) {
+		for (unsigned ms = 0, next_look = look_ms, step; ms < BATTMGR_SECONDS * 1000 && battmgr.wanted && glink.up; ms += step) {
+			/* (dark screen: the port looked at every 2 s in steps of 250 ms, not every 500 ms in steps of 50: adsp_dark) */
+			step = adsp_dark ? 250 : 50;
+			sleep_ms(step);
+			if (look_ms != 0 && ms + step >= next_look) {
 				uint32_t online = 0;
 				bool answered = battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &online);
 
-				next_look += look_ms;
+				next_look += adsp_dark ? 4 * look_ms : look_ms;
 
 				if (plug_watch_look(&watch, answered ? online != 0 : -1, now_us() / 1000)) {
 					if (watch.changes <= 20) {
@@ -4991,20 +5164,83 @@ battmgr_stop(void)
 
 static volatile bool link_wanted, link_runs;
 
+/*
+ * The link thread's idle backoff. Nothing interrupts it (the doorbells' interrupt is not taken), so it looked every millisecond for ever.
+ * Now each look that finds nothing doubles the wait to a cap -- 8 ms while lit, 50 ms while dark -- and any traffic (or a send or a
+ * lookup from another thread, which kicks it awake) puts it back to 1 ms at once.
+ *   boot-arg link_idle=0 (default 1)     the old fixed millisecond
+ *   boot-arg link_idle_ms=N (default 50) the longest wait while dark; link_idle_lit_ms=N (default 8) while lit
+ */
+extern volatile uint32_t hakios_screen_dark;    /* backlight.c: hakios_dark_wakers() */
+static uint32_t link_idle_on = 1, link_idle_dark_ms = 50, link_idle_lit_ms = 8;
+static char link_kick_event;
+static volatile bool link_kicked;
+static thread_t link_self;
+
+static void
+link_kick(void)
+{
+	if (link_idle_on != 0 && current_thread() != link_self) {
+		link_kicked = true;
+		thread_wakeup((event_t)&link_kick_event);
+	}
+}
+
+static void
+link_nap(uint32_t *idle_us, bool busy)
+{
+	uint32_t cap = (hakios_screen_dark != 0 ? link_idle_dark_ms : link_idle_lit_ms) * 1000;
+
+	if (link_idle_on == 0 || cap <= 1000) {
+		sleep_us(1000);
+		return;
+	}
+	if (busy || link_kicked) {
+		link_kicked = false;
+		*idle_us = 1000;
+	} else {
+		*idle_us = *idle_us * 2 > cap ? cap : *idle_us * 2;
+	}
+	assert_wait_timeout((event_t)&link_kick_event, THREAD_UNINT, *idle_us, NSEC_PER_USEC);
+	if (link_kicked) {
+		thread_wakeup((event_t)&link_kick_event);       /* (a kick between the look and the wait: wake ourselves) */
+	}
+	thread_block(THREAD_CONTINUE_NULL);
+}
+
+static void
+link_idle_args(void)
+{
+	PE_parse_boot_argn("link_idle", &link_idle_on, sizeof(link_idle_on));
+	PE_parse_boot_argn("link_idle_ms", &link_idle_dark_ms, sizeof(link_idle_dark_ms));
+	PE_parse_boot_argn("link_idle_lit_ms", &link_idle_lit_ms, sizeof(link_idle_lit_ms));
+}
+
+
 static void
 link_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	hakios_thread_prefer_e(HK_E_ADSP, "adsp link");
 	struct smp2p words, last;
 	struct glink_packet *packet;
 	bool gave_up = false;
 
+	uint32_t idle_us = 1000, heard = glink.heard;
+	bool busy = false;
+
+	link_self = current_thread();
+	link_idle_args();
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	while (link_wanted) {
-		sleep_us(1000);
+		busy = busy || glink.heard != heard;
+		heard = glink.heard;
+		link_nap(&idle_us, busy);
+		busy = false;
 		doorbells();
 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
 			last = words;
+			busy = true;
 			dsp_listen(&words);
 			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
 				gave_up = true;
@@ -5039,6 +5275,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			if (packet == NULL) {
 				break;
 			}
+			busy = true;
 			if (from == CHANNEL_QRTR) {
 				qrtr_input(packet->data, packet->length);
 			} else if (from == CHANNEL_PMIC) {

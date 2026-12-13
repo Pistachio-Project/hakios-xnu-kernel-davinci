@@ -41,6 +41,8 @@
 #define SEE_MSG_SUID_REQ        512u
 #define SEE_MSG_SUID_EVENT      768u
 #define SEE_MSG_SENSOR_CONFIG   513u
+#define SEE_MSG_ON_CHANGE       514u            /* start of a sensor that reports on change (light, proximity): no body */
+#define SEE_MSG_PROX_EVENT      769u            /* the proximity sensor's own event {1 near (1) or far (0), 2 its raw reading} */
 #define SEE_MSG_SENSOR_EVENT    1025u
 #define SEE_SUID_LOW            0xababababababababull   /* the SUID sensor's, both words */
 #define SEE_SUID_HIGH           0xababababababababull
@@ -404,6 +406,16 @@ see_build_config_request(uint8_t *out, uint32_t cap, uint16_t transaction, uint6
 	return length == 0 ? 0 : see_qmi_request(out, cap, transaction, client, length);
 }
 
+/* ... and the one that starts an on-change sensor (ambient_light, proximity): message 514, the std request empty. */
+static inline uint32_t
+see_build_onchange_request(uint8_t *out, uint32_t cap, uint16_t transaction, uint64_t suid_low, uint64_t suid_high)
+{
+	uint8_t client[96];
+	uint32_t length = see_pb_client_request(client, sizeof(client), suid_low, suid_high, SEE_MSG_ON_CHANGE, NULL, 0);
+
+	return length == 0 ? 0 : see_qmi_request(out, cap, transaction, client, length);
+}
+
 /* ---- the events that come back ----------------------------------------------------------------- */
 
 #define SEE_EVENTS_MAX  16u             /* of one message; more are counted and let go of */
@@ -487,6 +499,7 @@ struct see_sample {
 	uint32_t bits[SEE_FLOATS_MAX];  /* the floats, as sent */
 	uint32_t count;                 /* how many there were (more than SEE_FLOATS_MAX are counted, not kept) */
 	int32_t status;                 /* -1: none */
+	int32_t enum1;                  /* field 1 as a varint (the proximity event's near = 1, far = 0); -1: none */
 };
 
 /* sns_std_sensor_event: the floats, packed or one by one, and the status. False if the bytes are not that. */
@@ -498,6 +511,7 @@ see_parse_sample(const uint8_t *data, uint32_t length, struct see_sample *s)
 
 	bzero(s, sizeof(*s));
 	s->status = -1;
+	s->enum1 = -1;
 	see_pb_open(&r, data, length);
 	while (see_pb_next(&r, &f)) {
 		if (f.number == 1 && f.wire == 5) {
@@ -513,6 +527,8 @@ see_parse_sample(const uint8_t *data, uint32_t length, struct see_sample *s)
 				}
 				s->count++;
 			}
+		} else if (f.number == 1 && f.wire == 0) {
+			s->enum1 = (int32_t)(f.value & 0xff);
 		} else if (f.number == 2 && f.wire == 0) {
 			s->status = (int32_t)(f.value & 0xff);
 		}
@@ -556,12 +572,18 @@ see_parse_suid_event(const uint8_t *data, uint32_t length, struct see_suid_event
 /* ---- the client: what it asks, and what it does with what comes back ---------------------------- */
 
 /* The data types it knows by name (the phone's sensors_list.txt has them all), and a bit each in the masks. */
-#define SEE_TYPES       16u
+#define SEE_TYPES       18u
 #define SEE_ACCEL       (1u << 0)
 #define SEE_GYRO        (1u << 1)
+#define SEE_MAG         (1u << 2)
+#define SEE_ALS         (1u << 3)       /* on change */
+#define SEE_PROX        (1u << 4)       /* on change */
+#define SEE_MAG_CAL     (1u << 16)      /* the DSP's calibrated magnetometer (sns_mag_cal), slot 16 */
+#define SEE_ON_CHANGE   SEE_PROX        /* started by 514; the light sensor too unless als_hz says a rate (it is a stream type the TCS3701 driver wants asked at a rate) */
+#define SEE_MAG_RATE_MAX 20u            /* Hz: a magnetometer is asked for no more than this */
 static const char *const see_type_name[SEE_TYPES] = {
 	"accel", "gyro", "mag", "ambient_light", "proximity", "device_orient", "gravity", "rotv", "game_rv", "geomag_rv", "ori",
-	"pickup", "tilt", "sig_motion", "pedometer", "sensor_temperature",
+	"pickup", "tilt", "sig_motion", "pedometer", "sensor_temperature", "mag_cal", "ambient_light_cal_strm",
 };
 
 struct see_slot {
@@ -579,6 +601,7 @@ struct see_client {
 	enum see_state state;
 	uint32_t level;                 /* 1: look the sensors up; 2: and stream the ones in stream_mask */
 	uint32_t rate_hz, lookup_mask, stream_mask, log_first, stats_max;
+	uint32_t als_hz;                /* after see_init(): the rate the light sensor is asked at (513); 0: on change (514) */
 	uint32_t node, port;            /* the DSP's service */
 	uint16_t transaction;
 	uint64_t began_us, stat_us;
@@ -789,14 +812,24 @@ see_handle_suid_event(struct see_client *c, const struct see_event *e)
 		    (unsigned long long)s->suid_low, suid.count);
 		if (c->level >= 2 && (c->stream_mask & (1u << i)) != 0 && !s->configured) {
 			s->transaction = ++c->transaction;
-			length = see_build_config_request(message, sizeof(message), s->transaction, s->suid_low, s->suid_high,
-			    see_f32_of(c->rate_hz), 0);
+			uint32_t hz = (i == 2 || i == 16) && c->rate_hz > SEE_MAG_RATE_MAX ? SEE_MAG_RATE_MAX : (i == 3 || i == 17) && c->als_hz != 0 ?
+			    c->als_hz : c->rate_hz;
+			bool on_change = (SEE_ON_CHANGE & (1u << i)) != 0 || (i == 3 && c->als_hz == 0);
+
+			length = on_change ? see_build_onchange_request(message, sizeof(message), s->transaction, s->suid_low,
+			    s->suid_high) : see_build_config_request(message, sizeof(message), s->transaction, s->suid_low, s->suid_high,
+			    see_f32_of(hz), 0);
 			if (length == 0) {
 				return;
 			}
 			see_send(c, message, length, &error);
-			printf("adsp: see: \"%s\" is asked to stream at %u Hz: %s\n", suid.data_type, c->rate_hz, error == 0 ? "SENT" :
-			    "NOT SENT");
+			if (on_change) {
+				printf("adsp: see: \"%s\" is asked to report on change (514): %s\n", suid.data_type, error == 0 ? "SENT" :
+				    "NOT SENT");
+			} else {
+				printf("adsp: see: \"%s\" is asked to stream at %u Hz: %s\n", suid.data_type, hz, error == 0 ? "SENT" :
+				    "NOT SENT");
+			}
 			if (error == 0) {
 				s->configured = true;
 				c->streaming = true;
@@ -827,7 +860,8 @@ see_handle_events(struct see_client *c, const uint8_t *payload, uint32_t length,
 
 		if (e->msg_id == SEE_MSG_SUID_EVENT) {
 			see_handle_suid_event(c, e);
-		} else if (e->msg_id == SEE_MSG_SENSOR_EVENT && events.has_suid) {
+		} else if ((e->msg_id == SEE_MSG_SENSOR_EVENT || (e->msg_id == SEE_MSG_PROX_EVENT && events.has_suid &&
+		    see_slot_of(c, events.suid_low, events.suid_high) == 4)) && events.has_suid) {
 			int i = see_slot_of(c, events.suid_low, events.suid_high);
 			struct see_sample sample;
 

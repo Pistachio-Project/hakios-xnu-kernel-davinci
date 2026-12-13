@@ -109,6 +109,7 @@ see_link(thread_t *thread, uint32_t level, uint32_t types, uint32_t stream)
 	fix.see_rate = 50;
 	fix.see_types = types;
 	fix.see_stream = stream;
+	fix.see_env = 0;
 	fix.see_log = 3;
 	fix.see_stats = 5;
 	services_link(thread);
@@ -385,7 +386,7 @@ sm7150_defaults(void)
 	test_sm7150 = true;
 	boot_args = "";
 	fixes_read();
-	CHECK(fix.see == 2 && fix.see_hid == 2 && fix.see_stream == 3, "the davinci streams and gives it: %u %u", fix.see, fix.see_hid);
+	CHECK(fix.see == 2 && fix.see_hid == 2 && fix.see_stream == 0x3001f && fix.see_env == 7 && fix.see_als_hz == 5 && fix.see_mag_cal == 1, "the davinci streams and gives it: %u %u", fix.see, fix.see_hid);
 	CHECK(logged("the sensors' client is ON (adsp_see=2)") && logged("given to Darwin (adsp_see_hid=2): at most every 100 ms") &&
 	    logged("and the orientation straight to backboardd"), "said: %s", log_text);
 	CHECK(hakios_adsp_see_default() == 2, "and imu.c is told the same");

@@ -929,6 +929,7 @@ sample(void)
 static void
 imu_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	hakios_thread_prefer_e(HK_E_POLL, "imu");
 	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
 	say("imu: level %u: %s\n", level, level == 1 ? "a look, reading only" : "the accelerometer switched on, the orientation followed");
 	if (begin()) {

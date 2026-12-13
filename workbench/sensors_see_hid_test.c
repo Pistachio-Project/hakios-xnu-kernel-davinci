@@ -350,6 +350,106 @@ fuzz(void)
 	CHECK(h.accel_events + h.gyro_events > 0 && got.pushed > 0, "something got through");
 }
 
+/* the light, proximity and magnetic sensors (see_env): what they say, and what is put out */
+static struct { unsigned als, prox, mag, near, first; uint32_t mlx; int32_t nt[3]; } env_got;
+
+static void env_als_take(__unused void *c, uint32_t mlx) { env_got.als++; env_got.mlx = mlx; }
+static void env_prox_take(__unused void *c, bool near, bool first) { env_got.prox++; env_got.near = near; env_got.first = first; }
+static void env_mag_take(__unused void *c, const int32_t nt[3]) { env_got.mag++; memcpy(env_got.nt, nt, sizeof(env_got.nt)); }
+
+static struct see_sample
+single(float v)
+{
+	struct see_sample s;
+
+	memset(&s, 0, sizeof(s));
+	s.bits[0] = bits_of(v);
+	s.count = 1;
+	s.status = -1;
+	s.enum1 = -1;
+	return s;
+}
+
+static void
+environment(void)
+{
+	struct see_env e;
+	struct see_sample s;
+	uint8_t pb[4] = { 0x08, 0x01, 0x10, 0x2a };
+	uint8_t message[128];
+
+	memset(&env_got, 0, sizeof(env_got));
+	see_env_init(&e, SEE_ENV_ALS | SEE_ENV_PROX | SEE_ENV_MAG, 100, 0, env_als_take, env_prox_take, env_mag_take, NULL);
+	s = single(123.456f);
+	see_env_sample(&e, 3, &s, 0);
+	CHECK(env_got.als == 1 && env_got.mlx == 123456, "light in thousandths of a lux: %u", env_got.mlx);
+	s = single(-3.0f);
+	see_env_sample(&e, 3, &s, 0);
+	CHECK(env_got.mlx == 0, "a negative light is 0: %u", env_got.mlx);
+	s.bits[0] = 0x7fc00000u;
+	see_env_sample(&e, 3, &s, 0);
+	CHECK(env_got.als == 2 && e.rejected == 1, "a NaN is refused");
+	/* proximity, 1025 style (floats), then 769 style (a varint) */
+	s = single(1.0f);
+	see_env_sample(&e, 4, &s, 0);
+	CHECK(env_got.prox == 1 && env_got.near && env_got.first, "first reading near");
+	see_env_sample(&e, 4, &s, 0);
+	CHECK(env_got.prox == 1, "the same reading again is not a change");
+	s = single(0.0f);
+	see_env_sample(&e, 4, &s, 0);
+	CHECK(env_got.prox == 2 && !env_got.near && !env_got.first, "far");
+	CHECK(see_parse_sample(pb, 4, &s) && s.enum1 == 1 && s.status == 42 && s.count == 0, "769: near as a varint, the reading");
+	see_env_sample(&e, 4, &s, 0);
+	CHECK(env_got.prox == 3 && env_got.near, "769 near: %u", env_got.prox);
+	/* the magnetometer: the field is not gravity's reaction, so the axes are the phone's with no sign turned */
+	{
+		struct see_sample m = triple(20.5f, -10.0f, 40.25f);
+
+		see_env_sample(&e, 2, &m, 1000000);
+		CHECK(env_got.mag == 1 && env_got.nt[0] == 20500 && env_got.nt[1] == -10000 && env_got.nt[2] == 40250, "nT: %d %d %d",
+		    env_got.nt[0], env_got.nt[1], env_got.nt[2]);
+		see_env_sample(&e, 2, &m, 1050000);
+		CHECK(env_got.mag == 1, "thinned to one in 100 ms");
+		see_env_sample(&e, 2, &m, 1100000);
+		CHECK(env_got.mag == 2, "the next one after 100 ms");
+		m = triple(5000.0f, 0, 0);
+		see_env_sample(&e, 2, &m, 9000000);
+		CHECK(env_got.mag == 2 && e.rejected == 2, "past 4000 uT is refused");
+	}
+	/* the calibrated magnetometer (slot 16) takes over from the raw one once it speaks */
+	see_env_init(&e, SEE_ENV_MAG, 100, 0, env_als_take, env_prox_take, env_mag_take, NULL);
+	e.prefer_cal = true;
+	env_got.mag = 0;
+	{
+		struct see_sample m = triple(1.0f, 2.0f, 3.0f), c = triple(10.0f, 20.0f, 30.0f);
+
+		see_env_sample(&e, 2, &m, 1000000);
+		CHECK(env_got.mag == 1 && env_got.nt[0] == 1000, "raw until the calibrated one speaks");
+		see_env_sample(&e, 16, &c, 2000000);
+		CHECK(env_got.mag == 2 && env_got.nt[0] == 10000, "then the calibrated");
+		see_env_sample(&e, 2, &m, 3000000);
+		CHECK(env_got.mag == 2, "and the raw is left out");
+	}
+	/* a mask that leaves a sensor out */
+	see_env_init(&e, SEE_ENV_MAG, 100, 0, env_als_take, env_prox_take, env_mag_take, NULL);
+	s = single(1.0f);
+	see_env_sample(&e, 3, &s, 0);
+	see_env_sample(&e, 4, &s, 0);
+	CHECK(env_got.als == 2 && env_got.prox == 3, "light and proximity not wanted: let go of");
+	/* the on-change start: a QMI request for message 514 with an empty request */
+	CHECK(see_build_onchange_request(message, sizeof(message), 7, 0x1122334455667788ull, 0x99aabbccddeeff00ull) > 12, "514 is built");
+	{
+		struct see_qmi q;
+		const uint8_t *v;
+		uint16_t size;
+
+		CHECK(see_qmi_parse(message, see_build_onchange_request(message, sizeof(message), 7, 1, 2), &q) && q.transaction == 7 &&
+		    q.message == SEE_QMI_CLIENT_MSG && see_qmi_tlv(&q, 0x01, &v, &size) && size > 2, "a client message");
+		/* the message id 514 is a fixed32 (field 2) inside the payload: 15 02 02 00 00 */
+		CHECK(size > 2 && memmem(v + 2, size - 2, "\x15\x02\x02\x00\x00", 5) != NULL, "message id 514 in the request");
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -358,7 +458,7 @@ main(int argc, char **argv)
 		void (*run)(void);
 	} scenarios[] = {
 		{ "frame", frame }, { "turning", turning }, { "gyro", gyro }, { "thinning", thinning }, { "pairing", pairing },
-		{ "flipping", flipping }, { "not_a_reading", not_a_reading }, { "fuzz", fuzz },
+		{ "flipping", flipping }, { "environment", environment }, { "not_a_reading", not_a_reading }, { "fuzz", fuzz },
 	};
 
 	if (argc < 2) {
