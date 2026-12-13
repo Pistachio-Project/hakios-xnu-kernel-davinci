@@ -39,6 +39,7 @@
 #include <sys/proc.h>
 #include <sys/board/audio.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
 #include <sys/uio.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
@@ -257,12 +258,59 @@ audio_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 static uint32_t volume_below, volume_generation;
 static bool volume_muted;
 
+/*
+ * boot-arg audio_routes=1 (0, default, is the speaker alone, as before): the Codec device of the audio server's plug-in gets a stereo
+ * output (consumed as silence), an output data source control with a receiver and a headphones item, and a headphone jack that
+ * reads unplugged, and the plug-in tells this driver where the audio server routes it (ioctl HAKIOS_AUDIO_SET_ROUTE: 0 speaker,
+ * 1 receiver, 2 headphones). Here: sysctl hw.audio.routes (read by the plug-in), the ioctl (ENOTTY without the boot-arg, as
+ * every unknown ioctl is) and a line in the log for every change of the route. While the route is not the speaker nothing of the
+ * Codec output goes to the speakers' sink: the plug-in writes none of it (the earpiece and the headphones have no driver yet), and
+ * the Speaker device's writes are not touched.
+ */
+static int audio_routes_enabled;
+static uint32_t audio_route_now;        /* HAKIOS_AUDIO_ROUTE_*, with audio_lock held */
+SYSCTL_DECL(_hw_audio);
+SYSCTL_INT(_hw_audio, OID_AUTO, routes, CTLFLAG_RD | CTLFLAG_LOCKED, &audio_routes_enabled, 0,
+    "audio_routes boot-arg: the Codec device has an output, a receiver and headphone data sources");
+
+static const char *
+audio_route_name(uint32_t route)
+{
+	return route == HAKIOS_AUDIO_ROUTE_SPEAKER ? "speaker" : route == HAKIOS_AUDIO_ROUTE_RECEIVER ? "receiver" : "headphones";
+}
+
+uint32_t
+hakios_audio_route(void)
+{
+	uint32_t route;
+
+	lck_mtx_lock(&audio_lock);
+	route = audio_route_now;
+	lck_mtx_unlock(&audio_lock);
+	return route;
+}
+
 static int
 audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, __unused struct proc *p)
 {
 	const struct hakios_audio_volume *volume = (const struct hakios_audio_volume *)data;
 	bool same;
 
+	if (command == HAKIOS_AUDIO_SET_ROUTE && audio_routes_enabled) {
+		uint32_t route = *(const uint32_t *)data, before;
+
+		if (route > HAKIOS_AUDIO_ROUTE_HEADPHONES) {
+			return EINVAL;
+		}
+		lck_mtx_lock(&audio_lock);
+		before = audio_route_now;
+		audio_route_now = route;
+		lck_mtx_unlock(&audio_lock);
+		if (before != route) {
+			printf("hakios-audio: route %s -> %s\n", audio_route_name(before), audio_route_name(route));
+		}
+		return 0;
+	}
 	if (command != HAKIOS_AUDIO_SET_VOLUME) {
 		return ENOTTY;
 	}
@@ -357,4 +405,12 @@ hakios_audio_init(void)
 	}
 	report_call = thread_call_allocate(audio_report, NULL);
 	audio_recording_init();
+	{
+		uint32_t routes = 0;
+
+		audio_routes_enabled = PE_parse_boot_argn("audio_routes", &routes, sizeof(routes)) && routes != 0;
+		if (audio_routes_enabled) {
+			printf("hakios-audio: audio_routes=1: the Codec device gets an output, a receiver and headphones (route: ioctl HAKIOS_AUDIO_SET_ROUTE)\n");
+		}
+	}
 }

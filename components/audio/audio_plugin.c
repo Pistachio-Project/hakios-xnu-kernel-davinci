@@ -50,6 +50,25 @@
  * device, and leaves it there -- its routing tables keep the iPhone X's speaker in software volume
  * mode, so the volume buttons and Control Center scale the samples themselves, and at 0 what is
  * written is silence (on which the kernel keeps the amplifiers off).
+ *
+ * boot-arg audio_routes=1 (0, default: none of what follows exists; the kernel exports it as sysctl hw.audio.routes, which this
+ * plug-in reads): the receiver and the headphones as VirtualAudio finds them on an iPhone, on the device "Codec".
+ * VirtualAudio (Device_Codec_Aspen) makes its ports of the output scope's controls of the codec: the headphones port 'phpw' where
+ * the device has the property 'jack' (kAudioDevicePropertyJackIsConnected) on its output scope, with the mute control of element 1;
+ * the line-out 'plou' with element 2; the receiver 'prec' with the mute control of element 3; the speaker 'pspk' with element 4 (the
+ * Speaker device is the speaker here: the codec has none) and the headphone accessory 'phac' with element 5. So the codec gets:
+ *   - a stereo 16-bit 48 kHz output, whose samples are consumed as silence (nothing is written to the kernel's sink: the
+ *     earpiece and the headphones have no driver, and the speaker is the Speaker device's);
+ *   - mute controls on the output scope, elements 1 (headphones) and 3 (receiver);
+ *   - an output data source control (receiver 'rcvr', headphones 'hdpn'), whose choice, and the codec's I/O starting and
+ *     stopping, are told to the kernel (ioctl HAKIOS_AUDIO_SET_ROUTE of /dev/hakios-audio: 0 speaker, 1 receiver, 2 headphones),
+ *     which logs the changes; at the codec's stop the route is the speaker again;
+ *   - 'jack' on the output scope: always 0, nothing plugged in.
+ * (The data source IDs are guesses: VirtualAudio has no list of output ones to be read from its code; the line "data source set to"
+ * and the codec lines below say what it actually asks for and sets.)
+ * audio_codec_log=1 (default off; on with audio_routes=1): a line, once for each, for every HasProperty, GetPropertyData and
+ * SetPropertyData VirtualAudio and the HAL make on the codec ("hakios: audio: codec has|get|set ..." with object, selector, scope
+ * and element; set also with the first words of the value), at most CODEC_LOG_LINES of them.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreFoundation/CFPlugInCOM.h>
@@ -166,6 +185,7 @@ enum {
 	kAudioDevicePropertySafetyOffset = 'saft', kAudioDevicePropertyNominalSampleRate = 'nsrt',
 	kAudioDevicePropertyAvailableNominalSampleRates = 'nsr#', kAudioDevicePropertyIsHidden = 'hidn',
 	kAudioDevicePropertyPreferredChannelsForStereo = 'dch2', kAudioDevicePropertyZeroTimeStampPeriod = 'ring',
+	kAudioDevicePropertyJackIsConnected = 'jack',
 	kAudioDevicePropertyBufferFrameSize = 'fsiz', kAudioDevicePropertyBufferFrameSizeRange = 'fsz#',
 	kAudioSelectorControlClassID = 'slct', kAudioDataSourceControlClassID = 'dsrc',
 	kAudioSelectorControlPropertyCurrentItem = 'scci', kAudioSelectorControlPropertyAvailableItems = 'scai',
@@ -180,6 +200,7 @@ enum {
 
 	kAudioServerPlugInIOOperationReadInput = 'read', kAudioServerPlugInIOOperationWriteMix = 'rite',
 
+	kAudioBooleanControlClassID = 'togl', kAudioMuteControlClassID = 'mute', kAudioBooleanControlPropertyValue = 'bcvl',
 	kAudioLevelControlClassID = 'levl', kAudioVolumeControlClassID = 'vlme',
 	kAudioControlPropertyScope = 'cscp', kAudioControlPropertyElement = 'celm',
 	kAudioLevelControlPropertyScalarValue = 'lcsv', kAudioLevelControlPropertyDecibelValue = 'lcdv',
@@ -201,7 +222,12 @@ enum {
 	OBJECT_CODEC, OBJECT_CODEC_INPUT,
 	OBJECT_SPEAKER_VOLUME,          /* the speaker output's volume control */
 	OBJECT_CODEC_SOURCE,            /* the codec input's data source control: its microphones */
-	OBJECT_LAST = OBJECT_CODEC_SOURCE
+	/* audio_routes=1 only (what they are is answered only then, and the codec's output stream exists only then) */
+	OBJECT_CODEC_OUTPUT,            /* the codec's output stream: stereo, consumed as silence */
+	OBJECT_CODEC_MUTE_HP,           /* the output scope's mute control, element 1: VirtualAudio's headphones port ('phpw') */
+	OBJECT_CODEC_MUTE_REC,          /* element 3: the receiver port ('prec') */
+	OBJECT_CODEC_OUTSRC,            /* the codec output's data source control: receiver and headphones */
+	OBJECT_LAST = OBJECT_CODEC_OUTSRC
 };
 
 #define VOLUME_RANGE_DB         48.0    /* from the loudest the kernel allows down to the quietest step above 0 */
@@ -246,6 +272,14 @@ static const UInt32 mic_sources[] = { MIC_SOURCE };
 static const char *const mic_names[] = { "Bottom" };
 #endif
 #define MIC_SOURCES             (sizeof(mic_sources) / sizeof(mic_sources[0]))
+/* audio_routes=1: the codec output's data sources (the kernel's HAKIOS_AUDIO_ROUTE_* less one is the index) */
+#define OUT_RECEIVER            'rcvr'
+#define OUT_HEADPHONES          'hdpn'
+static const UInt32 out_sources[] = { OUT_RECEIVER, OUT_HEADPHONES };
+static const char *const out_names[] = { "Receiver", "Headphones" };
+#define OUT_SOURCES             (sizeof(out_sources) / sizeof(out_sources[0]))
+static UInt32 out_selected = OUT_RECEIVER;
+static UInt32 out_mute[2];              /* the mute controls' values: headphones, receiver */
 static UInt32 mic_selected[MIC_SOURCES] = { MIC_SOURCE };
 static UInt32 mic_selected_count = 1;
 #define CUSTOM_MAX_INPUT_CHANNELS 'MCCs'        /* the codec's custom property: { "MaxInputChannelCount": N } */
@@ -393,6 +427,7 @@ release(__unused void *driver)
 }
 
 static void calls_start(void);
+static bool routes_on(void);
 static bool default_scoped(void);
 static UInt64 call_zts, call_will_do, call_start, call_stop;    /* relaxed atomics */
 
@@ -402,6 +437,15 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	mach_timebase_info_data_t timebase;
 
 	host = the_host;
+	if (routes_on()) {
+		for (unsigned i = 0; i < DEVICES; i++) {
+			if (devices[i].object == OBJECT_CODEC) {
+				devices[i].output = OBJECT_CODEC_OUTPUT;
+				devices[i].output_channels = HAKIOS_AUDIO_CHANNELS;
+			}
+		}
+		say("hakios: audio: audio_routes=1: the codec has a stereo output (silence), receiver and headphone data sources, a jack\n");
+	}
 	mach_timebase_info(&timebase);
 	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / HAKIOS_AUDIO_RATE;
 	sink = open(HAKIOS_AUDIO_DEVICE, O_WRONLY);
@@ -443,6 +487,21 @@ boot_args(void)
 {
 	pthread_once(&boot_args_once, boot_args_read);
 	return boot_args_text;
+}
+
+/* audio_routes=1 (the kernel's sysctl hw.audio.routes: 0 or none = the speaker, the microphones and the actuator alone) */
+static int routes_flag = -1;
+
+static bool
+routes_on(void)
+{
+	if (routes_flag < 0) {
+		int value = 0;
+		size_t size = sizeof(value);
+
+		routes_flag = sysctlbyname("hw.audio.routes", &value, &size, NULL, 0) == 0 && value != 0;
+	}
+	return routes_flag > 0;
 }
 
 static int haptic_trace = -1;    /* haptic_trace=1 in the boot-args: the hops' times, in microseconds of mach time as the kernel's now_us() */
@@ -592,7 +651,7 @@ struct value {
 	bool empty;
 	bool string;                    /* a CFString: whoever is given it gets a reference of their own */
 	union {
-		UInt32 words[4];
+		UInt32 words[8];         /* (LIST: the codec's owned objects are 6 with audio_routes=1; the union is 56 bytes anyway) */
 		Float64 number;
 		Float32 decimal;
 		CFStringRef string;
@@ -698,6 +757,82 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 		}
 		return v;
 	}
+	if (object == OBJECT_CODEC_MUTE_HP || object == OBJECT_CODEC_MUTE_REC) {
+		if (!routes_on()) {
+			return v;
+		}
+		switch (selector) {
+		case kAudioObjectPropertyBaseClass:
+			WORD(kAudioBooleanControlClassID);
+			break;
+		case kAudioObjectPropertyClass:
+			WORD(kAudioMuteControlClassID);
+			break;
+		case kAudioObjectPropertyOwner:
+			WORD(OBJECT_CODEC);
+			break;
+		case kAudioObjectPropertyOwnedObjects:
+			v.empty = true;
+			break;
+		case kAudioControlPropertyScope:
+			WORD(kAudioObjectPropertyScopeOutput);
+			break;
+		case kAudioControlPropertyElement:
+			WORD(object == OBJECT_CODEC_MUTE_HP ? 1 : 3);
+			break;
+		case kAudioBooleanControlPropertyValue:
+			WORD(out_mute[object == OBJECT_CODEC_MUTE_HP ? 0 : 1]);
+			break;
+		}
+		return v;
+	}
+	if (object == OBJECT_CODEC_OUTSRC) {
+		if (!routes_on()) {
+			return v;
+		}
+		switch (selector) {
+		case kAudioObjectPropertyBaseClass:
+			WORD(kAudioSelectorControlClassID);
+			break;
+		case kAudioObjectPropertyClass:
+			WORD(kAudioDataSourceControlClassID);
+			break;
+		case kAudioObjectPropertyOwner:
+			WORD(OBJECT_CODEC);
+			break;
+		case kAudioObjectPropertyOwnedObjects:
+			v.empty = true;
+			break;
+		case kAudioControlPropertyScope:
+			WORD(kAudioObjectPropertyScopeOutput);
+			break;
+		case kAudioControlPropertyElement:
+			WORD(0);
+			break;
+		case kAudioSelectorControlPropertyCurrentItem:
+			WORD(out_selected);
+			break;
+		case kAudioSelectorControlPropertyAvailableItems:
+			for (UInt32 i = 0; i < OUT_SOURCES; i++) {
+				LIST(out_sources[i]);
+			}
+			break;
+		case kAudioSelectorControlPropertyItemName:
+			STRING(CFSTR(""));
+			for (UInt32 i = 0; i < OUT_SOURCES && qualifier_size == sizeof(UInt32) && qualifier != NULL; i++) {
+				if (*(const UInt32 *)qualifier == out_sources[i]) {
+					static CFStringRef names[OUT_SOURCES];
+
+					if (names[i] == NULL) {
+						names[i] = CFStringCreateWithCString(NULL, out_names[i], kCFStringEncodingUTF8);
+					}
+					STRING(names[i]);
+				}
+			}
+			break;
+		}
+		return v;
+	}
 	if (object != OBJECT_PLUGIN && d == NULL) {
 		return v;
 	}
@@ -769,7 +904,9 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			break;
 		case kAudioDevicePropertyDeviceCanBeDefaultDevice:
 		case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
-			WORD(default_scoped() && scope == kAudioObjectPropertyScopeInput ? d->object == OBJECT_CODEC : d->output != 0);
+			/* (the codec's output, with audio_routes=1, is no default: system sound stays with the speaker) */
+			WORD(default_scoped() && scope == kAudioObjectPropertyScopeInput ? d->object == OBJECT_CODEC :
+			    d->output != 0 && d->object != OBJECT_CODEC);
 			break;
 		case kAudioDevicePropertyDeviceIsRunning:
 			WORD(d->running != 0);
@@ -789,6 +926,12 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeOutput) {
 				LIST(OBJECT_CODEC_SOURCE);
 			}
+			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeInput &&
+			    routes_on()) {
+				LIST(OBJECT_CODEC_MUTE_HP);
+				LIST(OBJECT_CODEC_MUTE_REC);
+				LIST(OBJECT_CODEC_OUTSRC);
+			}
 			v.empty = v.size == 0;
 			break;
 		case kAudioObjectPropertyControlList:
@@ -797,6 +940,11 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			}
 			if (d->object == OBJECT_CODEC) {
 				LIST(OBJECT_CODEC_SOURCE);
+				if (routes_on()) {
+					LIST(OBJECT_CODEC_MUTE_HP);
+					LIST(OBJECT_CODEC_MUTE_REC);
+					LIST(OBJECT_CODEC_OUTSRC);
+				}
 			}
 			v.empty = v.size == 0;
 			break;
@@ -846,6 +994,12 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			}
 			break;
 #endif
+		case kAudioDevicePropertyJackIsConnected:
+			/* (VirtualAudio's headphones port: the property is the jack; nothing is ever plugged in) */
+			if (d->object == OBJECT_CODEC && scope == kAudioObjectPropertyScopeOutput && routes_on()) {
+				WORD(0);
+			}
+			break;
 		case kAudioDevicePropertyPreferredChannelsForStereo:
 			v.u.words[0] = 1;
 			v.u.words[1] = 2;
@@ -1113,9 +1267,100 @@ unknown(AudioObjectID object, const AudioObjectPropertyAddress *address)
 	    (int)(c >> 24 & 0xff), (int)(c >> 16 & 0xff), (int)(c >> 8 & 0xff), (int)(c & 0xff), (unsigned)address->mElement);
 }
 
+/*
+ * audio_codec_log=1 or audio_routes=1: every HasProperty, GetPropertyData and SetPropertyData the HAL makes on the codec (its device,
+ * streams and controls), once for each object, selector, scope, element and kind (a set also for each value's first words), as
+ *   hakios: audio: codec get object 9 'ctrl' scope 'glob' element 0: ok, 20 bytes
+ * so that a run's log says which output controls and data sources VirtualAudio probes for the receiver and headphones ports.
+ * At most CODEC_LOG_LINES lines; none of it on the I/O thread, which asks for no property.
+ */
+#define CODEC_LOG_SLOTS         512
+#define CODEC_LOG_LINES         400
+static struct { UInt32 key[7]; } codec_logged[CODEC_LOG_SLOTS];
+static unsigned codec_logged_count, codec_log_lines;
+static pthread_mutex_t codec_log_lock = PTHREAD_MUTEX_INITIALIZER;
+static int codec_log_flag = -1;
+
+static bool
+codec_logging(void)
+{
+	if (codec_log_flag < 0) {
+		const char *args = boot_args();
+
+		codec_log_flag = strstr(args, "audio_codec_log=1") != NULL || routes_on();
+	}
+	return codec_log_flag > 0;
+}
+
+static bool
+codec_object(AudioObjectID object)
+{
+	return object == OBJECT_CODEC || object == OBJECT_CODEC_INPUT || object == OBJECT_CODEC_OUTPUT || object == OBJECT_CODEC_SOURCE ||
+	       object == OBJECT_CODEC_MUTE_HP || object == OBJECT_CODEC_MUTE_REC || object == OBJECT_CODEC_OUTSRC;
+}
+
+/* `kind`: "has", "get" or "set"; `what`: how it went; `data`/`size`: a set's value */
+static void
+codec_log(const char *kind, AudioObjectID object, const AudioObjectPropertyAddress *address, const char *what, const void *data,
+    UInt32 size)
+{
+	UInt32 key[7] = { (UInt32)kind[0], object, 0, 0, 0, 0, 0 };
+	UInt32 words[4] = { 0, 0, 0, 0 };
+	bool told = false, last = false;
+	char line[320];
+	int n;
+
+	if (address == NULL || !codec_object(object) || !codec_logging()) {
+		return;
+	}
+	key[2] = address->mSelector;
+	key[3] = address->mScope;
+	key[4] = address->mElement;
+	if (data != NULL) {
+		memcpy(words, data, size < sizeof(words) ? size : sizeof(words));
+		key[5] = words[0];
+		key[6] = size;
+	}
+	pthread_mutex_lock(&codec_log_lock);
+	for (unsigned i = 0; i < codec_logged_count && !told; i++) {
+		told = memcmp(codec_logged[i].key, key, sizeof(key)) == 0;
+	}
+	if (!told) {
+		if (codec_logged_count < CODEC_LOG_SLOTS && codec_log_lines < CODEC_LOG_LINES) {
+			memcpy(codec_logged[codec_logged_count++].key, key, sizeof(key));
+			last = ++codec_log_lines == CODEC_LOG_LINES;
+		} else {
+			told = true;
+		}
+	}
+	pthread_mutex_unlock(&codec_log_lock);
+	if (told) {
+		return;
+	}
+	n = snprintf(line, sizeof(line), "hakios: audio: codec %s object %u '%c%c%c%c' scope '%c%c%c%c' element %u: %s", kind,
+	    (unsigned)object, (int)(address->mSelector >> 24 & 0xff), (int)(address->mSelector >> 16 & 0xff),
+	    (int)(address->mSelector >> 8 & 0xff), (int)(address->mSelector & 0xff), (int)(address->mScope >> 24 & 0xff),
+	    (int)(address->mScope >> 16 & 0xff), (int)(address->mScope >> 8 & 0xff), (int)(address->mScope & 0xff),
+	    (unsigned)address->mElement, what);
+	if (n > 0 && n < (int)sizeof(line) && data != NULL) {
+		n += snprintf(line + n, sizeof(line) - (size_t)n, ", %u bytes: %#x %#x %#x %#x", (unsigned)size, (unsigned)words[0],
+		    (unsigned)words[1], (unsigned)words[2], (unsigned)words[3]);
+	}
+	if (n > 0 && n < (int)sizeof(line)) {
+		n += snprintf(line + n, sizeof(line) - (size_t)n, "%s\n", last ? " (the codec lines stop here)" : "");
+	}
+	if (n > (int)sizeof(line) - 1) {
+		n = (int)sizeof(line) - 1;
+		line[n - 1] = '\n';
+	}
+	if (n > 0) {
+		(void)write(2, line, (size_t)n);      /* (not say(): its buffer is shorter than this line) */
+	}
+}
+
+/* (the HAL's calls log; this plug-in's own, from the other property calls, do not) */
 static Boolean
-has_property(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused pid_t client,
-    const AudioObjectPropertyAddress *address)
+has_property_quiet(AudioObjectID object, const AudioObjectPropertyAddress *address)
 {
 	struct value v;
 
@@ -1130,21 +1375,35 @@ has_property(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, _
 	return v.size != 0 || v.empty;
 }
 
+static Boolean
+has_property(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused pid_t client,
+    const AudioObjectPropertyAddress *address)
+{
+	Boolean has = has_property_quiet(object, address);
+
+	if (address != NULL) {
+		codec_log("has", object, address, has ? "yes" : "no", NULL, 0);
+	}
+	return has;
+}
+
 static OSStatus
-is_property_settable(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,
+is_property_settable(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused pid_t client,
     const AudioObjectPropertyAddress *address, Boolean *settable)
 {
 	const struct device *d = device_of(object);
 
-	if (address == NULL || settable == NULL || !has_property(driver, object, client, address)) {
+	if (address == NULL || settable == NULL || !has_property_quiet(object, address)) {
 		return kAudioHardwareUnknownPropertyError;
 	}
 	/* the rate and the formats can be "set", to the ones there are; the volume can be set */
 	if (object == OBJECT_SPEAKER_VOLUME) {
 		*settable = address->mSelector == kAudioLevelControlPropertyScalarValue ||
 		    address->mSelector == kAudioLevelControlPropertyDecibelValue;
-	} else if (object == OBJECT_CODEC_SOURCE) {
+	} else if (object == OBJECT_CODEC_SOURCE || object == OBJECT_CODEC_OUTSRC) {
 		*settable = address->mSelector == kAudioSelectorControlPropertyCurrentItem;
+	} else if (object == OBJECT_CODEC_MUTE_HP || object == OBJECT_CODEC_MUTE_REC) {
+		*settable = address->mSelector == kAudioBooleanControlPropertyValue;
 	} else if (object == OBJECT_PLUGIN) {
 		*settable = false;
 	} else if (object == d->object) {
@@ -1157,10 +1416,10 @@ is_property_settable(AudioServerPlugInDriverRef driver, AudioObjectID object, pi
 }
 
 static OSStatus
-get_property_data_size(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,
+get_property_data_size(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused pid_t client,
     const AudioObjectPropertyAddress *address, UInt32 qualifier_size, const void *qualifier, UInt32 *size)
 {
-	if (address == NULL || size == NULL || !has_property(driver, object, client, address)) {
+	if (address == NULL || size == NULL || !has_property_quiet(object, address)) {
 		return object < OBJECT_PLUGIN || object > OBJECT_LAST ? kAudioHardwareBadObjectError : kAudioHardwareUnknownPropertyError;
 	}
 	call_note(object, address, CALL_SIZE);
@@ -1169,13 +1428,13 @@ get_property_data_size(AudioServerPlugInDriverRef driver, AudioObjectID object, 
 }
 
 static OSStatus
-get_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,
+get_property_data_inner(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused pid_t client,
     const AudioObjectPropertyAddress *address, UInt32 qualifier_size, const void *qualifier, UInt32 room, UInt32 *size,
     void *data)
 {
 	struct value v;
 
-	if (address == NULL || size == NULL || data == NULL || !has_property(driver, object, client, address)) {
+	if (address == NULL || size == NULL || data == NULL || !has_property_quiet(object, address)) {
 		return object < OBJECT_PLUGIN || object > OBJECT_LAST ? kAudioHardwareBadObjectError : kAudioHardwareUnknownPropertyError;
 	}
 	if (object == OBJECT_SPEAKER_VOLUME && (address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ||
@@ -1209,8 +1468,10 @@ get_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 	return 0;
 }
 
+static void route_data_source_changed(void);
+
 static OSStatus
-set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,
+set_property_data_inner(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,
     const AudioObjectPropertyAddress *address, __unused UInt32 qualifier_size, __unused const void *qualifier, UInt32 size,
     const void *data)
 {
@@ -1275,6 +1536,44 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		}
 		return 0;
 	}
+	if (object == OBJECT_CODEC_MUTE_HP || object == OBJECT_CODEC_MUTE_REC) {
+		AudioObjectPropertyAddress changed = { kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, 0 };
+
+		if (size != sizeof(UInt32)) {
+			return kAudioHardwareBadPropertySizeError;
+		}
+		pthread_mutex_lock(&lock);
+		out_mute[object == OBJECT_CODEC_MUTE_HP ? 0 : 1] = *(const UInt32 *)data != 0;
+		pthread_mutex_unlock(&lock);
+		if (host != NULL) {
+			host->PropertiesChanged(host, object, 1, &changed);
+		}
+		return 0;
+	}
+	if (object == OBJECT_CODEC_OUTSRC) {
+		/* the receiver or the headphones (VirtualAudio sets the one of its port); anything else is refused */
+		const UInt32 *items = data;
+		AudioObjectPropertyAddress changed = { kAudioSelectorControlPropertyCurrentItem, kAudioObjectPropertyScopeGlobal, 0 };
+		bool known = false;
+
+		if (size == 0 || size % sizeof(UInt32) != 0 || size > sizeof(UInt32) * OUT_SOURCES) {
+			return kAudioHardwareBadPropertySizeError;
+		}
+		for (UInt32 j = 0; j < OUT_SOURCES; j++) {
+			known = known || items[0] == out_sources[j];
+		}
+		if (!known) {
+			return kAudioHardwareIllegalOperationError;
+		}
+		pthread_mutex_lock(&lock);
+		out_selected = items[0];
+		pthread_mutex_unlock(&lock);
+		if (host != NULL) {
+			host->PropertiesChanged(host, OBJECT_CODEC_OUTSRC, 1, &changed);
+		}
+		route_data_source_changed();
+		return 0;
+	}
 	if (address->mSelector == kAudioStreamPropertyIsActive) {
 		if (size != sizeof(UInt32)) {
 			return kAudioHardwareBadPropertySizeError;
@@ -1297,6 +1596,47 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		       wanted->mChannelsPerFrame == format.mChannelsPerFrame && wanted->mBitsPerChannel == format.mBitsPerChannel &&
 		       (wanted->mFormatFlags & kAudioFormatFlagIsSignedInteger) ? 0 : kAudioDeviceUnsupportedFormatError;
 	}
+}
+
+static OSStatus
+get_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,
+    const AudioObjectPropertyAddress *address, UInt32 qualifier_size, const void *qualifier, UInt32 room, UInt32 *size,
+    void *data)
+{
+	OSStatus status = get_property_data_inner(driver, object, client, address, qualifier_size, qualifier, room, size, data);
+
+	if (address != NULL && codec_object(object) && codec_logging()) {
+		char what[48];
+
+		if (status == 0) {
+			snprintf(what, sizeof(what), "ok, %u bytes", size != NULL ? (unsigned)*size : 0u);
+		} else {
+			snprintf(what, sizeof(what), "error '%c%c%c%c'", (int)(status >> 24 & 0xff), (int)(status >> 16 & 0xff),
+			    (int)(status >> 8 & 0xff), (int)(status & 0xff));
+		}
+		codec_log("get", object, address, what, NULL, 0);
+	}
+	return status;
+}
+
+static OSStatus
+set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,
+    const AudioObjectPropertyAddress *address, UInt32 qualifier_size, const void *qualifier, UInt32 size, const void *data)
+{
+	OSStatus status = set_property_data_inner(driver, object, client, address, qualifier_size, qualifier, size, data);
+
+	if (address != NULL && data != NULL && codec_object(object) && codec_logging()) {
+		char what[48];
+
+		if (status == 0) {
+			snprintf(what, sizeof(what), "ok");
+		} else {
+			snprintf(what, sizeof(what), "error '%c%c%c%c'", (int)(status >> 24 & 0xff), (int)(status >> 16 & 0xff),
+			    (int)(status >> 8 & 0xff), (int)(status & 0xff));
+		}
+		codec_log("set", object, address, what, data, size);
+	}
+	return status;
 }
 
 /*
@@ -1568,6 +1908,71 @@ io_told(struct device *d, bool started, UInt32 client)
 	pthread_mutex_unlock(&report_lock);
 }
 
+/*
+ * audio_routes=1: where the codec's output goes, told to the kernel (HAKIOS_AUDIO_SET_ROUTE): the data source chosen while the codec's
+ * I/O runs, the speaker again when it stops. (The codec's I/O is one for its input and output: the microphone's start counts, as
+ * the route then matters to nothing -- the output is silence whatever it is.) The kernel logs the changes; this says why, and
+ * what the kernel answered. Not the I/O thread's: StartIO, StopIO and property sets.
+ */
+static pthread_mutex_t route_lock = PTHREAD_MUTEX_INITIALIZER;
+static int route_sent = -1;
+
+static void
+route_to_kernel(uint32_t route, const char *why)
+{
+	if (!routes_on()) {
+		return;
+	}
+	pthread_mutex_lock(&route_lock);
+	if ((int)route != route_sent) {
+		if (sink < 0 || ioctl(sink, HAKIOS_AUDIO_SET_ROUTE, &route) < 0) {
+			say("hakios: audio: route %s (%s): the kernel refused it (%s)\n", route == HAKIOS_AUDIO_ROUTE_SPEAKER ? "speaker" :
+			    route == HAKIOS_AUDIO_ROUTE_RECEIVER ? "receiver" : "headphones", why, sink < 0 ? "no /dev/hakios-audio" : strerror(errno));
+		} else {
+			route_sent = (int)route;
+			say("hakios: audio: route %s (%s)\n", route == HAKIOS_AUDIO_ROUTE_SPEAKER ? "speaker" :
+			    route == HAKIOS_AUDIO_ROUTE_RECEIVER ? "receiver" : "headphones", why);
+		}
+	}
+	pthread_mutex_unlock(&route_lock);
+}
+
+static uint32_t
+route_selected(void)
+{
+	pthread_mutex_lock(&lock);
+	uint32_t route = out_selected == OUT_HEADPHONES ? HAKIOS_AUDIO_ROUTE_HEADPHONES : HAKIOS_AUDIO_ROUTE_RECEIVER;
+
+	pthread_mutex_unlock(&lock);
+	return route;
+}
+
+/* VirtualAudio has set the output data source (with no lock held): the kernel is told if the codec runs, else at its start */
+static void
+route_data_source_changed(void)
+{
+	bool running;
+	uint32_t route;
+
+	/* (io_lock: one at a time with StartIO and StopIO, so that a stop's "speaker" is never followed by this one's route) */
+	pthread_mutex_lock(&io_lock);
+	route = route_selected();
+	pthread_mutex_lock(&lock);
+	running = false;
+	for (unsigned i = 0; i < DEVICES; i++) {
+		running = running || (devices[i].object == OBJECT_CODEC && devices[i].running != 0);
+	}
+	pthread_mutex_unlock(&lock);
+	say("hakios: audio: data source set to '%s' (%s)\n", route == HAKIOS_AUDIO_ROUTE_HEADPHONES ? "hdpn" : "rcvr",
+	    running ? "the codec runs: told to the kernel" : "the codec is idle: told to the kernel when it starts");
+	if (running) {
+		route_to_kernel(route, "data source set");
+	}
+	pthread_mutex_unlock(&io_lock);
+}
+
+static UInt64 codec_out_frames;         /* the codec output's frames consumed as silence (relaxed atomics) */
+
 static OSStatus
 start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, UInt32 client)
 {
@@ -1600,6 +2005,10 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, UInt3
 		}
 		if (d->object == OBJECT_CODEC) {
 			codec_open();
+			if (routes_on()) {
+				__atomic_store_n(&codec_out_frames, 0, __ATOMIC_RELAXED);
+				route_to_kernel(route_selected(), "codec I/O starts");
+			}
 		}
 	}
 	pthread_mutex_unlock(&io_lock);
@@ -1624,6 +2033,13 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, UInt32
 		io_told(d, false, client);
 		if (d->object == OBJECT_CODEC) {
 			codec_close();
+			if (routes_on()) {
+				UInt64 frames = __atomic_load_n(&codec_out_frames, __ATOMIC_RELAXED);
+
+				say("hakios: audio: the codec output consumed %llu.%02llu s as silence\n", frames / HAKIOS_AUDIO_RATE,
+				    frames % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE);
+				route_to_kernel(HAKIOS_AUDIO_ROUTE_SPEAKER, "codec I/O stops");
+			}
 		} else if (d->object == OBJECT_ACTUATOR) {
 			haptic_stopped();
 		} else if (d->output != 0) {
@@ -1808,6 +2224,9 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 	} else if (operation == kAudioServerPlugInIOOperationReadInput) {
 		/* the speaker's and Hawking's inputs: silence */
 		memset(buffer, 0, (size_t)frames * 2 * d->input_channels);
+	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_CODEC_OUTPUT) {
+		/* the codec's output (audio_routes=1): consumed as silence; nothing of it goes to the kernel's sink */
+		(void)__atomic_fetch_add(&codec_out_frames, frames, __ATOMIC_RELAXED);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_ACTUATOR_OUTPUT) {
 		actuator_write(buffer, frames, cycle);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {

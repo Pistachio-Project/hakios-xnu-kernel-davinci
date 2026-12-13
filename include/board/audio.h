@@ -39,6 +39,18 @@ struct hakios_audio_volume {
 _Static_assert(sizeof(struct hakios_audio_volume) == 8, "the volume is 8 bytes (the ioctl's number carries the size)");
 #define HAKIOS_AUDIO_SET_VOLUME _IOW('r', 1, struct hakios_audio_volume)
 
+/*
+ * ioctl(HAKIOS_AUDIO_SET_ROUTE), boot-arg audio_routes=1 only (ENOTTY otherwise): where Darwin's audio server has routed the
+ * Codec device's output (the receiver and the headphones: the plug-in's output data source control, and the Codec output's I/O
+ * starting and stopping). Only the kernel's record of it so far: it is logged on every change, and while it is not
+ * HAKIOS_AUDIO_ROUTE_SPEAKER nothing of the Codec output goes to the speakers' sink (the plug-in writes none of it; the
+ * Speaker device's own writes are not touched). The argument is a uint32_t, EINVAL past HAKIOS_AUDIO_ROUTE_HEADPHONES.
+ */
+#define HAKIOS_AUDIO_ROUTE_SPEAKER      0
+#define HAKIOS_AUDIO_ROUTE_RECEIVER     1
+#define HAKIOS_AUDIO_ROUTE_HEADPHONES   2
+#define HAKIOS_AUDIO_SET_ROUTE _IOW('r', 2, uint32_t)
+
 #ifdef KERNEL
 #include <stdbool.h>
 
@@ -51,6 +63,8 @@ typedef uint32_t (*hakios_audio_sink_t)(const int16_t *frames, uint32_t count);
 void hakios_audio_set_sink(const char *name, hakios_audio_sink_t sink);
 /* The volume Darwin has set last (HAKIOS_AUDIO_SET_VOLUME): false if it has set none; *generation counts the settings. */
 bool hakios_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
+/* The route Darwin has set last (HAKIOS_AUDIO_SET_ROUTE): HAKIOS_AUDIO_ROUTE_SPEAKER until it sets one (audio_routes=1 only). */
+uint32_t hakios_audio_route(void);
 void hakios_audio_init(void);
 void hakios_virtio_sound_init(void);   /* boot-arg virtio_sound=1: QEMU's virtio sound device */
 void hakios_speaker_init(void);        /* boot-arg speaker_probe=N: a look at the phone's speaker amplifiers */
