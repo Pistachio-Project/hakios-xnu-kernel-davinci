@@ -77,6 +77,7 @@ global surfaces.
 | `bsd/dev/board/battery.c` | The battery as the UEFI's charger drivers report it to the loader. | `battery-uefi` / `battery=1` | any phone whose loader provides it |
 | `bsd/dev/board/battery_pmic.c` | The battery and the charger read live from the PMIC (QGauge and SMB5), given to the same power source in place of the loader's snapshot, which never changes after boot; read only; falls back to the snapshot. | `qgauge { }`, `charger { }` / `battery_native=1` | data (the board file's `qgauge { }`, `charger { }`, `rtc { }`); the cell's profile is the Mi 9T's (`battery_profile_davinci.h`) |
 | `bsd/dev/board/cputop.c` | Which processes use the CPU (`cputop=S`). | — | any |
+| `bsd/dev/board/sleep_stats.c` | The SoC's sleep counters (AOP aosd/cxsd, the other processors' sleep records), read only, logged while dark (`sleep_stats=0` turns it off). | — / `sleep_stats=` | SM7150 addresses (AOP message RAM, SMEM item numbers) |
 
 The frequency table of a group is read as Linux's `qcom-cpufreq-hw.c` reads it for the source and the multiplier, up
 to the row it repeats, in either of its layouts (`drivers/board/cpufreq_hw.h`: EPSS's, and the OSM's with its rows 32

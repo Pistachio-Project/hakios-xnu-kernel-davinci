@@ -90,7 +90,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,67 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,68 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
@@ -109,6 +109,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/sm7150_wlan_util.c	standard
 +bsd/dev/board/sm7150_mpss.c	standard
 +bsd/dev/board/cputop.c	standard
++bsd/dev/board/sleep_stats.c	standard
 +bsd/dev/board/buttons.c	standard
 +bsd/dev/board/rtc.c	standard
 +bsd/dev/board/battery.c	standard
@@ -158,7 +159,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/libkern/crc32.c			standard
  bsd/libkern/random.c			standard
-@@ -155,6 +215,52 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +216,52 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs

@@ -510,6 +510,7 @@ static uint32_t gGPUFairMs;
 static uint32_t gGPUPrioMs = 30;
 static uint64_t gGPUPrioWaits, gGPUPrioWaited;
 extern "C" void hakios_cputop_start(void);
+extern "C" void hakios_sleep_stats_start(void);
 static uint64_t gGPUFairWaits, gGPUFairWaited;  /* submissions that waited so, and for how long together (absolute time) */
 static TUNABLE(uint32_t, gGPUClientSnapshot, "gpu_client_snapshot", 1);
 static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been refused out loud once */
@@ -983,6 +984,7 @@ HakiosGPUStart(void)
 	(void)PE_parse_boot_argn("gpu_prio", &gGPUPrioMs, sizeof(gGPUPrioMs));
 	(void)PE_parse_boot_argn("gpu_busywait", &gBusyWaitOn, sizeof(gBusyWaitOn));
 	gGPUPrioMs = MIN(gGPUPrioMs, 200u);
+	hakios_sleep_stats_start();                    /* (boot-arg sleep_stats=0: off; bsd/dev/board/sleep_stats.c) */
 	hakios_cputop_start();                         /* (boot-arg cputop=S: who the CPUs work for; bsd/dev/board/cputop.c) */
 	gGPUFairMs = MIN(gGPUFairMs, 500u);             /* (a wait of a second is taken for a GPU that has stopped: gpuWait) */
 	gGPULock = IOLockAlloc();
