@@ -73,6 +73,8 @@ a comment beside it in the code. This page is the map.
   - `rd=md0` hidden from `kern.bootargs` (launchd takes it for the restore environment);
   - `security.mac.lockdown_mode_state_public`;
   - the longer `posix_spawnattr` of Darwin 27.
+- Kernel events (`kev_post_msg`) may be as big as one mbuf cluster (2 KB), not one mbuf: Darwin 27's wifid
+  takes the end of a join from a 580-byte `APPLE80211_M_ASSOC_DONE`, which upstream refuses (EMSGSIZE).
 - Diagnostics: `systrace=`, `trace_sysctl=1`, and who killed a process and why, in the loader's log.
 
 ## 0007-vfs: file systems

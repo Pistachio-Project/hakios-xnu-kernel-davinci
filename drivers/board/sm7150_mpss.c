@@ -5524,6 +5524,7 @@ ew_a80211_event(uint32_t code, const void *payload, size_t plen)
 {
 	struct kev_msg km;
 	char name[16] = "en0";
+	int rc;
 
 	memset(&km, 0, sizeof(km));
 	km.vendor_code = 1;
@@ -5532,8 +5533,18 @@ ew_a80211_event(uint32_t code, const void *payload, size_t plen)
 	km.event_code = code;
 	km.dv[0].data_length = sizeof(name);
 	km.dv[0].data_ptr = name;
+	if (plen != 0) {                                /* (the payload after the name, as a second piece: Darwin 27's is 540 bytes) */
+		km.dv[1].data_length = (uint32_t)plen;
+		km.dv[1].data_ptr = __DECONST(void *, payload);
+	}
+	rc = kev_post_msg(&km);
 	if (code == 2 || code == 3 || code == 4 || code == 9) {
-		/* always on: the events wifid's join waits for (a handful per join), with the time and, where there is one, the outcome */
+		/*
+		 * always on: the events wifid's join waits for (a handful per join), with the time, where there is one the
+		 * outcome, and what the kernel answered. A message bigger than an mbuf was refused (EMSGSIZE) before the
+		 * cluster change of kernel/patches/0006 (kev_post_msg): event 9 never reached wifid, the join never
+		 * completed there, and this line said "posted" because the answer was not looked at.
+		 */
 		static unsigned said;
 
 		if (said++ < 300) {
@@ -5542,16 +5553,16 @@ ew_a80211_event(uint32_t code, const void *payload, size_t plen)
 			if (payload != NULL) {
 				memcpy(w, payload, MIN(plen, sizeof(w)));
 			}
-			hakios_say("wifi-join: t=%llu ms: event %u posted to wifid (%zu bytes%s%u)\n", nt_us() / 1000, code, plen,
-			    code == 4 ? ", link down " : code == 9 && plen >= 0x218 ? ", result " : ", first word ",
-			    code == 9 && plen >= 0x218 ? ((const uint32_t *)payload)[0x214 / 4] : w[0]);
+			if (rc != 0) {
+				hakios_say("wifi-join: t=%llu ms: event %u NOT delivered to wifid (%zu bytes): the kernel refused it, error %d\n",
+				    nt_us() / 1000, code, plen, rc);
+			} else {
+				hakios_say("wifi-join: t=%llu ms: event %u posted to wifid (%zu bytes%s%u, kernel answered 0)\n", nt_us() / 1000, code,
+				    plen, code == 4 ? ", link down " : code == 9 && plen >= 0x218 ? ", result " : ", first word ",
+				    code == 9 && plen >= 0x218 ? ((const uint32_t *)payload)[0x214 / 4] : w[0]);
+			}
 		}
 	}
-	if (plen != 0) {                                /* (the payload after the name, as a second piece: Darwin 27's is 540 bytes) */
-		km.dv[1].data_length = (uint32_t)plen;
-		km.dv[1].data_ptr = __DECONST(void *, payload);
-	}
-	(void)kev_post_msg(&km);
 }
 
 /*
@@ -5993,9 +6004,15 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 		}
 		break;
 	}
-	case 14: {                                              /* PHY_MODE: {version, supported modes, active mode}: 11a 1, 11b 2, 11g 4, 11n 8 */
-		/* 11ac as the next bit (0x10): not checked against an iOS header */
-		uint32_t out[3] = { 1, 0x1f, up ? (jn.mhz > 5000 ? 0x9u : 0xcu) | (jn.plan.vht ? 0x10u : 0u) : 0 };
+	case 14: {
+		/*
+		 * PHY_MODE: {version, supported modes, active mode}, Apple's APPLE80211_MODE_* bits: auto 0x1, 11a 0x2,
+		 * 11b 0x4, 11g 0x8, 11n 0x10, 11ac 0x80, 11ax 0x100; the active mode is the one mode in use (Settings shows
+		 * Wi-Fi 4/5/6 from it). Was a mask of our own numbering, read as 11n: a VHT80 link showed as Wi-Fi 4
+		 * (davinci 2026-12-13, a Wi-Fi 6 router).
+		 */
+		uint32_t act = jn.plan.vht ? 0x80u : jn.plan.mode >= WPM_11NA_HT20 ? 0x10u : jn.mhz > 5000 ? 0x2u : 0x8u;
+		uint32_t out[3] = { 1, 0x9fu, up ? act : 0 };
 
 		if (!set) {
 			err = ew_a80211_out(rq, out, sizeof(out));
