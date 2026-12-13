@@ -247,6 +247,17 @@ off(void)
 	return sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "wallpaper_raster=0") != NULL;
 }
 
+/* wallpaper_poll=0: the look at the layers stops after its first minute (a wallpaper that changes later is left as it is);
+ * default (off): every fifth second as before. */
+static BOOL
+poll_stops(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+
+	return sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "wallpaper_poll=0") != NULL;
+}
+
 __attribute__((constructor)) static void
 start(void)
 {
@@ -256,11 +267,12 @@ start(void)
 	}
 	static dispatch_source_t timer;
 	static unsigned ticks;
+	const BOOL stops = poll_stops();
 	timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
 	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 10);
 	dispatch_source_set_event_handler(timer, ^{
 		/* (every second for a minute, then every fifth) */
-		if (++ticks <= 60 || ticks % 5 == 0) look();
+		if (++ticks <= 60 || (ticks % 5 == 0 && !stops)) look();
 	});
 	dispatch_resume(timer);
 }

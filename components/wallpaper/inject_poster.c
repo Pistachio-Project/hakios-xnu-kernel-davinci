@@ -241,6 +241,40 @@ software_metal(void)
 	return boot_arg("rwa_software=1");
 }
 
+/*
+ * does metal_procs=... name the hero's process, MercuryPosterExtension (its scene needs the device there)? The Metal
+ * driver (rw_metal_wanted_here) and the plug-in (hm_shown) compare whole comma-separated names with getprogname(), so
+ * this does too: "MercuryPoster" alone gives that process no device, and the hero would be black.
+ */
+static bool
+mercury_has_metal(void)
+{
+	static const char name[] = "MercuryPosterExtension";
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	const char *at;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 || (at = strstr(args, "metal_procs=")) == NULL) {
+		return false;
+	}
+	at += strlen("metal_procs=");
+	if (*at == '"') {
+		at++;
+	}
+	while (*at != '\0' && *at != ' ' && *at != '"') {
+		size_t n = strcspn(at, ", \"");
+
+		if (n == sizeof(name) - 1 && strncmp(at, name, n) == 0) {
+			return true;
+		}
+		at += n;
+		if (*at == ',') {
+			at++;
+		}
+	}
+	return false;
+}
+
 /* the classes FrontBoard makes a watchdog's delegate, looked at first: asking the runtime for every class
  * realizes all of them, tens of thousands, which under the emulator is time of its own */
 static const char *const watchdog_delegates[] = {
@@ -644,11 +678,19 @@ poster_init(void)
 		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), later, NULL, watchdogs_off_later);
 	}
 
-	/* boot-arg poster_hero=1: the hero poster as on an iPhone (Mercury, drawn with Metal: give MercuryPoster the device with
-	 * metal_procs). It is chosen only when the lock screen is set up for the first time (a new /private/var). */
-	if (boot_arg("poster_hero=1")) {
-		say("hakios: PosterBoard: poster_hero=1, the hero poster left as iOS chooses it\n");
+	/*
+	 * boot-arg poster_hero=1: the hero poster as on an iPhone (Mercury, drawn with Metal), when the boot-args give
+	 * its process the device (metal_procs=...,MercuryPosterExtension); without that it would be black, so the collections
+	 * poster stays and this says so. poster_hero=2: the hero poster whatever metal_procs says. Default off (the collections
+	 * poster). It is chosen only when the lock screen is set up for the first time (a new /private/var: with var_store=1
+	 * the last boot's poster comes back, so the first boot with or without the hero wants var_store=new).
+	 */
+	if (boot_arg("poster_hero=2") || (boot_arg("poster_hero=1") && mercury_has_metal())) {
+		say("hakios: PosterBoard: poster_hero, the hero poster left as iOS chooses it\n");
 		return;
+	}
+	if (boot_arg("poster_hero=1")) {
+		say("hakios: PosterBoard: poster_hero=1 but metal_procs does not name MercuryPosterExtension; the collections poster stays\n");
 	}
 
 	Method initial = method_of("PBFInitialPosterHelper", true, "initialPosterConfigurationsWithModelCoordinatorProvider:role:", "@@:@@");
