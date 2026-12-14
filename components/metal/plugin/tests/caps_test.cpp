@@ -83,7 +83,7 @@ TEST(caps_selector_defaults_are_adreno_answers) {
     CHECK_EQ(v.value[hm_caps_sel_supportsTileShaders], 0L);
     CHECK_EQ(v.value[hm_caps_sel_supportsRasterOrderGroups], 0L);
     CHECK_EQ(v.value[hm_caps_sel_areRasterOrderGroupsSupported], 0L);
-    CHECK_EQ(v.value[hm_caps_sel_supportsMemorylessRenderTargets], 0L);
+    CHECK_EQ(v.value[hm_caps_sel_supportsMemorylessRenderTargets], 1L);   // YES: not loaded or stored
     CHECK_EQ(v.value[hm_caps_sel_supportsLossyCompression], 0L);
     CHECK_EQ(v.value[hm_caps_sel_supportsExtendedXR10Formats], 0L);
     CHECK_EQ(v.value[hm_caps_sel_supportsRaytracing], 0L);

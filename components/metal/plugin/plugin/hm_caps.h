@@ -112,8 +112,12 @@ hm_caps_family_listed(const struct hm_caps_deny *deny, unsigned long family)
  * when metal_caps_set= does not name the selector: a number, or HM_CAPS_BASE for "what Apple's _MTLDevice answers". The
  * principle is YES only for a path that suits Adreno 618; the rest is NO.
  *
- *   tile shaders, raster order groups, memoryless targets, lossy compression: this driver has no GMEM tile work, no ROG,
- *   no transient attachment, and UBWC is lossless. Extended XR10 moves CoreAnimation from format 550 to 552 (8 B/px).
+ *   tile shaders, raster order groups, lossy compression: this driver has no tile-shader GMEM work, no ROG, and UBWC is
+ *   lossless. Memoryless targets: YES (what Apple's base answered before this table): CoreAnimation's main-pass
+ *   intermediates (RGBA16Float, R32Float) are then memoryless, and the driver neither loads nor stores them (no DRAM
+ *   traffic for the attachment; QuartzCore new_metal_context drops the memoryless request when this is NO).
+ *   iosurfaceReadOnlyTextureAlignmentBytes: QuartzCore raises its IOSurface row alignment to it (_CADeviceSetMinimumAlignment);
+ *   Apple's answer by default, 64 to A/B (the driver copies an IOSurface whose rows are not 64-byte multiples). Extended XR10 moves CoreAnimation from format 550 to 552 (8 B/px).
  *   Argument buffers: tier 1 at most (0; tier 2 is not served, gpuResourceID is 0). Ray tracing, function pointers and
  *   dynamic libraries: NO. supportsCorrectTextureUsageBits: no Apple method exists; the device
  *   gains it only when metal_caps_set names it (default 0 = not added). Most NOs here were already NO through Apple's nil
@@ -135,10 +139,11 @@ hm_caps_family_listed(const struct hm_caps_deny *deny, unsigned long family)
 	X(supportsTileShaders, 0)					\
 	X(supportsRasterOrderGroups, 0)					\
 	X(areRasterOrderGroupsSupported, 0)				\
-	X(supportsMemorylessRenderTargets, 0)				\
+	X(supportsMemorylessRenderTargets, 1)				\
 	X(supportsLossyCompression, 0)					\
 	X(supportsExtendedXR10Formats, 0)				\
-	X(supportsCorrectTextureUsageBits, 0)
+	X(supportsCorrectTextureUsageBits, 0)			\
+	X(iosurfaceReadOnlyTextureAlignmentBytes, HM_CAPS_BASE)
 
 enum hm_caps_selector {
 #define X(name, value) hm_caps_sel_##name,

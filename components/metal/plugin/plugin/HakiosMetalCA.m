@@ -646,6 +646,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (BOOL)supportsPullModelInterpolation;
 - (BOOL)supportsShaderBarycentricCoordinates;
 - (BOOL)supportsTileShaders;
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes;
 /* private to _MTLDevice (the symbols are in the iOS 27 cache; the SDK has only the argument buffers, ray tracing and
  * function pointer ones above): the fixed answers of hm_caps.h HM_CAPS_SELECTORS */
 - (BOOL)supportsRaytracingFromRender;
@@ -4346,21 +4347,6 @@ hm_boot_arg_uint(const char *name)
 	return (unsigned)strtoul(at + strlen(name), NULL, 0);
 }
 
-/* NAME's number when it starts the boot line or follows a space (so "xr10=" does not match "myxr10="); the first such one wins, 0 when absent */
-static unsigned
-hm_boot_arg_uint_word(const char *name)
-{
-	char args[1024] = "";
-	size_t size = sizeof(args) - 1;
-	const char *at;
-
-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) return 0;
-	for (at = strstr(args, name); at != NULL; at = strstr(at + 1, name)) {
-		if (at == args || at[-1] == ' ') return (unsigned)strtoul(at + strlen(name), NULL, 0);
-	}
-	return 0;
-}
-
 /*
  * Whether DIR may hold this process's compiled stages: made 0700 when missing, and taken only when it is a directory
  * (not a link) of this process's user. The stages in it are machine code the GPU runs in the window server and loaded
@@ -4687,10 +4673,15 @@ hm_own_cache_dir(const char *dir)
 	 * The chip id is asked of the kernel (hakios-metal reads it off the GPU's parameters), not written down. */
 	_name = [[NSString alloc] initWithFormat:@"Adreno (hakios-metal, chip %#llx)", (unsigned long long)hakios_metal_gpu_id(_gpu)];
 	{
-		/* boot-arg xr10=1 (short: the boot line is full; off by default): 554 and 550 stored in 4 bytes a pixel, see texture.cpp kXr10Rows.
-		 * The texture still reports the pixelFormat asked: hakios_metal_texture_format is the asked format, only the storage changes. */
-		const unsigned xr10 = hm_boot_arg_uint_word("xr10=");
+		/* boot-arg xr10= (short: the boot line is full; default 1, xr10=0 turns it off): 554 and 550 stored in 4 bytes a pixel, see
+		 * texture.cpp kXr10Rows. Half the memory traffic of CoreAnimation's wide-colour surfaces; ui_bench 2026-12-15: GPU time
+		 * 18.9/19.5 s with it against 21.5 s without, fps the same. The texture still reports the pixelFormat asked:
+		 * hakios_metal_texture_format is the asked format, only the storage changes. */
+		char xr10_arg[16];
+		unsigned xr10 = 1;
 
+		hm_boot_arg("xr10=", xr10_arg, sizeof(xr10_arg));
+		if (xr10_arg[0] != '\0') xr10 = (unsigned)strtoul(xr10_arg, NULL, 0);
 		hakios_metal_set_xr10(xr10 == 1);   /* latched by the first device: a later one cannot flip the formats of textures that exist */
 		if (xr10 == 1) hm_print("xr10=1: BGR10_XR as RGB10A2Unorm, RGB10A8_2P_XR10 as RGBA8Unorm (values clamp to 0..1)\n");
 		else if (xr10 != 0) hm_print("xr10=%u ignored (only xr10=1 enables it)\n", xr10);
@@ -5034,6 +5025,7 @@ HM_CAPS_PLAIN(BOOL, areRasterOrderGroupsSupported)
 HM_CAPS_PLAIN(BOOL, supportsMemorylessRenderTargets)
 HM_CAPS_PLAIN(BOOL, supportsLossyCompression)
 HM_CAPS_PLAIN(BOOL, supportsExtendedXR10Formats)
+HM_CAPS_PLAIN(NSUInteger, iosurfaceReadOnlyTextureAlignmentBytes)
 /* supportsCorrectTextureUsageBits: no class implements it, so it is added at +load only when metal_caps_set names it */
 
 /* --- command queues --- */

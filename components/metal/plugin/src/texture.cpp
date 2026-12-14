@@ -192,7 +192,7 @@ uint32_t lodFixed(float lod) {
 
 }  // namespace
 
-// Boot-arg xr10=1 (default 0: the RGBA16Float rows above, exactly): the two Apple wide-colour formats whose real size is
+// Boot-arg xr10= (the plug-in's default 1; xr10=0 keeps the RGBA16Float rows above, exactly; this library's own default is 0): the two Apple wide-colour formats whose real size is
 // 4 bytes a pixel or less are stored in 4 bytes, to halve the memory traffic of a blit or a draw into them.
 //  - BGR10_XR (554), no alpha: RGB10A2Unorm, alpha not read (hasAlpha false: SWIZ_W reads ONE). It is unorm, so the extended
 //    range (values below 0 or above 1) is CLAMPED to 0..1 on a write, by the RB or the 2D engine's float-to-unorm convert;
