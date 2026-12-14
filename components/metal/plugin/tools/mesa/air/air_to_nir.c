@@ -2253,6 +2253,50 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return true;
    }
 
+   /* AN EXPLICIT IMAGEBLOCK OF A COMPUTE KERNEL is not a tile shader's. The
+    * 33 kernels of QuartzCore's default.metallib that carry one (backdrop_capture_
+    * compute_tile_*, blur_copy_compute, downsample_*_compute, narrow_blur_*,
+    * variable_blur_*, compute_simd_blur_*, compute_clear) are compute functions
+    * whose imageblock argument is `!{i32 N, !"air.imageblock", !"explicit",
+    * !"air.imageblock_data_size", i32 8|16, ...}` and whose body touches it
+    * through exactly two intrinsics: air.imageblock_data (a per-thread address)
+    * and air.write_imageblock_slice_to_texture_2d. That is per-threadgroup
+    * scratch, which is threadgroup memory here (air_imageblock_data and
+    * air_write_imageblock_slice, air_intrinsics.c). The data size is recorded
+    * and the region is placed after the static threadgroup variables once they
+    * are laid out. An IMPLICIT imageblock (tile_downsample_*, tile_simd_blur_*,
+    * tile_average_luma*: air.load.implicit_imageblock) is the tile memory of a
+    * render pass and stays refused below, and so does any imageblock on a
+    * stage that is not compute.
+    */
+   if (md_key(node, "air.imageblock") >= 0) {
+      const char *mode = md_key_str(node, "air.imageblock");
+      uint64_t dsize = 0;
+      if (mode && !strcmp(mode, "explicit")) {
+         if (c->nir->info.stage != MESA_SHADER_COMPUTE)
+            return air_error(c, "interface: an explicit imageblock input on a stage that "
+                                "is not a compute kernel (only a compute kernel's is "
+                                "threadgroup scratch; this is a render-pass tile)");
+         if (!md_key_int(node, "air.imageblock_data_size", &dsize) || dsize == 0 ||
+             dsize > 256 || (dsize & (dsize - 1)))
+            return air_error(c, "interface: an explicit imageblock whose "
+                                "air.imageblock_data_size is missing or not a power of two "
+                                "up to 256");
+         if (c->imageblock_data_size)
+            return air_error(c, "interface: a second imageblock input");
+         c->imageblock_data_size = (unsigned)dsize;
+         c->params[param] = air_val_ssa(c, nir_imm_int(&c->b, 0));  /* nothing reads the struct itself */
+         return true;
+      }
+      if (mode && !strcmp(mode, "implicit"))
+         return air_error(c, "interface: an IMPLICIT imageblock input, a tile shader's tile "
+                             "memory (air.load.implicit_imageblock): CoreAnimation builds "
+                             "these only behind supportsTileShaders and this driver has no "
+                             "tile memory (docs/air.md 3); explicit compute ones are accepted");
+      return air_error(c, "interface: an imageblock input whose layout is %s, which is "
+                          "neither \"explicit\" nor \"implicit\"", mode ? mode : "not named");
+   }
+
    /* A TILE SHADER's imageblock. Named here rather than left to the catch-all
     * at the end of this function, because that one printed "interface: input
     * air.imageblock" -- the key it met, which reads like a decision and was
@@ -2305,12 +2349,9 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
     * gone. The message names the one that decides and points here for the one
     * that would decide next.
     */
-   if (md_key(node, "air.imageblock") >= 0)
-      return air_error(c, "interface: an imageblock input -- a tile shader nothing on "
-                          "this device can ask for: CoreAnimation builds these only "
-                          "behind -[MTLDevice supportsTileShaders] = "
-                          "supportsFamily:Apple4, and this port claims at most Apple2 "
-                          "(components/metal/docs/air.md 3 has the other wall)");
+   /* (unreachable for air.imageblock: every value of it returned above; kept as the
+    * statement that the walls described here are the implicit imageblock's) */
+
 
    /* system values */
    for (unsigned i = 0; i < ARRAY_SIZE(sysvals); i++) {
@@ -3934,6 +3975,20 @@ val_holds_ptr(const struct air_val *v)
  */
 #define AIR_MAX_ARG_LEAVES 64
 
+/* An explicit imageblock handed to a helper: Metal's `imageblock<T, layout_explicit>`
+ * is a struct of one threadgroup-imageblock pointer (addrspace(4)), and a helper such
+ * as compute_simd_blur<N> takes it by value. The handle carries no number: the region
+ * is the kernel's (imageblock_base, imageblock_data_size) and every
+ * air.imageblock_data in the helper addresses it from those, so it passes as nothing
+ * and arrives as a placeholder.
+ */
+static bool
+is_imageblock_handle(const struct air_type *t)
+{
+   return t && t->kind == AIR_TYPE_STRUCT && t->num_members == 1 &&
+          t->members[0]->kind == AIR_TYPE_POINTER && t->members[0]->addrspace == 4;
+}
+
 /* the numbers inside a type, or why it has one that no parameter can carry */
 static bool
 type_leaves(struct air_ctx *c, const struct air_type *t,
@@ -3941,6 +3996,8 @@ type_leaves(struct air_ctx *c, const struct air_type *t,
 {
    if (!t)
       return air_error(c, "intrinsic: a call argument of no type");
+   if (c->imageblock_data_size && is_imageblock_handle(t))
+      return true;
    if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
       unsigned count = t->kind == AIR_TYPE_STRUCT ? t->num_members
                                                   : (unsigned)MIN2(t->count, UINT_MAX);
@@ -3971,6 +4028,8 @@ val_leaves(struct air_ctx *c, const struct air_type *t, struct air_val *v,
 {
    if (!t)
       return air_error(c, "intrinsic: a call argument of no type");
+   if (c->imageblock_data_size && is_imageblock_handle(t))
+      return true;
    if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
       if (v && v->kind != AIR_VAL_AGG)
          return air_error(c, "intrinsic: a call passing %s where its type says an "
@@ -4008,6 +4067,8 @@ val_leaves(struct air_ctx *c, const struct air_type *t, struct air_val *v,
 static struct air_val *
 val_from_leaves(struct air_ctx *c, const struct air_type *t, nir_def **in, unsigned *n)
 {
+   if (c->imageblock_data_size && is_imageblock_handle(t))
+      return air_val_ssa(c, nir_imm_int(&c->b, 0));
    if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
       unsigned count = t->kind == AIR_TYPE_STRUCT ? t->num_members
                                                   : (unsigned)MIN2(t->count, UINT_MAX);
@@ -7005,6 +7066,10 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
     * and before plan_globals, so that a shader's own `constexpr sampler` still
     * comes after every sampler the API binds.
     */
+   if (!c.error[0] && c.imageblock_data_size && c.tg_param_plus1)
+      air_error(&c, "interface: an explicit imageblock together with a [[threadgroup(0)]] "
+                    "argument: both are sized at dispatch and only one can be last in "
+                    "threadgroup memory");
    if (!c.error[0] && c.num_argbufs)
       allocate_argbuf_indices(&c);
    if (!c.error[0] && options && options->interface_only)
@@ -7030,6 +7095,13 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       c.info->threadgroup_arg_base = c.shared_size;
       if (c.shared_size)
          c.params[c.tg_param_plus1 - 1]->ptr.offset = nir_imm_int(&c.b, c.shared_size);
+   }
+   if (!c.error[0] && c.imageblock_data_size) {
+      /* past the static threadgroup variables, 16-aligned as Metal aligns
+       * threadgroup memory; its length is the dispatch's (nir_air.h) */
+      c.imageblock_base = ALIGN_POT(c.shared_size, 16);
+      c.info->imageblock_data_size = c.imageblock_data_size;
+      c.info->imageblock_base = c.imageblock_base;
    }
    if (!c.error[0])
       materialise_globals(&c);

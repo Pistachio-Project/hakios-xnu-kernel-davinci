@@ -169,6 +169,7 @@ void hakios_metal_kernel_threadgroup_size(hakios_metal_kernel *kernel, unsigned 
 unsigned hakios_metal_kernel_max_threads(hakios_metal_kernel *kernel);
 unsigned hakios_metal_kernel_execution_width(hakios_metal_kernel *kernel);
 unsigned hakios_metal_kernel_threadgroup_memory(hakios_metal_kernel *kernel);   /* bytes it declares statically */
+unsigned hakios_metal_kernel_imageblock_bytes(hakios_metal_kernel *kernel);     /* an explicit imageblock's bytes per thread; 0 = none */
 
 /* a texture of the GPU's own layout (linear rows of hakios_metal_texture_bytes_per_row bytes, the memory behind them a
  * buffer the command buffers keep alive while they use it) */

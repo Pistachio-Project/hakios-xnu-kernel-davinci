@@ -15,6 +15,7 @@
 
 #include "hakios-metal/compiler.hpp"
 #include "hakios-metal/command.hpp"
+#include "hakios-metal/compute.hpp"
 #include "hakios-metal/fake_gpu.hpp"
 #include "hakios-metal/gpu.hpp"
 #include "fixtures/argbuf_res_air.hpp"
@@ -1024,6 +1025,104 @@ TEST(compiler_specialises_a_stage_by_the_pipelines_function_constants) {
             for (const auto& g : got) std::printf(" [%s]", g.c_str());
             std::printf("\n");
         }
+    }
+}
+
+// A compute kernel's EXPLICIT imageblock is threadgroup scratch: the front end takes it, places its region past the static
+// threadgroup arrays (none here: base 0, 8 bytes a thread) and the kernel carries the numbers the dispatch counts. The
+// thread limit comes from the compiled variant. The twins -- an IMPLICIT imageblock (a tile shader's) and the two slice
+// writes this front end cannot prove (a second i1 that is true, a lod that is not constant) -- are refused by name.
+TEST(an_explicit_imageblock_kernel_compiles_and_its_twins_are_refused_by_name) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the imageblock kernels did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("imageblock_copy");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why, {});
+    CHECK(k != nullptr);
+    if (k == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK_EQ(k->kernel.imageblockBytes, 8u);
+    CHECK_EQ(k->kernel.imageblockBase, 0u);
+    CHECK_EQ(k->kernel.sharedSize, 0u);
+    CHECK(k->kernel.localSizeVariable);
+    CHECK(k->kernel.maxThreads >= 64 && k->kernel.maxThreads <= 1024);
+    CHECK(k->listing.find("stib") != std::string::npos);
+    // the dispatch counts the region: 8x8 threads of 8 bytes, and the thread limit is the variant's
+    const uint32_t local[3] = {8, 8, 1};
+    CHECK_EQ(compute::sharedBytesOf(k->kernel, 0, local), 512u);
+    const struct { const char* name; const char* needle; } twins[] = {
+        {"imageblock_implicit", "IMPLICIT imageblock input"},
+        {"imageblock_flag", "second i1 operand not the constant false"},
+        {"imageblock_lod", "mip level that is not the constant 0"},
+    };
+    for (const auto& t : twins) {
+        std::vector<uint8_t> tb = bitcodeOf(t.name);
+        CHECK(!tb.empty());
+        if (tb.empty()) continue;
+        std::string tw;
+        CHECK(compileAir(tb.data(), tb.size(), &tw, {}) == nullptr);
+        CHECK(tw.find(t.needle) != std::string::npos);
+        if (tw.find(t.needle) == std::string::npos) std::printf("       %s: %s\n", t.name, tw.c_str());
+    }
+}
+
+// The imageblock region starts past the static threadgroup arrays (base 16 here: a [4 x float]), a v4f32 element takes 16
+// bytes a thread, and the compiled variant's limits are the hardware's: the dispatch counts base + x * y * 16. A slice
+// bigger than the group compiles (the shader clamps the loop to the group's x and y) and is refused at dispatch by name; a
+// slice whose pointer is not an element of the imageblock is refused by the front end by name. (tools/mesa/air/air_run.c
+// runs imageblock_copy and imageblock_static on softpipe when its build is there; the numbers here are what it relies on.)
+TEST(an_imageblock_past_a_static_array_is_placed_after_it_and_a_slice_beyond_the_group_is_refused) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("imageblock_static");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why, {});
+    CHECK(k != nullptr);
+    if (k == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK_EQ(k->kernel.imageblockBytes, 16u);
+    CHECK_EQ(k->kernel.imageblockBase, 16u);
+    CHECK_EQ(k->kernel.sharedSize, 16u);
+    CHECK_EQ(k->kernel.imageblockSliceMax[0], 8u);
+    CHECK_EQ(k->kernel.imageblockSliceMax[1], 8u);
+    const uint32_t local[3] = {8, 8, 1};
+    CHECK_EQ(compute::sharedBytesOf(k->kernel, 0, local), 16u + 8u * 8u * 16u);
+    // the listing (air_run cannot execute these on softpipe: nir_to_tgsi has no u2u16, which the ushort2 thread id needs):
+    // the element store and the slice's load are at the region's base 16 (stl/ldl l[...+16]), element (0,0)'s z at +8 more
+    // (the arr[0] copy: stl l[...+24]), and the static array's own store has no offset (it is at 0)
+    CHECK(k->listing.find("stl.u32 l[") != std::string::npos);
+    CHECK(k->listing.find("+16], 4") != std::string::npos);   // the 16-byte element's store and its slice load, 4 words
+    CHECK(k->listing.find("+24]") != std::string::npos);
+
+    std::vector<uint8_t> ob = bitcodeOf("imageblock_oversize");
+    CHECK(!ob.empty());
+    if (!ob.empty()) {
+        std::string ow;
+        auto o = compileAir(ob.data(), ob.size(), &ow, {});
+        CHECK(o != nullptr);
+        if (o == nullptr) {
+            std::printf("       %s\n", ow.c_str());
+        } else {
+            CHECK_EQ(o->kernel.imageblockSliceMax[0], 16u);
+        }
+    }
+
+    std::vector<uint8_t> fb = bitcodeOf("imageblock_foreign");
+    CHECK(!fb.empty());
+    if (!fb.empty()) {
+        std::string fw;
+        CHECK(compileAir(fb.data(), fb.size(), &fw, {}) == nullptr);
+        CHECK(fw.find("not an imageblock element") != std::string::npos);
+        if (fw.find("not an imageblock element") == std::string::npos) std::printf("       %s\n", fw.c_str());
     }
 }
 

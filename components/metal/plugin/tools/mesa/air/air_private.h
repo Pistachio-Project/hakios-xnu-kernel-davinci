@@ -63,6 +63,7 @@ struct air_ptr {
    bool is_image;                    /* a texture the shader writes: an image, not a view */
    nir_def *offset;                  /* bytes, 32-bit; NULL means zero */
    const struct air_type *pointee;   /* for sizes, and for loads without a type */
+   bool imageblock_elem;             /* air.imageblock_data's result: an element of the explicit imageblock */
 };
 
 enum air_val_kind {
@@ -274,6 +275,16 @@ struct air_ctx {
    unsigned scratch_size;
    unsigned shared_size;
    unsigned tg_param_plus1;   /* the [[threadgroup(0)]] argument's parameter + 1; 0 none */
+
+   /* An EXPLICIT IMAGEBLOCK of a compute kernel (air.imageblock "explicit"): the bytes
+    * a thread's element takes (air.imageblock_data_size), 0 when there is none, and
+    * where the region starts in threadgroup memory -- past the static variables, 16
+    * aligned, set once they are laid out. The region is workgroup_size.x *
+    * workgroup_size.y elements and its size is the dispatch's, so it is not part of
+    * shared_size: the runtime adds it (nir_air.h).
+    */
+   unsigned imageblock_data_size;
+   unsigned imageblock_base;
 
    /* module-scope variables, by their air_global */
    struct hash_table *globals;

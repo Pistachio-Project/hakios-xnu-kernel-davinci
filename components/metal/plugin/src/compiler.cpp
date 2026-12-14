@@ -1120,6 +1120,17 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
     k.pvtmemPerWave = v->pvtmem_per_wave;
     for (int i = 0; i < 3; i++) k.localSize[i] = v->local_size[i];
     k.localSizeVariable = v->local_size_variable;
+    // The most threads a group can have as THIS variant was compiled: a group's waves must all be resident, and ir3 has
+    // already bounded the waves one core holds by the register file, the branchstack and (for a fixed size) the shared
+    // memory (info.max_waves). max_waves already counts single waves (ir3_get_reg_dependent_max_waves and
+    // branchstack_max_waves multiply by wave_granularity themselves; turnip and fd6 compute threadsize_base *
+    // (double ? 2 : 1) * max_waves with no granularity factor), and a wave is threadsize_base lanes, doubled for a
+    // double-threadsize variant.
+    {
+        const uint64_t unit = uint64_t(v->compiler->threadsize_base) * (v->info.double_threadsize ? 2 : 1);
+        const uint64_t limit = uint64_t(v->info.max_waves > 0 ? v->info.max_waves : 1) * unit;
+        k.maxThreads = uint32_t(std::min<uint64_t>(limit, 1024u));  // compute::kMaxLocalThreads: the NDRANGE fields are 10 bits
+    }
     k.localIdRegid = ir3_find_sysval_regid(v, SYSTEM_VALUE_LOCAL_INVOCATION_ID);
     k.workGroupIdRegid = ir3_find_sysval_regid(v, SYSTEM_VALUE_WORKGROUP_ID);
     k.immediates = out.immediates.empty() ? nullptr : out.immediates.data();
@@ -1407,6 +1418,18 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
     out->threadgroupBytes = t.info.threadgroup_bytes;
     out->hasThreadgroupArg = t.info.has_threadgroup_arg;
     out->threadgroupArgBase = t.info.threadgroup_arg_base;
+    out->kernel.imageblockBase = t.info.imageblock_base;
+    out->kernel.imageblockBytes = t.info.imageblock_data_size;
+    out->kernel.imageblockSliceMax[0] = t.info.imageblock_slice_max[0];
+    out->kernel.imageblockSliceMax[1] = t.info.imageblock_slice_max[1];
+    // the front end placed the region past ITS static threadgroup size; ir3's shared_size is the one the hardware lays out,
+    // and a static array past that base would overlap the imageblock's elements
+    if (out->kernel.imageblockBytes != 0 && out->kernel.sharedSize > out->kernel.imageblockBase) {
+        refuse(why, out->name + ": its static threadgroup memory takes " + std::to_string(out->kernel.sharedSize) +
+                               " bytes but the explicit imageblock starts at " + std::to_string(out->kernel.imageblockBase) +
+                               ": the static data would overlap it");
+        return nullptr;
+    }
     return out;
 }
 

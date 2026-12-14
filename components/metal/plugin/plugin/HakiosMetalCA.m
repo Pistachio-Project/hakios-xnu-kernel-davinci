@@ -1505,6 +1505,8 @@ HM_REFUSES_OUT_LOUD
 	unsigned _highestSampler;
 	NSMutableArray *_scratch;                   /* the buffers -setBytes: made, alive until -endEncoding */
 	NSUInteger _threadgroupLength;              /* setThreadgroupMemoryLength: at index 0, given to each dispatch */
+	NSUInteger _imageblockWidth;                /* setImageblockWidth:height: (0 = never set): a kernel's imageblock is its group's x by y */
+	NSUInteger _imageblockHeight;
 	char _refused[160];                         /* a binding this encoder could not take: the dispatch is failed by it */
 }
 - (instancetype)initWithHakiosCommandBuffer:(HakiosMetalCommandBuffer *)commandBuffer;
@@ -4601,8 +4603,8 @@ hm_own_cache_dir(const char *dir)
 
 /* Tile shaders are Apple4's (an imageblock read in a fragment function, a kernel run over the tile): the families a
  * higher profile claims make Apple's own -supportsTileShaders answer YES, CoreAnimation then builds its four tile-shader
- * pipelines at start-up, the compiler here refuses an imageblock (air_to_nir.c, "interface: an imageblock input") and
- * backboardd aborts with "Metal failed to build render pipeline with tile shader" (davinci 2026-12-14, metal_profile=7).
+ * pipelines at start-up, the compiler here refuses a stage-in or fragment imageblock (air_to_nir.c, "interface: an
+ * imageblock input"; only a compute kernel's explicit imageblock is served) and backboardd aborts with "Metal failed to build render pipeline with tile shader" (davinci 2026-12-14, metal_profile=7).
  * Until the driver breaks a pass at the tile and runs the work as a kernel, the answer is NO whatever the family says. */
 - (BOOL)supportsTileShaders { return NO; }
 
@@ -8181,6 +8183,11 @@ HM_REFUSES_OUT_LOUD
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return hakios_metal_kernel_max_threads(_kernel); }
 - (NSUInteger)threadExecutionWidth          { return hakios_metal_kernel_execution_width(_kernel); }
 - (NSUInteger)staticThreadgroupMemoryLength { return hakios_metal_kernel_threadgroup_memory(_kernel); }
+/* an explicit imageblock is one element per thread, so a block of DIMENSIONS takes w * h * bytes; 0 for a kernel without one */
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dimensions
+{
+	return dimensions.width * dimensions.height * hakios_metal_kernel_imageblock_bytes(_kernel);
+}
 - (id)device                                { return _device; }
 - (NSString *)label                         { return _label; }
 - (BOOL)supportIndirectCommandBuffers       { return NO; }   /* a dispatch's grid is read here, not by the GPU */
@@ -12066,6 +12073,14 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	}
 }
 
+/* An explicit-imageblock kernel's block is one element per thread of the group's x by y (nir_air.h), so a client that
+ * sets another size is refused at the dispatch by name; a size that matches is the only one there is. */
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height
+{
+	_imageblockWidth = width;
+	_imageblockHeight = height;
+}
+
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads
 {
 	[self hakiosDispatch:groups indirect:nil offset:0 threads:threads];
@@ -12090,6 +12105,16 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	if (_refused[0] != '\0') {
 		hm_print("refused: this dispatch, because %s; the command buffer is failed\n", _refused);
 		hakios_metal_cb_refuse(cb, _refused);
+		return;
+	}
+	if (_imageblockWidth != 0 && hakios_metal_kernel_imageblock_bytes([_pipeline hakiosKernel]) != 0 &&
+	    (_imageblockWidth != threads.width || _imageblockHeight != threads.height)) {
+		char why[160];
+
+		snprintf(why, sizeof(why), "an imageblock of %lux%lu was set but the threadgroup is %lux%lu; a kernel's imageblock is its group's size",
+			 (unsigned long)_imageblockWidth, (unsigned long)_imageblockHeight, (unsigned long)threads.width, (unsigned long)threads.height);
+		hm_print("refused: this dispatch, because %s; the command buffer is failed\n", why);
+		hakios_metal_cb_refuse(cb, why);
 		return;
 	}
 	for (unsigned i = 0; i < _highest; i++) {
@@ -12180,7 +12205,7 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 - (void)signalProgress:(unsigned)value { (void)value; }
 - (void)waitForProgress:(unsigned)value { (void)value; }
 
-/* function tables, acceleration structures, stage-in regions, imageblocks and indirect command buffers are declared by
+/* function tables, acceleration structures, stage-in regions and indirect command buffers are declared by
  * <MTLComputeCommandEncoder> and refused through -forwardInvocation: above, by name */
 
 - (void)endEncoding

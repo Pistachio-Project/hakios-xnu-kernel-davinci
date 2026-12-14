@@ -1462,7 +1462,11 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
 
    void *cso = pipe->create_compute_state(pipe, &(struct pipe_compute_state){
       .ir_type = PIPE_SHADER_IR_NIR, .prog = cs,
-      .static_shared_mem = cs->info.shared_size });
+      .static_shared_mem = cs->info.shared_size +
+         /* an explicit imageblock's region (nir_air.h): past the static arrays, one element a thread of the group */
+         (info->imageblock_data_size
+             ? (info->imageblock_base - cs->info.shared_size) + block[0] * block[1] * info->imageblock_data_size
+             : 0) });
    if (!cso) {
       fprintf(stderr, "air_run: the driver would not make a compute state of it\n");
       return 1;

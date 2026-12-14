@@ -187,6 +187,95 @@ TEST(a_dispatch_gets_private_memory_and_the_threadgroup_memory_its_encoder_sets)
     CHECK(over.error.find("32769 bytes of threadgroup memory: a group has 32768") != std::string::npos);
 }
 
+// A kernel's own thread limit (Kernel::maxThreads, from its compiled variant) refuses a bigger threadgroup by name, and a
+// kernel that does not say (0, a fixture) keeps the hardware's 1024; the limit never goes above the hardware's.
+TEST(a_threadgroup_past_what_the_compiled_variant_allows_is_refused_by_name) {
+    Rig r;
+    auto out = buffer(r, 4096, 0);
+    std::vector<Binding> b{Binding{out.get(), 0}};
+    Kernel k = kernels::fill_id;
+    k.localSizeVariable = true;   // (the size is the dispatch's, as every AIR kernel's is)
+    CHECK_EQ(compute::maxThreadsOf(k), 1024u);
+    k.maxThreads = 4096;
+    CHECK_EQ(compute::maxThreadsOf(k), 1024u);
+    k.maxThreads = 128;
+    CHECK_EQ(compute::maxThreadsOf(k), 128u);
+    const uint32_t l128[3] = {128, 1, 1}, l256[3] = {256, 1, 1}, l16x16[3] = {16, 16, 1}, l8x16[3] = {8, 16, 1};
+    Encoded fits(r, k, kGroups16, l128, b);
+    CHECK(fits.ok);
+    Encoded over(r, k, kGroups16, l256, b);
+    CHECK(!over.ok);
+    CHECK(over.error.find(std::string(k.name) + " with a threadgroup of 256 threads: as compiled it runs at most 128") != std::string::npos);
+    Encoded plane(r, k, kGroups16, l16x16, b);   // 256 threads however they are cut
+    CHECK(!plane.ok);
+    Encoded plane2(r, k, kGroups16, l8x16, b);
+    CHECK(plane2.ok);
+    k.maxThreads = 0;
+    Encoded free(r, k, kGroups16, l256, b);
+    CHECK(free.ok);
+}
+
+// An explicit imageblock lives in threadgroup memory past the kernel's static arrays and holds one element for every
+// thread of an x * y plane: the dispatch counts base + x * y * bytes against the 32 KiB, programs that many into
+// SHARED_SIZE, and refuses by name a group that does not fit, or one with z layers.
+TEST(an_explicit_imageblock_is_counted_in_the_threadgroup_memory_of_the_dispatch) {
+    using namespace a6xx;
+    Rig r;
+    auto out = buffer(r, 4096, 0);
+    std::vector<Binding> b{Binding{out.get(), 0}};
+    Kernel k = kernels::fill_id;
+    k.localSizeVariable = true;
+    k.imageblockBase = 16;
+    k.imageblockBytes = 8;
+    const uint32_t l32[3] = {32, 32, 1}, l16[3] = {16, 16, 1}, lz[3] = {16, 16, 2};
+    const auto sharedField = [](uint32_t v) { return (v & A6XX_SP_CS_CTRL_REG1_SHARED_SIZE__MASK) >> A6XX_SP_CS_CTRL_REG1_SHARED_SIZE__SHIFT; };
+    CHECK_EQ(compute::sharedBytesOf(k, 0, l32), 16u + 32u * 32u * 8u);
+    CHECK_EQ(compute::sharedBytesOf(k, 20000, l16), 20000u);   // the larger of the three
+    // 16 + 1024 * 8 = 8208 bytes: field (8208 - 1) / 1024 = 8
+    Encoded e(r, k, kGroups16, l32, b);
+    CHECK(e.ok);
+    if (!e.ok) std::printf("       %s\n", e.error.c_str());
+    else CHECK_EQ(sharedField(e.stream.words()[e.findReg(REG_A6XX_SP_CS_CTRL_REG1)]), 8u);
+    Encoded small(r, k, kGroups16, l16, b);   // 16 + 256 * 8 = 2064: field 2
+    CHECK(small.ok);
+    if (small.ok) CHECK_EQ(sharedField(small.stream.words()[small.findReg(REG_A6XX_SP_CS_CTRL_REG1)]), 2u);
+    // 16-byte elements (a float4 block, the lpf twin of the backdrop capture): 16 + 16384 = 16400 still fits
+    k.imageblockBytes = 16;
+    Encoded wide(r, k, kGroups16, l32, b);
+    CHECK(wide.ok);
+    // 32-byte elements: 16 + 32768 = 32784 > 32768
+    k.imageblockBytes = 32;
+    Encoded over(r, k, kGroups16, l32, b);
+    CHECK(!over.ok);
+    CHECK(over.error.find("with 32784 bytes of threadgroup memory (its explicit imageblock takes 16 + 32 * 32 * 32): a group has 32768") != std::string::npos);
+    // the static arrays count too: base 40000 alone is over
+    k.imageblockBytes = 8;
+    k.imageblockBase = 40000;
+    Encoded far(r, k, kGroups16, l16, b);
+    CHECK(!far.ok);
+    // z layers have no place in a plane
+    k.imageblockBase = 16;
+    Encoded layers(r, k, kGroups16, lz, b);
+    CHECK(!layers.ok);
+    CHECK(layers.error.find("has an explicit imageblock, a plane of x * y elements: a threadgroup of 16x16x2") != std::string::npos);
+    // a constant slice bigger than the group's x by y is refused by name; one that fits is not
+    k.imageblockBytes = 8;
+    k.imageblockSliceMax[0] = 16;
+    k.imageblockSliceMax[1] = 16;
+    Encoded slice(r, k, kGroups16, l16, b);
+    CHECK(slice.ok);
+    const uint32_t l8[3] = {8, 8, 1};
+    Encoded tooSmall(r, k, kGroups16, l8, b);
+    CHECK(!tooSmall.ok);
+    CHECK(tooSmall.error.find("copies a slice of 16x16 out of its explicit imageblock") != std::string::npos);
+    k.imageblockSliceMax[0] = 0;
+    k.imageblockSliceMax[1] = 0;
+    // a kernel with none is as before
+    k.imageblockBytes = 0;
+    Encoded none(r, k, kGroups16, l32, b);
+    CHECK(none.ok);
+}
+
 // dispatchThreadgroupsWithIndirectBuffer:: the counts are read from memory when the GPU runs the dispatch. The twin
 // that shows it: they are changed after the dispatch is recorded and before it is committed, and the dispatch runs the
 // new ones. The driver params' first vec4 is then loaded from the table's copy (the last load into vec4 0 is the

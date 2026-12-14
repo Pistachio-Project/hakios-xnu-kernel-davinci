@@ -52,6 +52,7 @@ enum {
    MODULE_CODE_VSTOFFSET = 13,
    MODULE_CODE_SOURCE_FILENAME = 16,
    MODULE_CODE_HASH = 17,
+   MODULE_CODE_GUIDLIST = 20,   /* LLVM 21+: the GUIDs of the module's globals, for a summary index; unused here */
 };
 
 /* type records */
@@ -2179,6 +2180,7 @@ read_module_block(struct reader *r)
          break;
       case MODULE_CODE_VSTOFFSET:
       case MODULE_CODE_HASH:
+      case MODULE_CODE_GUIDLIST:
       case MODULE_CODE_GCNAME:
          break;
       default:

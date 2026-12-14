@@ -116,6 +116,21 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     if (threads > kMaxLocalThreads) {
         return refuse(why, "a threadgroup of " + n(threads) + " threads: the GPU runs at most " + n(kMaxLocalThreads));
     }
+    // what THIS kernel's compiled variant allows: its registers, branchstack and wave size bound the waves a group can hold
+    if (threads > maxThreadsOf(k)) {
+        return refuse(why, std::string(k.name) + " with a threadgroup of " + n(threads) + " threads: as compiled it runs at most " +
+                               n(maxThreadsOf(k)) + " (registers " + n(uint32_t(k.maxReg + 1)) + " full and " + n(uint32_t(k.maxHalfReg + 1)) +
+                               " half, " + (k.doubleThreadsize ? "128" : "64") + "-wide waves)");
+    }
+    if (k.imageblockBytes != 0 && local[2] != 1) {
+        return refuse(why, std::string(k.name) + " has an explicit imageblock, a plane of x * y elements: a threadgroup of " + n(local[0]) + "x" +
+                               n(local[1]) + "x" + n(local[2]) + " has no place for its z layers");
+    }
+    if (k.imageblockBytes != 0 && (k.imageblockSliceMax[0] > local[0] || k.imageblockSliceMax[1] > local[1])) {
+        return refuse(why, std::string(k.name) + " copies a slice of " + n(k.imageblockSliceMax[0]) + "x" + n(k.imageblockSliceMax[1]) +
+                               " out of its explicit imageblock, which is its group's own x by y: a threadgroup of " + n(local[0]) + "x" +
+                               n(local[1]) + " is smaller than that");
+    }
     if (!k.localSizeVariable) {
         for (int i = 0; i < 3; i++) {
             if (local[i] != k.localSize[i]) {
@@ -138,9 +153,11 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         return refuse(why, std::string(k.name) + " wants " + n(k.pvtmemSize) + " bytes of private memory a fiber" + (k.pvtmemPerWave ? " laid out a wave" : "") +
                                ": the private memory bound has " + n(pm.perFiber) + (pm.perWave ? " laid out a wave" : "") + " at " + n(pm.address));
     }
-    const uint32_t shared = std::max(k.sharedSize, bindings.sharedBytes);
+    const uint32_t shared = sharedBytesOf(k, bindings.sharedBytes, local);
     if (shared > kMaxSharedBytes) {
-        return refuse(why, std::string(k.name) + " with " + n(shared) + " bytes of threadgroup memory: a group has " + n(kMaxSharedBytes) + " on this GPU");
+        const std::string block = k.imageblockBytes == 0 ? std::string() :
+            " (its explicit imageblock takes " + n(k.imageblockBase) + " + " + n(local[0]) + " * " + n(local[1]) + " * " + n(k.imageblockBytes) + ")";
+        return refuse(why, std::string(k.name) + " with " + n(shared) + " bytes of threadgroup memory" + block + ": a group has " + n(kMaxSharedBytes) + " on this GPU");
     }
     if (k.numSamp > 31) {
         // SP_CS_CONFIG.NSAMP is 5 bits (a6xx.hpp: A6XX_SP_CS_CONFIG_NSAMP__MASK) and field() masks silently: 32 would be written as 0

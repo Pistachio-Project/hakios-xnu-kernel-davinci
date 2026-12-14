@@ -70,6 +70,19 @@ struct Bindings {
 namespace compute {
 
 constexpr uint32_t kMaxLocalThreads = 1024;     // the hardware's threadgroup limit, and the NDRANGE fields' (10 bits)
+// the threads a group of this kernel may have: what the compiled variant allows (Kernel::maxThreads) within the hardware's
+constexpr uint32_t maxThreadsOf(const Kernel& k) { return k.maxThreads != 0 && k.maxThreads < kMaxLocalThreads ? k.maxThreads : kMaxLocalThreads; }
+// the bytes of threadgroup memory a group of LOCAL threads needs: the larger of the kernel's static arrays, the encoder's
+// own length and the explicit imageblock (base + x * y * bytes, one element for each thread of a plane)
+constexpr uint32_t sharedBytesOf(const Kernel& k, uint32_t extra, const uint32_t local[3]) {
+    uint32_t need = k.sharedSize > extra ? k.sharedSize : extra;
+    if (k.imageblockBytes != 0) {
+        uint64_t block = uint64_t(k.imageblockBase) + uint64_t(local[0]) * local[1] * k.imageblockBytes;
+        if (block > UINT32_MAX) block = UINT32_MAX;
+        if (block > need) need = uint32_t(block);
+    }
+    return need;
+}
 constexpr uint32_t kMaxSharedBytes = 32 * 1024; // threadgroup memory a group can have (freedreno_devices.py: the A635's cs_shared_mem_size)
 // What a dispatch owns in GPU memory besides the program, one 16 KiB page on the phone whatever the size (gpu.cpp rounds
 // to it): the IBO descriptors (64 bytes each; NIBO is 7 bits and SSBO slots go up to Metal's 31 buffers plus 16 images),

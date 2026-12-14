@@ -168,6 +168,22 @@ struct Kernel {
     // Nothing bound there is no refusal: the dispatch puts its hole descriptor in it. Last, and zero when a fixture
     // written before it leaves it out: every slot the kernel's.
     uint32_t ssboUndeclared = 0;
+    // The most threads a threadgroup of this kernel can have, from the compiled variant: ir3's max_waves (the register
+    // file, the branchstack and, for a fixed size, the shared memory each bound it) times the threads a wave takes
+    // (threadsize_base, doubled when the variant is; max_waves already counts single waves, as turnip and fd6 use it)
+    // -- and never more than the NDRANGE field's 1024. 0 = not known (a hand-built kernel, a fixture written
+    // before the field): the hardware's 1024 (compute::maxThreadsOf).
+    uint32_t maxThreads = 0;
+    // An explicit imageblock (air.imageblock "explicit": a compute kernel's per-thread scratch, lowered to threadgroup
+    // memory): the region starts imageblockBase bytes in, past the static arrays, and takes imageblockBytes for every
+    // thread of the group (the element is addressed (y * W + x) * imageblockBytes, W the group's width). Its length is
+    // the dispatch's, so sharedSize does not hold it: the encoder adds imageblockBase + x * y * imageblockBytes and
+    // refuses a group with z > 1. 0 = none.
+    uint32_t imageblockBase = 0;
+    uint32_t imageblockBytes = 0;
+    // The largest CONSTANT size (x, y) of a slice the kernel copies out of its imageblock (0 = none or only variable ones,
+    // which the shader clamps to the group): a group smaller than it is refused by name.
+    uint32_t imageblockSliceMax[2] = {0, 0};
 };
 
 } // namespace hakios::metal

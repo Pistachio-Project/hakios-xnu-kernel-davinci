@@ -1069,9 +1069,9 @@ barrier_op(struct air_ctx *c, const struct air_inst *in, bool simdgroup)
    /* Flag 8 is mem_threadgroup_imageblock, and the header's name for it is why
     * it gets threadgroup memory rather than the old catch-all fallback: an
     * explicit imageblock is per-threadgroup storage and Apple calls it that.
-    * It still cannot reach this function -- an imageblock input is refused at
-    * the interface -- so this is a mode for a case that does not arrive, which
-    * is better than a default that answers for it silently.
+    * It reaches this function for a compute kernel's explicit imageblock
+    * (air_to_nir.c accepts those; an implicit one is still refused at the
+    * interface), whose region air_imageblock_data lowers to threadgroup memory.
     */
    if (flags & 8)
       modes |= nir_var_mem_shared;
@@ -2667,6 +2667,238 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    return true;
 }
 
+/* -- explicit imageblocks of compute kernels ---------------------------- */
+
+/* A constant <2 x i16> whose lanes are all zero (zeroinitializer, or data) */
+static bool
+is_zero_vec(const struct air_value *v)
+{
+   const struct air_constant *k = air_value_as_constant(v);
+   if (!k)
+      return false;
+   if (k->ckind == AIR_CONST_NULL)
+      return true;
+   if (k->ckind != AIR_CONST_DATA)
+      return false;
+   for (unsigned i = 0; i < k->num_elems; i++)
+      if (k->data[i])
+         return false;
+   return true;
+}
+
+/* The imageblock element's byte offset in threadgroup memory: the region base
+ * plus (y * W + x) * data_size, W the threadgroup's width. The region is a
+ * plane of W x H elements; the dispatch checks H, Z = 1 and the bytes.
+ */
+static nir_def *
+imageblock_offset(struct air_ctx *c, nir_def *x, nir_def *y)
+{
+   nir_def *w = nir_channel(&c->b, nir_load_workgroup_size(&c->b), 0);
+   nir_def *index = nir_iadd(&c->b, nir_imul(&c->b, y, w), x);
+   return nir_iadd_imm(&c->b, nir_imul_imm(&c->b, index, c->imageblock_data_size),
+                       c->imageblock_base);
+}
+
+/* air.imageblock_data(<2 x i16> coord, i32 0, i16 0) -> ptr addrspace(4)
+ *
+ * The coordinate is the thread's air.thread_position_in_threadgroup, or a
+ * constant zero (thread 0 gathering the block). The two trailing constants are
+ * 0 at every one of the 35 call sites (33 kernels) of QuartzCore's metallib and nothing in
+ * the corpus says what a nonzero one would mean (a slice or a sample index is
+ * the only reading, and unproven), so a nonzero one is refused by name.
+ */
+static bool
+imageblock_data_op(struct air_ctx *c, const struct air_inst *in)
+{
+   if (!c->imageblock_data_size)
+      return air_error(c, "intrinsic: air.imageblock_data in a function with no explicit "
+                          "imageblock argument");
+   uint64_t a, b;
+   if (in->num_operands != 4 || !air_const_uint(in->operands[2], &a) ||
+       !air_const_uint(in->operands[3], &b))
+      return air_error(c, "intrinsic: air.imageblock_data with operands this does not "
+                          "know (coord, i32, i16 expected)");
+   if (a != 0 || b != 0)
+      return air_error(c, "intrinsic: air.imageblock_data with a nonzero slice/sample "
+                          "operand (%u, %u); only 0, 0 occurs and means anything known",
+                       (unsigned)a, (unsigned)b);
+   nir_def *coord = air_get_ssa(c, in->operands[1]);
+   if (!coord || coord->num_components != 2)
+      return air_error(c, "intrinsic: air.imageblock_data with a coordinate that is not "
+                          "a two-component value");
+   nir_def *x = nir_u2u32(&c->b, nir_channel(&c->b, coord, 0));
+   nir_def *y = nir_u2u32(&c->b, nir_channel(&c->b, coord, 1));
+   struct air_ptr p = { .class = AIR_PTR_SHARED, .offset = imageblock_offset(c, x, y),
+                        .imageblock_elem = true };
+   air_set(c, &in->base, air_val_ptr(c, p));
+   return true;
+}
+
+/* air.write_imageblock_slice_to_texture_2d.i16.v4f16|v4f32(
+ *    tex, ptr slice, i1 true, <2 x i16> origin, <2 x i16> size,
+ *    <2 x i16> dst, i16 lod, i1 false, i32 access)
+ *
+ * Operands, and what proves each one (the 35 sites of default.metallib):
+ *  - tex: operand 1 is the kernel's `dst` argument, a texture2d<half,
+ *    read_write> (access 3) or texture2d<half, write> (access 2); a handle.
+ *  - slice: the result of air.imageblock_data(<0,0>): the element (0,0) of the
+ *    block. Its size is the module's air.imageblock_data_size and equals the
+ *    value type's bytes (v4f16 = 8, v4f32 = 16) at all 35 sites; checked here.
+ *  - origin: <0,0> at all 35; read as the first element of the slice that is
+ *    written and only zero is accepted.
+ *  - size: the extent written: splat 32 / splat 16 / <16,32> or a value computed
+ *    from the threadgroup's size. The block holds one element per thread
+ *    (blur_copy_compute and the backdrop kernels' 32x32 groups store before the
+ *    barrier and the 32x32 size follows), so size is how many elements of the
+ *    plane are copied.
+ *  - dst: the texel the slice's (0,0) lands on: the grid/threadgroup position
+ *    plus a buffer-provided offset in the kernels read (m241: constant-buffer
+ *    words + a ushort2), not a size.
+ *  - lod: i16 0 at 32 of the 35 sites; variable_blur_* (m114-m116, 3 kernels) pass a
+ *    runtime lod and are refused, as air.write_texture to a nonzero level is.
+ *  - the i1 pair (true ... false): constant at all 35. Not provable what they
+ *    select; any other value is refused by name.
+ *  - the final i32: 2 where the destination argument is `write` and 3 where it
+ *    is `read_write` in every one of the 35 sites, i.e. Metal's access
+ *    enumeration for the texture; both are a plain store here.
+ *
+ * Lowered as a loop in the calling thread over size.x * size.y elements: a
+ * shared load of the element at (x, y) of the W-wide plane, then a typed image
+ * store at dst + (x, y); the store converts to the texture's format. That is
+ * deliberately not parallel yet: only thread (0,0) executes it.
+ *
+ * TODO(performance): the serial slice loop in thread (0,0) leaves the other threads
+ * idle. It can become one element per thread (each thread copies its own (x, y) with
+ * no loop) only when all three hold: the call is guarded by tid == 0 (the AIR's own
+ * `if (thread == 0)`), it comes directly after the flag-8 barrier (every thread's
+ * element is written and visible), and the guarded block leads only to `ret` (nothing
+ * after it reads or writes what the other threads would then also touch). Until then
+ * this stays serial; do not rewrite it without checking those conditions per site.
+ */
+static bool
+imageblock_write_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
+{
+   const char *what = n->part[0];
+   if (!c->imageblock_data_size)
+      return air_error(c, "intrinsic: air.%s in a function with no explicit imageblock "
+                          "argument", what);
+   if (n->num != 3 || strcmp(n->part[1], "i16") ||
+       (strcmp(n->part[2], "v4f16") && strcmp(n->part[2], "v4f32")))
+      return air_error(c, "intrinsic: air.%s.%s.%s: only the i16 coordinate with a v4f16 or "
+                          "v4f32 element occurs and is translated", what,
+                       n->num > 1 ? n->part[1] : "", n->num > 2 ? n->part[2] : "");
+   const bool is32 = !strcmp(n->part[2], "v4f32");
+   const unsigned bits = is32 ? 32 : 16;
+   if (4 * bits / 8 != c->imageblock_data_size)
+      return air_error(c, "intrinsic: air.%s.%s writes %u-byte elements from an imageblock "
+                          "whose data size is %u", what, n->part[2], 4 * bits / 8,
+                       c->imageblock_data_size);
+   if (in->num_operands != 10)
+      return air_error(c, "intrinsic: air.%s with %u operands; 9 occur", what,
+                       in->num_operands - 1);
+
+   struct air_ptr tex;
+   if (!tex_handle(c, in, 1, AIR_PTR_TEXTURE, &tex))
+      return false;
+   if (!tex.is_image)
+      return air_error(c, "intrinsic: air.%s to a texture the interface says is not "
+                          "written", what);
+
+   struct air_val *slice = air_get(c, in->operands[2]);
+   if (!slice)
+      return false;
+   if (slice->kind != AIR_VAL_PTR || slice->ptr.class != AIR_PTR_SHARED ||
+       !slice->ptr.imageblock_elem)
+      return air_error(c, "intrinsic: air.%s from a pointer that is not an imageblock "
+                          "element (air.imageblock_data)", what);
+
+   uint64_t flag_a, flag_b, lod, access;
+   if (!air_const_uint(in->operands[3], &flag_a) || flag_a != 1)
+      return air_error(c, "intrinsic: air.%s with its first i1 operand not the constant "
+                          "true, the only value that occurs and whose meaning is unproven",
+                       what);
+   if (!is_zero_vec(in->operands[4]))
+      return air_error(c, "intrinsic: air.%s with a nonzero slice origin; only <0, 0> "
+                          "occurs", what);
+   if (!air_const_uint(in->operands[7], &lod) || lod != 0)
+      return air_error(c, "intrinsic: air.%s to a mip level that is not the constant 0",
+                       what);
+   if (!air_const_uint(in->operands[8], &flag_b) || flag_b != 0)
+      return air_error(c, "intrinsic: air.%s with its second i1 operand not the constant "
+                          "false, the only value that occurs and whose meaning is unproven",
+                       what);
+   if (!air_const_uint(in->operands[9], &access) || (access != 2 && access != 3))
+      return air_error(c, "intrinsic: air.%s with an access operand that is not 2 (write) "
+                          "or 3 (read_write)", what);
+
+   nir_def *size = air_get_ssa(c, in->operands[5]);
+   nir_def *dst = air_get_ssa(c, in->operands[6]);
+   if (!size || !dst || size->num_components != 2 || dst->num_components != 2)
+      return air_error(c, "intrinsic: air.%s with a size or destination that is not a "
+                          "two-component value", what);
+   nir_def *sx = nir_u2u32(&c->b, nir_channel(&c->b, size, 0));
+   nir_def *sy = nir_u2u32(&c->b, nir_channel(&c->b, size, 1));
+   nir_def *dx = nir_u2u32(&c->b, nir_channel(&c->b, dst, 0));
+   nir_def *dy = nir_u2u32(&c->b, nir_channel(&c->b, dst, 1));
+   nir_def *slice_base = slice->ptr.offset ? slice->ptr.offset : nir_imm_int(&c->b, 0);
+   nir_def *wgs = nir_load_workgroup_size(&c->b);
+   nir_def *w = nir_channel(&c->b, wgs, 0);
+   /* A slice is the group's own imageblock: it cannot be larger than the group, so a
+    * size past it (a constant one is refused at dispatch, by name) is cut to it and
+    * never reads past the region the dispatch gave. */
+   for (unsigned k = 0; k < 2; k++) {
+      nir_scalar sc = nir_scalar_resolved(size, k);
+      if (nir_scalar_is_const(sc)) {
+         unsigned v = (unsigned)(nir_scalar_as_uint(sc) & 0xffff);
+         if (v > c->info->imageblock_slice_max[k])
+            c->info->imageblock_slice_max[k] = v;
+      }
+   }
+   sx = nir_umin(&c->b, sx, nir_channel(&c->b, wgs, 0));
+   sy = nir_umin(&c->b, sy, nir_channel(&c->b, wgs, 1));
+   nir_def *total = nir_imul(&c->b, sx, sy);
+
+   /* The CFG here is unstructured (nir_lower_goto_ifs makes it structured later), so
+    * the loop is blocks and gotos, not nir_push_loop: head tests the index, body
+    * copies one element and returns to head, and what the AIR block does next goes
+    * on in exit.
+    */
+   nir_block *blk[3];
+   for (unsigned i = 0; i < 3; i++) {
+      blk[i] = nir_block_create(c->nir);
+      exec_list_push_tail(&c->b.impl->body, &blk[i]->cf_node.node);
+      blk[i]->cf_node.parent = &c->b.impl->cf_node;
+   }
+   nir_block *head = blk[0], *body = blk[1], *exit = blk[2];
+
+   nir_variable *iv = nir_local_variable_create(c->b.impl, glsl_uint_type(), "ibslice");
+   nir_store_var(&c->b, iv, nir_imm_int(&c->b, 0), 1);
+   nir_goto(&c->b, head);
+
+   c->b.cursor = nir_after_block(head);
+   nir_def *i = nir_load_var(&c->b, iv);
+   nir_goto_if(&c->b, exit, nir_uge(&c->b, i, total), body);
+
+   c->b.cursor = nir_after_block(body);
+   nir_def *x = nir_umod(&c->b, i, sx);
+   nir_def *y = nir_udiv(&c->b, i, sx);
+   nir_def *off = nir_iadd(&c->b, slice_base,
+                           nir_imul_imm(&c->b, nir_iadd(&c->b, nir_imul(&c->b, y, w), x),
+                                        c->imageblock_data_size));
+   nir_def *v = nir_load_shared(&c->b, 4, bits, off, .base = 0,
+                                .align_mul = c->imageblock_data_size);
+   nir_def *coord = nir_vec4(&c->b, nir_iadd(&c->b, x, dx), nir_iadd(&c->b, y, dy),
+                             nir_imm_int(&c->b, 0), nir_imm_int(&c->b, 0));
+   nir_image_store(&c->b, nir_imm_int(&c->b, tex.binding), coord, nir_imm_int(&c->b, 0),
+                   v, nir_imm_int(&c->b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+                   .image_array = false, .src_type = nir_type_float | bits);
+   nir_store_var(&c->b, iv, nir_iadd_imm(&c->b, i, 1), 1);
+   nir_goto(&c->b, head);
+
+   c->b.cursor = nir_after_block(exit);
+   return true;
+}
+
 /* -- the dispatcher ----------------------------------------------------- */
 
 bool
@@ -2688,6 +2920,10 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return barrier_op(c, in, false);
    if (n.num >= 2 && !strcmp(n.part[0], "simdgroup") && !strcmp(n.part[1], "barrier"))
       return barrier_op(c, in, true);
+   if (!strcmp(n.part[0], "imageblock_data"))
+      return imageblock_data_op(c, in);
+   if (!strcmp(n.part[0], "write_imageblock_slice_to_texture_2d"))
+      return imageblock_write_op(c, in, &n);
    if (!strcmp(n.part[0], "atomic"))
       return atomic_op(c, in, &n);
    if (!strcmp(n.part[0], "discard_fragment"))
