@@ -114,6 +114,7 @@
 #include "ca_paths.h"
 #include "stitch_cache.h"
 #include "frame_score.h"
+#include "hm_caps.h"
 
 /* --- printing ----------------------------------------------------------------------------------------------- */
 
@@ -628,6 +629,22 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 /* and this one (MTLPipelineLibraryBuilder::newLibraryWithFile), reading the .pipelinelib directory */
 @interface _MTLDevice (HakiosMetalPipelineLibrary)
 - (id)newPipelineLibraryWithFilePath:(NSString *)path error:(NSError **)error;
+@end
+
+/* the capability answers -[HakiosMetalDevice supportsFamily:] and the others below pass on to Apple's own (metal_caps_log=,
+ * metal_caps_deny=); declared so that the calls to super compile */
+@interface _MTLDevice (HakiosMetalCaps)
+- (BOOL)supportsFamily:(MTLGPUFamily)family;
+- (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet;
+- (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount;
+- (MTLReadWriteTextureTier)readWriteTextureSupport;
+- (MTLArgumentBuffersTier)argumentBuffersSupport;
+- (BOOL)supportsRaytracing;
+- (BOOL)supportsFunctionPointers;
+- (BOOL)supports32BitFloatFiltering;
+- (BOOL)supportsBCTextureCompression;
+- (BOOL)supportsPullModelInterpolation;
+- (BOOL)supportsShaderBarycentricCoordinates;
 @end
 
 @interface HakiosMetalDevice : _MTLDevice {
@@ -2060,6 +2077,109 @@ hm_dump_refused(const char *label, id function)
 	[super dealloc];
 }
 @end
+
+
+/*
+ * The capability probe, for finding what a process decides by (MPSDevice::GetMPSDevice at profile 7). Both read once from
+ * kern.bootargs, up to 255 characters of value each, and both are off when absent: no behaviour changes.
+ *
+ * metal_caps_log=1 (default 0): each capability query the device class answers (supportsFamily:, supportsFeatureSet:,
+ * supportsTextureSampleCount:, readWriteTextureSupport, argumentBuffersSupport, supportsTileShaders, supportsRaytracing,
+ * supportsFunctionPointers, supports32BitFloatFiltering, supportsBCTextureCompression, supportsPullModelInterpolation,
+ * supportsShaderBarycentricCoordinates) is written once per distinct (calling image, selector, argument, answer) as
+ * "caps: IMAGE selector arg -> answer", 300 lines at most per process. The calling image is the one the return address
+ * is in (dladdr).
+ *
+ * metal_caps_deny=IMAGE:family,family;IMAGE:family (default unset): a caller whose image's basename contains IMAGE is
+ * answered NO by supportsFamily: for the numeric MTLGPUFamily values listed, whatever the profile claims; for MPS, say
+ * metal_caps_deny=MetalPerformanceShaders:1005,1006,3002.
+ */
+static struct hm_caps_deny hm_caps_deny_list;
+static struct hm_caps_seen hm_caps_seen_set;
+static os_unfair_lock hm_caps_lock = OS_UNFAIR_LOCK_INIT;
+static int hm_caps_log_on;
+static int hm_caps_any;      /* either one is on */
+
+/* the value of NAME ("metal_caps_deny=") when it starts the boot line or follows a space, up to the next space */
+static void
+hm_boot_arg(const char *name, char *out, size_t size)
+{
+	char args[1024] = "";
+	size_t len = sizeof(args) - 1;
+	const char *at;
+
+	out[0] = '\0';
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) return;
+	for (at = strstr(args, name); at != NULL; at = strstr(at + 1, name)) {
+		if (at == args || at[-1] == ' ') {
+			size_t n = strcspn(at + strlen(name), " ");
+
+			if (n >= size) n = size - 1;
+			memcpy(out, at + strlen(name), n);
+			out[n] = '\0';
+			return;
+		}
+	}
+}
+
+static inline int
+hm_caps_active(void)
+{
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		char log[256], deny[256];
+
+		hm_boot_arg("metal_caps_log=", log, sizeof(log));
+		hm_boot_arg("metal_caps_deny=", deny, sizeof(deny));
+		hm_caps_log_on = log[0] != '\0' && strtoul(log, NULL, 0) != 0;
+		hm_caps_deny_parse(&hm_caps_deny_list, deny);
+		hm_caps_any = hm_caps_log_on || hm_caps_deny_list.images != 0;
+	});
+	return hm_caps_any;
+}
+
+/* the basename of the image RET is in */
+static void
+hm_caps_image(const void *ret, char *out, size_t size)
+{
+	Dl_info info;
+	const char *image;
+
+	if (dladdr(ret, &info) == 0 || info.dli_fname == NULL) {
+		snprintf(out, size, "(unknown)");
+		return;
+	}
+	image = strrchr(info.dli_fname, '/');
+	snprintf(out, size, "%s", image != NULL ? image + 1 : info.dli_fname);
+}
+
+/* one query's line, once; ARG NULL for a selector without one */
+static void
+hm_caps_note(const char *image, const char *selector, const char *arg, long answer)
+{
+	char line[200];
+
+	if (!hm_caps_log_on) return;
+	snprintf(line, sizeof(line), "caps: %s %s %s -> %ld", image, selector, arg != NULL ? arg : "-", answer);
+	os_unfair_lock_lock(&hm_caps_lock);
+	int fresh = hm_caps_seen_add(&hm_caps_seen_set, line);
+	os_unfair_lock_unlock(&hm_caps_lock);
+	if (fresh) hm_print("%s\n", line);
+}
+
+/* what a query is answered, after the deny list (families only) and with its line logged; RET is the caller's address */
+static long
+hm_caps_answer(const void *ret, const char *selector, long argument, int has_argument, int family, long answer)
+{
+	char image[64], arg[24] = "";
+
+	hm_caps_image(ret, image, sizeof(image));
+	if (family && answer != 0 && hm_caps_denied(&hm_caps_deny_list, image, (unsigned long)argument)) answer = 0;
+	if (has_argument) snprintf(arg, sizeof(arg), "%ld", argument);
+	hm_caps_note(image, selector, has_argument ? arg : NULL, answer);
+	return answer;
+}
 
 @implementation HakiosMetalDevice
 
@@ -4473,6 +4593,9 @@ hm_own_cache_dir(const char *dir)
 		/* boot-arg metal_ib_zero=0 (default 1: on): an explicit imageblock is zeroed at kernel entry (W * H + 1 elements, then a barrier), so
 		 * unwritten elements read as zero; 0: left as the memory had it, one pass cheaper (compiler.cpp, air_intrinsics.c) */
 		if (hm_boot_arg_set("metal_ib_zero=0")) setenv("HAKIOS_METAL_IB_ZERO", "0", 1);
+		/* boot-arg metal_ib_parallel=0 (default 1: on): the imageblock slice write that the AIR guards by thread (0,0) is spread over the group, and the
+		 * entry zero pass is skipped when every element is overwritten before the barrier; 0: the serial loop of thread (0,0), the pass always. The zero pass is emitted once, at the entry point only, in either setting: a helper function no longer repeats it, and 0 does not bring those per-callee passes back (compiler.cpp, air_intrinsics.c) */
+		if (hm_boot_arg_set("metal_ib_parallel=0")) setenv("HAKIOS_METAL_IB_PARALLEL", "0", 1);
 		if (hm_boot_arg_set("metal_spareuses=0")) setenv("HAKIOS_METAL_SPAREUSES", "0", 1);
 		/* boot-arg metal_deadmrt=0 / metal_conddraws=0 (default 1: on): no GMEM bin for an attachment written for nothing, and a tile no primitive reaches
 		 * skipping its draws and fetch invalidation (render.cpp; the latter needs metal_gmem_skip_empty on, as the conditional loads and stores do) */
@@ -4612,7 +4735,11 @@ hm_own_cache_dir(const char *dir)
  * pipelines at start-up, the compiler here refuses a stage-in or fragment imageblock (air_to_nir.c, "interface: an
  * imageblock input"; only a compute kernel's explicit imageblock is served) and backboardd aborts with "Metal failed to build render pipeline with tile shader" (davinci 2026-12-14, metal_profile=7).
  * Until the driver breaks a pass at the tile and runs the work as a kernel, the answer is NO whatever the family says. */
-- (BOOL)supportsTileShaders { return NO; }
+- (BOOL)supportsTileShaders
+{
+	if (hm_caps_active()) (void)hm_caps_answer(__builtin_return_address(0), "supportsTileShaders", 0, 0, 0, 0);
+	return NO;
+}
 
 /* No render target here is rotated: the RB writes rows as they lie, and a turned framebuffer is drawn upright and laid
  * in by the 2D engine (-newTextureWithDescriptor:iosurface:plane:). backboardd does not ask this before it makes one --
@@ -4811,6 +4938,49 @@ hm_print_callers(const char *what)
 /* 1024 is the A6xx threadgroup limit and the NDRANGE fields' width (hakios-metal's compute::kMaxLocalThreads); each
  * dimension alone may be that large, the product may not, and the dispatch refuses one that is, by name */
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 1024); }
+
+/* --- capability queries, passed on to Apple's answers (metal_caps_log=, metal_caps_deny=: see hm_caps_active) --- */
+#define HM_CAPS_PLAIN(type, name)								\
+- (type)name											\
+{												\
+	type answer = [super name];								\
+												\
+	if (!hm_caps_active()) return answer;							\
+	return (type)hm_caps_answer(__builtin_return_address(0), #name, 0, 0, 0, (long)answer);	\
+}
+
+- (BOOL)supportsFamily:(MTLGPUFamily)family
+{
+	BOOL answer = [super supportsFamily:family];
+
+	if (!hm_caps_active()) return answer;
+	return (BOOL)hm_caps_answer(__builtin_return_address(0), "supportsFamily:", (long)family, 1, 1, (long)answer);
+}
+
+- (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet
+{
+	BOOL answer = [super supportsFeatureSet:featureSet];
+
+	if (!hm_caps_active()) return answer;
+	return (BOOL)hm_caps_answer(__builtin_return_address(0), "supportsFeatureSet:", (long)featureSet, 1, 0, (long)answer);
+}
+
+- (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount
+{
+	BOOL answer = [super supportsTextureSampleCount:sampleCount];
+
+	if (!hm_caps_active()) return answer;
+	return (BOOL)hm_caps_answer(__builtin_return_address(0), "supportsTextureSampleCount:", (long)sampleCount, 1, 0, (long)answer);
+}
+
+HM_CAPS_PLAIN(MTLReadWriteTextureTier, readWriteTextureSupport)
+HM_CAPS_PLAIN(MTLArgumentBuffersTier, argumentBuffersSupport)
+HM_CAPS_PLAIN(BOOL, supportsRaytracing)
+HM_CAPS_PLAIN(BOOL, supportsFunctionPointers)
+HM_CAPS_PLAIN(BOOL, supports32BitFloatFiltering)
+HM_CAPS_PLAIN(BOOL, supportsBCTextureCompression)
+HM_CAPS_PLAIN(BOOL, supportsPullModelInterpolation)
+HM_CAPS_PLAIN(BOOL, supportsShaderBarycentricCoordinates)
 
 /* --- command queues --- */
 

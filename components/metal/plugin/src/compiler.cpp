@@ -407,6 +407,7 @@ void phase(const char* what) {
 }
 
 bool imageblockZeroOn();
+bool imageblockParallelOn();
 
 bool translate(const void* bitcode, size_t size, Translation& t, std::string* why, const FunctionConstants& supplied, const KnownBuffer* known = nullptr) {
     phase(nullptr);
@@ -449,6 +450,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         options.linked = linked.empty() ? nullptr : linked.data();
         options.num_linked = unsigned(linked.size());
         options.imageblock_no_zero = !imageblockZeroOn();
+        options.imageblock_serial_slice = !imageblockParallelOn();
         const char* error = nullptr;
         t.nir = air_to_nir(mem, bitcode, size, nullptr, &options, ir3_get_compiler_options(theCompiler()), &t.info, &error);
         if (t.nir == nullptr) {
@@ -1204,6 +1206,13 @@ bool imageblockZeroOn() {
     return e == nullptr || e[0] != '0';
 }
 
+// boot-arg metal_ib_parallel (HAKIOS_METAL_IB_PARALLEL, set by the plug-in; default 1, 0: the imageblock slice write stays the serial
+// loop of thread (0,0), and the zero pass is never skipped). Also in the stage cache's key when off.
+bool imageblockParallelOn() {
+    const char* e = getenv("HAKIOS_METAL_IB_PARALLEL");   // (read at each compile, like metal_ib_zero's)
+    return e == nullptr || e[0] != '0';
+}
+
 // A stage that writes no buffer, global or image memory has nothing a device-buffer read could alias, so each of its
 // load_ssbo may be reordered: ir3 then reads it with isam.v (the texture path, vectorised) instead of an ordered ldib, and
 // its preamble pass may hoist a uniform one into the prologue (ir3_nir_opt_preamble takes only loads that can reorder;
@@ -1512,7 +1521,7 @@ constexpr uint32_t kCacheMagic = 0x53434d48;   // "HMCS"
 // the window server paid its hundreds of compiles again. BUMP kCompilerVersion whenever the code a stage compiles to can
 // change: the AIR front end or ir3 options in this file, the stage/kernel layouts the cache file holds (their sizes are in
 // the key already), the encoding of a resource, the key's own inputs. Without the Mesa hash define: a build is its own.
-#define HM_COMPILER_VERSION "v5"   // v5: an explicit imageblock has a spare element for out-of-tile coordinates and is zeroed at entry (v4: a fragment stage with images shifts its IBO slots, the table is sized by num_ssbos + num_images)
+#define HM_COMPILER_VERSION "v7"   // v7: the slice loop carries (x, y) instead of dividing each iteration, the parallel form needs an unconditional way into the guard (a per-thread return keeps it serial), the zero pass is kept where a helper is called; v6: the imageblock slice write spread over the group where the AIR guards it by thread (0,0), and the zero pass skipped at run time where every element is overwritten (v5: an explicit imageblock has a spare element for out-of-tile coordinates and is zeroed at entry (v4: a fragment stage with images shifts its IBO slots, the table is sized by num_ssbos + num_images)
 #ifdef HAKIOS_METAL_CACHE_BUILD
 const char* const kCacheBuild = HM_COMPILER_VERSION " " HAKIOS_METAL_CACHE_BUILD;
 #else
@@ -1549,6 +1558,7 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
     mix(layout, sizeof(layout));
     if (reorderLoadsOn()) mix("reorder-loads", 14);   // (off: the old key, the old stages)
     if (!imageblockZeroOn()) mix("ib-no-zero", 11);   // (on: the key without it)
+    if (!imageblockParallelOn()) mix("ib-serial", 10);   // (on: the key without it)
     mix(bitcode, size);
     for (const LinkedFunction& l : tLinked) {
         mix(l.name.data(), l.name.size() + 1);

@@ -2054,3 +2054,241 @@ TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
     }
     rmdir(base);
 }
+
+// The slice write spread over the group (boot-arg metal_ib_parallel, HAKIOS_METAL_IB_PARALLEL read at each compile). The
+// AIR guards the call by `if (tid.x | tid.y) == 0` after the flag-8 barrier: one thread copies W * H elements. Where the
+// guarded block is only that call with operands every thread has the same (imageblock_copy, _wide, _lodk: a constant size,
+// a destination from the group position), the guard's branch is made unconditional and elements lid, lid + N, ... go to
+// thread lid -- so the ir3 loses the compare of the thread's position with zero (cmps.s.eq) and keeps every other
+// store: the same number of typed image stores (stib), threadgroup loads (ldl) and barriers. Off, or where the shape does
+// not match (the destination or the level reads the thread's own position: imageblock_pertid, imageblock_lod; no barrier before the guard:
+// imageblock_nobar; a per-thread return between the barrier and the guard, or before the barrier: imageblock_exit, imageblock_exit_early) the compare stays and the loop is thread (0,0)'s alone.
+TEST(the_slice_write_behind_a_thread_zero_guard_is_spread_over_the_group_and_the_switch_removes_exactly_that) {
+    if (!hasCompiler()) return;
+    const auto count = [](const std::string& text, const char* needle) {
+        size_t n = 0;
+        for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) n++;
+        return n;
+    };
+    struct Case { const char* name; bool spread; };
+    for (const Case& c : {Case{"imageblock_copy", true}, Case{"imageblock_wide", true}, Case{"imageblock_lodk", true},
+                          Case{"imageblock_lod", false}, Case{"imageblock_pertid", false}, Case{"imageblock_nobar", false},
+                          Case{"imageblock_exit", false}, Case{"imageblock_exit_early", false}}) {
+        std::vector<uint8_t> bc = bitcodeOf(c.name);
+        CHECK(!bc.empty());
+        if (bc.empty()) return;
+        std::string listing[2];
+        for (int off = 0; off < 2; off++) {
+            if (off != 0) setenv("HAKIOS_METAL_IB_PARALLEL", "0", 1);
+            std::string why;
+            auto k = compileAir(bc.data(), bc.size(), &why, {});
+            unsetenv("HAKIOS_METAL_IB_PARALLEL");
+            CHECK(k != nullptr);
+            if (k == nullptr) {
+                std::printf("       %s: %s\n", c.name, why.c_str());
+                return;
+            }
+            listing[off] = k->listing;
+        }
+        const std::string &on = listing[0], &off = listing[1];
+        // what the switch must never change: the stores, the loads, the guard's own compare in the serial form
+        CHECK_EQ(count(on, "stib"), count(off, "stib"));
+        CHECK_EQ(count(on, "ldl."), count(off, "ldl."));
+        CHECK_EQ(count(on, "bar.g"), count(off, "bar.g"));
+        CHECK(count(off, "cmps.s.eq") >= 1);      // thread (0,0)'s test, in the serial form
+        if (c.spread) {
+            CHECK(on != off);
+            CHECK_EQ(count(on, "cmps.s.eq") + 1, count(off, "cmps.s.eq"));   // the guard's compare and branch are gone, nothing else (a switch on the level would compare too)
+        } else {
+            CHECK_EQ(count(on, "cmps.s.eq"), count(off, "cmps.s.eq"));   // still guarded
+        }
+    }
+    // no barrier before the guard: nothing about the kernel is proved, so on and off are the same code (the zero pass is not skipped either)
+    std::vector<uint8_t> nb = bitcodeOf("imageblock_nobar");
+    CHECK(!nb.empty());
+    if (nb.empty()) return;
+    std::string why;
+    auto on = compileAir(nb.data(), nb.size(), &why, {});
+    setenv("HAKIOS_METAL_IB_PARALLEL", "0", 1);
+    auto off = compileAir(nb.data(), nb.size(), &why, {});
+    unsetenv("HAKIOS_METAL_IB_PARALLEL");
+    CHECK(on != nullptr && off != nullptr);
+    if (on != nullptr && off != nullptr) CHECK(on->listing == off->listing);
+}
+
+// The zero pass that every thread's own store makes unnecessary (air_intrinsics.c, zero_pass_may_be_skipped): a kernel that
+// stores its whole element at the thread's own position before the flag-8 barrier, reads nothing but the guarded slice write,
+// and cannot leave before the barrier, tests at run time whether the group covers the block (W <= group.x, H <= group.y) and
+// jumps over the zero loop and its barrier if so. imageblock_pertid is such a kernel (its slice write stays serial and does not
+// touch the proof); imageblock_nobar reads before any barrier and keeps the pass without a test. The test is the one more
+// compare of a threadgroup dimension (cmps.u.ge) and one more branch that the proven kernel has.
+TEST(the_zero_pass_is_jumped_over_at_run_time_only_for_a_kernel_that_overwrites_every_element_first) {
+    if (!hasCompiler()) return;
+    const auto count = [](const std::string& text, const char* needle) {
+        size_t n = 0;
+        for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) n++;
+        return n;
+    };
+    std::string listing[3];   // pertid on, pertid with the switch off, nobar on
+    const char* names[3] = {"imageblock_pertid", "imageblock_pertid", "imageblock_nobar"};
+    for (int i = 0; i < 3; i++) {
+        std::vector<uint8_t> bc = bitcodeOf(names[i]);
+        CHECK(!bc.empty());
+        if (bc.empty()) return;
+        if (i == 1) setenv("HAKIOS_METAL_IB_PARALLEL", "0", 1);
+        std::string why;
+        auto k = compileAir(bc.data(), bc.size(), &why, {});
+        unsetenv("HAKIOS_METAL_IB_PARALLEL");
+        CHECK(k != nullptr);
+        if (k == nullptr) {
+            std::printf("       %s: %s\n", names[i], why.c_str());
+            return;
+        }
+        listing[i] = k->listing;
+        // the pass is in the code either way, a loop of u32 stores and its barrier
+        CHECK(listing[i].find("stl.u32 l[") != std::string::npos);
+        CHECK_EQ(count(listing[i], "bar.g"), i == 2 ? 1u : 2u);   // (imageblock_nobar has no barrier of its own)
+    }
+    CHECK(listing[0] != listing[1]);
+    CHECK(count(listing[0], "br ") > count(listing[1], "br "));     // the jump over the pass
+    CHECK(count(listing[0], "br ") > count(listing[2], "br "));
+}
+
+// NIR text of a kernel, from the air2nir the build was made against (-DHM_AIR2NIR, MESA=1 only): "" when there is none
+static std::string nirOf(const char* kernel) {
+    std::string text;
+#ifdef HM_AIR2NIR
+    std::string cmd = std::string(HM_AIR2NIR) + " out/host/kernels/" + kernel + ".bc 2>&1";
+    if (FILE* p = popen(cmd.c_str(), "r")) {
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, p)) > 0) text.append(buf, n);
+        pclose(p);
+    }
+#else
+    (void)kernel;
+#endif
+    return text;
+}
+
+// The slice write's per-element division is done once: the loop of a 33-element slice (11 x 3) starts at the thread's
+// local_invocation_index and steps by the group's size (x * y * z), the column and row carried along (x += N % sx, a carry
+// into y when x passes sx) instead of i % sx and i / sx each time. Read off air2nir's NIR, so it is checked only where that
+// tool is (make test MESA=1): the ISA does not say which register is the start and which is the stride. What is NOT proved
+// here is the arithmetic of the loop for a given group (no dispatch runs): that is the induction in air_intrinsics.c's comment.
+TEST(the_parallel_slice_loop_starts_at_the_local_index_steps_by_the_group_size_and_divides_only_before_the_loop) {
+    if (!hasCompiler()) return;
+    const std::string nir = nirOf("imageblock_slice33");
+    if (nir.empty()) {
+        std::printf("       (no air2nir in this build: the loop's start and stride are not checked)\n");
+        return;
+    }
+    std::vector<std::string> lines;
+    for (size_t at = 0; at < nir.size();) {
+        size_t e = nir.find('\n', at);
+        if (e == std::string::npos) e = nir.size();
+        lines.push_back(nir.substr(at, e - at));
+        at = e + 1;
+    }
+    const auto def = [&](const std::string& id) -> std::string {   // the line that defines %id
+        for (const std::string& l : lines)
+            if (l.find(" %" + id + " = ") != std::string::npos) return l;
+        return "";
+    };
+    // the slice loop's own values: the last local_invocation_index load (the zero pass has the first)
+    std::string lid;
+    size_t lastImageStore = 0, lastDiv = 0, firstUmod = lines.size();
+    unsigned umods = 0, udivs = 0;
+    std::string strideId;
+    for (size_t i = 0; i < lines.size(); i++) {
+        const std::string& l = lines[i];
+        size_t eq = l.find(" = ");
+        if (l.find("@load_local_invocation_index") != std::string::npos && eq != std::string::npos) {
+            size_t pc = l.rfind('%', eq);
+            lid = l.substr(pc + 1, eq - pc - 1);
+        }
+        if (l.find("@image_store") != std::string::npos) lastImageStore = i;
+        for (const char* op : {" umod ", " udiv "}) {
+            if (l.find(op) == std::string::npos) continue;
+            if (op[1] == 'u' && op[2] == 'm') { umods++; if (i < firstUmod) firstUmod = i; } else udivs++;
+            lastDiv = i;
+        }
+    }
+    CHECK(!lid.empty());
+    // x0 = lid % sx, y0 = lid / sx; step = N % sx, N / sx: two of each, all before the loop's image store
+    CHECK_EQ(umods, 2u);
+    CHECK_EQ(udivs, 2u);
+    CHECK(lastDiv < lastImageStore);
+    bool startX = false, startY = false, stepX = false, stepY = false, advances = false;
+    for (const std::string& l : lines) {
+        for (const char* op : {"umod", "udiv"}) {
+            size_t at = l.find(std::string(" = ") + op + " %");
+            if (at == std::string::npos) continue;
+            const std::string a = l.substr(at + 4 + 4 + 1, l.find(',', at) - (at + 4 + 4 + 1));
+            const bool isMod = op[1] == 'm';
+            if (a == lid) (isMod ? startX : startY) = true;
+            else if (def(a).find(" = imul ") != std::string::npos) { (isMod ? stepX : stepY) = true; strideId = a; }
+        }
+    }
+    CHECK(startX && startY);      // the start: the local index, divided once
+    CHECK(stepX && stepY);        // the stride: the product of the group's three extents, divided once
+    for (const std::string& l : lines)   // i + N: the index itself advances by the same stride
+        if (!strideId.empty() && l.find(" = iadd ") != std::string::npos && l.find(", %" + strideId) != std::string::npos) advances = true;
+    CHECK(advances);
+    // the stride really is x * y * z of load_workgroup_size
+    CHECK(!strideId.empty() && def(strideId).find(" = imul ") != std::string::npos);
+    CHECK(nir.find("@load_workgroup_size") != std::string::npos);
+}
+
+// The entry point's zero pass is emitted once: a kernel that calls an in-module helper twice (imageblock_helper, inlined at
+// both) has one zero loop and the two barriers (the pass's and the flag-8 one), not a pass and a barrier at each call
+// (air_to_nir.c, callee_depth: before, backdrop_capture_compute_tile_lph ran 13). In the ISA the barriers and the u32 zero
+// stores are the same as imageblock_copy's; in the NIR (where air2nir is built) there is one ibzero and two barriers.
+TEST(an_inlined_helper_does_not_bring_its_own_zero_pass_and_barrier) {
+    if (!hasCompiler()) return;
+    const auto count = [](const std::string& text, const char* needle) {
+        size_t n = 0;
+        for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) n++;
+        return n;
+    };
+    std::string listing[2];
+    const char* names[2] = {"imageblock_copy", "imageblock_helper"};
+    for (int i = 0; i < 2; i++) {
+        std::vector<uint8_t> bc = bitcodeOf(names[i]);
+        CHECK(!bc.empty());
+        if (bc.empty()) return;
+        std::string why;
+        auto k = compileAir(bc.data(), bc.size(), &why, {});
+        CHECK(k != nullptr);
+        if (k == nullptr) {
+            std::printf("       %s: %s\n", names[i], why.c_str());
+            return;
+        }
+        listing[i] = k->listing;
+    }
+    CHECK_EQ(count(listing[1], "bar.g"), 2u);
+    CHECK_EQ(count(listing[1], "bar.g"), count(listing[0], "bar.g"));
+    CHECK_EQ(count(listing[1], "stl.u32 l["), count(listing[0], "stl.u32 l["));
+    const std::string nir = nirOf("imageblock_helper");
+    if (nir.empty()) return;
+    CHECK_EQ(count(nir, "decl_var  INTERP_MODE_NONE none uint ibzero"), 1u);
+    CHECK_EQ(count(nir, "@barrier"), 2u);
+}
+
+// zero_pass_may_be_skipped looks at the entry function only: a helper that calls air.imageblock_data and loads element (0,0)
+// before the barrier (imageblock_callee) would read an element nobody has stored if the pass were skipped. Any call of a
+// module function keeps the pass: the compile with the switch on is the one with it off (nothing is proved, nothing is
+// spread: the slice's destination reads the thread's position, as imageblock_pertid's).
+TEST(a_helper_that_reads_the_imageblock_keeps_the_zero_pass) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("imageblock_callee");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto on = compileAir(bc.data(), bc.size(), &why, {});
+    setenv("HAKIOS_METAL_IB_PARALLEL", "0", 1);
+    auto off = compileAir(bc.data(), bc.size(), &why, {});
+    unsetenv("HAKIOS_METAL_IB_PARALLEL");
+    CHECK(on != nullptr && off != nullptr);
+    if (on != nullptr && off != nullptr) CHECK(on->listing == off->listing);
+}

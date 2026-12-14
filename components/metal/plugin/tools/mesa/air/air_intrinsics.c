@@ -2817,6 +2817,324 @@ level_image_index(struct air_ctx *c, unsigned base, unsigned level, unsigned *ou
                        "leave none", base);
 }
 
+/* -- the slice write spread over the group, and the zero pass that is not needed -------------------------------------
+ *
+ * Both are decided on the AIR of the function (what blocks lead where, what is in them) with the NIR of the few values
+ * the decision reads. Where anything does not match exactly the serial loop and the zero pass stay as they were.
+ */
+
+static const struct air_inst *
+value_inst(const struct air_value *v)
+{
+   return v && v->kind == AIR_VALUE_INSTRUCTION ? (const struct air_inst *)v : NULL;
+}
+
+static const char *
+call_name(const struct air_inst *in)
+{
+   if (in->op != AIR_OP_CALL || in->num_operands < 1 || in->operands[0]->kind != AIR_VALUE_FUNCTION)
+      return NULL;
+   return in->operands[0]->name;
+}
+
+/* air.wg.barrier with the imageblock/threadgroup flag (8): what makes every thread's element visible */
+static bool
+is_flag8_barrier(const struct air_inst *in)
+{
+   const char *n = call_name(in);
+   uint64_t flags;
+   return n && !strcmp(n, "air.wg.barrier") && in->num_operands > 1 &&
+          air_const_uint(in->operands[1], &flags) && (flags & 8);
+}
+
+static bool
+is_slice_write_name(const char *n)
+{
+   static const char prefix[] = "air.write_imageblock_slice_to_texture_2d.";
+   return !strncmp(n, prefix, sizeof(prefix) - 1);
+}
+
+/* an instruction that changes nothing another thread can see: values, loads, and the two calls that are values */
+static bool
+side_effect_free(const struct air_inst *in)
+{
+   switch (in->op) {
+   case AIR_OP_BINOP: case AIR_OP_UNOP: case AIR_OP_CAST: case AIR_OP_GEP: case AIR_OP_SELECT:
+   case AIR_OP_EXTRACTELT: case AIR_OP_INSERTELT: case AIR_OP_SHUFFLEVEC: case AIR_OP_CMP:
+   case AIR_OP_FREEZE: case AIR_OP_EXTRACTVAL: case AIR_OP_INSERTVAL: case AIR_OP_PHI:
+      return true;
+   case AIR_OP_LOAD:
+      return !in->is_volatile;
+   case AIR_OP_CALL: {
+      const char *n = call_name(in);
+      return n && (!strcmp(n, "air.imageblock_data") || !strncmp(n, "air.convert.", 12));
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+block_has_edge_to(const struct air_block *from, const struct air_block *to)
+{
+   const struct air_inst *t = from->insts[from->num_insts - 1];
+   if (t->op != AIR_OP_BR && t->op != AIR_OP_SWITCH)
+      return false;
+   for (unsigned i = 0; i < t->num_targets; i++)
+      if (t->targets[i] == to)
+         return true;
+   return false;
+}
+
+/* the blocks that branch to `b`: how many, and the last one */
+static unsigned
+block_preds(const struct air_function *f, const struct air_block *b, const struct air_block **last)
+{
+   unsigned n = 0;
+   for (unsigned i = 0; i < f->num_blocks; i++) {
+      if (f->blocks[i].num_insts && block_has_edge_to(&f->blocks[i], b)) {
+         n++;
+         *last = &f->blocks[i];
+      }
+   }
+   return n;
+}
+
+/* Walking back from instruction index `from` (exclusive) of `b`: 1 when a flag-8 barrier comes first with only
+ * side-effect-free instructions between, 0 when the start of the block is reached, -1 on anything else. */
+static int
+barrier_scan_back(const struct air_block *b, unsigned from)
+{
+   for (unsigned i = from; i-- > 0;) {
+      const struct air_inst *in = b->insts[i];
+      if (is_flag8_barrier(in))
+         return 1;
+      if (!side_effect_free(in))
+         return -1;
+   }
+   return 0;
+}
+
+/* Is the scalar component k of `def` thread_position_in_threadgroup's k? (u2u / mov chains down to the intrinsic) */
+static bool
+def_is_tid_comp(nir_def *def, unsigned k)
+{
+   nir_scalar s = nir_get_scalar(def, k);
+   for (unsigned depth = 0; depth < 8; depth++) {
+      if (nir_scalar_is_intrinsic(s))
+         return nir_scalar_intrinsic_op(s) == nir_intrinsic_load_local_invocation_id && s.comp == k;
+      if (!nir_scalar_is_alu(s))
+         return false;
+      nir_op op = nir_scalar_alu_op(s);
+      if (op != nir_op_mov && op != nir_op_u2u16 && op != nir_op_u2u32 && op != nir_op_u2u8)
+         return false;
+      s = nir_scalar_chase_alu_src(s, 0);
+   }
+   return false;
+}
+
+/* A value read from a vector's constant lane: is it lane `k` of thread_position_in_threadgroup (an argument)? */
+static bool
+value_is_tid_lane(struct air_ctx *c, const struct air_value *v, unsigned k)
+{
+   const struct air_inst *e = value_inst(v);
+   uint64_t lane;
+   if (!e || e->op != AIR_OP_EXTRACTELT || e->num_operands != 2 || !air_const_uint(e->operands[1], &lane) ||
+       lane != k || e->operands[0]->kind != AIR_VALUE_ARGUMENT)
+      return false;
+   struct air_val *a = air_get(c, e->operands[0]);
+   return a && a->kind == AIR_VAL_SSA && a->def->num_components >= 2 && def_is_tid_comp(a->def, k);
+}
+
+/* The AIR's `if (tid.x == 0 && tid.y == 0)` as clang writes it for ushort2: icmp eq (or tid.x tid.y), 0 */
+static bool
+cond_is_tid_zero(struct air_ctx *c, const struct air_value *cond)
+{
+   const struct air_inst *cmp = value_inst(cond);
+   if (!cmp || cmp->op != AIR_OP_CMP || cmp->sub != AIR_ICMP_EQ || cmp->num_operands != 2)
+      return false;
+   uint64_t z;
+   const struct air_value *x = NULL;
+   if (air_const_uint(cmp->operands[1], &z) && z == 0)
+      x = cmp->operands[0];
+   else if (air_const_uint(cmp->operands[0], &z) && z == 0)
+      x = cmp->operands[1];
+   const struct air_inst *o = value_inst(x);
+   if (!o || o->op != AIR_OP_BINOP || o->sub != AIR_BINOP_OR || o->num_operands != 2)
+      return false;
+   return (value_is_tid_lane(c, o->operands[0], 0) && value_is_tid_lane(c, o->operands[1], 1)) ||
+          (value_is_tid_lane(c, o->operands[0], 1) && value_is_tid_lane(c, o->operands[1], 0));
+}
+
+/* Is a NIR value the same for every thread of the group? Constants, the dispatch's own values and what is computed
+ * from them; a read of read-only buffer memory at such an address. Anything else (a register, a deref, an image or
+ * texture read, a read of writable memory, the thread's id) is not proven and is refused. */
+static bool
+def_is_group_uniform(nir_def *def, unsigned *budget)
+{
+   if (!*budget)
+      return false;
+   (*budget)--;
+   nir_instr *i = def->parent_instr;
+   switch (i->type) {
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      return true;
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(i);
+      for (unsigned s = 0; s < nir_op_infos[alu->op].num_inputs; s++)
+         if (!def_is_group_uniform(alu->src[s].src.ssa, budget))
+            return false;
+      return true;
+   }
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *in = nir_instr_as_intrinsic(i);
+      switch (in->intrinsic) {
+      case nir_intrinsic_load_work_dim:
+      case nir_intrinsic_load_workgroup_id:
+      case nir_intrinsic_load_workgroup_size:
+      case nir_intrinsic_load_num_workgroups:
+         return true;
+      case nir_intrinsic_load_ubo:
+         break;
+      case nir_intrinsic_load_ssbo:
+         if (!(nir_intrinsic_access(in) & ACCESS_NON_WRITEABLE))
+            return false;
+         break;
+      default:
+         return false;
+      }
+      for (unsigned s = 0; s < nir_intrinsic_infos[in->intrinsic].num_srcs; s++)
+         if (!def_is_group_uniform(in->src[s].ssa, budget))
+            return false;
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+uniform(nir_def *def)
+{
+   unsigned budget = 400;
+   return def_is_group_uniform(def, &budget);
+}
+
+void
+air_record_cond_jump(struct air_ctx *c, const struct air_block *blk)
+{
+   nir_block *nb = nir_cursor_current_block(c->b.cursor);
+   nir_instr *last = nir_block_last_instr(nb);
+   if (!last || last->type != nir_instr_type_jump || nir_instr_as_jump(last)->type != nir_jump_goto_if)
+      return;
+   if (!c->cond_jumps)
+      c->cond_jumps = _mesa_pointer_hash_table_create(c->mem_ctx);
+   _mesa_hash_table_insert(c->cond_jumps, blk, nir_instr_as_jump(last));
+}
+
+/* THE SLICE WRITE THE GROUP CAN SHARE. All of the following, else NO:
+ *  (a) the call's block B is entered from one block P only, P ends in a two-way branch whose condition is
+ *      `tid.x | tid.y == 0` (thread_position_in_threadgroup, the argument itself), B on the true side, and the false
+ *      side is a block R that is only `ret void`; B ends in a branch to R. B has no phi.
+ *  (b) walking back from P's branch over side-effect-free instructions, a flag-8 barrier is found (in P, or at the end
+ *      of every predecessor of P): everything the other threads wrote to the block is visible, and nothing but values
+ *      and loads sits between that barrier and the call, in P and in B -- the other threads gain no store, atomic or
+ *      other call by running B, and nothing runs after it (R is the end).
+ *  (c) every operand the call reads is the same for all threads (def_is_group_uniform): the slice base, size, dst and
+ *      the level. A per-thread value anywhere keeps the serial form.
+ * Then thread (0,0)'s whole copy is cut into pieces of one element for each thread: the same stores of the same
+ * texels, once each, by the threads of the group (elements lid, lid + N, ... of size.x * size.y). The branch in P is
+ * made unconditional so the other threads reach it. Returns the nir_jump_instr to make unconditional, else NULL. */
+static nir_jump_instr *
+slice_site_is_group_shareable(struct air_ctx *c, const struct air_inst *call, nir_def *const *operands, unsigned n)
+{
+   /* (the entry point only: in a function it calls, `ret` is not the end of the kernel) */
+   if (!c->fn || c->callee_depth || !call->parent || !c->cond_jumps)
+      return NULL;
+   const struct air_function *f = c->fn;
+   const struct air_block *B = call->parent;
+   unsigned at = B->num_insts;
+   for (unsigned i = 0; i < B->num_insts; i++)
+      if (B->insts[i] == call)
+         at = i;
+   if (at + 2 != B->num_insts)
+      return NULL;
+   for (unsigned i = 0; i < at; i++)
+      if (!side_effect_free(B->insts[i]) || B->insts[i]->op == AIR_OP_PHI)
+         return NULL;
+   const struct air_inst *bterm = B->insts[B->num_insts - 1];
+   if (bterm->op != AIR_OP_BR || bterm->num_targets != 1)
+      return NULL;
+   const struct air_block *R = bterm->targets[0];
+   if (R == B || R->num_insts != 1 || R->insts[0]->op != AIR_OP_RET || R->insts[0]->num_operands != 0)
+      return NULL;
+
+   const struct air_block *P = NULL;
+   if (block_preds(f, B, &P) != 1 || P == B)
+      return NULL;
+   const struct air_inst *pterm = P->insts[P->num_insts - 1];
+   if (pterm->op != AIR_OP_BR || pterm->num_targets != 2 || pterm->targets[0] != B || pterm->targets[1] != R ||
+       !cond_is_tid_zero(c, pterm->operands[0]))
+      return NULL;
+
+   int r = barrier_scan_back(P, P->num_insts - 1);
+   if (r < 0)
+      return NULL;
+   if (r == 0) {
+      /* the start of P: every block that leads to P must end in the barrier */
+      bool any = false;
+      for (unsigned i = 0; i < f->num_blocks; i++) {
+         const struct air_block *q = &f->blocks[i];
+         if (!q->num_insts || !block_has_edge_to(q, P))
+            continue;
+         if (q == P || barrier_scan_back(q, q->num_insts - 1) != 1)
+            return NULL;
+         /* and run on into P unconditionally: a per-thread branch after the barrier (`br %c, P, R`, or to a
+          * block that returns) sends some threads past B, and the elements they own would never be stored */
+         const struct air_inst *qt = q->insts[q->num_insts - 1];
+         if (qt->op != AIR_OP_BR || qt->num_targets != 1 || qt->targets[0] != P)
+            return NULL;
+         any = true;
+      }
+      if (!any)
+         return NULL;
+   }
+
+   /* every way into R is this site's, or another slice site's of the same shape (`P' ? B' : R`, B' = call + br R):
+    * a thread that reached R by another edge skipped B, and the elements it owns would never be stored */
+   for (unsigned i = 0; i < f->num_blocks; i++) {
+      const struct air_block *x = &f->blocks[i];
+      if (!x->num_insts || !block_has_edge_to(x, R) || x == P || x == B)
+         continue;
+      const struct air_inst *xt = x->insts[x->num_insts - 1];
+      const struct air_block *xb = NULL;
+      if (xt->op == AIR_OP_BR && xt->num_targets == 2 && xt->targets[1] == R)
+         xb = xt->targets[0];     /* another site's P */
+      else if (xt->op == AIR_OP_BR && xt->num_targets == 1 && x->num_insts >= 2)
+         xb = x;                  /* another site's B */
+      if (!xb || xb->num_insts < 2 || xb->insts[xb->num_insts - 1]->op != AIR_OP_BR ||
+          xb->insts[xb->num_insts - 1]->num_targets != 1 || xb->insts[xb->num_insts - 1]->targets[0] != R)
+         return NULL;
+      const char *cn = call_name(xb->insts[xb->num_insts - 2]);
+      if (!cn || !is_slice_write_name(cn))
+         return NULL;
+   }
+
+   for (unsigned i = 0; i < n; i++)
+      if (operands[i] && !uniform(operands[i]))
+         return NULL;
+
+   struct hash_entry *e = _mesa_hash_table_search(c->cond_jumps, P);
+   if (!e)
+      return NULL;
+   nir_jump_instr *j = e->data;
+   struct hash_entry *be = _mesa_hash_table_search(c->blocks, B);
+   if (!be || j->target != be->data)
+      return NULL;
+   return j;
+}
+
 /* air.write_imageblock_slice_to_texture_2d.i16.v4f16|v4f32(
  *    tex, ptr slice, i1 true, <2 x i16> origin, <2 x i16> size,
  *    <2 x i16> dst, i16 lod, i1 false, i32 access)
@@ -2851,18 +3169,14 @@ level_image_index(struct air_ctx *c, unsigned base, unsigned level, unsigned *ou
  *    is `read_write` in every one of the 35 sites, i.e. Metal's access
  *    enumeration for the texture; both are a plain store here.
  *
- * Lowered as a loop in the calling thread over size.x * size.y elements: a
- * shared load of the element at (x, y) of the W-wide plane, then a typed image
- * store at dst + (x, y); the store converts to the texture's format. That is
- * deliberately not parallel yet: only thread (0,0) executes it.
- *
- * TODO(performance): the serial slice loop in thread (0,0) leaves the other threads
- * idle. It can become one element per thread (each thread copies its own (x, y) with
- * no loop) only when all three hold: the call is guarded by tid == 0 (the AIR's own
- * `if (thread == 0)`), it comes directly after the flag-8 barrier (every thread's
- * element is written and visible), and the guarded block leads only to `ret` (nothing
- * after it reads or writes what the other threads would then also touch). Until then
- * this stays serial; do not rewrite it without checking those conditions per site.
+ * Lowered as a loop over size.x * size.y elements: a shared load of the element at (x, y) of the
+ * W-wide plane, then a typed image store at dst + (x, y); the store converts to the texture's
+ * format. In the AIR the call is made by thread (0,0) alone (`if (tid == 0)` after the flag-8
+ * barrier), and the loop is then that thread's: up to W * H dependent iterations while the rest of
+ * the group idles. Where slice_site_is_group_shareable proves the call's block is only that call
+ * (uniform operands, nothing else with an effect, then `ret`) the guard's branch is made
+ * unconditional and element i goes to thread i % N, N the group's size: the same stores, once
+ * each, in parallel. Everything else, and metal_ib_parallel=0, keeps thread (0,0)'s loop.
  */
 static bool
 imageblock_write_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
@@ -2967,6 +3281,26 @@ imageblock_write_op(struct air_ctx *c, const struct air_inst *in, const struct a
    sy = nir_umin(&c->b, sy, h);
    nir_def *total = nir_imul(&c->b, sx, sy);
 
+   /* Behind the AIR's own `if (thread (0,0))` after the flag-8 barrier, with nothing but uniform values in
+    * it (slice_site_is_group_shareable): every thread copies elements lid, lid + N, ... and the guard's branch
+    * is made unconditional. Anything else, or boot-arg metal_ib_parallel=0: thread (0,0) copies them all. */
+   nir_jump_instr *guard = NULL;
+   nir_def *first = nir_imm_int(&c->b, 0), *stride = nir_imm_int(&c->b, 1);
+   if (!(c->options && c->options->imageblock_serial_slice)) {
+      nir_def *ops[4] = { size, dst, slice->ptr.offset, lod_ssa };
+      guard = slice_site_is_group_shareable(c, in, ops, 4);
+   }
+   if (guard) {
+      nir_def *wg = nir_load_workgroup_size(&c->b);
+      stride = nir_imul(&c->b, nir_imul(&c->b, nir_channel(&c->b, wg, 0), nir_channel(&c->b, wg, 1)),
+                        nir_channel(&c->b, wg, 2));
+      first = nir_load_local_invocation_index(&c->b);
+      nir_cursor here = c->b.cursor;
+      c->b.cursor = nir_before_instr(&guard->instr);
+      nir_src_rewrite(&guard->condition, nir_imm_true(&c->b));
+      c->b.cursor = here;
+   }
+
    /* The CFG here is unstructured (nir_lower_goto_ifs makes it structured later), so
     * the loop is blocks and gotos, not nir_push_loop: head tests the index, body
     * copies one element and returns to head, and what the AIR block does next goes
@@ -2980,8 +3314,20 @@ imageblock_write_op(struct air_ctx *c, const struct air_inst *in, const struct a
    }
    nir_block *head = blk[0], *body = blk[1], *exit = blk[2];
 
+   /* The element's (x, y) = (i % sx, i / sx) is not divided for each iteration: it starts at (first % sx, first / sx)
+    * and steps by (stride % sx, stride / sx), a carry into y when x passes sx. Exact: with i = y * sx + x and
+    * x < sx, i + stride = (y + stride / sx) * sx + (x + stride % sx), and x + stride % sx < 2 * sx, so one subtraction
+    * of sx (and one more row) restores x < sx; sx = 1 gives x = 0, a = 0, b = stride; sx > stride gives a = stride,
+    * b = 0. sx = 0 runs no iteration (total = 0); the divisor is held at 1 there only so nothing divides by zero. */
+   nir_def *dsx = nir_umax(&c->b, sx, nir_imm_int(&c->b, 1));
+   nir_def *step_x = nir_umod(&c->b, stride, dsx);
+   nir_def *step_y = nir_udiv(&c->b, stride, dsx);
    nir_variable *iv = nir_local_variable_create(c->b.impl, glsl_uint_type(), "ibslice");
-   nir_store_var(&c->b, iv, nir_imm_int(&c->b, 0), 1);
+   nir_variable *xv = nir_local_variable_create(c->b.impl, glsl_uint_type(), "ibslice_x");
+   nir_variable *yv = nir_local_variable_create(c->b.impl, glsl_uint_type(), "ibslice_y");
+   nir_store_var(&c->b, iv, first, 1);
+   nir_store_var(&c->b, xv, nir_umod(&c->b, first, dsx), 1);
+   nir_store_var(&c->b, yv, nir_udiv(&c->b, first, dsx), 1);
    nir_goto(&c->b, head);
 
    c->b.cursor = nir_after_block(head);
@@ -2989,8 +3335,8 @@ imageblock_write_op(struct air_ctx *c, const struct air_inst *in, const struct a
    nir_goto_if(&c->b, exit, nir_uge(&c->b, i, total), body);
 
    c->b.cursor = nir_after_block(body);
-   nir_def *x = nir_umod(&c->b, i, sx);
-   nir_def *y = nir_udiv(&c->b, i, sx);
+   nir_def *x = nir_load_var(&c->b, xv);
+   nir_def *y = nir_load_var(&c->b, yv);
    nir_def *off = nir_iadd(&c->b, slice_base,
                            nir_imul_imm(&c->b, nir_iadd(&c->b, nir_imul(&c->b, y, w), x),
                                         c->imageblock_data_size));
@@ -3044,10 +3390,245 @@ imageblock_write_op(struct air_ctx *c, const struct air_inst *in, const struct a
       }
       c->b.cursor = nir_after_block(join);
    }
-   nir_store_var(&c->b, iv, nir_iadd_imm(&c->b, i, 1), 1);
+   nir_def *nx = nir_iadd(&c->b, x, step_x);
+   nir_def *carry = nir_uge(&c->b, nx, dsx);
+   nir_store_var(&c->b, xv, nir_bcsel(&c->b, carry, nir_isub(&c->b, nx, dsx), nx), 1);
+   nir_store_var(&c->b, yv, nir_iadd(&c->b, nir_iadd(&c->b, y, step_y), nir_b2i32(&c->b, carry)), 1);
+   nir_store_var(&c->b, iv, nir_iadd(&c->b, i, stride), 1);
    nir_goto(&c->b, head);
 
    c->b.cursor = nir_after_block(exit);
+   return true;
+}
+
+/* IS THE ENTRY ZERO PASS NEEDED? Not when every element the kernel reads is written first, by a thread, before the
+ * barrier that precedes the read. Proved on the AIR here, and at run time by the group's size against the block's
+ * (air_imageblock_zero): all of the following, else the pass stays.
+ *  (1) every use of an air.imageblock_data result (through bitcasts) is the pointer operand of a store or the slice
+ *      operand of the slice write: nothing reads an element but that one call, and nothing offsets from it.
+ *  (2) the slice write is not reached before a flag-8 barrier (on every path from the entry, one comes first; in
+ *      its own block one has an earlier index), and no `ret` is reached without passing one: the threads that
+ *      read have all passed the barrier, and a thread cannot leave without it.
+ *  (3) a COVERING STORE is a store of a value of the element's whole size to air.imageblock_data(tid, 0, 0), tid being
+ *      the thread_position_in_threadgroup ARGUMENT itself (so the element is (tid.x, tid.y)). Every path from the entry
+ *      to a flag-8 barrier passes one: in the barrier's own block before it, or, walking back over the predecessors
+ *      not stopping at a block holding one, the entry is never reached. Every thread that reaches the barrier has
+ *      stored its element.
+ * Given those, the group's threads have written elements (x, y) for every x < group.x and y < group.y, and the block
+ * is covered exactly when W <= group.x and H <= group.y (a rectangle: the areas alone do not say it), which the
+ * dispatch decides and the shader tests (the dimensions are in the work_dim word and the group size is a NIR
+ * intrinsic). A thread with tid outside the block stores to the spare element, which no slice reads (imageblock_offset).
+ * No unwritten element is ever read, so the zeroes would be overwritten or never looked at: the output is the same.
+ * (CoreAnimation's blocks are 16x32 and 32x32 for groups of 16x16 and 20x20: those do NOT cover, and keep the pass at
+ * run time; the proof is for kernels and dispatches whose block is not larger than the group.) */
+static bool
+zero_pass_may_be_skipped(struct air_ctx *c)
+{
+   if ((c->options && c->options->imageblock_serial_slice) || !c->fn)
+      return false;
+   const struct air_function *f = c->fn;
+   if (!f->num_blocks)
+      return false;
+   /* a call of a function of the module (not air.* / llvm.*) could reach air.imageblock_data itself: its uses
+    * are not scanned here, so any such call keeps the pass */
+   for (unsigned b = 0; b < f->num_blocks; b++)
+      for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
+         const struct air_inst *in = f->blocks[b].insts[i];
+         if (in->op != AIR_OP_CALL)
+            continue;
+         const char *cn = call_name(in);
+         if (!cn || (strncmp(cn, "air.", 4) && strncmp(cn, "llvm.", 5)))
+            return false;
+      }
+
+   enum { MAXP = 128 };
+   const struct air_value *ptr[MAXP];
+   bool qual[MAXP];
+   unsigned np = 0;
+   for (unsigned b = 0; b < f->num_blocks; b++) {
+      for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
+         const struct air_inst *in = f->blocks[b].insts[i];
+         const char *n = call_name(in);
+         if (!n || strcmp(n, "air.imageblock_data"))
+            continue;
+         if (np == MAXP || in->num_operands != 4)
+            return false;
+         bool q = false;
+         if (in->operands[1]->kind == AIR_VALUE_ARGUMENT) {
+            struct air_val *a = air_get(c, in->operands[1]);
+            q = a && a->kind == AIR_VAL_SSA && a->def->num_components == 2 && def_is_tid_comp(a->def, 0) &&
+                def_is_tid_comp(a->def, 1);
+         }
+         ptr[np] = &in->base;
+         qual[np++] = q;
+      }
+   }
+   if (!np)
+      return false;
+   /* the bitcasts of those, until nothing new */
+   for (bool grew = true; grew;) {
+      grew = false;
+      for (unsigned b = 0; b < f->num_blocks; b++) {
+         for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
+            const struct air_inst *in = f->blocks[b].insts[i];
+            if (in->op != AIR_OP_CAST || in->num_operands != 1)
+               continue;
+            bool known = false;
+            for (unsigned k = 0; k < np; k++)
+               if (ptr[k] == &in->base)
+                  known = true;
+            if (known)
+               continue;
+            for (unsigned k = 0; k < np; k++) {
+               if (ptr[k] != in->operands[0])
+                  continue;
+               if (np == MAXP)
+                  return false;
+               ptr[np] = &in->base;
+               qual[np++] = qual[k];
+               grew = true;
+               break;
+            }
+         }
+      }
+   }
+   /* (1) the uses; and which stores cover */
+   const unsigned nb = f->num_blocks;
+   bool *has_store = rzalloc_array(c->mem_ctx, bool, nb);
+   bool *has_barrier = rzalloc_array(c->mem_ctx, bool, nb);
+   bool any_slice = false;
+   for (unsigned b = 0; b < nb; b++) {
+      for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
+         const struct air_inst *in = f->blocks[b].insts[i];
+         if (is_flag8_barrier(in))
+            has_barrier[b] = true;
+         for (unsigned j = 0; j < in->num_operands; j++) {
+            unsigned k;
+            for (k = 0; k < np; k++)
+               if (ptr[k] == in->operands[j])
+                  break;
+            if (k == np)
+               continue;
+            const char *n = call_name(in);
+            if (in->op == AIR_OP_CAST) {
+               continue;
+            } else if (in->op == AIR_OP_STORE && j == 1 && !in->is_volatile) {
+               if (qual[k] && air_type_alloc_size(c->m, in->operands[0]->type) == c->imageblock_data_size)
+                  has_store[b] = true;
+            } else if (n && is_slice_write_name(n) && j == 2) {
+               any_slice = true;
+            } else if (n && !strcmp(n, "air.imageblock_data")) {
+               return false;
+            } else {
+               return false;
+            }
+         }
+      }
+   }
+   if (!any_slice)
+      return false;
+
+   /* the predecessors, once */
+   unsigned *npred = rzalloc_array(c->mem_ctx, unsigned, nb + 1);
+   for (unsigned b = 0; b < nb; b++) {
+      if (!f->blocks[b].num_insts)
+         return false;
+      const struct air_inst *t = f->blocks[b].insts[f->blocks[b].num_insts - 1];
+      if (t->op == AIR_OP_BR || t->op == AIR_OP_SWITCH)
+         for (unsigned k = 0; k < t->num_targets; k++)
+            npred[t->targets[k]->index]++;
+   }
+   unsigned *first = rzalloc_array(c->mem_ctx, unsigned, nb + 1), total = 0;
+   for (unsigned b = 0; b < nb; b++) {
+      first[b] = total;
+      total += npred[b];
+   }
+   unsigned *preds = rzalloc_array(c->mem_ctx, unsigned, total + 1), *fill = rzalloc_array(c->mem_ctx, unsigned, nb + 1);
+   for (unsigned b = 0; b < nb; b++) {
+      const struct air_inst *t = f->blocks[b].insts[f->blocks[b].num_insts - 1];
+      if (t->op == AIR_OP_BR || t->op == AIR_OP_SWITCH)
+         for (unsigned k = 0; k < t->num_targets; k++) {
+            unsigned d = t->targets[k]->index;
+            preds[first[d] + fill[d]++] = b;
+         }
+   }
+
+   unsigned *stack = rzalloc_array(c->mem_ctx, unsigned, 2 * (total + 2));
+   bool *seen = rzalloc_array(c->mem_ctx, bool, nb);
+
+   /* (3) every flag-8 barrier is covered, and (2)'s slice calls come after one */
+   for (unsigned b = 0; b < nb; b++) {
+      bool store_before = false;
+      for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
+         const struct air_inst *in = f->blocks[b].insts[i];
+         if (in->op == AIR_OP_STORE) {
+            for (unsigned k = 0; k < np; k++)
+               if (ptr[k] == in->operands[1] && qual[k] &&
+                   air_type_alloc_size(c->m, in->operands[0]->type) == c->imageblock_data_size)
+                  store_before = true;
+            continue;
+         }
+         if (!is_flag8_barrier(in) || store_before)
+            continue;
+         /* no store in this block before the barrier: every way in must have passed one */
+         if (b == 0)
+            return false;
+         memset(seen, 0, nb * sizeof(bool));
+         unsigned sp = 0;
+         for (unsigned k = 0; k < npred[b]; k++)
+            stack[sp++] = preds[first[b] + k];
+         while (sp) {
+            unsigned y = stack[--sp];
+            if (seen[y])
+               continue;
+            seen[y] = true;
+            if (has_store[y])
+               continue;
+            if (y == 0)
+               return false;
+            for (unsigned k = 0; k < npred[y]; k++)
+               stack[sp++] = preds[first[y] + k];
+         }
+      }
+   }
+
+   /* (2) from the entry, not past a barrier: no ret and no slice write */
+   memset(seen, 0, nb * sizeof(bool));
+   unsigned sp = 0;
+   stack[sp++] = 0;
+   while (sp) {
+      unsigned y = stack[--sp];
+      if (seen[y])
+         continue;
+      seen[y] = true;
+      const struct air_block *bl = &f->blocks[y];
+      if (!has_barrier[y]) {
+         for (unsigned i = 0; i < bl->num_insts; i++) {
+            const char *n = call_name(bl->insts[i]);
+            if (n && is_slice_write_name(n))
+               return false;
+         }
+         if (bl->insts[bl->num_insts - 1]->op == AIR_OP_RET)
+            return false;
+      } else {
+         /* a block with a barrier: the barrier before any slice write of its own, and not walked on from */
+         bool barrier_seen = false;
+         for (unsigned i = 0; i < bl->num_insts; i++) {
+            const char *n = call_name(bl->insts[i]);
+            if (is_flag8_barrier(bl->insts[i]))
+               barrier_seen = true;
+            else if (n && is_slice_write_name(n) && !barrier_seen)
+               return false;
+         }
+         continue;
+      }
+      const struct air_inst *t = bl->insts[bl->num_insts - 1];
+      if (t->op == AIR_OP_BR || t->op == AIR_OP_SWITCH)
+         for (unsigned k = 0; k < t->num_targets; k++)
+            stack[sp++] = t->targets[k]->index;
+      if (sp > 2 * total)
+         return false;
+   }
    return true;
 }
 
@@ -3061,6 +3642,12 @@ imageblock_write_op(struct air_ctx *c, const struct air_inst *in, const struct a
  * loop (trip counts differ, the barrier is after it, in a block all of them reach), so the
  * barrier is never met by part of a group. Blocks and gotos like the slice loop (the CFG is
  * unstructured here). Returns the block the AIR entry block continues in.
+ *
+ * ONLY THE ENTRY POINT's (air_to_nir.c, callee_depth): a function it calls is inlined where it is called,
+ * in the middle of the kernel, and a pass there both wiped elements other threads had already stored and
+ * put a barrier into the branch the call was in (backdrop_capture_compute_tile_lph ran 13 passes and
+ * barriers, 12 of them from its helper calls). Skipped at run time where zero_pass_may_be_skipped proves
+ * every element is overwritten first and the group covers the block.
  *
  * COST: one pass of W * H + 1 element stores a group, split over N threads. The two blocks
  * seen (CoreAnimation's 16x32 and 32x32 tiles of 8 or 16 byte elements) are 512..1024
@@ -3081,17 +3668,26 @@ air_imageblock_zero(struct air_ctx *c)
                          nir_channel(&c->b, wg, 2));
    nir_def *lid = nir_load_local_invocation_index(&c->b);
 
-   nir_block *blk[3];
-   for (unsigned i = 0; i < 3; i++) {
+   nir_block *blk[4];
+   for (unsigned i = 0; i < 4; i++) {
       blk[i] = nir_block_create(c->nir);
       exec_list_push_tail(&c->b.impl->body, &blk[i]->cf_node.node);
       blk[i]->cf_node.parent = &c->b.impl->cf_node;
    }
-   nir_block *head = blk[0], *body = blk[1], *exit = blk[2];
+   nir_block *head = blk[0], *body = blk[1], *exit = blk[2], *cont = blk[3];
 
    nir_variable *iv = nir_local_variable_create(c->b.impl, glsl_uint_type(), "ibzero");
    nir_store_var(&c->b, iv, lid, 1);
-   nir_goto(&c->b, head);
+   if (zero_pass_may_be_skipped(c)) {
+      /* every element is written by a thread before it is read (zero_pass_may_be_skipped), when the group covers the
+       * block: W <= group.x and H <= group.y. The test is the same for all threads of the group (the block's size
+       * and the group's), so the pass and its barrier are skipped by all of them or by none. */
+      nir_def *covered = nir_iand(&c->b, nir_uge(&c->b, nir_channel(&c->b, wg, 0), w),
+                                  nir_uge(&c->b, nir_channel(&c->b, wg, 1), h));
+      nir_goto_if(&c->b, cont, covered, head);
+   } else {
+      nir_goto(&c->b, head);
+   }
 
    c->b.cursor = nir_after_block(head);
    nir_def *i = nir_load_var(&c->b, iv);
@@ -3114,7 +3710,9 @@ air_imageblock_zero(struct air_ctx *c)
    c->b.cursor = nir_after_block(exit);
    nir_barrier(&c->b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
                .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
-   return exit;
+   nir_goto(&c->b, cont);
+   c->b.cursor = nir_after_block(cont);
+   return cont;
 }
 
 /* -- the dispatcher ----------------------------------------------------- */

@@ -612,6 +612,15 @@ struct air_to_nir_options {
     * group left in the memory. Set this to leave it out (boot-arg metal_ib_zero=0).
     */
    bool imageblock_no_zero;
+
+   /* The serial form of the imageblock slice write: thread (0,0) copies the whole slice (a loop of up to
+    * W * H dependent iterations, the other lanes idle). Unset (the default) the call that sits behind the
+    * AIR's own `if (thread == (0,0))` after the flag-8 barrier, with every operand uniform and a return
+    * after it, is spread over the group instead (imageblock_write_op), and a zero pass that every element
+    * is overwritten before the barrier anyway is skipped at run time when the group covers the block
+    * (air_imageblock_zero). Set this for the old form (boot-arg metal_ib_parallel=0).
+    */
+   bool imageblock_serial_slice;
 };
 
 /* Translates one AIR module (one function of a .metallib). entry_point may

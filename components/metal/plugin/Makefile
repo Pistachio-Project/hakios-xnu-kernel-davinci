@@ -70,10 +70,10 @@ TESTS     = $(wildcard tests/*_test.cpp) tests/main.cpp
 .PHONY: test tsan asan check ios darwin clean sweep bench
 
 # (and the front end's archive: a test binary linked before the front end changed passed or failed for the old one)
-$(HOSTOUT)/tests: $(HOST) $(TESTS) $(wildcard include/hakios-metal/*.hpp) $(wildcard tests/fixtures/*.hpp) tests/test.hpp plugin/ca_paths.c plugin/ca_paths.h plugin/frame_score.h plugin/stitch_cache.c plugin/stitch_cache.h \
+$(HOSTOUT)/tests: $(HOST) $(TESTS) $(wildcard include/hakios-metal/*.hpp) $(wildcard tests/fixtures/*.hpp) tests/test.hpp plugin/ca_paths.c plugin/ca_paths.h plugin/frame_score.h plugin/hm_caps.h plugin/stitch_cache.c plugin/stitch_cache.h \
 		$(if $(strip $(MESA)),$(MESA_BUILD)/src/compiler/air/libair.a)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -pthread -o $@ $(HOST) $(TESTS) $(HOSTLIBS)
+	$(CXX) $(CXXFLAGS) $(if $(strip $(MESA)),-DHM_AIR2NIR='"$(MESA_BUILD)/src/compiler/air/air2nir"') -pthread -o $@ $(HOST) $(TESTS) $(HOSTLIBS)
 
 # the metallib sweep (tools/sweep.cpp): every function of the libraries given through the compiler, the refusals counted;
 # `make sweep MESA=1` builds $(HOSTOUT)/sweep, then run it on the libraries where they lie (relinked when the front end's

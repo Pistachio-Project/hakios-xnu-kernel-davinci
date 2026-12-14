@@ -285,6 +285,12 @@ struct air_ctx {
     */
    unsigned imageblock_data_size;
    unsigned imageblock_base;
+   /* air_block * -> the nir_jump_instr (goto_if) that ends a block's NIR with the AIR's two-way branch,
+    * so that the slice write behind a thread (0,0) guard can make the branch unconditional
+    * (imageblock_write_op) */
+   struct hash_table *cond_jumps;
+   /* > 0 while the body of a function the entry point calls is translated (no zero pass there) */
+   unsigned callee_depth;
 
    /* module-scope variables, by their air_global */
    struct hash_table *globals;
@@ -339,6 +345,7 @@ bool air_translate_call(struct air_ctx *c, const struct air_inst *in, const char
 /* the explicit imageblock zeroed at the entry block's end, then a workgroup barrier (air_intrinsics.c); returns the block
  * the AIR entry block continues in */
 nir_block *air_imageblock_zero(struct air_ctx *c);
+void air_record_cond_jump(struct air_ctx *c, const struct air_block *blk);
 /* a call of a function defined in this module, folded in by nir_inline_functions */
 bool air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *name);
 

@@ -4741,8 +4741,11 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
       }
       air_set(c, &f->args[i], air_val_ssa(c, nir_load_param(&c->b, pidx++)));
    }
-   if (ok)
+   if (ok) {
+      c->callee_depth++;
       ok = translate_body(c);
+      c->callee_depth--;
+   }
 
    c->b = saved_b;
    c->fn = saved_fn;
@@ -5819,8 +5822,10 @@ translate_body(struct air_ctx *c)
     * are reached, and nir_lower_goto_ifs puts them in order afterwards
     */
    nir_block *first = nir_start_block(c->b.impl);
-   if (c->imageblock_data_size && !(c->options && c->options->imageblock_no_zero)) {
-      /* the imageblock zeroed (and a barrier) before the first AIR instruction: the AIR entry block continues after it */
+   if (c->imageblock_data_size && !c->callee_depth && !(c->options && c->options->imageblock_no_zero)) {
+      /* the imageblock zeroed (and a barrier) before the first AIR instruction: the AIR entry block continues after it.
+       * Only the ENTRY POINT's: a function it calls is inlined where it is called, mid-kernel, and a zero pass there
+       * would wipe the elements other threads had already stored (and put a barrier into whatever branch the call is in) */
       c->b.cursor = nir_after_block(first);
       first = air_imageblock_zero(c);
    }
@@ -5964,6 +5969,7 @@ translate_body(struct air_ctx *c)
                live[term->targets[1]->index] = true;
                nir_goto_if(&c->b, nir_block_of(c, term->targets[0]), cond,
                            nir_block_of(c, term->targets[1]));
+               air_record_cond_jump(c, blk);
             }
          }
          break;

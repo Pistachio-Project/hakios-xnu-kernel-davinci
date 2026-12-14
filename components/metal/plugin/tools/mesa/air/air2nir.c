@@ -42,6 +42,14 @@
  */
 static bool library_wrapper = false;
 
+/* HAKIOS_METAL_IB_PARALLEL=0: the old serial slice write, for an A/B of the dumps (the driver sets it from boot-arg metal_ib_parallel) */
+static bool
+ib_serial_slice(void)
+{
+   const char *e = getenv("HAKIOS_METAL_IB_PARALLEL");
+   return e && e[0] == '0';
+}
+
 static const nir_shader_compiler_options default_options = {
    .lower_fdiv = false,
 };
@@ -374,6 +382,7 @@ eval_module(const struct module_ref *mod)
    if (!apply_fc_set(fc, num_fc))
       return false;
    struct air_to_nir_options options = { .constants = fc, .num_constants = num_fc,
+                                        .imageblock_serial_slice = ib_serial_slice(),
                                         .library_wrapper = library_wrapper,
                                         .stitch = stitch,
                                         .stitch_functions = stitch_fns,
@@ -488,6 +497,7 @@ interface_module(const struct module_ref *mod)
    if (!apply_fc_set(fc, num_fc))
       return false;
    struct air_to_nir_options options = { .constants = fc, .num_constants = num_fc,
+                                        .imageblock_serial_slice = ib_serial_slice(),
                                         .library_wrapper = library_wrapper,
                                         .stitch = stitch,
                                         .stitch_functions = stitch_fns,
@@ -585,6 +595,7 @@ report_one(const struct module_ref *mod)
    if (!apply_fc_set(fc, num_fc))
       return;
    struct air_to_nir_options options = { .constants = fc, .num_constants = num_fc,
+                                        .imageblock_serial_slice = ib_serial_slice(),
                                         .library_wrapper = library_wrapper,
                                         .stitch = stitch,
                                         .stitch_functions = stitch_fns,
@@ -767,6 +778,7 @@ main(int argc, char **argv)
       if (!apply_fc_set(fc, num_fc))
          return 1;
       struct air_to_nir_options options = { .constants = fc, .num_constants = num_fc,
+                                        .imageblock_serial_slice = ib_serial_slice(),
                                             .library_wrapper = library_wrapper,
                                             .stitch = stitch,
                                             .stitch_functions = stitch_fns,
