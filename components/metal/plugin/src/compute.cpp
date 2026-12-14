@@ -189,7 +189,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     const uint32_t shared = sharedBytesOf(k, bindings.sharedBytes, local, blockW, blockH);
     if (shared > kMaxSharedBytes) {
         const std::string block = k.imageblockBytes == 0 ? std::string() :
-            " (its explicit imageblock takes " + n(k.imageblockBase) + " + " + n(blockW) + " * " + n(blockH) + " * " + n(k.imageblockBytes) + ")";
+            " (its explicit imageblock takes " + n(k.imageblockBase) + " + (" + n(blockW) + " * " + n(blockH) + " + 1 spare) * " + n(k.imageblockBytes) + ")";
         return refuse(why, std::string(k.name) + " with " + n(shared) + " bytes of threadgroup memory" + block + ": a group has " + n(kMaxSharedBytes) + " on this GPU");
     }
     if (k.numSamp > 31) {

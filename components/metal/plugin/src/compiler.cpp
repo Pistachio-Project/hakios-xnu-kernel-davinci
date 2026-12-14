@@ -406,6 +406,8 @@ void phase(const char* what) {
     last = now;
 }
 
+bool imageblockZeroOn();
+
 bool translate(const void* bitcode, size_t size, Translation& t, std::string* why, const FunctionConstants& supplied, const KnownBuffer* known = nullptr) {
     phase(nullptr);
     t.mem = ralloc_context(nullptr);
@@ -446,6 +448,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         for (const LinkedFunction& l : tLinked) linked.push_back(air_stitch_function{l.name.c_str(), l.bitcode.data(), l.bitcode.size()});
         options.linked = linked.empty() ? nullptr : linked.data();
         options.num_linked = unsigned(linked.size());
+        options.imageblock_no_zero = !imageblockZeroOn();
         const char* error = nullptr;
         t.nir = air_to_nir(mem, bitcode, size, nullptr, &options, ir3_get_compiler_options(theCompiler()), &t.info, &error);
         if (t.nir == nullptr) {
@@ -1193,6 +1196,14 @@ bool reorderLoadsOn() {
     return on;
 }
 
+// boot-arg metal_ib_zero (HAKIOS_METAL_IB_ZERO, set by the plug-in; default 1, 0: an explicit imageblock is not zeroed at the
+// kernel's entry). Also in the stage cache's key when off, so the two settings never share a cached kernel.
+bool imageblockZeroOn() {
+    // (read at each compile, not once: the tests compile with it on and off in one process; a compile costs far more than a getenv)
+    const char* e = getenv("HAKIOS_METAL_IB_ZERO");
+    return e == nullptr || e[0] != '0';
+}
+
 // A stage that writes no buffer, global or image memory has nothing a device-buffer read could alias, so each of its
 // load_ssbo may be reordered: ir3 then reads it with isam.v (the texture path, vectorised) instead of an ordered ldib, and
 // its preamble pass may hoist a uniform one into the prologue (ir3_nir_opt_preamble takes only loads that can reorder;
@@ -1501,7 +1512,7 @@ constexpr uint32_t kCacheMagic = 0x53434d48;   // "HMCS"
 // the window server paid its hundreds of compiles again. BUMP kCompilerVersion whenever the code a stage compiles to can
 // change: the AIR front end or ir3 options in this file, the stage/kernel layouts the cache file holds (their sizes are in
 // the key already), the encoding of a resource, the key's own inputs. Without the Mesa hash define: a build is its own.
-#define HM_COMPILER_VERSION "v4"   // v4: a fragment stage with images shifts its IBO slots (the table is sized by num_ssbos + num_images)
+#define HM_COMPILER_VERSION "v5"   // v5: an explicit imageblock has a spare element for out-of-tile coordinates and is zeroed at entry (v4: a fragment stage with images shifts its IBO slots, the table is sized by num_ssbos + num_images)
 #ifdef HAKIOS_METAL_CACHE_BUILD
 const char* const kCacheBuild = HM_COMPILER_VERSION " " HAKIOS_METAL_CACHE_BUILD;
 #else
@@ -1537,6 +1548,7 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
     mix(kCacheBuild, strlen(kCacheBuild));
     mix(layout, sizeof(layout));
     if (reorderLoadsOn()) mix("reorder-loads", 14);   // (off: the old key, the old stages)
+    if (!imageblockZeroOn()) mix("ib-no-zero", 11);   // (on: the key without it)
     mix(bitcode, size);
     for (const LinkedFunction& l : tLinked) {
         mix(l.name.data(), l.name.size() + 1);

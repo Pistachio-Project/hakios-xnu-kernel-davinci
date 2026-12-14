@@ -229,25 +229,25 @@ TEST(an_explicit_imageblock_is_counted_in_the_threadgroup_memory_of_the_dispatch
     k.imageblockBytes = 8;
     const uint32_t l32[3] = {32, 32, 1}, l16[3] = {16, 16, 1}, lz[3] = {16, 16, 2};
     const auto sharedField = [](uint32_t v) { return (v & A6XX_SP_CS_CTRL_REG1_SHARED_SIZE__MASK) >> A6XX_SP_CS_CTRL_REG1_SHARED_SIZE__SHIFT; };
-    CHECK_EQ(compute::sharedBytesOf(k, 0, l32), 16u + 32u * 32u * 8u);
+    CHECK_EQ(compute::sharedBytesOf(k, 0, l32), 16u + (32u * 32u + 1u) * 8u);   // + the spare element
     CHECK_EQ(compute::sharedBytesOf(k, 20000, l16), 20000u);   // the larger of the three
-    // 16 + 1024 * 8 = 8208 bytes: field (8208 - 1) / 1024 = 8
+    // 16 + 1025 * 8 = 8216 bytes (the spare element counts): field (8216 - 1) / 1024 = 8
     Encoded e(r, k, kGroups16, l32, b);
     CHECK(e.ok);
     if (!e.ok) std::printf("       %s\n", e.error.c_str());
     else CHECK_EQ(sharedField(e.stream.words()[e.findReg(REG_A6XX_SP_CS_CTRL_REG1)]), 8u);
-    Encoded small(r, k, kGroups16, l16, b);   // 16 + 256 * 8 = 2064: field 2
+    Encoded small(r, k, kGroups16, l16, b);   // 16 + 257 * 8 = 2072: field 2
     CHECK(small.ok);
     if (small.ok) CHECK_EQ(sharedField(small.stream.words()[small.findReg(REG_A6XX_SP_CS_CTRL_REG1)]), 2u);
-    // 16-byte elements (a float4 block, the lpf twin of the backdrop capture): 16 + 16384 = 16400 still fits
+    // 16-byte elements (a float4 block, the lpf twin of the backdrop capture): 16 + 16384 + 16 = 16416 still fits
     k.imageblockBytes = 16;
     Encoded wide(r, k, kGroups16, l32, b);
     CHECK(wide.ok);
-    // 32-byte elements: 16 + 32768 = 32784 > 32768
+    // 32-byte elements: 16 + 32768 + 32 (the spare) = 32816 > 32768
     k.imageblockBytes = 32;
     Encoded over(r, k, kGroups16, l32, b);
     CHECK(!over.ok);
-    CHECK(over.error.find("with 32784 bytes of threadgroup memory (its explicit imageblock takes 16 + 32 * 32 * 32): a group has 32768") != std::string::npos);
+    CHECK(over.error.find("with 32816 bytes of threadgroup memory (its explicit imageblock takes 16 + (32 * 32 + 1 spare) * 32): a group has 32768") != std::string::npos);
     // the static arrays count too: base 40000 alone is over
     k.imageblockBytes = 8;
     k.imageblockBase = 40000;
@@ -345,7 +345,7 @@ TEST(an_imageblock_is_the_encoders_tile_and_covers_the_group) {
     k.imageblockBytes = 16;
     Encoded over(r, k, kGroups16, l16, bindings(32, 64));
     CHECK(!over.ok);
-    CHECK(over.error.find("(its explicit imageblock takes 16 + 32 * 64 * 16): a group has 32768") != std::string::npos);
+    CHECK(over.error.find("(its explicit imageblock takes 16 + (32 * 64 + 1 spare) * 16): a group has 32768") != std::string::npos);
     // a kernel with no imageblock does not take the block into its params: work_dim stays 3
     k.imageblockBytes = 0;
     Encoded none(r, k, kGroups16, l16, bindings(16, 32));
@@ -353,8 +353,15 @@ TEST(an_imageblock_is_the_encoders_tile_and_covers_the_group) {
     CHECK(!has(none, 16u | 32u << 16));
     // the size helper: the block's own dimensions when given, the group's otherwise
     k.imageblockBytes = 8;
-    CHECK_EQ(compute::sharedBytesOf(k, 0, l16, 32, 32), 16u + 32u * 32u * 8u);
-    CHECK_EQ(compute::sharedBytesOf(k, 0, l16), 16u + 16u * 16u * 8u);
+    CHECK_EQ(compute::sharedBytesOf(k, 0, l16, 32, 32), 16u + (32u * 32u + 1u) * 8u);
+    CHECK_EQ(compute::sharedBytesOf(k, 0, l16), 16u + (16u * 16u + 1u) * 8u);
+    // the spare element is counted by the 32 KiB refusal: 89 x 46 = 4094 elements of 8 bytes and the 16 byte base are exactly
+    // 32768 without it, 32776 with it
+    Encoded exact(r, k, kGroups16, l16, bindings(89, 45));   // 4005 elements: fits with the spare
+    CHECK(exact.ok);
+    Encoded spare(r, k, kGroups16, l16, bindings(89, 46));
+    CHECK(!spare.ok);
+    CHECK(spare.error.find("with 32776 bytes of threadgroup memory (its explicit imageblock takes 16 + (89 * 46 + 1 spare) * 8): a group has 32768") != std::string::npos);
 }
 
 // dispatchThreadgroupsWithIndirectBuffer:: the counts are read from memory when the GPU runs the dispatch. The twin

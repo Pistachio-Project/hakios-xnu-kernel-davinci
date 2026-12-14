@@ -5818,7 +5818,13 @@ translate_body(struct air_ctx *c)
    /* NIR's first block is the function's first; the rest are made as they
     * are reached, and nir_lower_goto_ifs puts them in order afterwards
     */
-   _mesa_hash_table_insert(c->blocks, &f->blocks[0], nir_start_block(c->b.impl));
+   nir_block *first = nir_start_block(c->b.impl);
+   if (c->imageblock_data_size && !(c->options && c->options->imageblock_no_zero)) {
+      /* the imageblock zeroed (and a barrier) before the first AIR instruction: the AIR entry block continues after it */
+      c->b.cursor = nir_after_block(first);
+      first = air_imageblock_zero(c);
+   }
+   _mesa_hash_table_insert(c->blocks, &f->blocks[0], first);
 
    unsigned *order = rzalloc_array(c->mem_ctx, unsigned, MAX2(f->num_blocks, 1));
    unsigned num_order = reverse_post_order(c, f, order);

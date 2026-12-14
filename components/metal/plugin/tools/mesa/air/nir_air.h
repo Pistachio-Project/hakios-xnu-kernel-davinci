@@ -414,9 +414,10 @@ struct air_shader_info {
     * W and H the ENCODER's setImageblockWidth:height: (at least the group's x and
     * y), which only the dispatch knows: the shader reads them from the driver
     * param work_dim (W low 16 bits, H high 16), and the runtime needs
-    * imageblock_base + W * H * imageblock_data_size bytes of threadgroup memory
+    * imageblock_base + (W * H + 1) * imageblock_data_size bytes of threadgroup memory
     * and refuses a dispatch with z > 1 (the element's address is
-    * (y * W + x) * size, a plane).
+    * (y * W + x) * size, a plane). The one element more is the SPARE: a coordinate
+    * outside W x H lands on it (never on a real element), a slice copy never reads it.
     */
    unsigned imageblock_data_size;
    unsigned imageblock_base;
@@ -604,6 +605,13 @@ struct air_to_nir_options {
     * air.simd_ballot), and the layout of a set is in the metadata alone.
     */
    bool interface_only;
+
+   /* An explicit imageblock is zeroed at the kernel's entry (every thread of the group
+    * stores zeros over elements lid, lid + N, ... below W * H + 1, then a threadgroup
+    * barrier), so an element no thread wrote reads as zero and not as what an earlier
+    * group left in the memory. Set this to leave it out (boot-arg metal_ib_zero=0).
+    */
+   bool imageblock_no_zero;
 };
 
 /* Translates one AIR module (one function of a .metallib). entry_point may

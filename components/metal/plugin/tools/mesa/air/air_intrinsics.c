@@ -2716,19 +2716,26 @@ imageblock_dims(struct air_ctx *c, nir_def **w, nir_def **h)
  * The coordinate is ANY element of the encoder's W x H tile, not just the thread's own
  * position: kernels write several elements a thread (m114 stores 2x2 quads at 2 * tid - 4,
  * m116 at tid and tid + (0, 16)). It comes from the client's kernel and is not bounded
- * by anything the dispatch can check, so the linear index is cut to the block's last
- * element (umin(y * W + x, W * H - 1)): an access can never leave base + W * H * size.
- * (A coordinate outside the tile reads and writes the last element -- wrong, but inside
- * the memory the dispatch gave.)
+ * by anything the dispatch can check, so a coordinate outside the tile (x >= W or y >= H,
+ * compared unsigned: the i16 coordinate is zero-extended, so a negative one becomes
+ * 32768..65535, which is past any W or H the dispatch accepts (at most 65535, and the
+ * blocks seen are 32) and so out of the tile) is sent to the SPARE element, index W * H, the one
+ * past the real ones that the dispatch allocates (compute.hpp sharedBytesOf): an access
+ * can never leave base + (W * H + 1) * size, and never touches a real element (the old
+ * umin(y * W + x, W * H - 1) wrapped x >= W into the next row and made every coordinate
+ * past the end race on the last element). A load from the spare returns whatever was last
+ * stored to it (zero at entry when the zero pass is on, imageblock_zero below); stores to
+ * it by several threads race, on an element nobody reads back. No control flow: bcsel.
  */
 static nir_def *
 imageblock_offset(struct air_ctx *c, nir_def *x, nir_def *y)
 {
    nir_def *w, *h;
    imageblock_dims(c, &w, &h);
+   nir_def *in_tile = nir_iand(&c->b, nir_ult(&c->b, x, w), nir_ult(&c->b, y, h));
    nir_def *index = nir_iadd(&c->b, nir_imul(&c->b, y, w), x);
-   nir_def *last = nir_iadd_imm(&c->b, nir_imul(&c->b, w, h), -1);
-   index = nir_umin(&c->b, index, last);
+   nir_def *spare = nir_imul(&c->b, w, h);
+   index = nir_bcsel(&c->b, in_tile, index, spare);
    return nir_iadd_imm(&c->b, nir_imul_imm(&c->b, index, c->imageblock_data_size),
                        c->imageblock_base);
 }
@@ -2943,8 +2950,11 @@ imageblock_write_op(struct air_ctx *c, const struct air_inst *in, const struct a
    nir_def *w, *h;
    imageblock_dims(c, &w, &h);
    /* A slice is read out of the imageblock, W x H elements: a size past it is cut to it
-    * and never reads past the region the dispatch gave. (Elements no thread wrote, where
-    * the block is larger than the group, hold whatever the memory had: in bounds.) */
+    * and never reads past the region the dispatch gave. An element at or past W * H (the
+    * slice's base is a client coordinate and may be the spare, or the slice may start late
+    * in the block) is NOT copied from memory: it is stored as zero (transparent black).
+    * Elements no thread wrote hold zero when the entry zero pass is on (imageblock_zero),
+    * else whatever the memory had: in bounds either way. */
    for (unsigned k = 0; k < 2; k++) {
       nir_scalar sc = nir_scalar_resolved(size, k);
       if (nir_scalar_is_const(sc)) {
@@ -2984,12 +2994,15 @@ imageblock_write_op(struct air_ctx *c, const struct air_inst *in, const struct a
    nir_def *off = nir_iadd(&c->b, slice_base,
                            nir_imul_imm(&c->b, nir_iadd(&c->b, nir_imul(&c->b, y, w), x),
                                         c->imageblock_data_size));
-   /* the slice's base is itself a client coordinate: the load stays inside the region */
-   off = nir_umin(&c->b, off,
-                  nir_iadd_imm(&c->b, nir_imul_imm(&c->b, nir_imul(&c->b, w, h), c->imageblock_data_size),
-                               (int)c->imageblock_base - (int)c->imageblock_data_size));
+   /* the slice's base is itself a client coordinate: the load stays inside the REAL elements
+    * (the spare is never read into a texture: a read at or past it is zero) */
+   nir_def *real_end = nir_iadd_imm(&c->b, nir_imul_imm(&c->b, nir_imul(&c->b, w, h), c->imageblock_data_size),
+                                    (int)c->imageblock_base);
+   nir_def *in_block = nir_ult(&c->b, off, real_end);
+   off = nir_umin(&c->b, off, nir_iadd_imm(&c->b, real_end, -(int)c->imageblock_data_size));
    nir_def *v = nir_load_shared(&c->b, 4, bits, off, .base = 0,
                                 .align_mul = c->imageblock_data_size);
+   v = nir_bcsel(&c->b, in_block, v, nir_imm_zero(&c->b, 4, bits));
    nir_def *coord = nir_vec4(&c->b, nir_iadd(&c->b, x, dx), nir_iadd(&c->b, y, dy),
                              nir_imm_int(&c->b, 0), nir_imm_int(&c->b, 0));
    if (lod_const) {
@@ -3036,6 +3049,72 @@ imageblock_write_op(struct air_ctx *c, const struct air_inst *in, const struct a
 
    c->b.cursor = nir_after_block(exit);
    return true;
+}
+
+/* The explicit imageblock zeroed at the kernel's entry, so an element no thread wrote (a block
+ * larger than the group, a coordinate the kernel never stores to) is transparent black and
+ * not what an earlier group or dispatch left in threadgroup memory. Emitted at the end of the
+ * entry block, before the first AIR instruction: every thread of the group, N = threads per
+ * group (load_workgroup_size), lid = its linear local index, stores zeros to elements
+ * lid, lid + N, ... below W * H + 1 (the spare included), then a workgroup barrier with the
+ * shared-memory ACQ_REL semantics the flag-8 barrier (barrier_op) emits. Every thread runs the
+ * loop (trip counts differ, the barrier is after it, in a block all of them reach), so the
+ * barrier is never met by part of a group. Blocks and gotos like the slice loop (the CFG is
+ * unstructured here). Returns the block the AIR entry block continues in.
+ *
+ * COST: one pass of W * H + 1 element stores a group, split over N threads. The two blocks
+ * seen (CoreAnimation's 16x32 and 32x32 tiles of 8 or 16 byte elements) are 512..1024
+ * elements, 4..16 KiB; a 16x16 group (N = 256) runs 2..4 iterations a thread, one 8..16 byte
+ * shared store each, plus one barrier: a few tens of instructions a thread, which is the
+ * same order as the kernel's own stores to the block (each element once) and not free; a
+ * 32 KiB block is 2048 vec4 stores. This is an ESTIMATE from the instruction count, not a
+ * measurement; boot-arg metal_ib_zero=0 removes it for an A/B.
+ */
+nir_block *
+air_imageblock_zero(struct air_ctx *c)
+{
+   nir_def *w, *h;
+   imageblock_dims(c, &w, &h);
+   nir_def *total = nir_iadd_imm(&c->b, nir_imul(&c->b, w, h), 1);
+   nir_def *wg = nir_load_workgroup_size(&c->b);
+   nir_def *n = nir_imul(&c->b, nir_imul(&c->b, nir_channel(&c->b, wg, 0), nir_channel(&c->b, wg, 1)),
+                         nir_channel(&c->b, wg, 2));
+   nir_def *lid = nir_load_local_invocation_index(&c->b);
+
+   nir_block *blk[3];
+   for (unsigned i = 0; i < 3; i++) {
+      blk[i] = nir_block_create(c->nir);
+      exec_list_push_tail(&c->b.impl->body, &blk[i]->cf_node.node);
+      blk[i]->cf_node.parent = &c->b.impl->cf_node;
+   }
+   nir_block *head = blk[0], *body = blk[1], *exit = blk[2];
+
+   nir_variable *iv = nir_local_variable_create(c->b.impl, glsl_uint_type(), "ibzero");
+   nir_store_var(&c->b, iv, lid, 1);
+   nir_goto(&c->b, head);
+
+   c->b.cursor = nir_after_block(head);
+   nir_def *i = nir_load_var(&c->b, iv);
+   nir_goto_if(&c->b, exit, nir_uge(&c->b, i, total), body);
+
+   c->b.cursor = nir_after_block(body);
+   nir_def *off = nir_iadd_imm(&c->b, nir_imul_imm(&c->b, i, c->imageblock_data_size),
+                               c->imageblock_base);
+   /* an element is 8, 16 or 32 bytes (a power of two): stores of at most 16 bytes each */
+   for (unsigned at = 0; at < c->imageblock_data_size; at += 16) {
+      unsigned chunk = MIN2(c->imageblock_data_size - at, 16);
+      unsigned bits = chunk >= 4 ? 32 : chunk * 8;
+      unsigned comps = chunk >= 4 ? chunk / 4 : 1;
+      nir_store_shared(&c->b, nir_imm_zero(&c->b, comps, bits), off, .base = at,
+                       .align_mul = chunk, .write_mask = (1u << comps) - 1);
+   }
+   nir_store_var(&c->b, iv, nir_iadd(&c->b, i, n), 1);
+   nir_goto(&c->b, head);
+
+   c->b.cursor = nir_after_block(exit);
+   nir_barrier(&c->b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+   return exit;
 }
 
 /* -- the dispatcher ----------------------------------------------------- */

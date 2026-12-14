@@ -185,7 +185,7 @@ struct Kernel {
     // An explicit imageblock (air.imageblock "explicit": a compute kernel's per-thread scratch, lowered to threadgroup
     // memory): the region starts imageblockBase bytes in, past the static arrays, and takes imageblockBytes for every
     // thread of the group (the element is addressed (y * W + x) * imageblockBytes, W the group's width). Its length is
-    // the dispatch's, so sharedSize does not hold it: the encoder adds imageblockBase + x * y * imageblockBytes and
+    // the dispatch's, so sharedSize does not hold it: the encoder adds imageblockBase + (x * y + 1) * imageblockBytes (the one more element is the spare an out-of-tile coordinate lands on) and
     // refuses a group with z > 1. 0 = none.
     uint32_t imageblockBase = 0;
     uint32_t imageblockBytes = 0;

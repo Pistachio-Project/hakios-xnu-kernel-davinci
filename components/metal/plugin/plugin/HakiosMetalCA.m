@@ -731,6 +731,7 @@ static unsigned hm_overlap(void);                        /* metal_overlap=N: pas
 static unsigned hm_fetch_barrier(void);                  /* metal_fetch_barrier=1: lean sysmem fetch barrier */
 static unsigned hm_pass_sync(void);                      /* metal_gmem_binning=1: the hardware's binning in GMEM passes */
 static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM's refinements off, by bit */
+static BOOL hm_kernel_skipped(const char *name);             /* the kernel skip list (a diagnostic): a compute kernel not dispatched */
 - (void)hakiosShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format;
 - (void)hakiosRefreshShadow;
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
@@ -4469,6 +4470,9 @@ hm_own_cache_dir(const char *dir)
 		if (hm_boot_arg_set("metal_costfloor=0")) setenv("HAKIOS_METAL_COSTFLOOR", "0", 1);
 		/* boot-arg metal_reorder_loads=0 (default 1: on): read-only SSBO loads marked reorderable (compiler.cpp) */
 		if (hm_boot_arg_set("metal_reorder_loads=0")) setenv("HAKIOS_METAL_REORDER_LOADS", "0", 1);
+		/* boot-arg metal_ib_zero=0 (default 1: on): an explicit imageblock is zeroed at kernel entry (W * H + 1 elements, then a barrier), so
+		 * unwritten elements read as zero; 0: left as the memory had it, one pass cheaper (compiler.cpp, air_intrinsics.c) */
+		if (hm_boot_arg_set("metal_ib_zero=0")) setenv("HAKIOS_METAL_IB_ZERO", "0", 1);
 		if (hm_boot_arg_set("metal_spareuses=0")) setenv("HAKIOS_METAL_SPAREUSES", "0", 1);
 		/* boot-arg metal_deadmrt=0 / metal_conddraws=0 (default 1: on): no GMEM bin for an attachment written for nothing, and a tile no primitive reaches
 		 * skipping its draws and fetch invalidation (render.cpp; the latter needs metal_gmem_skip_empty on, as the conditional loads and stores do) */
@@ -12139,6 +12143,9 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 		hakios_metal_cb_refuse(cb, _refused);
 		return;
 	}
+	if (hm_kernel_skipped(hakios_metal_kernel_name([_pipeline hakiosKernel]))) {
+		return;   /* skipped by the kernel list: nothing encoded (said once by hm_kernel_skipped) */
+	}
 	for (unsigned i = 0; i < _highest; i++) {
 		buffers[i] = _buffers[i] != nil ? [_buffers[i] hakiosBuffer] : NULL;
 		offsets[i] = _offsets[i];
@@ -13483,6 +13490,63 @@ hm_skip_word(void)
 		}
 	}
 	return word[0] != '\0' ? word : NULL;
+}
+
+/* boot-arg metal_kskip=LIST (a diagnostic, beside metal_skip; default empty, nothing skipped): a compute dispatch whose kernel's name is
+ * in LIST, names separated by ',', encodes nothing (the pass is not run), to find which kernel makes an artifact by taking it away. A name
+ * matches whole, or as a prefix when it ends in '*' (Kbd* skips every kernel whose name starts with Kbd). Each skipped kernel is said
+ * once, with the process, on standard error. Unset, the cost of a dispatch is one test of a static. */
+static BOOL
+hm_kernel_skipped(const char *name)
+{
+	static char list[512];
+	static int read;
+	static char said[16][96];
+	static unsigned nsaid;
+
+	if (!read) {
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+		const char *at;
+
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_kskip=")) != NULL) {
+			at += strlen("metal_kskip=");
+			for (size_t i = 0; i + 1 < sizeof(list) && at[i] != '\0' && at[i] != ' '; i++) {
+				list[i] = at[i];
+			}
+		}
+		read = 1;
+	}
+	if (list[0] == '\0' || name == NULL) {
+		return NO;
+	}
+	for (const char *e = list; *e != '\0'; ) {
+		const char *end = strchr(e, ',');
+		const size_t n = end != NULL ? (size_t)(end - e) : strlen(e);
+		BOOL hit = NO;
+
+		if (n > 1 && e[n - 1] == '*') {
+			hit = strncmp(name, e, n - 1) == 0;
+		} else if (n > 0) {
+			hit = strlen(name) == n && strncmp(name, e, n) == 0;
+		}
+		if (hit) {
+			BOOL known = NO;
+
+			for (unsigned i = 0; i < nsaid; i++) {
+				if (strcmp(said[i], name) == 0) {
+					known = YES;
+				}
+			}
+			if (!known && nsaid < 16) {
+				snprintf(said[nsaid++], sizeof(said[0]), "%s", name);
+				hm_print("metal_kskip: kernel %s is not dispatched\n", name);
+			}
+			return YES;
+		}
+		e = end != NULL ? end + 1 : e + n;
+	}
+	return NO;
 }
 
 /* boot-arg metal_dump=cfg:NAME (a diagnostic): for draws whose program's name holds NAME, the first 128 bytes of each

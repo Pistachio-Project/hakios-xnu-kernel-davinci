@@ -78,12 +78,12 @@ constexpr uint32_t kMaxLocalThreads = 1024;     // the hardware's threadgroup li
 // the threads a group of this kernel may have: what the compiled variant allows (Kernel::maxThreads) within the hardware's
 constexpr uint32_t maxThreadsOf(const Kernel& k) { return k.maxThreads != 0 && k.maxThreads < kMaxLocalThreads ? k.maxThreads : kMaxLocalThreads; }
 // the bytes of threadgroup memory a group of LOCAL threads needs: the larger of the kernel's static arrays, the encoder's
-// own length and the explicit imageblock (base + W * H * bytes, W x H the encoder's block: BLOCK_W x BLOCK_H, the group's
-// x by y when 0)
+// own length and the explicit imageblock (base + (W * H + 1) * bytes, W x H the encoder's block: BLOCK_W x BLOCK_H, the group's
+// x by y when 0; the one more element is the SPARE an out-of-tile coordinate lands on, air_intrinsics.c imageblock_offset)
 constexpr uint32_t sharedBytesOf(const Kernel& k, uint32_t extra, const uint32_t local[3], uint32_t blockW = 0, uint32_t blockH = 0) {
     uint32_t need = k.sharedSize > extra ? k.sharedSize : extra;
     if (k.imageblockBytes != 0) {
-        uint64_t block = uint64_t(k.imageblockBase) + uint64_t(blockW != 0 ? blockW : local[0]) * (blockH != 0 ? blockH : local[1]) * k.imageblockBytes;
+        uint64_t block = uint64_t(k.imageblockBase) + (uint64_t(blockW != 0 ? blockW : local[0]) * (blockH != 0 ? blockH : local[1]) + 1) * k.imageblockBytes;
         if (block > UINT32_MAX) block = UINT32_MAX;
         if (block > need) need = uint32_t(block);
     }

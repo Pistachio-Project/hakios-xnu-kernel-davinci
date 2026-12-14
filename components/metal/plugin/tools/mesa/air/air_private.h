@@ -336,6 +336,9 @@ struct air_ptr air_ptr_add(struct air_ctx *c, struct air_ptr ptr, nir_def *bytes
 
 /* air.* and llvm.* calls; the result is set on the instruction by the callee */
 bool air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *name);
+/* the explicit imageblock zeroed at the entry block's end, then a workgroup barrier (air_intrinsics.c); returns the block
+ * the AIR entry block continues in */
+nir_block *air_imageblock_zero(struct air_ctx *c);
 /* a call of a function defined in this module, folded in by nir_inline_functions */
 bool air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *name);
 

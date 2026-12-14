@@ -1056,7 +1056,7 @@ TEST(an_explicit_imageblock_kernel_compiles_and_its_twins_are_refused_by_name) {
     CHECK(k->listing.find("stib") != std::string::npos);
     // the dispatch counts the region: 8x8 threads of 8 bytes, and the thread limit is the variant's
     const uint32_t local[3] = {8, 8, 1};
-    CHECK_EQ(compute::sharedBytesOf(k->kernel, 0, local), 512u);
+    CHECK_EQ(compute::sharedBytesOf(k->kernel, 0, local), (8u * 8u + 1u) * 8u);   // the spare element counts
     const struct { const char* name; const char* needle; } twins[] = {
         {"imageblock_implicit", "IMPLICIT imageblock input"},
         {"imageblock_flag", "second i1 operand not the constant false"},
@@ -1088,7 +1088,7 @@ TEST(a_compiled_imageblock_kernel_is_dispatched_with_the_encoders_tile) {
     if (k == nullptr) return;
     CHECK(k->kernel.driverParamsOffsetVec4 >= 0);
     CHECK(k->listing.find("stl") != std::string::npos);
-    CHECK_EQ(compute::sharedBytesOf(k->kernel, 0, std::array<uint32_t, 3>{8, 8, 1}.data(), 16, 32), 16u * 32u * 8u);
+    CHECK_EQ(compute::sharedBytesOf(k->kernel, 0, std::array<uint32_t, 3>{8, 8, 1}.data(), 16, 32), (16u * 32u + 1u) * 8u);
     auto fake = std::make_unique<FakeGpu>();
     FakeGpu* f = fake.get();
     Gpu gpu(std::move(fake));
@@ -1129,7 +1129,11 @@ TEST(a_compiled_imageblock_kernel_is_dispatched_with_the_encoders_tile) {
     CHECK(!run(32, 4, &err));
     // a block too big for 32 KiB of 8-byte elements: 64 * 65 * 8 = 33280
     CHECK(!run(64, 65, &err));
-    CHECK(err.find("(its explicit imageblock takes 0 + 64 * 65 * 8)") != std::string::npos);
+    CHECK(err.find("(its explicit imageblock takes 0 + (64 * 65 + 1 spare) * 8)") != std::string::npos);
+    // the spare element is in the 32 KiB: 64 * 64 * 8 is exactly 32768 and is refused with it (32776), 64 * 63 + 1 fits
+    CHECK(!run(64, 64, &err));
+    CHECK(err.find("with 32776 bytes of threadgroup memory (its explicit imageblock takes 0 + (64 * 64 + 1 spare) * 8)") != std::string::npos);
+    CHECK(run(64, 63, &err));
 }
 
 // imageblock_wide: a 16x16 group over a 16x32 block, each thread writing its own element and the one 16 rows below, the slice
@@ -1153,7 +1157,7 @@ TEST(an_imageblock_taller_than_its_group_is_served_by_its_block_and_bounded_by_i
     CHECK_EQ(k->kernel.imageblockSliceMax[0], 16u);
     CHECK_EQ(k->kernel.imageblockSliceMax[1], 32u);
     CHECK(k->kernel.driverParamsOffsetVec4 >= 0);
-    CHECK_EQ(compute::sharedBytesOf(k->kernel, 0, std::array<uint32_t, 3>{16, 16, 1}.data(), 16, 32), k->kernel.imageblockBase + 16u * 32u * 8u);
+    CHECK_EQ(compute::sharedBytesOf(k->kernel, 0, std::array<uint32_t, 3>{16, 16, 1}.data(), 16, 32), k->kernel.imageblockBase + (16u * 32u + 1u) * 8u);
     // the listing: the stores and loads through shared memory (stl/ldl), an unsigned min bounding each element, and a shift
     // of 3 (the 8-byte element) after the multiply by the width
     CHECK(k->listing.find("stl") != std::string::npos && k->listing.find("ldl") != std::string::npos);
@@ -1195,6 +1199,71 @@ TEST(an_imageblock_taller_than_its_group_is_served_by_its_block_and_bounded_by_i
     if (!err.empty()) std::printf("       %s\n", err.c_str());
     CHECK(run(32, 32, &err));
     CHECK_EQ(f->stats().faults, 0u);
+}
+
+// An imageblock coordinate outside the encoder's W x H tile lands on the SPARE element (index W * H, the allocation's one more),
+// not on a real one: imageblock_oob stores at (16, 0), (0, 32) and (-1, 0) of a 16x32 block, where the old clamp
+// umin(y * W + x, W * H - 1) wrapped (16, 0) into element (0, 1) and put the other two on the last element. The selection is
+// a compare of each coordinate against W and H (cmps.u.lt) and a select, not a min: no min.u is left in the listing (nothing else
+// in this kernel takes one). The allocation counts the element; the numbers themselves were checked by evaluating the NIR
+// (the offsets of the three stores with work_dim = 16 | 32 << 16: all 16 * 32 * 8 + base) in a scratch program.
+TEST(an_imageblock_coordinate_outside_its_tile_lands_on_the_spare_element) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("imageblock_oob");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why, {});
+    CHECK(k != nullptr);
+    if (k == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK(k->listing.find("cmps.u.lt") != std::string::npos);
+    CHECK(k->listing.find("sel.b32") != std::string::npos);
+    CHECK(k->listing.find("min.u") == std::string::npos);
+    CHECK_EQ(k->kernel.imageblockBytes, 8u);
+    CHECK_EQ(compute::sharedBytesOf(k->kernel, 0, std::array<uint32_t, 3>{16, 16, 1}.data(), 16, 32), k->kernel.imageblockBase + (16u * 32u + 1u) * 8u);
+    // the allocation is (W * H + 1) elements for any block
+    CHECK_EQ(compute::sharedBytesOf(k->kernel, 0, std::array<uint32_t, 3>{16, 16, 1}.data(), 64, 64), k->kernel.imageblockBase + 4097u * 8u);
+}
+
+// The entry zero pass (boot-arg metal_ib_zero, HAKIOS_METAL_IB_ZERO read at each compile): with it on, an explicit imageblock
+// kernel's code starts with a loop of stores of zeros over W * H + 1 elements (a vec2 u32 store of the 8-byte element, stl.u32 ...
+// 2) and a barrier before the kernel's own; off, neither is there and the kernel is what the front end made of its body.
+// imageblock_copy and imageblock_wide have no u32 shared store of their own (their elements are halves) and one barrier each.
+TEST(the_imageblock_zero_pass_is_a_loop_of_stores_and_a_barrier_and_the_switch_removes_exactly_that) {
+    if (!hasCompiler()) return;
+    const auto count = [](const std::string& text, const char* needle) {
+        size_t n = 0;
+        for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) n++;
+        return n;
+    };
+    for (const char* name : {"imageblock_copy", "imageblock_wide"}) {
+        std::vector<uint8_t> bc = bitcodeOf(name);
+        CHECK(!bc.empty());
+        if (bc.empty()) return;
+        std::string why;
+        std::string listing[2];
+        for (int off = 0; off < 2; off++) {
+            if (off != 0) setenv("HAKIOS_METAL_IB_ZERO", "0", 1);
+            auto k = compileAir(bc.data(), bc.size(), &why, {});
+            unsetenv("HAKIOS_METAL_IB_ZERO");
+            CHECK(k != nullptr);
+            if (k == nullptr) {
+                std::printf("       %s: %s\n", name, why.c_str());
+                return;
+            }
+            listing[off] = k->listing;
+            CHECK_EQ(compute::sharedBytesOf(k->kernel, 0, std::array<uint32_t, 3>{16, 16, 1}.data(), 16, 32), k->kernel.imageblockBase + (16u * 32u + 1u) * 8u);
+        }
+        const std::string &on = listing[0], &off = listing[1];
+        CHECK(on != off);
+        CHECK_EQ(count(off, "bar.g"), 1u);        // the kernel's own flag-8 barrier
+        CHECK_EQ(count(on, "bar.g"), 2u);         // and the zero pass's
+        CHECK(off.find("stl.u32 l[") == std::string::npos);
+        CHECK(on.find("stl.u32 l[") != std::string::npos);
+    }
 }
 
 // A slice write to a mip level: the level is its own image slot (nir_air.h image_level_of), taken from the top of the 16
@@ -1289,7 +1358,7 @@ TEST(an_imageblock_past_a_static_array_is_placed_after_it_and_a_slice_beyond_the
     CHECK_EQ(k->kernel.imageblockSliceMax[0], 8u);
     CHECK_EQ(k->kernel.imageblockSliceMax[1], 8u);
     const uint32_t local[3] = {8, 8, 1};
-    CHECK_EQ(compute::sharedBytesOf(k->kernel, 0, local), 16u + 8u * 8u * 16u);
+    CHECK_EQ(compute::sharedBytesOf(k->kernel, 0, local), 16u + (8u * 8u + 1u) * 16u);
     // the listing (air_run cannot execute these on softpipe: nir_to_tgsi has no u2u16, which the ushort2 thread id needs):
     // the element store and the slice's load are at the region's base 16 (stl/ldl l[...+16]), element (0,0)'s z at +8 more
     // (the arr[0] copy: stl l[...+24]), and the static array's own store has no offset (it is at 0)
