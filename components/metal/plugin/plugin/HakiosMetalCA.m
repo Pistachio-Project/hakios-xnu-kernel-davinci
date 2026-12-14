@@ -645,6 +645,17 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (BOOL)supportsBCTextureCompression;
 - (BOOL)supportsPullModelInterpolation;
 - (BOOL)supportsShaderBarycentricCoordinates;
+- (BOOL)supportsTileShaders;
+/* private to _MTLDevice (the symbols are in the iOS 27 cache; the SDK has only the argument buffers, ray tracing and
+ * function pointer ones above): the fixed answers of hm_caps.h HM_CAPS_SELECTORS */
+- (BOOL)supportsRaytracingFromRender;
+- (BOOL)supportsFunctionPointersFromRender;
+- (BOOL)supportsDynamicLibraries;
+- (BOOL)supportsRasterOrderGroups;
+- (BOOL)areRasterOrderGroupsSupported;
+- (BOOL)supportsMemorylessRenderTargets;
+- (BOOL)supportsLossyCompression;
+- (BOOL)supportsExtendedXR10Formats;
 @end
 
 @interface HakiosMetalDevice : _MTLDevice {
@@ -2084,16 +2095,27 @@ hm_dump_refused(const char *label, id function)
  * kern.bootargs, up to 255 characters of value each, and both are off when absent: no behaviour changes.
  *
  * metal_caps_log=1 (default 0): each capability query the device class answers (supportsFamily:, supportsFeatureSet:,
- * supportsTextureSampleCount:, readWriteTextureSupport, argumentBuffersSupport, supportsTileShaders, supportsRaytracing,
- * supportsFunctionPointers, supports32BitFloatFiltering, supportsBCTextureCompression, supportsPullModelInterpolation,
- * supportsShaderBarycentricCoordinates) is written once per distinct (calling image, selector, argument, answer) as
+ * supportsTextureSampleCount:, and every selector of hm_caps.h HM_CAPS_SELECTORS: readWriteTextureSupport,
+ * argumentBuffersSupport, supportsTileShaders, supportsRaytracing, supportsFunctionPointers, supportsDynamicLibraries, the
+ * *FromRender ones, supportsRasterOrderGroups, areRasterOrderGroupsSupported, supportsMemorylessRenderTargets,
+ * supportsLossyCompression, supportsExtendedXR10Formats, supportsCorrectTextureUsageBits, supports32BitFloatFiltering,
+ * supportsBCTextureCompression, supportsPullModelInterpolation, supportsShaderBarycentricCoordinates) is written once per distinct (calling image, selector, argument, answer) as
  * "caps: IMAGE selector arg -> answer", 300 lines at most per process. The calling image is the one the return address
  * is in (dladdr).
  *
- * metal_caps_deny=IMAGE:family,family;IMAGE:family (default unset): a caller whose image's basename contains IMAGE is
- * answered NO by supportsFamily: for the numeric MTLGPUFamily values listed, whatever the profile claims; for MPS, say
- * metal_caps_deny=MetalPerformanceShaders:1005,1006,3002.
+ * metal_caps_deny=IMAGE:family,family;IMAGE:family (default QuartzCore:1004): a caller whose image's basename contains
+ * IMAGE is answered NO by supportsFamily: for the numeric MTLGPUFamily values listed, whatever the profile claims; for MPS,
+ * say metal_caps_deny=MetalPerformanceShaders:1005,1006,3002. The value adds to the default (CoreAnimation's compute blur
+ * off: hm_caps.h HM_CAPS_DENY_DEFAULT); a value starting with '-' replaces it, and metal_caps_deny=- denies nothing.
+ *
+ * metal_caps_set=SELECTOR=VALUE,SELECTOR=VALUE (default unset): the answer of a selector of that list, decimal, matched by
+ * its exact name, whatever the default is (hm_caps.h: Adreno's NO for tile shaders, raster order groups, memoryless
+ * targets, lossy compression, extended XR10, ray tracing, function pointers and dynamic libraries; argument buffers
+ * tier 1; the rest are Apple's own answer; supportsCorrectTextureUsageBits does not exist unless named), e.g.
+ * metal_caps_set=supportsCorrectTextureUsageBits=1. A piece that names no such selector is skipped. The effective answers
+ * are written once as "caps set:" at the first queue, and metal_caps_log=1 shows each query.
  */
+static struct hm_caps_values hm_caps_value;
 static struct hm_caps_deny hm_caps_deny_list;
 static struct hm_caps_seen hm_caps_seen_set;
 static os_unfair_lock hm_caps_lock = OS_UNFAIR_LOCK_INIT;
@@ -2128,12 +2150,15 @@ hm_caps_active(void)
 	static dispatch_once_t once;
 
 	dispatch_once(&once, ^{
-		char log[256], deny[256];
+		char log[256], deny[256], spec[300], set[256];
 
 		hm_boot_arg("metal_caps_log=", log, sizeof(log));
 		hm_boot_arg("metal_caps_deny=", deny, sizeof(deny));
 		hm_caps_log_on = log[0] != '\0' && strtoul(log, NULL, 0) != 0;
-		hm_caps_deny_parse(&hm_caps_deny_list, deny);
+		hm_boot_arg("metal_caps_set=", set, sizeof(set));
+		hm_caps_set_parse(&hm_caps_value, set);
+		hm_caps_deny_spec(deny, spec, sizeof(spec));
+		hm_caps_deny_parse(&hm_caps_deny_list, spec);
 		hm_caps_any = hm_caps_log_on || hm_caps_deny_list.images != 0;
 	});
 	return hm_caps_any;
@@ -2168,6 +2193,10 @@ hm_caps_note(const char *image, const char *selector, const char *arg, long answ
 	if (fresh) hm_print("%s\n", line);
 }
 
+/* NOTE: _MTLDevice already answered the feature-query NOs (memoryless, dynamic libraries, function pointers, ray tracing,
+ * *FromRender) through a nil _featureQueries, and argument buffers are tier 1 already (src/metal_caps.m): they are no-ops
+ * for external callers' behaviour; only tile shaders, ROG, lossy compression and extended XR10 change it. Apple-internal
+ * readers of _featureQueries do not see these. Do not credit a phone A/B to the others. */
 /* what a query is answered, after the deny list (families only) and with its line logged; RET is the caller's address */
 static long
 hm_caps_answer(const void *ret, const char *selector, long argument, int has_argument, int family, long answer)
@@ -2179,6 +2208,19 @@ hm_caps_answer(const void *ret, const char *selector, long argument, int has_arg
 	if (has_argument) snprintf(arg, sizeof(arg), "%ld", argument);
 	hm_caps_note(image, selector, has_argument ? arg : NULL, answer);
 	return answer;
+}
+
+/* a selector without an argument, answered as hm_caps.h HM_CAPS_SELECTORS says (metal_caps_set= first, then the default;
+ * HM_CAPS_BASE asks Apple's class). No image lookup unless logging. */
+#define HM_CAPS_PLAIN(type, name)								\
+- (type)name											\
+{												\
+	(void)hm_caps_active();									\
+	long answer = hm_caps_value.value[hm_caps_sel_##name];					\
+												\
+	if (answer == HM_CAPS_BASE) answer = (long)[super name];				\
+	if (hm_caps_log_on) answer = hm_caps_answer(__builtin_return_address(0), #name, 0, 0, 0, answer);	\
+	return (type)answer;									\
 }
 
 @implementation HakiosMetalDevice
@@ -2194,6 +2236,14 @@ hm_ensure_spi(Class cls)
 + (void)load
 {
 	hm_ensure_spi(self);
+	/* no class in the cache implements it, and CoreAnimation tests respondsToSelector: first: add it only when asked */
+	(void)hm_caps_active();
+	if (hm_caps_value.set[hm_caps_sel_supportsCorrectTextureUsageBits]) {
+		const BOOL usage = hm_caps_value.value[hm_caps_sel_supportsCorrectTextureUsageBits] != 0;
+
+		class_addMethod(self, @selector(supportsCorrectTextureUsageBits),
+				imp_implementationWithBlock(^BOOL(id me) { (void)me; return usage; }), "c@:");
+	}
 }
 
 HM_REFUSES_OUT_LOUD
@@ -4735,11 +4785,7 @@ hm_own_cache_dir(const char *dir)
  * pipelines at start-up, the compiler here refuses a stage-in or fragment imageblock (air_to_nir.c, "interface: an
  * imageblock input"; only a compute kernel's explicit imageblock is served) and backboardd aborts with "Metal failed to build render pipeline with tile shader" (davinci 2026-12-14, metal_profile=7).
  * Until the driver breaks a pass at the tile and runs the work as a kernel, the answer is NO whatever the family says. */
-- (BOOL)supportsTileShaders
-{
-	if (hm_caps_active()) (void)hm_caps_answer(__builtin_return_address(0), "supportsTileShaders", 0, 0, 0, 0);
-	return NO;
-}
+HM_CAPS_PLAIN(BOOL, supportsTileShaders)
 
 /* No render target here is rotated: the RB writes rows as they lie, and a turned framebuffer is drawn upright and laid
  * in by the 2D engine (-newTextureWithDescriptor:iosurface:plane:). backboardd does not ask this before it makes one --
@@ -4939,21 +4985,16 @@ hm_print_callers(const char *what)
  * dimension alone may be that large, the product may not, and the dispatch refuses one that is, by name */
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 1024); }
 
-/* --- capability queries, passed on to Apple's answers (metal_caps_log=, metal_caps_deny=: see hm_caps_active) --- */
-#define HM_CAPS_PLAIN(type, name)								\
-- (type)name											\
-{												\
-	type answer = [super name];								\
-												\
-	if (!hm_caps_active()) return answer;							\
-	return (type)hm_caps_answer(__builtin_return_address(0), #name, 0, 0, 0, (long)answer);	\
-}
+/* --- capability queries: the families and the sets go to Apple's answers, the plain ones as HM_CAPS_PLAIN says
+ * (metal_caps_log=, metal_caps_deny=, metal_caps_set=: see hm_caps_active) --- */
 
 - (BOOL)supportsFamily:(MTLGPUFamily)family
 {
 	BOOL answer = [super supportsFamily:family];
 
 	if (!hm_caps_active()) return answer;
+	/* (the default deny is always on: skip the image lookup for a family nothing denies, unless logging) */
+	if (!hm_caps_log_on && (!answer || !hm_caps_family_listed(&hm_caps_deny_list, (unsigned long)family))) return answer;
 	return (BOOL)hm_caps_answer(__builtin_return_address(0), "supportsFamily:", (long)family, 1, 1, (long)answer);
 }
 
@@ -4961,7 +5002,9 @@ hm_print_callers(const char *what)
 {
 	BOOL answer = [super supportsFeatureSet:featureSet];
 
-	if (!hm_caps_active()) return answer;
+	(void)hm_caps_active();
+	/* (never denied: the image lookup only for the log) */
+	if (!hm_caps_log_on) return answer;
 	return (BOOL)hm_caps_answer(__builtin_return_address(0), "supportsFeatureSet:", (long)featureSet, 1, 0, (long)answer);
 }
 
@@ -4969,18 +5012,29 @@ hm_print_callers(const char *what)
 {
 	BOOL answer = [super supportsTextureSampleCount:sampleCount];
 
-	if (!hm_caps_active()) return answer;
+	(void)hm_caps_active();
+	/* (never denied: the image lookup only for the log) */
+	if (!hm_caps_log_on) return answer;
 	return (BOOL)hm_caps_answer(__builtin_return_address(0), "supportsTextureSampleCount:", (long)sampleCount, 1, 0, (long)answer);
 }
 
 HM_CAPS_PLAIN(MTLReadWriteTextureTier, readWriteTextureSupport)
 HM_CAPS_PLAIN(MTLArgumentBuffersTier, argumentBuffersSupport)
 HM_CAPS_PLAIN(BOOL, supportsRaytracing)
+HM_CAPS_PLAIN(BOOL, supportsRaytracingFromRender)
 HM_CAPS_PLAIN(BOOL, supportsFunctionPointers)
+HM_CAPS_PLAIN(BOOL, supportsFunctionPointersFromRender)
+HM_CAPS_PLAIN(BOOL, supportsDynamicLibraries)
 HM_CAPS_PLAIN(BOOL, supports32BitFloatFiltering)
 HM_CAPS_PLAIN(BOOL, supportsBCTextureCompression)
 HM_CAPS_PLAIN(BOOL, supportsPullModelInterpolation)
 HM_CAPS_PLAIN(BOOL, supportsShaderBarycentricCoordinates)
+HM_CAPS_PLAIN(BOOL, supportsRasterOrderGroups)
+HM_CAPS_PLAIN(BOOL, areRasterOrderGroupsSupported)
+HM_CAPS_PLAIN(BOOL, supportsMemorylessRenderTargets)
+HM_CAPS_PLAIN(BOOL, supportsLossyCompression)
+HM_CAPS_PLAIN(BOOL, supportsExtendedXR10Formats)
+/* supportsCorrectTextureUsageBits: no class implements it, so it is added at +load only when metal_caps_set names it */
 
 /* --- command queues --- */
 
@@ -5002,6 +5056,13 @@ HM_CAPS_PLAIN(BOOL, supportsShaderBarycentricCoordinates)
 				snprintf(one, sizeof(one), " %ld", (long)families[i]);
 				strlcat(yes, one, sizeof(yes));
 			}
+		}
+		{
+			char values[900];
+
+			(void)hm_caps_active();
+			hm_caps_values_line(&hm_caps_value, values, sizeof(values));
+			HM_ONCE("caps set: %s\n", values);
 		}
 		HM_ONCE("feature profile %lu: supportsFamily answers YES for%s; maxColorAttachments-limited features follow it\n",
 			(unsigned long)[self featureProfile], yes[0] ? yes : " none");
