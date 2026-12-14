@@ -1220,7 +1220,7 @@ void markReadOnlyLoadsReorderable(nir_shader* nir) {
 }
 
 // whether a stage writes memory a draw replayed tile by tile would write again: a store or an atomic on a device buffer
-// or on global memory, as the front end emits them (images are refused at the link)
+// or on global memory, as the front end emits them (an image's store is counted elsewhere, by the draw's cache flush)
 bool writesMemoryOf(nir_shader* nir) {
     nir_foreach_function_impl(impl, nir) {
         nir_foreach_block(block, impl) {
@@ -1470,7 +1470,7 @@ constexpr uint32_t kCacheMagic = 0x53434d48;   // "HMCS"
 // the window server paid its hundreds of compiles again. BUMP kCompilerVersion whenever the code a stage compiles to can
 // change: the AIR front end or ir3 options in this file, the stage/kernel layouts the cache file holds (their sizes are in
 // the key already), the encoding of a resource, the key's own inputs. Without the Mesa hash define: a build is its own.
-#define HM_COMPILER_VERSION "v3"
+#define HM_COMPILER_VERSION "v4"   // v4: a fragment stage with images shifts its IBO slots (the table is sized by num_ssbos + num_images)
 #ifdef HAKIOS_METAL_CACHE_BUILD
 const char* const kCacheBuild = HM_COMPILER_VERSION " " HAKIOS_METAL_CACHE_BUILD;
 #else
@@ -2027,7 +2027,10 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
     // a fragment stage's device buffers past the vertex stage's in the one IBO table: every SSBO index the front end
     // emitted plus IBO_BASE, and ir3's count of them (num_ssbos, the table's extent) as far again
-    if (iboBase != 0 && t.nir->info.stage == MESA_SHADER_FRAGMENT && t.nir->info.num_ssbos != 0) {
+    // (an image's IBO slot is num_ssbos + its index, ir3_image.c:50-52, so a fragment stage with images and no device
+    // buffer takes the base too, its num_ssbos raised to it: nothing in it is an SSBO, but the images' slots lie past the VS's)
+    // (ir3 sizes the table from num_ssbos and num_images, the resources declared, so both decide)
+    if (iboBase != 0 && t.nir->info.stage == MESA_SHADER_FRAGMENT && (t.nir->info.num_ssbos != 0 || t.nir->info.num_images != 0)) {
         nir_shader_intrinsics_pass(t.nir, shiftSsbo, nir_metadata_control_flow, &iboBase);
         t.nir->info.num_ssbos += iboBase;
         out->iboBase = iboBase;
@@ -2094,21 +2097,8 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
     // --- what the first draw does not serve, refused by name before any link (render.hpp names the list) ---
     // (a VS's [[stage_in]] attributes link: what they are in memory is the vertex descriptor's, judged by the draw)
     (void)V;
-    for (const CompiledStage* s : {vs.get(), fs.get()}) {
-        const Kernel& k = s->stage.k;
-        // pushed constant ranges are served (render.cpp: pushedRanges, the compute rule); a device buffer (the 3D IBO table)
-        // and an indexed constant buffer (a UBO descriptor) are not yet
-        // device buffers link: the draw loads the 3D IBO table and refuses there what it cannot (two stages disagreeing
-        // about an index, nothing bound); images in a draw are refused below with the textures' rule
-        // sampled textures are served in both stages (render.cpp: the VS_TEX and FS_TEX groups, the FS's prefetch); an
-        // image in either is not yet -- render::encode says the same at the draw
-        for (uint32_t i = 0; i < kMaxTextureSlots; i++) {
-            if (k.textures[i].kind == kTexImage) {
-                refuse(why, stageName(*s) + " stores through texture " + std::to_string(i) + " as an image: images in a draw (the 3D IBO table) are not served");
-                return nullptr;
-            }
-        }
-    }
+    // (pushed constant ranges, device buffers, images and sampled textures are all served by the draw, which refuses by
+    // name there what it cannot: render.cpp's checkStage, gfxIbos and imageDescriptor; nothing is refused at the link)
     // [[color(0)]] and up to seven after it, without a gap: the draw's rule (render.cpp), said here at the pipeline's
     // creation; the class of each output past 0 is held to its attachment's format by the draw, which knows the format
     if (F.numColorOutputs > kMaxColorOutputs) {

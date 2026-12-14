@@ -179,6 +179,9 @@ MrtWords mrtWords(const Texture& t, uint32_t level, uint32_t slice = 0) {
     return m;
 }
 
+// The 3D IBO table's capacity in descriptors, both stages together (see gfxIbos)
+constexpr uint32_t kMaxGfxIbos = (kTableFsAt - kTableVsAt) / 64;
+
 // what both stages share with a compute Kernel, refused as compute.cpp refuses it, plus what the first draw does not
 // serve in either stage (render.hpp's list)
 bool checkStage(const Stage& s, std::string* why) {
@@ -191,17 +194,18 @@ bool checkStage(const Stage& s, std::string* why) {
         return refuse(why, name() + ": numSamp " + n(k.numSamp) + " does not fit SP_xS_CONFIG.NSAMP's 5 bits (31 at most)");
     }
     // A `constant` buffer is a range ir3 pushes or an ldc through a UBO descriptor (uboDescriptors); a `device` one an
-    // SSBO through the 3D pipeline's IBO table (gfxIbos), its slots the Metal buffer indices; images there are not served
-    if (k.numIbos > k.numSsbos || k.numSsbos > kMaxVertexBuffers) {
-        return refuse(why, name() + " has " + n(k.numIbos) + " IBO slots for " + n(k.numSsbos) + " device buffer(s): images in a draw are not served");
+    // SSBO through the 3D pipeline's IBO table (gfxIbos), its slots the Metal buffer indices; an image (a write or
+    // read_write texture) is a slot of the same table past the SSBOs, at numSsbos + its texture index
+    if (k.numIbos < k.numSsbos || k.numSsbos > kMaxVertexBuffers || k.numIbos > kMaxGfxIbos) {
+        return refuse(why, name() + " has " + n(k.numIbos) + " IBO slots for " + n(k.numSsbos) + " device buffer(s): the 3D IBO table holds " + n(kMaxGfxIbos) + " for both stages");
     }
     if (k.numUbos > kMaxVertexBuffers) {
         return refuse(why, name() + " indexes " + n(k.numUbos) + " constant buffers: Metal's buffer table has " + n(kMaxVertexBuffers));
     }
     for (uint32_t i = 0; i < kMaxTextureSlots; i++) {
-        if (k.textures[i].kind == kTexImage) {
-            // an image is an IBO of the 3D pipe, the same table a device buffer needs (above)
-            return refuse(why, name() + " stores through texture " + n(i) + " as an image: images in a draw (the 3D IBO table) are not served");
+        // (an image's slot, numSsbos + i, must lie inside the stage's IBO count, or its descriptor would never be loaded)
+        if (k.textures[i].kind == kTexImage && k.numSsbos + i >= k.numIbos) {
+            return refuse(why, name() + " stores through texture " + n(i) + " as an image, at IBO slot " + n(k.numSsbos + i) + " of its " + n(k.numIbos) + ": the stage's counts disagree");
         }
     }
     if (k.numTextureSlots > kMaxTextureSlots || (k.samplerMask >> kMaxTextureSlots) != 0) {
@@ -872,16 +876,83 @@ bool uboDescriptors(const Stage& s, const Bindings& b, uint64_t program, std::ve
 // be the same binding in both. Each slot below the stages' SSBO counts is a buffer view over the bound buffer past its
 // offset (compute's bufferIbo, 32-bit elements), every one of them bound; the table sits in the pass's kTableVsAt part.
 constexpr uint32_t kGfxIboAt = kTableVsAt;
-constexpr uint32_t kMaxGfxIbos = (kTableFsAt - kTableVsAt) / 64;
 static_assert(kMaxGfxIbos >= kMaxVertexBuffers, "the table holds an IBO per Metal buffer index");
 
 struct GfxIbos {
     uint32_t count = 0;
-    uint32_t words[kMaxVertexBuffers][16] = {};
+    uint32_t words[kMaxGfxIbos][16] = {};
 };
 
-bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindings& fsb, uint32_t fsBase, GfxIbos* out, std::string* why) {
+// The storage descriptor of the texture bound at Metal index I for a stage that stores through it as an image (a
+// write or read_write [[texture(i)]]), under the conditions compute.cpp's boundTexture requires of a kernel's: a 2D,
+// 2D-array or 3D texture shaped as the function addresses it, of the element it declares, not compressed, made with
+// the usage the access needs. Refused by name otherwise.
+bool imageDescriptor(const Stage& s, const Bindings& b, uint32_t i, TexConst* out, std::string* why) {
+    const KernelTexture& t = s.k.textures[i];
+    const std::string who = std::string(stageName(s));
+    if (i >= b.textures.size() || b.textures[i] == nullptr) {
+        return refuse(why, who + ": no texture bound at index " + n(i) + " (it stores through it as an image)");
+    }
+    const Texture* tex = b.textures[i];
+    const bool storable = tex->type() == TextureType::k2D || tex->type() == TextureType::k2DArray || tex->type() == TextureType::k3D;
+    if (!storable || !tex->isShaped(t)) {
+        return refuse(why, who + " stores through texture " + n(i) + " as an image of another shape than the texture bound (type " + n(uint32_t(tex->type())) +
+                               "): an image is 2D, 2D-array or 3D and is addressed as itself");
+    }
+    if (t.element != tex->info().element) {
+        return refuse(why, who + " stores through texture " + n(i) + " as an image of another element type than " + tex->info().name);
+    }
+    if (tex->compressed()) {
+        return refuse(why, who + " stores through texture " + n(i) + " as an image, and it is compressed: an image is loaded and stored through linear rows alone on this GPU");
+    }
+    if (t.write && (tex->usage() & kTextureUsageWrite) == 0) {
+        return refuse(why, "texture " + n(i) + " was made without shader-write usage; " + who + " writes it");
+    }
+    if (t.read && (tex->usage() & kTextureUsageRead) == 0) {
+        return refuse(why, "texture " + n(i) + " was made without shader-read usage; " + who + " loads from it");
+    }
+    *out = tex->storageDescriptor();
+    return true;
+}
+
+// An image the draw stores through (or loads from) must not lie over memory the same draw renders into (a colour or the
+// depth attachment: the CCU) or samples (the UCHE): the two caches are not coherent in sysmem. Refused by name.
+bool imageAliases(const Program& program, const RenderPass& pass, const Bindings& vsb, const Bindings& fsb, std::string* why) {
+    for (const auto& [s, b] : {std::pair<const Stage*, const Bindings*>{&program.vs, &vsb}, {&program.fs, &fsb}}) {
+        for (uint32_t i = 0; i < kMaxTextureSlots && i < b->textures.size(); i++) {
+            const Texture* img = b->textures[i];
+            if (img == nullptr || s->k.textures[i].kind != kTexImage) continue;
+            for (uint32_t a = 0; a < kMaxColorOutputs; a++) {
+                const Texture* t = attachmentOf(pass, a).texture;
+                if (t != nullptr && t->buffer() == img->buffer()) {
+                    return refuse(why, std::string(stageName(*s)) + " stores through texture " + n(i) + " as an image over colour attachment " + n(a) +
+                                           "'s memory: the CCU and the UCHE are not coherent, an image over a render target is not served");
+                }
+            }
+            if (pass.depth != nullptr && pass.depth->buffer() == img->buffer()) {
+                return refuse(why, std::string(stageName(*s)) + " stores through texture " + n(i) + " as an image over the depth attachment's memory: not served");
+            }
+            for (const auto& [s2, b2] : {std::pair<const Stage*, const Bindings*>{&program.vs, &vsb}, {&program.fs, &fsb}}) {
+                for (uint32_t j = 0; j < kMaxTextureSlots && j < b2->textures.size(); j++) {
+                    if (s2 == s && j == i) continue;
+                    const Texture* t = b2->textures[j];
+                    if (t != nullptr && t->buffer() == img->buffer() && s2->k.textures[j].kind == kTexSampled) {
+                        return refuse(why, std::string(stageName(*s)) + " stores through texture " + n(i) + " as an image over the memory of texture " + n(j) + " of " +
+                                               stageName(*s2) + " in the same draw: the UCHE and the image path are not coherent, not served");
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindings& fsb, uint32_t fsBase, uint64_t table, GfxIbos* out, std::string* why) {
     const Binding* chosen[kMaxVertexBuffers] = {};
+    if (vs.k.numIbos != 0 && fs.k.numIbos != 0 && fsBase < vs.k.numIbos) {
+        return refuse(why, std::string(stageName(fs)) + " was compiled with its IBO slots from " + n(fsBase) + ", under the " + n(vs.k.numIbos) +
+                               " of " + stageName(vs) + " (device buffers and images): the two stages' slots overlap");
+    }
     for (const auto& [s, b] : {std::pair<const Stage*, const Bindings*>{&vs, &vsb}, {&fs, &fsb}}) {
         // the FS was compiled with its [[buffer(n)]] at slot FS_BASE + n (Program::fsIboBase): the slots under it are
         // the VS's, and its own index is the slot less the base
@@ -917,6 +988,23 @@ bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindin
                 TexConst d = bufferIbo(x.buffer->gpuAddress() + x.offset, uint32_t(elements));
                 memcpy(out->words[tableSlot], d.dword, sizeof d.dword);
             }
+            out->count = std::max(out->count, tableSlot + 1);
+        }
+        // the images: IBO slot numSsbos + the texture index (ir3_image.c:50-52; a fragment stage's numSsbos already
+        // holds the base, compileStage), a descriptor of the bound texture; an index below the stage's count the stage
+        // does not store through is a hole descriptor (one element of the table's own bytes), never zeros
+        if (s->k.numIbos > kMaxGfxIbos) {
+            return refuse(why, std::string(stageName(*s)) + ": " + n(s->k.numIbos) + " IBO slots: the 3D table holds " + n(kMaxGfxIbos));
+        }
+        for (uint32_t tableSlot = s->k.numSsbos; tableSlot < s->k.numIbos; tableSlot++) {
+            const uint32_t i = tableSlot - s->k.numSsbos;
+            TexConst d;
+            if (i < kMaxTextureSlots && s->k.textures[i].kind == kTexImage) {
+                if (!imageDescriptor(*s, *b, i, &d, why)) return false;
+            } else {
+                d = bufferIbo(table + kTableHoleAt, 1);
+            }
+            memcpy(out->words[tableSlot], d.dword, sizeof d.dword);
             out->count = std::max(out->count, tableSlot + 1);
         }
     }
@@ -1571,7 +1659,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         return false;
     }
     GfxIbos ibos;
-    if (!gfxIbos(vs, vsBindings, fs, fsBindings, program.fsIboBase, &ibos, why)) {
+    if (!imageAliases(program, pass, vsBindings, fsBindings, why)) {
+        return false;
+    }
+    if (!gfxIbos(vs, vsBindings, fs, fsBindings, program.fsIboBase, table, &ibos, why)) {
         return false;
     }
     clk.mark(phase::kDesc);
@@ -1903,7 +1994,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD,
             A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
                 A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO);
-        if (gConfig) reg(pc, REG_A6XX_SP_VS_CONFIG, spXsConfig(vs.k.numSamp, vs.k.numSamp, vs.k.numSsbos));
+        if (gConfig) reg(pc, REG_A6XX_SP_VS_CONFIG, spXsConfig(vs.k.numSamp, vs.k.numSamp, vs.k.numIbos));
         if (gConfig) reg(pc, REG_A6XX_HLSQ_VS_CNTL, hlsqVsCntl(vs.k.constlen));
         if (gConfig) reg(pc, REG_A6XX_SP_HS_CONFIG, 0);
         if (gConfig) reg(pc, REG_A6XX_HLSQ_HS_CNTL, 0);
@@ -1911,7 +2002,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         if (gConfig) reg(pc, REG_A6XX_HLSQ_DS_CNTL, 0);
         if (gConfig) reg(pc, REG_A6XX_SP_GS_CONFIG, 0);
         if (gConfig) reg(pc, REG_A6XX_HLSQ_GS_CNTL, 0);
-        if (gConfig) reg(pc, REG_A6XX_SP_FS_CONFIG, spXsConfig(fs.k.numSamp, fs.k.numSamp, fs.k.numSsbos));
+        if (gConfig) reg(pc, REG_A6XX_SP_FS_CONFIG, spXsConfig(fs.k.numSamp, fs.k.numSamp, fs.k.numIbos));
         if (gConfig) reg(pc, REG_A6XX_HLSQ_FS_CNTL, hlsqFsCntl(fs.k.constlen));
         done(kGroupConfig);
         // the 3D IBO table's count (fd6's nibo(fs); here the larger of the two stages', the table being one), and the table
@@ -2821,7 +2912,7 @@ bool gmemDrawOk(const Program& program, const RenderPass& pass, const Draw& draw
         return refuse(why, "a stage that writes its device buffers: replayed per tile it would write them per tile");
     }
     for (const Stage* s : {&program.vs, &program.fs}) {
-        for (uint32_t i = 0; i < kMaxTextureSlots && i < s->k.numTextureSlots; i++) {
+        for (uint32_t i = 0; i < kMaxTextureSlots; i++) {
             if (s->k.textures[i].kind == kTexImage) return refuse(why, "a stage that writes a texture");
         }
     }
@@ -3460,7 +3551,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     o.tailSync = passSync_;
     o.tailKeepCacheFlush = (program.vs.k.numSsbos != 0 && (program.ssboWrites & 1)) || (program.fs.k.numSsbos != 0 && (program.ssboWrites & 2));
     for (const Kernel* k : {&program.vs.k, &program.fs.k}) {
-        for (uint32_t i = 0; i < kMaxTextureSlots && i < k->numTextureSlots; i++) {
+        for (uint32_t i = 0; i < kMaxTextureSlots; i++) {
             if (k->textures[i].kind == kTexImage) o.tailKeepCacheFlush = true;   // (stib: through the UCHE as a buffer's store is)
         }
     }
@@ -3989,10 +4080,12 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         use(*d.visibility, true);   // the result word is written; the command buffer keeps the buffer until it is
     }
     // both stages' sampled textures: read, and alive until the GPU is done (the descriptors in the table point at them)
-    for (const Bindings* b : {vsb, fsb}) {
-        for (const Texture* t : b->textures) {
+    // (written when the stage stores through it as an image)
+    for (const auto& [b, k] : {std::pair<const Bindings*, const Kernel*>{vsb, &program.vs.k}, {fsb, &program.fs.k}}) {
+        for (size_t i = 0; i < b->textures.size(); i++) {
+            const Texture* t = b->textures[i];
             if (t != nullptr) {
-                use(*t->buffer(), false);
+                use(*t->buffer(), i < kMaxTextureSlots && k->textures[i].kind == kTexImage && k->textures[i].write);
                 keep(t->buffer());
             }
         }

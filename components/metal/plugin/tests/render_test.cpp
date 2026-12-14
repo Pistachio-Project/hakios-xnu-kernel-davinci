@@ -323,8 +323,8 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         p.vs.k.numSsbos = 1;   // a device buffer: the 3D IBO table, refused here for want of the buffer
         p.vs.k.numIbos = 1;
         refused(r, p, pass, d, "hand_vs: no buffer bound at index 0 (a device buffer it addresses)");
-        p.vs.k.numIbos = 2;    // an image beside it
-        refused(r, p, pass, d, "hand_vs has 2 IBO slots for 1 device buffer(s): images in a draw are not served");
+        p.vs.k.numIbos = 49;   // more slots than the one table of both stages holds (48)
+        refused(r, p, pass, d, "hand_vs has 49 IBO slots for 1 device buffer(s): the 3D IBO table holds 48 for both stages");
         p = handProgram();
         p.fs.k.numUbos = 1;   // an indexed constant buffer: served through a UBO descriptor, refused here for want of the buffer
         refused(r, p, pass, d, "hand_fs: no buffer bound at index 0 (a constant buffer it indexes)");
@@ -382,7 +382,7 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         }
         p = handProgram();
         p.fs.k.textures[2].kind = kTexImage;
-        refused(r, p, pass, d, "hand_fs stores through texture 2 as an image: images in a draw (the 3D IBO table) are not served");
+        refused(r, p, pass, d, "hand_fs stores through texture 2 as an image, at IBO slot 2 of its 0: the stage's counts disagree");
         p = handProgram();
         p.fs.k.samplerMask = 1u << 16;
         refused(r, p, pass, d, "hand_fs names texture or sampler indices past 15: the tables hold 16");
@@ -4100,7 +4100,8 @@ TEST(a_draw_loads_the_3d_ibo_table_an_ldib_reads_through) {
     fsb.buffers = {Binding{other.get(), 0}};
     Encoded clash(r, both, pass, wholeDraw(6), render::Options{}, vsb, fsb);
     CHECK(!clash.ok);
-    expectRefusal(clash.error, "the vertex and fragment stages bind different device buffers at table slot 0: the 3D pipeline has one IBO table for both");
+    // (both stages holding IBOs with the FS's base 0: their slots overlap, refused as such before any binding is compared)
+    expectRefusal(clash.error, "tri_flat_fs_air was compiled with its IBO slots from 0, under the 1 of tri_dpos_vs_air (device buffers and images): the two stages' slots overlap");
     // compiled as compileStage does for a program (Program::fsIboBase: the FS's buffers past the VS's), the same two
     // bindings share the table: slot 0 the VS's buffer, slot 1 the FS's [[buffer(0)]]
     {
@@ -4117,16 +4118,276 @@ TEST(a_draw_loads_the_3d_ibo_table_an_ldib_reads_through) {
         CHECK(memcmp(e.tableWords() + render::kTableVsAt / 4, vsWant.dword, sizeof vsWant.dword) == 0);
         CHECK(memcmp(e.tableWords() + render::kTableVsAt / 4 + 16, fsWant.dword, sizeof fsWant.dword) == 0);
     }
-    fsb.buffers = {Binding{pos.get(), 0}};   // the same binding in both: one table entry serves them
+    fsb.buffers = {Binding{pos.get(), 0}};   // the same binding in both: still the same slot twice, refused
     Encoded shared(r, both, pass, wholeDraw(6), render::Options{}, vsb, fsb);
-    CHECK(shared.ok);
-    CHECK_EQ(shared.reg(REG_A6XX_SP_IBO_COUNT), 1u);
+    CHECK(!shared.ok);
     // the fake's twins: a count past the load, and the descriptor zeroed
     std::vector<uint32_t> words = e.stream.words();
     words[e.findLastReg(REG_A6XX_SP_IBO_COUNT)] = 2;   // (the batch start's static table writes it 0 first)
     CHECK(has(faultOf(r, words), "the 3D IBO descriptors were not loaded into SB6_IBO from where SP_IBO points, or not as many as SP_IBO_COUNT says"));
     memset(static_cast<uint8_t*>(e.table->contents()) + render::kTableVsAt, 0, 64);
     CHECK(has(faultOf(r, e.stream.words()), "IBO 0 is all zeros"));
+}
+
+// --- an image in a draw: a storage descriptor at IBO slot numSsbos + index of the same table ---------------------------------
+
+TEST(a_draw_loads_an_image_storage_descriptor_into_the_3d_ibo_table) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    auto img = target(r, 8, 8, kTextureUsageRead | kTextureUsageWrite);
+    RenderPass pass;
+    pass.color0 = t.get();
+    // a fragment stage that stores through [[texture(1)]] as an image: IBO slot 0 + 1, slot 0 a hole (the index it does not store through)
+    Program p = flatProgram();
+    KernelTexture& kt = p.fs.k.textures[1];
+    kt = KernelTexture{};
+    kt.kind = kTexImage;
+    kt.dim = kTexDim2D;
+    kt.element = kElemFloat;
+    kt.bits = 32;
+    kt.write = 1;
+    p.fs.k.numIbos = 2;
+    p.fs.k.numSamp = 2;   // (ir3: the highest texture plus the images; numTextureSlots counts the sampled ones alone)
+    Bindings fsb;
+    fsb.textures = {nullptr, img.get()};
+    Encoded e(r, p, pass, wholeDraw(), render::Options{}, Bindings{}, fsb);
+    CHECK(e.ok);
+    if (!e.ok) std::printf("       %s\n", e.error.c_str());
+    CHECK_EQ(e.reg(REG_A6XX_SP_IBO_COUNT), 2u);
+    CHECK_EQ((e.reg(REG_A6XX_SP_FS_CONFIG) & A6XX_SP_CS_CONFIG_NIBO__MASK) >> A6XX_SP_CS_CONFIG_NIBO__SHIFT, 2u);
+    size_t load = e.find(CP_LOAD_STATE6);
+    CHECK(load != size_t(-1));
+    if (load != size_t(-1)) CHECK_EQ(e.stream.words()[load + 1], loadState6_0(0, ST6_SHADER, SS6_INDIRECT, SB6_IBO, 2));
+    const TexConst want = img->storageDescriptor();
+    CHECK(memcmp(e.tableWords() + render::kTableVsAt / 4 + 16, want.dword, sizeof want.dword) == 0);
+    const uint32_t zeros[16] = {};
+    CHECK(memcmp(e.tableWords() + render::kTableVsAt / 4, zeros, sizeof zeros) != 0);   // the hole, never zeros
+    // the fake takes the descriptors (a hole and a 2D image)
+    auto cb = drawOnce(r, p, pass, wholeDraw(), render::Options{}, Bindings{}, fsb);
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    CHECK_EQ(r.fake->stats().lastDraw.gfxIbos, 2u);
+    // refused by name: nothing bound, no shader-write usage, another element type, a bad base
+    Encoded none(r, p, pass, wholeDraw());
+    CHECK(!none.ok);
+    expectRefusal(none.error, "tri_flat_fs_air: no texture bound at index 1 (it stores through it as an image)");
+    auto readOnly = target(r, 8, 8, kTextureUsageRead);
+    Bindings ro;
+    ro.textures = {nullptr, readOnly.get()};
+    Encoded noWrite(r, p, pass, wholeDraw(), render::Options{}, Bindings{}, ro);
+    CHECK(!noWrite.ok);
+    expectRefusal(noWrite.error, "texture 1 was made without shader-write usage; tri_flat_fs_air writes it");
+    auto ints = target(r, 8, 8, kTextureUsageRead | kTextureUsageWrite, PixelFormat::kR32Uint);
+    Bindings ib;
+    ib.textures = {nullptr, ints.get()};
+    Encoded wrongElem(r, p, pass, wholeDraw(), render::Options{}, Bindings{}, ib);
+    CHECK(!wrongElem.ok);
+    expectRefusal(wrongElem.error, "tri_flat_fs_air stores through texture 1 as an image of another element type than R32Uint");
+    // with a vertex stage's device buffer under it (compileStage's iboBase: the VS's count), the image's slot is past it
+    {
+        const float xy[6][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, -1}, {1, 1}, {-1, 1}};
+        auto pos = bufferWith(r, xy, sizeof xy);
+        Program q{kernels::tri_dpos_vs_air, kernels::tri_flat_fs_air, Linkage{}, "tri_dpos"};
+        q.fs.k.textures[0] = kt;
+        q.fs.k.numSsbos = 1;   // (the base alone: no device buffer of its own)
+        q.fs.k.numIbos = 2;
+        q.fs.k.numSamp = 1;
+        q.fsIboBase = 1;
+        Bindings vsb;
+        vsb.buffers = {Binding{pos.get(), 0}};
+        Bindings fb;
+        fb.textures = {img.get()};
+        Encoded b(r, q, pass, wholeDraw(6), render::Options{}, vsb, fb);
+        CHECK(b.ok);
+        if (!b.ok) std::printf("       %s\n", b.error.c_str());
+        CHECK_EQ(b.reg(REG_A6XX_SP_IBO_COUNT), 2u);
+        const TexConst vsWant = bufferIbo(pos->gpuAddress(), uint32_t(pos->length() / 4));
+        CHECK(memcmp(b.tableWords() + render::kTableVsAt / 4, vsWant.dword, sizeof vsWant.dword) == 0);
+        CHECK(memcmp(b.tableWords() + render::kTableVsAt / 4 + 16, want.dword, sizeof want.dword) == 0);
+        q.fs.k.numSsbos = 0;   // compiled with a base that does not clear the VS's slots
+        q.fs.k.numIbos = 1;
+        q.vs.k.numIbos = 2;
+        q.fsIboBase = 1;
+        Encoded bad(r, q, pass, wholeDraw(6), render::Options{}, vsb, fb);
+        CHECK(!bad.ok);
+        expectRefusal(bad.error, "tri_flat_fs_air was compiled with its IBO slots from 1, under the 2 of tri_dpos_vs_air (device buffers and images): the two stages' slots overlap");
+    }
+}
+
+// The review's defects of the image path, one test each; where a case needs the real compiler (Mesa is not linked into this test)
+// the Kernel's fields are set by hand, as the tests above do: a declared-but-unused image (num_images without an instruction
+// addressing it, compileStage's iboBase shift) cannot be reproduced without the compiler and is not covered here.
+
+TEST(an_image_at_a_texture_index_past_the_sampled_ones_keeps_the_tail_cache_flush_and_refuses_gmem) {
+    Rig r;
+    auto t = target(r);
+    auto img = target(r, 8, 8, kTextureUsageRead | kTextureUsageWrite);
+    RenderPass pass;
+    pass.color0 = t.get();
+    Program p = flatProgram();
+    KernelTexture& kt = p.fs.k.textures[1];
+    kt = KernelTexture{};
+    kt.kind = kTexImage;
+    kt.dim = kTexDim2D;
+    kt.element = kElemFloat;
+    kt.bits = 32;
+    kt.write = 1;
+    p.fs.k.numIbos = 2;
+    p.fs.k.numSamp = 2;
+    CHECK_EQ(p.fs.k.numTextureSlots, 0u);   // (an image-only stage: no sampled texture, the count the old loops stopped at)
+    Bindings fsb;
+    fsb.textures = {nullptr, img.get()};
+    std::string why;
+    CHECK(!render::gmemDrawOk(p, pass, wholeDraw(), Bindings{}, fsb, &why));
+    CHECK(has(why, "a stage that writes a texture"));
+    {
+        auto cb = r.queue->commandBuffer();
+        cb->setPassSync(1);
+        CHECK(cb->draw(p, pass, wholeDraw(), Bindings{}, fsb, render::Options{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK(r.fake->stats().lastDraw.cacheFlushed);   // the tail's CACHE_FLUSH_TS kept
+    }
+    {
+        // the control: the same pass sync, a program that stores nothing drops the cache flush
+        auto cb = r.queue->commandBuffer();
+        cb->setPassSync(1);
+        Program q = flatProgram();
+        CHECK(cb->draw(q, pass, wholeDraw(), Bindings{}, Bindings{}, render::Options{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(!r.fake->stats().lastDraw.cacheFlushed);
+    }
+}
+
+TEST(the_ibo_table_holes_are_the_hole_descriptor_and_the_stages_may_not_overlap) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    auto img = target(r, 8, 8, kTextureUsageRead | kTextureUsageWrite);
+    RenderPass pass;
+    pass.color0 = t.get();
+    Program p = flatProgram();
+    KernelTexture& kt = p.fs.k.textures[1];
+    kt = KernelTexture{};
+    kt.kind = kTexImage;
+    kt.dim = kTexDim2D;
+    kt.element = kElemFloat;
+    kt.bits = 32;
+    kt.write = 1;
+    p.fs.k.numIbos = 2;
+    p.fs.k.numSamp = 2;
+    Bindings fsb;
+    fsb.textures = {nullptr, img.get()};
+    Encoded e(r, p, pass, wholeDraw(), render::Options{}, Bindings{}, fsb);
+    CHECK(e.ok);
+    const TexConst hole = bufferIbo(e.table->gpuAddress() + render::kTableHoleAt, 1);
+    CHECK(memcmp(e.tableWords() + render::kTableVsAt / 4, hole.dword, sizeof hole.dword) == 0);   // exactly, not "not zeros"
+    // fsBase 0 with both stages holding IBOs: refused whatever the base, by name
+    const float xy[6][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, -1}, {1, 1}, {-1, 1}};
+    auto pos = bufferWith(r, xy, sizeof xy);
+    Program q{kernels::tri_dpos_vs_air, kernels::tri_flat_fs_air, Linkage{}, "tri_dpos"};
+    q.vs.k.numSsbos = 1;
+    q.vs.k.numIbos = 1;
+    q.fs.k.textures[0] = kt;
+    q.fs.k.numIbos = 1;
+    q.fs.k.numSamp = 1;
+    q.fsIboBase = 0;
+    Bindings vsb;
+    vsb.buffers = {Binding{pos.get(), 0}};
+    Bindings fb;
+    fb.textures = {img.get()};
+    Encoded bad(r, q, pass, wholeDraw(6), render::Options{}, vsb, fb);
+    CHECK(!bad.ok);
+    expectRefusal(bad.error, "tri_flat_fs_air was compiled with its IBO slots from 0, under the 1 of tri_dpos_vs_air (device buffers and images): the two stages' slots overlap");
+}
+
+TEST(a_vertex_stage_image_is_at_slot_numssbos_plus_its_index_and_an_rgba16float_one_keeps_its_format) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    auto img = target(r, 8, 8, kTextureUsageRead | kTextureUsageWrite, PixelFormat::kRGBA16Float);
+    RenderPass pass;
+    pass.color0 = t.get();
+    const float xy[6][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, -1}, {1, 1}, {-1, 1}};
+    auto pos = bufferWith(r, xy, sizeof xy);
+    Program q{kernels::tri_dpos_vs_air, kernels::tri_flat_fs_air, Linkage{}, "tri_dpos"};
+    KernelTexture& kt = q.vs.k.textures[1];
+    kt = KernelTexture{};
+    kt.kind = kTexImage;
+    kt.dim = kTexDim2D;
+    kt.element = kElemFloat;
+    kt.bits = 16;
+    kt.write = 1;
+    q.vs.k.numSsbos = 1;
+    q.vs.k.numIbos = 3;   // the buffer, a hole for index 0, the image at 1 + 1
+    q.vs.k.numSamp = 2;
+    Bindings vsb;
+    vsb.buffers = {Binding{pos.get(), 0}};
+    vsb.textures = {nullptr, img.get()};
+    Encoded e(r, q, pass, wholeDraw(6), render::Options{}, vsb, Bindings{});
+    CHECK(e.ok);
+    if (!e.ok) std::printf("       %s\n", e.error.c_str());
+    const TexConst want = img->storageDescriptor();
+    CHECK(memcmp(e.tableWords() + render::kTableVsAt / 4 + 2 * 16, want.dword, sizeof want.dword) == 0);
+    const TexConst hole = bufferIbo(e.table->gpuAddress() + render::kTableHoleAt, 1);
+    CHECK(memcmp(e.tableWords() + render::kTableVsAt / 4 + 16, hole.dword, sizeof hole.dword) == 0);
+    const uint32_t d0 = want.dword[0];
+    CHECK_EQ((d0 & A6XX_TEX_CONST_0_FMT__MASK) >> A6XX_TEX_CONST_0_FMT__SHIFT, uint32_t(FMT6_16_16_16_16_FLOAT));
+    CHECK_EQ((d0 & A6XX_TEX_CONST_0_SWAP__MASK) >> A6XX_TEX_CONST_0_SWAP__SHIFT, uint32_t(WZYX));
+}
+
+TEST(an_image_over_an_attachment_or_a_sampled_texture_of_the_draw_is_refused_by_name) {
+    Rig r;
+    auto t = target(r, 8, 8, kTextureUsageRenderTarget | kTextureUsageRead | kTextureUsageWrite);
+    auto other = target(r, 8, 8, kTextureUsageRead | kTextureUsageWrite);
+    RenderPass pass;
+    pass.color0 = t.get();
+    Program p = flatProgram();
+    KernelTexture& kt = p.fs.k.textures[1];
+    kt = KernelTexture{};
+    kt.kind = kTexImage;
+    kt.dim = kTexDim2D;
+    kt.element = kElemFloat;
+    kt.bits = 32;
+    kt.write = 1;
+    p.fs.k.numIbos = 2;
+    p.fs.k.numSamp = 2;
+    {
+        Bindings fsb;
+        fsb.textures = {nullptr, t.get()};
+        Encoded e(r, p, pass, wholeDraw(), render::Options{}, Bindings{}, fsb);
+        CHECK(!e.ok);
+        expectRefusal(e.error, "tri_flat_fs_air stores through texture 1 as an image over colour attachment 0's memory: the CCU and the UCHE are not coherent, an image over a render target is not served");
+    }
+    {
+        auto d = depthTarget(r, 8, 8);
+        RenderPass dp = pass;
+        dp.depth = d.get();
+        Bindings fsb;
+        fsb.textures = {nullptr, d.get()};
+        Encoded e(r, p, dp, wholeDraw(), render::Options{}, Bindings{}, fsb);
+        CHECK(!e.ok);
+        expectRefusal(e.error, "tri_flat_fs_air stores through texture 1 as an image over the depth attachment's memory: not served");
+    }
+    {
+        // a sampled texture of the same draw over the image's memory
+        Program q = p;
+        KernelTexture& s0 = q.fs.k.textures[0];
+        s0 = KernelTexture{};
+        s0.kind = kTexSampled;
+        s0.dim = kTexDim2D;
+        s0.element = kElemFloat;
+        s0.read = 1;
+        q.fs.k.numTextureSlots = 1;
+        Bindings fsb;
+        fsb.textures = {other.get(), other.get()};
+        Encoded e(r, q, pass, wholeDraw(), render::Options{}, Bindings{}, fsb);
+        CHECK(!e.ok);
+        expectRefusal(e.error, "tri_flat_fs_air stores through texture 1 as an image over the memory of texture 0 of tri_flat_fs_air in the same draw: the UCHE and the image path are not coherent, not served");
+    }
 }
 
 // --- draws into one pass: the command buffer joins a draw to the open pass into the same attachments -------------------------

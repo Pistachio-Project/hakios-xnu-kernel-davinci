@@ -100,10 +100,11 @@ switch's default -- turnip's and fd6's values where they agree, the smaller set 
 bisect. Not yet, all of it refused by name (not served): vertex attributes beyond per-vertex Float..Float4, Half2, Half4 and UChar4Normalized (those are
 served through the vertex descriptor: `tri_attr_vs.ll`'s Float2 position and UChar4Normalized colour from one interleaved buffer, 4032 of 4032
 pixels exact on the phone, `logs/142841-run.log`), buffers in a vertex or fragment stage beyond a `constant T&` read at fixed offsets (that one is a pushed range and is served: `tri_cflat_fs.ll`'s colour from `[[buffer(0)]]`, two colours in two draws exact on the phone, `logs/142053-run.log`; an indexed one is served through a UBO descriptor, and a `device` one through the 3D IBO table, below), textures and
-samplers in a vertex stage, images in a draw, stencil, depth formats other than Depth32Float, a
+samplers in a vertex stage, stencil, depth formats other than Depth32Float, a
 fragment depth output, dual-source blending, GMEM (tiled)
 rendering, MSAA, a base instance, a negative base vertex, points and lines, several colour attachments, a program whose stages bind what
 the draw does not serve.
+Images in a draw (a write or read_write [[texture(n)]]) are served through the same 3D IBO table: a storage descriptor at slot numSsbos + n (a fragment stage after the vertex stage's slots), host-tested against the fake GPU only; a compressed, read-only-usage or wrongly shaped texture is refused by name.
 
 A load action of Clear is served the way turnip clears a single-sampled sysmem attachment: one `CP_BLIT` solid fill of
 the 2D engine over the whole target before any draw state (`clear_sysmem_attachment`, `r2d_*` in `tu_clear_blit.cc`),
