@@ -2,6 +2,7 @@
 // for field and word for word, the fixture tools/mesa/ir3-dump.patch had Mesa's ir3_compiler write (tests/fixtures/
 // *_air.hpp) -- the texture fields included, which hold the core's walk of the NIR (src/compiler.cpp) to the patch's.
 // Without Mesa's libraries in the build (no MESA_BUILD) the compiler is a refusal, and that is checked instead.
+#include <array>
 #include <atomic>
 #include <thread>
 #include <dirent.h>
@@ -1072,6 +1073,130 @@ TEST(an_explicit_imageblock_kernel_compiles_and_its_twins_are_refused_by_name) {
     }
 }
 
+// The imageblock's tile is the encoder's, and a compiled kernel finds it at run time: imageblock_copy (group 8x8) reads W and
+// H out of the driver params' work_dim word, so it has driver params, and a dispatch with a block of 16x32 is served and
+// counted as 16 * 32 elements, one with a block smaller than the group is refused by name, and a texture made ShaderRead alone
+// is stored through (a linear texture takes the store whatever its usage says).
+TEST(a_compiled_imageblock_kernel_is_dispatched_with_the_encoders_tile) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("imageblock_copy");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why, {});
+    CHECK(k != nullptr);
+    if (k == nullptr) return;
+    CHECK(k->kernel.driverParamsOffsetVec4 >= 0);
+    CHECK(k->listing.find("stl") != std::string::npos);
+    CHECK_EQ(compute::sharedBytesOf(k->kernel, 0, std::array<uint32_t, 3>{8, 8, 1}.data(), 16, 32), 16u * 32u * 8u);
+    auto fake = std::make_unique<FakeGpu>();
+    FakeGpu* f = fake.get();
+    Gpu gpu(std::move(fake));
+    auto queue = CommandQueue::make(gpu, &why);
+    CHECK(queue != nullptr);
+    if (queue == nullptr) return;
+    TextureDesc td;
+    td.format = PixelFormat::kRGBA16Float;
+    td.width = td.height = 64;
+    td.usage = kTextureUsageRead;   // never given write usage
+    auto out = Texture::make(gpu, td, &why);
+    CHECK(out != nullptr);
+    if (out == nullptr) return;
+    const uint32_t groups[3] = {4, 4, 1}, local[3] = {8, 8, 1};
+    const auto run = [&](uint32_t w, uint32_t h, std::string* err) {
+        Bindings b;
+        b.textures = {out.get()};
+        b.imageblockWidth = w;
+        b.imageblockHeight = h;
+        auto cb = queue->commandBuffer();
+        const bool ok = cb->dispatch(k->kernel, groups, local, b);
+        *err = cb->error();
+        if (ok) {
+            cb->commit();
+            cb->waitUntilCompleted();
+        }
+        return ok;
+    };
+    std::string err;
+    CHECK(run(0, 0, &err));            // never set: the group's own
+    if (!err.empty()) std::printf("       %s\n", err.c_str());
+    CHECK(run(16, 32, &err));          // larger than the group, the shape CoreAnimation sets
+    if (!err.empty()) std::printf("       %s\n", err.c_str());
+    CHECK_EQ(f->stats().faults, 0u);
+    CHECK(!run(4, 8, &err));
+    CHECK(err.find("imageblock_copy has an explicit imageblock of 4x8 elements and a threadgroup of 8x8") != std::string::npos);
+    CHECK(run(16, 8, &err));          // covers 8x8 in both dimensions
+    CHECK(!run(32, 4, &err));
+    // a block too big for 32 KiB of 8-byte elements: 64 * 65 * 8 = 33280
+    CHECK(!run(64, 65, &err));
+    CHECK(err.find("(its explicit imageblock takes 0 + 64 * 65 * 8)") != std::string::npos);
+}
+
+// imageblock_wide: a 16x16 group over a 16x32 block, each thread writing its own element and the one 16 rows below, the slice
+// 16x32. The block is what the slice and the second write are bounded by, not the group: with no imageblock set the block is
+// 16x16 and the slice does not fit it (refused by name, saying the client never set one); 16x16 set is the same; 16x32 is served
+// at 16 * 32 * 8 = 4096 bytes. (air_run, the pixel check through softpipe, is not built on this host -- only air2nir, libair and
+// ir3_compiler are -- so the arithmetic is checked in the ir3 listing instead: the element address is (y * W + x) * 8 with W read
+// from the driver params, and it is cut to the block's last element, an unsigned min.)
+TEST(an_imageblock_taller_than_its_group_is_served_by_its_block_and_bounded_by_it) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("imageblock_wide");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why, {});
+    CHECK(k != nullptr);
+    if (k == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK_EQ(k->kernel.imageblockSliceMax[0], 16u);
+    CHECK_EQ(k->kernel.imageblockSliceMax[1], 32u);
+    CHECK(k->kernel.driverParamsOffsetVec4 >= 0);
+    CHECK_EQ(compute::sharedBytesOf(k->kernel, 0, std::array<uint32_t, 3>{16, 16, 1}.data(), 16, 32), k->kernel.imageblockBase + 16u * 32u * 8u);
+    // the listing: the stores and loads through shared memory (stl/ldl), an unsigned min bounding each element, and a shift
+    // of 3 (the 8-byte element) after the multiply by the width
+    CHECK(k->listing.find("stl") != std::string::npos && k->listing.find("ldl") != std::string::npos);
+    CHECK(k->listing.find("min.u") != std::string::npos);
+    auto fake = std::make_unique<FakeGpu>();
+    FakeGpu* f = fake.get();
+    Gpu gpu(std::move(fake));
+    auto queue = CommandQueue::make(gpu, &why);
+    CHECK(queue != nullptr);
+    if (queue == nullptr) return;
+    TextureDesc td;
+    td.format = PixelFormat::kRGBA16Float;
+    td.width = td.height = 64;
+    td.usage = kTextureUsageRead | kTextureUsageWrite;
+    auto out = Texture::make(gpu, td, &why);
+    CHECK(out != nullptr);
+    if (out == nullptr) return;
+    const uint32_t groups[3] = {2, 2, 1}, local[3] = {16, 16, 1};
+    const auto run = [&](uint32_t w, uint32_t h, std::string* err) {
+        Bindings b;
+        b.textures = {out.get()};
+        b.imageblockWidth = w;
+        b.imageblockHeight = h;
+        auto cb = queue->commandBuffer();
+        const bool ok = cb->dispatch(k->kernel, groups, local, b);
+        *err = cb->error();
+        if (ok) {
+            cb->commit();
+            cb->waitUntilCompleted();
+        }
+        return ok;
+    };
+    std::string err;
+    CHECK(!run(0, 0, &err));
+    CHECK(err.find("imageblock_wide copies a slice of 16x32 out of its explicit imageblock, which is 16x16 (the client never set an imageblock with setImageblockWidth:height:") != std::string::npos);
+    CHECK(!run(16, 16, &err));
+    CHECK(err.find("which is 16x16 (the encoder's): smaller than the slice") != std::string::npos);
+    CHECK(run(16, 32, &err));
+    if (!err.empty()) std::printf("       %s\n", err.c_str());
+    CHECK(run(32, 32, &err));
+    CHECK_EQ(f->stats().faults, 0u);
+}
+
 // A slice write to a mip level: the level is its own image slot (nir_air.h image_level_of), taken from the top of the 16
 // texture indices, and the kernel says which texture's level it is (KernelTexture::levelOf = index + 1). A level chosen
 // at run time (variable_blur_*'s, read from their uniforms) is a switch over the six levels, so all of 1..5 have slots and
@@ -1169,7 +1294,11 @@ TEST(an_imageblock_past_a_static_array_is_placed_after_it_and_a_slice_beyond_the
     // the element store and the slice's load are at the region's base 16 (stl/ldl l[...+16]), element (0,0)'s z at +8 more
     // (the arr[0] copy: stl l[...+24]), and the static array's own store has no offset (it is at 0)
     CHECK(k->listing.find("stl.u32 l[") != std::string::npos);
-    CHECK(k->listing.find("+16], 4") != std::string::npos);   // the 16-byte element's store and its slice load, 4 words
+    // the 16-byte element's store, 4 words, at the region's base (+16); the slice's load of 4 words; and every element address
+    // bounded by an unsigned min (the index cut to the block's last element, the slice's base to the region)
+    CHECK(k->listing.find("+16], ") != std::string::npos);
+    CHECK(k->listing.find("ldl.u32") != std::string::npos);
+    CHECK(k->listing.find("min.u") != std::string::npos);
     CHECK(k->listing.find("+24]") != std::string::npos);
 
     std::vector<uint8_t> ob = bitcodeOf("imageblock_oversize");

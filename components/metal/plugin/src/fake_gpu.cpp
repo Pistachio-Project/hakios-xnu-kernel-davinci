@@ -1418,6 +1418,17 @@ void FakeGpu::recordDrawRegisters(bool on) {
     drawRegs_.clear();
 }
 
+void FakeGpu::recordTrace(bool on) {
+    std::lock_guard<std::mutex> g(lock_);
+    recordTrace_ = on;
+    trace_.clear();
+}
+
+std::vector<FakeGpu::Traced> FakeGpu::trace() {
+    std::lock_guard<std::mutex> g(lock_);
+    return trace_;
+}
+
 std::vector<std::map<uint32_t, uint32_t>> FakeGpu::drawRegisters() {
     std::lock_guard<std::mutex> g(lock_);
     return drawRegs_;
@@ -2190,6 +2201,9 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                 }
             }
         } else {
+            if (recordTrace_) {
+                trace_.push_back({h.opcode, h.opcode == CP_EVENT_WRITE && h.count > 0 ? fieldOf(p[0], CP_EVENT_WRITE_0_EVENT__MASK, CP_EVENT_WRITE_0_EVENT__SHIFT) : 0u});
+            }
             switch (h.opcode) {
             case pm4::kWaitForIdle:
                 stats_.waitsForIdle++;

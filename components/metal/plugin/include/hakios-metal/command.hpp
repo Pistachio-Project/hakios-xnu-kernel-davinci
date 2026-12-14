@@ -460,6 +460,12 @@ private:
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
     };
     void closePass();
+    // A linear twin's copies of a compressed render target (dispatchAny) are by the 2D engine and read or written by the
+    // kernel through the IBO/texture pipe: before each, what was written before it is flushed (WFI, CACHE_FLUSH_TS, waited
+    // for) and the texture caches invalidated, as a draw after a dispatch and a sampled read after a render are.
+    bool twinHandOff();
+    // the twins this buffer holds (Texture::linearCopy's leases are in keptAny_ until it completes): by compressed texture
+    std::vector<std::pair<const Texture*, std::shared_ptr<Texture>>> twinsHeld_;
     // A pass's record, the one closed last kept with its streams' and shadows' memory for the next pass of this buffer:
     // made anew for every pass, its streams grew from nothing to a pass's size each time, and the frees of the large ones
     // went back to the system -- madvise was 8-13% of the window server's time inside draw calls (metal_fps=sample,

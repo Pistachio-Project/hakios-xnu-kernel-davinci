@@ -1,7 +1,11 @@
 #include "hakios-metal/compute.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <set>
+#include <string>
 
 #include "hakios-metal/a6xx.hpp"
 #include "hakios-metal/command.hpp"
@@ -14,6 +18,16 @@ namespace compute {
 namespace {
 
 using namespace a6xx;
+
+// said once for each kernel (up to 64 of them): a store or a load through a texture whose usage lacks the bit, served
+void noteUsageOverride(const char* kernel, uint32_t texture, bool write, uint32_t usage) {
+    static std::mutex lock;
+    static std::set<std::string> told;
+    std::lock_guard<std::mutex> guard(lock);
+    if (told.size() >= 64 || !told.insert(std::string(kernel) + (write ? "/w" : "/r")).second) return;
+    std::fprintf(stderr, "HakiosMetal: %s %s texture %u, made with usage %#x: served (a linear texture takes either whatever its usage says; Apple's driver does not hold a client to it)\n",
+                 kernel, write ? "writes" : "loads from", texture, usage);
+}
 
 std::string n(uint64_t v) { return std::to_string(v); }
 
@@ -126,10 +140,29 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         return refuse(why, std::string(k.name) + " has an explicit imageblock, a plane of x * y elements: a threadgroup of " + n(local[0]) + "x" +
                                n(local[1]) + "x" + n(local[2]) + " has no place for its z layers");
     }
-    if (k.imageblockBytes != 0 && (k.imageblockSliceMax[0] > local[0] || k.imageblockSliceMax[1] > local[1])) {
+    // the imageblock's tile: the encoder's W x H, a block of elements any thread may write (the kernel's coordinates are
+    // its own: m114 stores 2x2 quads, m116 stores at tid and tid + (0, 16); the shader cuts each access to the block) and
+    // the slice is read back out of; never set, the group's own x by y. A block with fewer columns or rows than the group
+    // has no element for the thread's own position: refused by name, and so is one too wide for the 16-bit fields it travels in
+    uint32_t blockW = local[0], blockH = local[1];
+    if (k.imageblockBytes != 0 && (bindings.imageblockWidth != 0 || bindings.imageblockHeight != 0)) {
+        blockW = bindings.imageblockWidth;
+        blockH = bindings.imageblockHeight;
+        if (blockW < local[0] || blockH < local[1]) {
+            return refuse(why, std::string(k.name) + " has an explicit imageblock of " + n(blockW) + "x" + n(blockH) + " elements and a threadgroup of " +
+                                   n(local[0]) + "x" + n(local[1]) + ": each thread's element is at its own position, so the block must be at least the group's size in both");
+        }
+        if (blockW > 0xffff || blockH > 0xffff) {
+            return refuse(why, std::string(k.name) + " has an explicit imageblock of " + n(blockW) + "x" + n(blockH) + " elements: at most 65535 along each");
+        }
+    }
+    // A slice the kernel copies out of its block (a constant size, the largest one seen) is bound against the BLOCK: an
+    // element past it is not in the memory the dispatch gives. A block never set is the group's own x by y.
+    if (k.imageblockBytes != 0 && (k.imageblockSliceMax[0] > blockW || k.imageblockSliceMax[1] > blockH)) {
+        const bool never = bindings.imageblockWidth == 0 && bindings.imageblockHeight == 0;
         return refuse(why, std::string(k.name) + " copies a slice of " + n(k.imageblockSliceMax[0]) + "x" + n(k.imageblockSliceMax[1]) +
-                               " out of its explicit imageblock, which is its group's own x by y: a threadgroup of " + n(local[0]) + "x" +
-                               n(local[1]) + " is smaller than that");
+                               " out of its explicit imageblock, which is " + n(blockW) + "x" + n(blockH) + (never ? " (the client never set an imageblock with setImageblockWidth:height:, so it is the threadgroup's own " + n(local[0]) + "x" + n(local[1]) + ")" : " (the encoder's)") +
+                               ": smaller than the slice");
     }
     if (!k.localSizeVariable) {
         for (int i = 0; i < 3; i++) {
@@ -153,10 +186,10 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         return refuse(why, std::string(k.name) + " wants " + n(k.pvtmemSize) + " bytes of private memory a fiber" + (k.pvtmemPerWave ? " laid out a wave" : "") +
                                ": the private memory bound has " + n(pm.perFiber) + (pm.perWave ? " laid out a wave" : "") + " at " + n(pm.address));
     }
-    const uint32_t shared = sharedBytesOf(k, bindings.sharedBytes, local);
+    const uint32_t shared = sharedBytesOf(k, bindings.sharedBytes, local, blockW, blockH);
     if (shared > kMaxSharedBytes) {
         const std::string block = k.imageblockBytes == 0 ? std::string() :
-            " (its explicit imageblock takes " + n(k.imageblockBase) + " + " + n(local[0]) + " * " + n(local[1]) + " * " + n(k.imageblockBytes) + ")";
+            " (its explicit imageblock takes " + n(k.imageblockBase) + " + " + n(blockW) + " * " + n(blockH) + " * " + n(k.imageblockBytes) + ")";
         return refuse(why, std::string(k.name) + " with " + n(shared) + " bytes of threadgroup memory" + block + ": a group has " + n(kMaxSharedBytes) + " on this GPU");
     }
     if (k.numSamp > 31) {
@@ -260,11 +293,21 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
                 return refuse(why, std::string(k.name) + " addresses texture " + n(i) + " as an image, and it is compressed: " +
                                        "an image is loaded and stored through linear rows alone on this GPU");
             }
-            if (t.write && (tex->usage() & kTextureUsageWrite) == 0) {
-                return refuse(why, "texture " + n(i) + " was made without shader-write usage; " + k.name + " writes it");
-            }
-            if (t.read && (tex->usage() & kTextureUsageRead) == 0) {
-                return refuse(why, "texture " + n(i) + " was made without shader-read usage; " + k.name + " loads from it");
+            // The usage a client asked for is validation in Metal, not hardware: an Apple GPU stores through a texture made
+            // with ShaderRead|RenderTarget alone, and CoreAnimation's blur and backdrop kernels do (iOS 27: narrow_blur_*,
+            // downsample_*, compute_clear, Kbds*_..., 150 dispatches in one boot). Adreno has no usage-dependent
+            // difference for linear rows -- an image descriptor is built from the layout and format alone -- so a store or
+            // a load through an uncompressed colour texture is served whatever its usage says, and said once by name. A
+            // depth or two-plane texture is not linear rows an IBO can address: those stay refused.
+            const bool lacksWrite = t.write && (tex->usage() & kTextureUsageWrite) == 0;
+            const bool lacksRead = t.read && (tex->usage() & kTextureUsageRead) == 0;
+            if (lacksWrite || lacksRead) {
+                // only what Texture::make would have given the write bit: uncompressed colour, not multisample (Texture::storable)
+                if (!tex->storable()) {
+                    return refuse(why, "texture " + n(i) + " was made without shader-" + (lacksWrite ? "write" : "read") + " usage; " + k.name + (lacksWrite ? " writes it" : " loads from it") +
+                                           ", and a " + tex->info().name + " texture of type " + n(uint32_t(tex->type())) + " is not linear colour rows an image can address");
+                }
+                noteUsageOverride(k.name, i, lacksWrite, tex->usage());
             }
         } else if ((tex->usage() & kTextureUsageRead) == 0) {
             return refuse(why, "texture " + n(i) + " was made without shader-read usage; " + k.name + " reads it");
@@ -394,7 +437,10 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
     // struct ir3_driver_params_cs (Mesa ir3_shader.h), as Gallium's ir3_build_driver_params_cs fills it: a kernel whose
     // threadgroup size is a dispatch argument reads it from here, and reads garbage if this is left out
-    uint32_t params[16] = {groups[0], groups[1], groups[2], 3, 0, 0, 0, subgroup, local[0], local[1], local[2], log2u(subgroup), 0, 0, 0, 0};
+    // (work_dim, word 3, is what an imageblock kernel reads its block's W x H from: W low 16 bits, H high; no kernel asks
+    // for the dimension itself, so the word is free)
+    const uint32_t workDim = k.imageblockBytes != 0 ? (blockW | blockH << 16) : 3;
+    uint32_t params[16] = {groups[0], groups[1], groups[2], workDim, 0, 0, 0, subgroup, local[0], local[1], local[2], log2u(subgroup), 0, 0, 0, 0};
     if (k.driverParamsOffsetVec4 >= 0 && uint32_t(k.driverParamsOffsetVec4) + 4 > k.constlen) {
         return refuse(why, std::string(k.name) + ": its driver params at vec4 " + n(uint32_t(k.driverParamsOffsetVec4)) + " run past its constlen of " + n(k.constlen));
     }
@@ -662,12 +708,94 @@ bool CommandBuffer::dispatchIndirect(const Kernel& k, const Buffer& args, uint64
     return dispatchAny(k, nullptr, &args, offset, local, bindings, immediates, options);
 }
 
+namespace compute {
+// WFI, CACHE_FLUSH_TS writing 2 at FLUSH_WORD and waited for, CACHE_INVALIDATE, WFI
+void emitHandOff(pm4::Stream& stream, uint64_t flushWord, bool timestampBit) {
+    stream.waitForIdle();
+    eventTimestamp(stream, CACHE_FLUSH_TS, flushWord, 2, timestampBit);
+    waitForWordAtLeast(stream, flushWord, 2);
+    event(stream, CACHE_INVALIDATE);
+    stream.waitForIdle();
+}
+}  // namespace compute
+
+bool CommandBuffer::twinHandOff() {
+    closePass();   // the open pass's tail first: its colour is in memory before anything below
+    Piece word;
+    std::string why;
+    if (!piece(16, &word, &why)) {
+        return fail(std::string("no memory for the twin's flush word: ") + why);
+    }
+    // (compute's own tail, dispatchAny's end: WFI, the cache flush written and waited for; then the invalidate the
+    // reader's texture pipe needs to see what the writer left)
+    compute::emitHandOff(stream_, word.gpuAddress() + 4, compute::Options{}.tailTimestampBit);
+    return true;
+}
+
 bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const Buffer* args, uint64_t offset, const uint32_t* local,
-                                const Bindings& bindings, const uint32_t* immediates, const compute::Options& options) {
+                                const Bindings& given, const uint32_t* immediates, const compute::Options& options) {
     if (status_ > kEnqueued) {
         return fail("dispatch after commit");
     }
-    if (!freshen(bindings)) return false;
+    if (!freshen(given)) return false;
+    // A compressed (UBWC) texture the kernel loads or stores as an image has no rows an IBO descriptor could name (before
+    // A7XX nothing loads or stores UBWC through the IBO path). Its linear rows are used instead:
+    //  - one that keeps rows beside it (Texture::staging: sampled alone, filled by the CPU) is read and written there, and
+    //    the compressed copy is made again from them before the next draw or dispatch samples it (freshen);
+    //  - a render target has none, so a linear twin (Texture::linearCopy) is made current by the 2D engine's copy out of
+    //    the compressed layout before the kernel, and copied back into it after when the kernel stores.
+    // Each costs one texture's bytes of memory and the copy's bandwidth, per dispatch for the twin; neither is made for a
+    // texture no kernel addresses as an image.
+    Bindings resolved;
+    bool swapped = false;
+    struct TwinBack { const Texture* compressed; std::shared_ptr<Texture> twin; };
+    std::vector<TwinBack> twins;
+    for (size_t i = 0; i < given.textures.size() && i < kMaxTextureSlots; i++) {
+        const Texture* t = given.textures[i];
+        if (t == nullptr || !t->compressed() || k.textures[i].kind != kTexImage) continue;
+        if (!swapped) {
+            resolved = given;
+            swapped = true;
+        }
+        if (t->staging() != nullptr) {
+            resolved.textures[i] = t->staging();
+            if (k.textures[i].write) t->markStale();
+            continue;
+        }
+        // learned: later textures of this descriptor are made linear (Gpu::noteImageSignature, the plug-in's compression
+        // policy), so that the frame's re-created backdrop textures need no twin at all
+        if (queue_.gpu().noteImageSignature(t->imageSignature())) {
+            std::fprintf(stderr, "HakiosMetal: %s addresses a compressed %ux%u texture (format %u, usage %#x) as an image: a twin is used for it, and textures of this "
+                                 "descriptor are made linear from now on\n", k.name, t->width(), t->height(), uint32_t(t->format()), t->usage());
+        }
+        // one twin a texture for the buffer, owned from here to its completion (Texture::linearCopy): another buffer's
+        // copy-in, kernel and copy-back on the same texture cannot interleave with these
+        std::shared_ptr<Texture> twin;
+        for (const auto& held : twinsHeld_) {
+            if (held.first == t) twin = held.second;
+        }
+        std::string why;
+        if (twin == nullptr) {
+            std::shared_ptr<void> lease;
+            twin = t->linearCopy(queue_.gpu(), &lease, &why);
+            if (twin == nullptr) {
+                return refuseWork(std::string(k.name) + " addresses texture " + std::to_string(i) + " as an image, and it is compressed: no linear twin to load it through: " + why);
+            }
+            twinsHeld_.emplace_back(t, twin);
+            keepAlive(lease);
+            keepAlive(twin);
+        }
+        // the compressed texture's rows as they are now, in the twin: after whatever drew or sampled them
+        const render::BlitRect all{0, 0, t->width(), t->height()};
+        if (open_ != nullptr) open_->goesOn = true;
+        if (!twinHandOff() || !blitInto(*t, 0, all, *twin, 0, all, false, render::Options{})) {
+            return false;
+        }
+        keep(twin->buffer());
+        resolved.textures[i] = twin.get();
+        if (k.textures[i].write) twins.push_back({t, twin});
+    }
+    const Bindings& bindings = swapped ? resolved : given;
     std::string why;
     const uint64_t program = programAddress(k, &why);
     if (program == 0) {
@@ -731,6 +859,14 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
         bool writes = i < kMaxTextureSlots && k.textures[i].kind == kTexImage && k.textures[i].write;
         use(*t->buffer(), writes);
         keep(t->buffer());
+    }
+    // what a kernel stored into a render target's twin goes back into the compressed layout the draws read
+    for (const TwinBack& back : twins) {
+        const render::BlitRect all{0, 0, back.compressed->width(), back.compressed->height()};
+        if (open_ != nullptr) open_->goesOn = true;
+        if (!twinHandOff() || !blitInto(*back.twin, 0, all, *back.compressed, 0, all, false, render::Options{})) {
+            return false;
+        }
     }
     return true;
 }

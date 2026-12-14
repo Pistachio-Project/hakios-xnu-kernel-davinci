@@ -534,9 +534,9 @@ TEST(c_api_texture_dispatch) {
     CHECK(strstr(hakios_metal_error(), "tex_copy: no texture bound at index 1") != nullptr);
     hakios_metal_cb_free(cb);
     cb = hakios_metal_cb_new(q);
-    hakios_metal_texture* swapped[2] = {in, out};   // in has no write usage, and the kernel writes index 0
+    hakios_metal_texture* swapped[2] = {in, out};   // in has no write usage: the store at index 0 is served; out has no read usage, and index 1 is sampled
     CHECK_EQ(hakios_metal_cb_dispatch2(cb, k, groups, threads, nullptr, nullptr, 0, swapped, 2, nullptr, 0), -1);
-    CHECK(strstr(hakios_metal_error(), "texture 0 was made without shader-write usage; tex_copy writes it") != nullptr);
+    CHECK(strstr(hakios_metal_error(), "texture 1 was made without shader-read usage; tex_copy reads it") != nullptr);
     hakios_metal_cb_free(cb);
     cb = hakios_metal_cb_new(q);
     hakios_metal_texture* both[2] = {out, in};

@@ -205,6 +205,8 @@ struct hakios_metal_cb {
     // what a later draw names is alive, the samplers copied (their four words are all a draw takes)
     std::vector<std::shared_ptr<Texture>> vsTextures;
     std::vector<std::optional<Sampler>> vsSamplers;
+    uint32_t imageblockWidth = 0;     // hakios_metal_cb_set_imageblock's, for the dispatches that follow (0 x 0: never set)
+    uint32_t imageblockHeight = 0;
     uint32_t threadgroupLength = 0;   // hakios_metal_cb_set_threadgroup_length's, for the dispatches that follow
     std::shared_ptr<Buffer> indirect;  // hakios_metal_cb_set_indirect's, for the next draw alone
     std::vector<CommandBuffer::DrawTime> drawTimes;   // hakios_metal_cb_draw_time's, read at its first call (I 0)
@@ -867,6 +869,10 @@ unsigned hakios_metal_kernel_max_threads(hakios_metal_kernel* k) { return comput
 unsigned hakios_metal_kernel_execution_width(hakios_metal_kernel* k) { return k->kernel->kernel.doubleThreadsize ? 128 : 64; }
 unsigned hakios_metal_kernel_threadgroup_memory(hakios_metal_kernel* k) { return k->kernel->threadgroupBytes; }
 unsigned hakios_metal_kernel_imageblock_bytes(hakios_metal_kernel* k) { return k->kernel->kernel.imageblockBytes; }
+int hakios_metal_kernel_texture_written(hakios_metal_kernel* k, unsigned index) {
+    const Kernel& kk = k->kernel->kernel;
+    return index < kMaxTextureSlots && kk.textures[index].kind == kTexImage && kk.textures[index].write ? 1 : 0;
+}
 
 hakios_metal_buffer* hakios_metal_buffer_new(hakios_metal_device* d, uint64_t length) {
     std::string why;
@@ -1077,6 +1083,10 @@ hakios_metal_texture* hakios_metal_texture_new_compressed(hakios_metal_device* d
     auto* r = new hakios_metal_texture;
     r->texture = std::move(t);
     return r;
+}
+
+int hakios_metal_device_image_signature(hakios_metal_device* d, unsigned pixelFormat, unsigned width, unsigned height, unsigned usage) {
+    return d != nullptr && d->gpu != nullptr && d->gpu->hasImageSignature({pixelFormat, width, height, usage}) ? 1 : 0;
 }
 
 int hakios_metal_texture_is_compressed(hakios_metal_texture* t) { return t != nullptr && t->texture != nullptr && t->texture->compressed() ? 1 : 0; }
@@ -1715,6 +1725,11 @@ int dispatchWith(hakios_metal_cb* cb, hakios_metal_kernel* k, hakios_metal_buffe
     }
     // the encoder's threadgroup memory goes past the kernel's static arrays, where the front end put the argument
     if (k->kernel->hasThreadgroupArg) b.sharedBytes = k->kernel->threadgroupArgBase + cb->threadgroupLength;
+    // an explicit imageblock's tile is the encoder's, not the group's
+    if (k->kernel->kernel.imageblockBytes != 0) {
+        b.imageblockWidth = cb->imageblockWidth;
+        b.imageblockHeight = cb->imageblockHeight;
+    }
     // the members of its argument buffers, from what the sets hold, at the indices the front end gave them
     std::vector<std::shared_ptr<const void>> members;
     std::string whyMembers;
@@ -1769,6 +1784,12 @@ int hakios_metal_cb_dispatch_indirect(hakios_metal_cb* cb, hakios_metal_kernel* 
 void hakios_metal_cb_set_threadgroup_length(hakios_metal_cb* cb, unsigned length) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, length] { cb->threadgroupLength = length; });
     cb->threadgroupLength = length;
+}
+
+void hakios_metal_cb_set_imageblock(hakios_metal_cb* cb, unsigned width, unsigned height) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, width, height] { cb->imageblockWidth = width; cb->imageblockHeight = height; });
+    cb->imageblockWidth = width;
+    cb->imageblockHeight = height;
 }
 
 int hakios_metal_cb_append(hakios_metal_cb* cb, hakios_metal_cb* other) {

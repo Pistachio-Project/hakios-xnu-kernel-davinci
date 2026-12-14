@@ -17,7 +17,9 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <set>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -265,6 +267,21 @@ public:
     void releasePrewarmedIfLow();   // what was made ahead and not used goes back to the system when memory is short or a frame asked
     uint64_t prewarmDrops() const { return prewarmDrops_.load(std::memory_order_relaxed); }   // (times what was made ahead was given back)
     uint64_t prewarmedBytes() const { return prewarmedBytes_.load(std::memory_order_relaxed); }
+    // The descriptor signatures (format, width, height, usage) of compressed textures a kernel addressed as an image (a
+    // linear twin was needed: Texture::linearCopy). Later textures of a signature that is in the set are made linear in the
+    // first place (hakios_metal_device_image_signature, the plug-in's compression policy): CoreAnimation re-creates its
+    // backdrop textures every frame at the same few sizes. Bounded: at most kImageSignatures, then none are added.
+    static constexpr size_t kImageSignatures = 64;
+    using ImageSignature = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>;
+    // true when it was new (and room was left to keep it)
+    bool noteImageSignature(const ImageSignature& s) {
+        std::lock_guard<std::mutex> g(imageSignaturesLock_);
+        return imageSignatures_.size() < kImageSignatures && imageSignatures_.insert(s).second;
+    }
+    bool hasImageSignature(const ImageSignature& s) {
+        std::lock_guard<std::mutex> g(imageSignaturesLock_);
+        return imageSignatures_.count(s) != 0;
+    }
     struct RecycleStats { uint64_t hits, misses, trimmed, cachedBytes; };
     RecycleStats recycleStats(bool reset);
     // the bytes of every Bo newBo made and that is still the GPU's: MTLDevice's currentAllocatedSize, which a game
@@ -318,6 +335,8 @@ private:
     std::atomic<bool> houseThread_{false}, dropAsked_{false};
     std::atomic<uint64_t> prewarmDrops_{0};
     std::atomic<uint64_t> prewarmedBytes_{0};   // (cachedBytes_ of the prewarmed ones)
+    std::mutex imageSignaturesLock_;
+    std::set<ImageSignature> imageSignatures_;
     std::mutex cacheLock_;
     std::map<std::pair<uint64_t, uint32_t>, std::vector<Cached>> cache_;   // by size and flags
     uint64_t cachedBytes_ = 0;

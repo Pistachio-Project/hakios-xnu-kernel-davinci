@@ -62,6 +62,11 @@ struct Bindings {
     // a dispatch's threadgroup memory in bytes when more than the kernel's own (Kernel::sharedSize): the encoder's
     // setThreadgroupMemoryLength: past the static arrays (CompiledKernel::threadgroupArgBase); 0 is the kernel's own
     uint32_t sharedBytes = 0;
+    // the encoder's setImageblockWidth:height: for a kernel with an explicit imageblock: the block is W x H elements,
+    // whatever the group is (0 x 0 = never set: the group's own x by y). At least the group's in both; the lowering
+    // reads them from the driver params (kernel.hpp)
+    uint32_t imageblockWidth = 0;
+    uint32_t imageblockHeight = 0;
     // texture slots holding the queue's null texture because the application bound nothing there (a draw's own doing,
     // CommandBuffer::draw): sampled as the null slot is, in whatever dimension and class the shader declares
     uint32_t nullMask = 0;
@@ -73,11 +78,12 @@ constexpr uint32_t kMaxLocalThreads = 1024;     // the hardware's threadgroup li
 // the threads a group of this kernel may have: what the compiled variant allows (Kernel::maxThreads) within the hardware's
 constexpr uint32_t maxThreadsOf(const Kernel& k) { return k.maxThreads != 0 && k.maxThreads < kMaxLocalThreads ? k.maxThreads : kMaxLocalThreads; }
 // the bytes of threadgroup memory a group of LOCAL threads needs: the larger of the kernel's static arrays, the encoder's
-// own length and the explicit imageblock (base + x * y * bytes, one element for each thread of a plane)
-constexpr uint32_t sharedBytesOf(const Kernel& k, uint32_t extra, const uint32_t local[3]) {
+// own length and the explicit imageblock (base + W * H * bytes, W x H the encoder's block: BLOCK_W x BLOCK_H, the group's
+// x by y when 0)
+constexpr uint32_t sharedBytesOf(const Kernel& k, uint32_t extra, const uint32_t local[3], uint32_t blockW = 0, uint32_t blockH = 0) {
     uint32_t need = k.sharedSize > extra ? k.sharedSize : extra;
     if (k.imageblockBytes != 0) {
-        uint64_t block = uint64_t(k.imageblockBase) + uint64_t(local[0]) * local[1] * k.imageblockBytes;
+        uint64_t block = uint64_t(k.imageblockBase) + uint64_t(blockW != 0 ? blockW : local[0]) * (blockH != 0 ? blockH : local[1]) * k.imageblockBytes;
         if (block > UINT32_MAX) block = UINT32_MAX;
         if (block > need) need = uint32_t(block);
     }

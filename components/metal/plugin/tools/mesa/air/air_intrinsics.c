@@ -2693,23 +2693,51 @@ is_zero_vec(const struct air_value *v)
    return true;
 }
 
+/* The imageblock's tile, W x H elements: the ENCODER's setImageblockWidth:height:, which
+ * is independent of the threadgroup (CoreAnimation sets 16x32 and 32x32 blocks for groups
+ * of 16x16 and 20x20), so it is a dispatch-time value the shader reads. It travels in
+ * ir3's driver param `work_dim` (struct ir3_driver_params_cs, word 3): no AIR kernel asks
+ * for a work dimension, so the dispatch (compute.cpp) writes W in the low 16 bits and H
+ * in the high 16 there for a kernel that has an imageblock, and the same word reaches an
+ * indirect dispatch through the params' copy. A dispatch the encoder never set a block for
+ * writes the group's own x and y.
+ */
+static void
+imageblock_dims(struct air_ctx *c, nir_def **w, nir_def **h)
+{
+   nir_def *packed = nir_load_work_dim(&c->b);
+   *w = nir_iand_imm(&c->b, packed, 0xffff);
+   *h = nir_ushr_imm(&c->b, packed, 16);
+}
+
 /* The imageblock element's byte offset in threadgroup memory: the region base
- * plus (y * W + x) * data_size, W the threadgroup's width. The region is a
- * plane of W x H elements; the dispatch checks H, Z = 1 and the bytes.
+ * plus (y * W + x) * data_size, W the encoder's block width. The region is a plane of
+ * W x H elements; the dispatch checks that it covers the group, Z = 1 and the bytes.
+ * The coordinate is ANY element of the encoder's W x H tile, not just the thread's own
+ * position: kernels write several elements a thread (m114 stores 2x2 quads at 2 * tid - 4,
+ * m116 at tid and tid + (0, 16)). It comes from the client's kernel and is not bounded
+ * by anything the dispatch can check, so the linear index is cut to the block's last
+ * element (umin(y * W + x, W * H - 1)): an access can never leave base + W * H * size.
+ * (A coordinate outside the tile reads and writes the last element -- wrong, but inside
+ * the memory the dispatch gave.)
  */
 static nir_def *
 imageblock_offset(struct air_ctx *c, nir_def *x, nir_def *y)
 {
-   nir_def *w = nir_channel(&c->b, nir_load_workgroup_size(&c->b), 0);
+   nir_def *w, *h;
+   imageblock_dims(c, &w, &h);
    nir_def *index = nir_iadd(&c->b, nir_imul(&c->b, y, w), x);
+   nir_def *last = nir_iadd_imm(&c->b, nir_imul(&c->b, w, h), -1);
+   index = nir_umin(&c->b, index, last);
    return nir_iadd_imm(&c->b, nir_imul_imm(&c->b, index, c->imageblock_data_size),
                        c->imageblock_base);
 }
 
 /* air.imageblock_data(<2 x i16> coord, i32 0, i16 0) -> ptr addrspace(4)
  *
- * The coordinate is the thread's air.thread_position_in_threadgroup, or a
- * constant zero (thread 0 gathering the block). The two trailing constants are
+ * The coordinate is an element of the encoder's W x H tile: the thread's
+ * air.thread_position_in_threadgroup, that plus an offset (several elements a thread),
+ * or a constant zero (thread 0 gathering the block); imageblock_offset bounds it. The two trailing constants are
  * 0 at every one of the 35 call sites (33 kernels) of QuartzCore's metallib and nothing in
  * the corpus says what a nonzero one would mean (a slice or a sample index is
  * the only reading, and unproven), so a nonzero one is refused by name.
@@ -2795,10 +2823,10 @@ level_image_index(struct air_ctx *c, unsigned base, unsigned level, unsigned *ou
  *  - origin: <0,0> at all 35; read as the first element of the slice that is
  *    written and only zero is accepted.
  *  - size: the extent written: splat 32 / splat 16 / <16,32> or a value computed
- *    from the threadgroup's size. The block holds one element per thread
- *    (blur_copy_compute and the backdrop kernels' 32x32 groups store before the
- *    barrier and the 32x32 size follows), so size is how many elements of the
- *    plane are copied.
+ *    from the threadgroup's size. The block is the encoder's W x H tile (a kernel
+ *    writes several elements a thread: m114 2x2 quads, m116 tid and tid + (0,16)),
+ *    and size is how many elements of the plane are copied: a constant size past
+ *    the block is refused at dispatch by name, a variable one is cut to W x H.
  *  - dst: the texel the slice's (0,0) lands on: the grid/threadgroup position
  *    plus a buffer-provided offset in the kernels read (m241: constant-buffer
  *    words + a ushort2), not a size.
@@ -2912,11 +2940,11 @@ imageblock_write_op(struct air_ctx *c, const struct air_inst *in, const struct a
    nir_def *dx = nir_u2u32(&c->b, nir_channel(&c->b, dst, 0));
    nir_def *dy = nir_u2u32(&c->b, nir_channel(&c->b, dst, 1));
    nir_def *slice_base = slice->ptr.offset ? slice->ptr.offset : nir_imm_int(&c->b, 0);
-   nir_def *wgs = nir_load_workgroup_size(&c->b);
-   nir_def *w = nir_channel(&c->b, wgs, 0);
-   /* A slice is the group's own imageblock: it cannot be larger than the group, so a
-    * size past it (a constant one is refused at dispatch, by name) is cut to it and
-    * never reads past the region the dispatch gave. */
+   nir_def *w, *h;
+   imageblock_dims(c, &w, &h);
+   /* A slice is read out of the imageblock, W x H elements: a size past it is cut to it
+    * and never reads past the region the dispatch gave. (Elements no thread wrote, where
+    * the block is larger than the group, hold whatever the memory had: in bounds.) */
    for (unsigned k = 0; k < 2; k++) {
       nir_scalar sc = nir_scalar_resolved(size, k);
       if (nir_scalar_is_const(sc)) {
@@ -2925,8 +2953,8 @@ imageblock_write_op(struct air_ctx *c, const struct air_inst *in, const struct a
             c->info->imageblock_slice_max[k] = v;
       }
    }
-   sx = nir_umin(&c->b, sx, nir_channel(&c->b, wgs, 0));
-   sy = nir_umin(&c->b, sy, nir_channel(&c->b, wgs, 1));
+   sx = nir_umin(&c->b, sx, w);
+   sy = nir_umin(&c->b, sy, h);
    nir_def *total = nir_imul(&c->b, sx, sy);
 
    /* The CFG here is unstructured (nir_lower_goto_ifs makes it structured later), so
@@ -2956,6 +2984,10 @@ imageblock_write_op(struct air_ctx *c, const struct air_inst *in, const struct a
    nir_def *off = nir_iadd(&c->b, slice_base,
                            nir_imul_imm(&c->b, nir_iadd(&c->b, nir_imul(&c->b, y, w), x),
                                         c->imageblock_data_size));
+   /* the slice's base is itself a client coordinate: the load stays inside the region */
+   off = nir_umin(&c->b, off,
+                  nir_iadd_imm(&c->b, nir_imul_imm(&c->b, nir_imul(&c->b, w, h), c->imageblock_data_size),
+                               (int)c->imageblock_base - (int)c->imageblock_data_size));
    nir_def *v = nir_load_shared(&c->b, 4, bits, off, .base = 0,
                                 .align_mul = c->imageblock_data_size);
    nir_def *coord = nir_vec4(&c->b, nir_iadd(&c->b, x, dx), nir_iadd(&c->b, y, dy),

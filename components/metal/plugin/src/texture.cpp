@@ -433,6 +433,12 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
                         "laid out apart and not for samples here)");
         return false;
     }
+    // (what the checks above and below refuse piecemeal, as one predicate: the dispatch serves a store through a texture lacking
+    // the bit only where it holds, Texture::storable)
+    if ((desc.usage & kTextureUsageWrite) != 0 && !storable(*info, desc.type)) {
+        refuse(why, std::string("a ") + info->name + " texture of type " + n(uint32_t(desc.type)) + " with shader-write usage: only uncompressed colour that is not multisample or a cube is stored by a kernel");
+        return false;
+    }
     // (a slice texture is sampled or stored by a kernel, and may be drawn into a slice at a time: the slices are 2D layouts
     // like any target, and a kernel's store reaches slice z through the storage view's ARRAY_PITCH -- a 1D array's
     // through its rows, storageDescriptor says why. A cube is not stored: a kernel addressing one is refused at its
@@ -501,6 +507,34 @@ const Sampler* samplerById(uint64_t id) {
     std::lock_guard<std::mutex> g(gIdLock);
     auto it = gSamplers.find(id);
     return it != gSamplers.end() ? &it->second : nullptr;   // (an unordered_map's elements stay where they are)
+}
+
+std::shared_ptr<Texture> Texture::linearCopy(Gpu& gpu, std::shared_ptr<void>* lease, std::string* why) const {
+    static std::mutex lock;
+    std::lock_guard<std::mutex> guard(lock);
+    // a free twin: the flag is taken here, and given back when the lease is let go
+    auto take = [&](const Twin& twin) {
+        bool free = false;
+        if (!twin.busy->compare_exchange_strong(free, true)) return false;
+        std::shared_ptr<std::atomic<bool>> busy = twin.busy;
+        *lease = std::shared_ptr<void>(static_cast<void*>(busy.get()), [busy](void*) { busy->store(false); });
+        return true;
+    };
+    for (const Twin& twin : twins_) {
+        if (take(twin)) return twin.texture;
+    }
+    if (twins_.size() >= kMaxTwins) {
+        refuse(why, "all " + n(kMaxTwins) + " linear twins of this " + n(desc_.width) + " x " + n(desc_.height) + " texture are in use by other command buffers");
+        return nullptr;
+    }
+    TextureDesc d = desc_;
+    d.compressed = false;
+    d.usage = kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget;
+    std::shared_ptr<Texture> t = make(gpu, d, why);
+    if (t == nullptr) return nullptr;
+    twins_.push_back({t, std::make_shared<std::atomic<bool>>(false)});
+    take(twins_.back());
+    return t;
 }
 
 std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::string* why) {

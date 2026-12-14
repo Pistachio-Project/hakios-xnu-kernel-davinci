@@ -258,22 +258,103 @@ TEST(an_explicit_imageblock_is_counted_in_the_threadgroup_memory_of_the_dispatch
     Encoded layers(r, k, kGroups16, lz, b);
     CHECK(!layers.ok);
     CHECK(layers.error.find("has an explicit imageblock, a plane of x * y elements: a threadgroup of 16x16x2") != std::string::npos);
-    // a constant slice bigger than the group's x by y is refused by name; one that fits is not
+    // a constant slice bigger than the BLOCK is refused by name; with no block set the block is the group's, and the
+    // message says the client never set one
     k.imageblockBytes = 8;
-    k.imageblockSliceMax[0] = 16;
-    k.imageblockSliceMax[1] = 16;
-    Encoded slice(r, k, kGroups16, l16, b);
-    CHECK(slice.ok);
+    k.imageblockSliceMax[0] = 32;
+    k.imageblockSliceMax[1] = 32;
     const uint32_t l8[3] = {8, 8, 1};
-    Encoded tooSmall(r, k, kGroups16, l8, b);
-    CHECK(!tooSmall.ok);
-    CHECK(tooSmall.error.find("copies a slice of 16x16 out of its explicit imageblock") != std::string::npos);
+    Encoded slice(r, k, kGroups16, l8, b);
+    CHECK(!slice.ok);
+    CHECK(slice.error.find("copies a slice of 32x32 out of its explicit imageblock, which is 8x8 (the client never set an imageblock with setImageblockWidth:height:") != std::string::npos);
+    // one the encoder sized to the slice (past the group) is served; one smaller than the slice in either dimension is not
+    {
+        Bindings sized{{Binding{out.get(), 0}}, {}, {}, {}};
+        sized.imageblockWidth = 32;
+        sized.imageblockHeight = 32;
+        Encoded big(r, k, kGroups16, l8, sized);
+        CHECK(big.ok);
+        sized.imageblockHeight = 16;
+        Encoded shortBlock(r, k, kGroups16, l8, sized);
+        CHECK(!shortBlock.ok);
+        CHECK(shortBlock.error.find("which is 32x16 (the encoder's)") != std::string::npos);
+    }
     k.imageblockSliceMax[0] = 0;
     k.imageblockSliceMax[1] = 0;
     // a kernel with none is as before
     k.imageblockBytes = 0;
     Encoded none(r, k, kGroups16, l32, b);
     CHECK(none.ok);
+}
+
+// The imageblock's tile is the ENCODER's W x H (setImageblockWidth:height:), not the group's: CoreAnimation sets 16x32 for a
+// group of 16x16 and 32x32 for 20x20. The threadgroup memory is base + W * H * bytes; a block smaller than the group in
+// either dimension is refused by name; one never set is the group's own size; and the kernel finds W and H in the
+// driver params' work_dim word (W in its low 16 bits, H in the high) wherever the dispatch is direct or indirect.
+TEST(an_imageblock_is_the_encoders_tile_and_covers_the_group) {
+    using namespace a6xx;
+    Rig r;
+    auto out = buffer(r, 4096, 0);
+    Kernel k = kernels::fill_id;
+    k.localSizeVariable = true;
+    k.imageblockBase = 16;
+    k.imageblockBytes = 8;
+    k.driverParamsOffsetVec4 = 0;
+    k.constlen = 16;
+    const uint32_t l16[3] = {16, 16, 1}, l20[3] = {20, 20, 1};
+    const auto sharedField = [](uint32_t v) { return (v & A6XX_SP_CS_CTRL_REG1_SHARED_SIZE__MASK) >> A6XX_SP_CS_CTRL_REG1_SHARED_SIZE__SHIFT; };
+    const auto bindings = [&](uint32_t w, uint32_t h) {
+        Bindings b{{Binding{out.get(), 0}}, {}, {}, {}};
+        b.imageblockWidth = w;
+        b.imageblockHeight = h;
+        return b;
+    };
+    const auto has = [](const Encoded& e, uint32_t value) {
+        for (uint32_t w : e.stream.words()) if (w == value) return true;
+        return false;
+    };
+    // 16x32 for a group of 16x16: 16 + 16 * 32 * 8 = 4112 bytes, field (4112 - 1) / 1024 = 4, and W = 16, H = 32 in work_dim
+    Encoded wide(r, k, kGroups16, l16, bindings(16, 32));
+    CHECK(wide.ok);
+    if (!wide.ok) std::printf("       %s\n", wide.error.c_str());
+    else {
+        CHECK_EQ(sharedField(wide.stream.words()[wide.findReg(REG_A6XX_SP_CS_CTRL_REG1)]), 4u);
+        CHECK(has(wide, 16u | 32u << 16));
+    }
+    // 32x32 for a group of 20x20: 16 + 1024 * 8 = 8208 bytes, field 8
+    Encoded square(r, k, kGroups16, l20, bindings(32, 32));
+    CHECK(square.ok);
+    if (square.ok) {
+        CHECK_EQ(sharedField(square.stream.words()[square.findReg(REG_A6XX_SP_CS_CTRL_REG1)]), 8u);
+        CHECK(has(square, 32u | 32u << 16));
+    }
+    // never set: the group's own 20x20 (16 + 400 * 8 = 3216: field 3)
+    Encoded dflt(r, k, kGroups16, l20, bindings(0, 0));
+    CHECK(dflt.ok);
+    if (dflt.ok) {
+        CHECK_EQ(sharedField(dflt.stream.words()[dflt.findReg(REG_A6XX_SP_CS_CTRL_REG1)]), 3u);
+        CHECK(has(dflt, 20u | 20u << 16));
+    }
+    // smaller than the group in either dimension: refused by name
+    Encoded narrow(r, k, kGroups16, l20, bindings(16, 32));
+    CHECK(!narrow.ok);
+    CHECK(narrow.error.find(std::string(k.name) + " has an explicit imageblock of 16x32 elements and a threadgroup of 20x20") != std::string::npos);
+    Encoded flat(r, k, kGroups16, l20, bindings(32, 16));
+    CHECK(!flat.ok);
+    // too big for the group's 32 KiB: the block's own size is what is counted, and named
+    k.imageblockBytes = 16;
+    Encoded over(r, k, kGroups16, l16, bindings(32, 64));
+    CHECK(!over.ok);
+    CHECK(over.error.find("(its explicit imageblock takes 16 + 32 * 64 * 16): a group has 32768") != std::string::npos);
+    // a kernel with no imageblock does not take the block into its params: work_dim stays 3
+    k.imageblockBytes = 0;
+    Encoded none(r, k, kGroups16, l16, bindings(16, 32));
+    CHECK(none.ok);
+    CHECK(!has(none, 16u | 32u << 16));
+    // the size helper: the block's own dimensions when given, the group's otherwise
+    k.imageblockBytes = 8;
+    CHECK_EQ(compute::sharedBytesOf(k, 0, l16, 32, 32), 16u + 32u * 32u * 8u);
+    CHECK_EQ(compute::sharedBytesOf(k, 0, l16), 16u + 16u * 16u * 8u);
 }
 
 // dispatchThreadgroupsWithIndirectBuffer:: the counts are read from memory when the GPU runs the dispatch. The twin
@@ -718,7 +799,43 @@ std::string refused(Rig& r, const Kernel& k, const Bindings& b) {
     return cb->error();
 }
 bool has(const std::string& text, const char* part) { return text.find(part) != std::string::npos; }
+// the dispatch accepted
+bool served(Rig& r, const Kernel& k, const Bindings& b) {
+    const uint32_t groups[3] = {8, 4, 1}, local[3] = {8, 8, 1};
+    auto cb = r.queue->commandBuffer();
+    const bool ok = cb->dispatch(k, groups, local, b);
+    if (!ok) std::fprintf(stderr, "       %s\n", cb->error().c_str());
+    return ok && cb->error().empty();
+}
 }  // namespace
+
+// The usage a client asked for is not held to: a store or a load through an uncompressed colour texture is served whatever its
+// usage says (Texture::storable, the predicate Texture::make gives the write bit by). A block-compressed texture (ASTC, ETC2;
+// no BC format is served on this GPU) is not linear rows: its stores are refused by name, as before.
+TEST(the_usage_override_serves_uncompressed_colour_and_refuses_block_formats) {
+    Rig r;
+    Kernel fill = texFillLike();
+    fill.textures[0].element = kElemFloat;
+    for (PixelFormat f : {PixelFormat::kRGBA8Unorm, PixelFormat::kRGBA16Float}) {
+        auto t = texture(r, f, 64, 32, kTextureUsageRead | kTextureUsageRenderTarget);
+        CHECK(t != nullptr && t->storable());
+        if (t != nullptr) CHECK(served(r, fill, bind({}, {t.get()})));
+    }
+    for (PixelFormat f : {PixelFormat::kASTC_4x4_LDR, PixelFormat::kETC2_RGB8}) {
+        auto t = texture(r, f, 64, 32, kTextureUsageRead);
+        CHECK(t != nullptr && !t->storable());
+        if (t == nullptr) continue;
+        CHECK(t->info().blockW > 1);
+        Kernel k = fill;
+        k.textures[0].element = t->info().element;
+        const std::string why = refused(r, k, bind({}, {t.get()}));
+        CHECK(has(why, "was made without shader-write usage; tex_fill writes it, and a "));
+        CHECK(has(why, "is not linear colour rows an image can address"));
+    }
+    // a multisample texture is a render target alone: Texture::make refuses its write bit, and the predicate says so
+    FormatInfo ms = *formatInfo(PixelFormat::kRGBA8Unorm);
+    CHECK(!Texture::storable(ms, TextureType::k2DMultisample) && !Texture::storable(ms, TextureType::kCube) && Texture::storable(ms, TextureType::k2D));
+}
 
 TEST(a_texture_dispatch_that_does_not_fit_is_refused_before_anything_reaches_the_gpu) {
     Rig r;
@@ -734,7 +851,9 @@ TEST(a_texture_dispatch_that_does_not_fit_is_refused_before_anything_reaches_the
     CHECK(has(refused(r, texFillLike(), bind({}, {nullptr})), "tex_fill: no texture bound at index 0"));
     CHECK(has(refused(r, texFillLike(), bind({}, {f32.get()})), "texture 0 is R32Float (float); tex_fill stores through it as texture2d<uint>"));
     CHECK(has(refused(r, texFillLike(), bind({}, {rgba.get()})), "texture 0 is RGBA8Unorm (float); tex_fill stores through it as texture2d<uint>"));
-    CHECK(has(refused(r, texFillLike(), bind({}, {readOnly.get()})), "texture 0 was made without shader-write usage; tex_fill writes it"));
+    // (a store through a linear texture made without write usage is served: CoreAnimation's kernels write textures it made
+    // ShaderRead|RenderTarget, which Apple's driver lets through; a depth texture is not linear rows and stays refused)
+    CHECK(served(r, texFillLike(), bind({}, {readOnly.get()})));
     {
         Kernel k = texFillLike();
         k.textures[0].dim = kTexDim3D;
@@ -744,7 +863,13 @@ TEST(a_texture_dispatch_that_does_not_fit_is_refused_before_anything_reaches_the
         CHECK(has(refused(r, k, bind({}, {u32.get()})), "tex_fill addresses texture 0 as 2D array image; texture 0 is of type 2"));
         k = texFillLike();
         k.textures[0].read = 1;   // read_write: a load needs read usage too
-        CHECK(has(refused(r, k, bind({}, {writeOnly.get()})), "texture 0 was made without shader-read usage; tex_fill loads from it"));
+        CHECK(served(r, k, bind({}, {writeOnly.get()})));
+        auto depth = texture(r, PixelFormat::kDepth32Float, 64, 32, kTextureUsageRenderTarget);
+        if (depth != nullptr) {
+            Kernel d = texFillLike();
+            d.textures[0].element = depth->info().element;
+            CHECK(has(refused(r, d, bind({}, {depth.get()})), "was made without shader-write usage; tex_fill writes it, and a "));
+        }
     }
     // a sampled texture with nothing at its index, or the wrong class or usage; the image at 0 is fine
     CHECK(has(refused(r, texCopyLike(), bind({}, {u32.get()})), "tex_copy: no texture bound at index 1"));
@@ -1462,9 +1587,191 @@ TEST(a_dispatch_samples_a_compressed_render_target_and_stores_into_none) {
         CHECK_EQ(fieldOf(t.dword[0], a6xx::A6XX_TEX_CONST_0_TILE_MODE__MASK, a6xx::A6XX_TEX_CONST_0_TILE_MODE__SHIFT), uint32_t(a6xx::TILE6_3));
         CHECK((t.dword[3] & a6xx::A6XX_TEX_CONST_3_FLAG) != 0 && (uint64_t(t.dword[7]) | uint64_t(t.dword[8]) << 32) == c->flagAddress());
     }
-    // (tex_copy's image at texture 0, its sampled source at 1)
+    // (tex_copy's image at texture 0, its sampled source at 1): the kernel stores into the render target through a linear
+    // twin, copied out of the compressed layout before the dispatch and back into it after: served, two copies and the
+    // dispatch, with the fake holding each to the flag buffer
     Kernel copy = texCopyLike();
     copy.textures[0].element = kElemFloat;
     copy.textures[1].element = kElemFloat;
-    CHECK(has(refused(r, copy, bind({}, {c.get(), rows.get()})), "tex_copy addresses texture 0 as an image, and it is compressed"));
+    auto cb = r.queue->commandBuffer();
+    const uint32_t groups[3] = {8, 4, 1}, local[3] = {8, 8, 1};
+    CHECK(cb->dispatch(copy, groups, local, bind({}, {c.get(), rows.get()})));
+    CHECK(cb->error().empty());
+    if (!cb->error().empty()) std::printf("       %s\n", cb->error().c_str());
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    // the twin is the texture's own, made once: a second dispatch finds it
+    // (the buffer's lease is let go with the buffer: the same twin comes back to the next asker)
+    cb.reset();
+    std::string tw;
+    std::shared_ptr<void> lease;
+    auto twin = c->linearCopy(*r.gpu, &lease, &tw);
+    CHECK(twin != nullptr && !twin->compressed());
+    lease.reset();
+    std::shared_ptr<void> lease2;
+    CHECK(c->linearCopy(*r.gpu, &lease2, &tw) == twin);
+}
+
+namespace {
+// a UBWC render target something has drawn into (a copy in: a UBWC texture nothing wrote is no texture to sample); nullptr
+// when this build has no Mesa
+std::shared_ptr<Texture> writtenCompressedTarget(Rig& r) {
+    TextureDesc d;
+    d.format = PixelFormat::kRGBA8Unorm;
+    d.width = 64;
+    d.height = 32;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    d.compressed = true;
+    std::string why;
+    auto c = Texture::make(*r.gpu, d, &why);
+    if (c == nullptr) {
+        if (why.find("this build has none") != std::string::npos) std::printf("       (no Mesa in this build: %s; not run)\n", why.c_str());
+        else CHECK(c != nullptr);
+        return nullptr;
+    }
+    auto rows = texture(r, PixelFormat::kRGBA8Unorm, 64, 32, kTextureUsageRead);
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->blit(*rows, 0, render::BlitRect{0, 0, 64, 32}, *c, 0, render::BlitRect{0, 0, 64, 32}, false));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    return c;
+}
+uint64_t baseOf(const a6xx::TexConst& d) {
+    return d.dword[4] | uint64_t(fieldOf(d.dword[5], a6xx::A6XX_TEX_CONST_5_BASE_HI__MASK, a6xx::A6XX_TEX_CONST_5_BASE_HI__SHIFT)) << 32;
+}
+}  // namespace
+
+// The twin's two copies are each handed work in order: what was drawn or sampled is flushed and the texture caches invalidated
+// before the copy in; the kernel's own invalidate follows it; the kernel's stores are flushed, and the caches invalidated again,
+// before the copy back reads the twin; and the kernel's image descriptor names the twin's memory, not the compressed texture's.
+TEST(a_twin_dispatch_is_copy_in_invalidate_kernel_flush_invalidate_copy_back) {
+    Rig r;
+    auto c = writtenCompressedTarget(r);
+    if (c == nullptr) return;
+    Kernel fill = texFillLike();
+    fill.textures[0].element = kElemFloat;
+    r.fake->recordTrace(true);
+    auto cb = r.queue->commandBuffer();
+    const uint32_t groups[3] = {8, 4, 1}, local[3] = {8, 8, 1};
+    CHECK(cb->dispatch(fill, groups, local, bind({}, {c.get()})));
+    CHECK(cb->error().empty());
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    FakeGpu::Stats st = r.fake->stats();
+    CHECK_EQ(st.faults, 0u);
+    // B copy, I invalidate, F flush (CACHE_FLUSH_TS), X CP_EXEC_CS: the packets that matter, in order
+    std::string order;
+    for (const FakeGpu::Traced& t : r.fake->trace()) {
+        if (t.opcode == a6xx::CP_BLIT) order += 'B';
+        else if (t.opcode == a6xx::CP_EXEC_CS) order += 'X';
+        else if (t.opcode == a6xx::CP_EVENT_WRITE && t.event == a6xx::CACHE_INVALIDATE) order += 'I';
+        else if (t.opcode == a6xx::CP_EVENT_WRITE && t.event == a6xx::CACHE_FLUSH_TS) order += 'F';
+    }
+    // The hand-off (flush waited for, invalidate), then the copy in -- which opens with its own pass-start invalidate and ends
+    // with its pass tail's flush; the kernel's invalidate, the kernel, its tail's flush; the hand-off again; the copy back.
+    const char* want = "FI" "IBF" "IXF" "FI" "IBF";
+    CHECK(order == want);
+    if (order != want) std::printf("       order: %s\n", order.c_str());
+    // the descriptor the kernel stores through is the twin's rows
+    std::string why;
+    std::shared_ptr<void> lease;
+    auto twin = c->linearCopy(*r.gpu, &lease, &why);
+    CHECK(twin != nullptr);
+    CHECK(!st.lastDispatch.ibo.empty() && twin != nullptr && baseOf(st.lastDispatch.ibo[0]) == twin->gpuAddress());
+    CHECK(twin == nullptr || twin->gpuAddress() != c->gpuAddress());
+    // the learned descriptor: later textures of it are made linear (Gpu::noteImageSignature, the plug-in's policy)
+    CHECK(r.gpu->hasImageSignature(c->imageSignature()));
+}
+
+// One twin is one command buffer's from its copy in to its completion: a second buffer on the same render target while the
+// first is in flight gets a twin of its own (made when none is free), the pool is bounded and refuses by name past it, and a
+// twin comes back to the pool when its buffer completes.
+TEST(a_twin_belongs_to_one_command_buffer_until_it_completes) {
+    Rig r;
+    auto c = writtenCompressedTarget(r);
+    if (c == nullptr) return;
+    Kernel fill = texFillLike();
+    fill.textures[0].element = kElemFloat;
+    const uint32_t groups[3] = {8, 4, 1}, local[3] = {8, 8, 1};
+    auto one = r.queue->commandBuffer();
+    auto two = r.queue->commandBuffer();
+    CHECK(one->dispatch(fill, groups, local, bind({}, {c.get()})));
+    CHECK(two->dispatch(fill, groups, local, bind({}, {c.get()})));
+    CHECK(one->error().empty() && two->error().empty());
+    two->commit();
+    two->waitUntilCompleted();
+    const uint64_t second = baseOf(r.fake->stats().lastDispatch.ibo[0]);
+    one->commit();
+    one->waitUntilCompleted();
+    const uint64_t first = baseOf(r.fake->stats().lastDispatch.ibo[0]);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK(first != second);
+    // both are back: the first asker has the first twin again, the next a different one
+    std::string why;
+    std::shared_ptr<void> l1, l2, l3, l4;
+    auto a = c->linearCopy(*r.gpu, &l1, &why);
+    auto b = c->linearCopy(*r.gpu, &l2, &why);
+    CHECK(a != nullptr && b != nullptr && a != b);
+    CHECK(a != nullptr && a->gpuAddress() == first);
+    CHECK(b != nullptr && b->gpuAddress() == second);
+    // the pool is bounded: past kMaxTwins asks that are all held, a dispatch is refused by name
+    auto third = c->linearCopy(*r.gpu, &l3, &why);
+    CHECK(third != nullptr);
+    CHECK(c->linearCopy(*r.gpu, &l4, &why) == nullptr);
+    CHECK(has(why, "linear twins of this 64 x 32 texture are in use by other command buffers"));
+    CHECK(has(refused(r, fill, bind({}, {c.get()})), "no linear twin to load it through: all 3 linear twins"));
+    l2.reset();   // one let go: it is the next one's
+    CHECK(c->linearCopy(*r.gpu, &l4, &why) == b);
+}
+
+// The learned descriptors are a bounded set
+TEST(learned_image_signatures_are_a_bounded_set) {
+    Rig r;
+    CHECK(!r.gpu->hasImageSignature({1, 2, 3, 4}));
+    CHECK(r.gpu->noteImageSignature({1, 2, 3, 4}));
+    CHECK(!r.gpu->noteImageSignature({1, 2, 3, 4}));   // (new once: logged once)
+    CHECK(r.gpu->hasImageSignature({1, 2, 3, 4}));
+    CHECK(!r.gpu->hasImageSignature({1, 2, 3, 5}));
+    for (uint32_t i = 0; i < 100; i++) r.gpu->noteImageSignature({9, i, 0, 0});
+    CHECK(r.gpu->hasImageSignature({9, 0, 0, 0}));
+    CHECK(!r.gpu->hasImageSignature({9, 99, 0, 0}));
+}
+
+// A compressed texture that is sampled alone (a wallpaper the CPU filled: UBWC beside linear rows, Texture::staging) is
+// loaded and stored as an image through those rows -- CoreAnimation's backdrop kernels read one so -- and a store marks
+// the compressed copy stale, so the next draw or dispatch that samples it is given the copy made again from them.
+TEST(a_kernel_addresses_a_compressed_texture_through_its_linear_rows) {
+    Rig r;
+    TextureDesc d;
+    d.format = PixelFormat::kRGBA8Unorm;
+    d.width = 64;
+    d.height = 32;
+    d.usage = kTextureUsageRead;
+    d.compressed = true;
+    std::string why;
+    auto c = Texture::make(*r.gpu, d, &why);
+    if (c == nullptr && why.find("this build has none") != std::string::npos) {
+        std::printf("       (no Mesa in this build: %s; not run)\n", why.c_str());
+        return;
+    }
+    CHECK(c != nullptr);
+    if (c == nullptr) return;
+    CHECK(c->compressed() && c->staging() != nullptr);
+    CHECK(c->takeStale());   // (the first draw copies the rows in)
+    Kernel fill = texFillLike();
+    fill.textures[0].element = kElemFloat;
+    {
+        auto cb = r.queue->commandBuffer();
+        const uint32_t groups[3] = {8, 4, 1}, local[3] = {8, 8, 1};
+        CHECK(cb->dispatch(fill, groups, local, bind({}, {c.get()})));
+        CHECK(cb->error().empty());
+        if (!cb->error().empty()) std::printf("       %s\n", cb->error().c_str());
+    }
+    CHECK(c->takeStale());   // the kernel stored: the compressed copy is out of date
+    std::shared_ptr<void> lease;
+    CHECK(c->linearCopy(*r.gpu, &lease, &why) != nullptr);   // (and a twin exists to ask for, unused here)
 }

@@ -170,6 +170,8 @@ unsigned hakios_metal_kernel_max_threads(hakios_metal_kernel *kernel);
 unsigned hakios_metal_kernel_execution_width(hakios_metal_kernel *kernel);
 unsigned hakios_metal_kernel_threadgroup_memory(hakios_metal_kernel *kernel);   /* bytes it declares statically */
 unsigned hakios_metal_kernel_imageblock_bytes(hakios_metal_kernel *kernel);     /* an explicit imageblock's bytes per thread; 0 = none */
+/* 1 when the kernel stores through the image at Metal texture index INDEX (0 for a sampled texture, a read-only image, or an index it has no texture at) */
+int hakios_metal_kernel_texture_written(hakios_metal_kernel *kernel, unsigned index);
 
 /* a texture of the GPU's own layout (linear rows of hakios_metal_texture_bytes_per_row bytes, the memory behind them a
  * buffer the command buffers keep alive while they use it) */
@@ -184,6 +186,10 @@ hakios_metal_texture *hakios_metal_texture_new_compressed(hakios_metal_device *d
     unsigned usage);
 /* 1 when the texture is in the UBWC layout */
 int hakios_metal_texture_is_compressed(hakios_metal_texture *texture);
+/* 1 when a compressed texture of this descriptor (pixel format, size, usage as hakios_metal_texture_new_compressed takes them)
+ * was found addressed as an image by a kernel on DEVICE before: the plug-in's compression policy makes such a texture linear
+ * instead, since a kernel can load and store only linear rows here and a compressed one costs a twin and two copies a dispatch */
+int hakios_metal_device_image_signature(hakios_metal_device *device, unsigned pixel_format, unsigned width, unsigned height, unsigned usage);
 /* where a texture's pixels live: 0 its own memory, 1 an IOSurface, 2 a buffer's rows, 3 compressed (with rows of its own) */
 unsigned hakios_metal_texture_origin(hakios_metal_texture *texture);
 /* ...of LEVELS mip levels (MTLTextureDescriptor.mipmapLevelCount: 1 to floor(log2(max(width, height))) + 1) */
@@ -661,6 +667,11 @@ int hakios_metal_cb_dispatch2(hakios_metal_cb *cb, hakios_metal_kernel *kernel, 
     hakios_metal_buffer *const *buffers, const uint64_t *offsets, unsigned count,
     hakios_metal_texture *const *textures, unsigned texture_count,
     hakios_metal_sampler *const *samplers, unsigned sampler_count);
+/* setImageblockWidth:height: for the dispatches that follow on CB: a kernel with an explicit imageblock (see
+ * hakios_metal_kernel_imageblock_bytes) has a block of WIDTH x HEIGHT elements, whatever its threadgroup is, and it must
+ * be at least the group's x and y (refused by name at the dispatch otherwise). 0 and 0: never set, the group's own size.
+ * The threadgroup memory it takes is the kernel's base + WIDTH * HEIGHT * bytes, against the 32 KiB a group has. */
+void hakios_metal_cb_set_imageblock(hakios_metal_cb *cb, unsigned width, unsigned height);
 /* dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:: as hakios_metal_cb_dispatch2
  * with the group counts three 32-bit words in ARGS at ARGS_OFFSET (a multiple of 4), read by the GPU when the dispatch
  * runs -- an earlier dispatch on the queue may write them. -1 with the reason, as the direct form. */

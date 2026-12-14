@@ -1475,7 +1475,8 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
 
    /* more than one thread, and the whole grid, so that a wrong index shows */
    struct pipe_grid_info grid = {
-      .work_dim = 3,
+      /* an imageblock kernel reads its block's W x H out of work_dim (air_intrinsics.c, imageblock_dims): here the group's */
+      .work_dim = info->imageblock_data_size ? (block[0] | block[1] << 16) : 3,
       .block = { block[0], block[1], block[2] },
       .grid = { 1, 1, 1 },
    };

@@ -407,22 +407,23 @@ struct air_shader_info {
    bool has_threadgroup_arg;
    unsigned threadgroup_arg_base;
 
-   /* An explicit imageblock (a compute kernel's per-thread scratch, lowered to
-    * threadgroup memory): the bytes a thread's element takes, 0 for none, and the
-    * byte offset where the region starts, 16-aligned, past the static arrays
-    * (threadgroup_bytes). The region is workgroup_size.x * workgroup_size.y
-    * elements of imageblock_data_size, which only the dispatch knows, so the
-    * runtime needs imageblock_base + x * y * imageblock_data_size bytes of
-    * threadgroup memory and refuses a dispatch with z > 1 (the element's address
-    * is (y * W + x) * size, a plane).
+   /* An explicit imageblock (a compute kernel's tile scratch, lowered to
+    * threadgroup memory): the bytes an element takes, 0 for none, and the byte
+    * offset where the region starts, 16-aligned, past the static arrays
+    * (threadgroup_bytes). The region is W x H elements of imageblock_data_size,
+    * W and H the ENCODER's setImageblockWidth:height: (at least the group's x and
+    * y), which only the dispatch knows: the shader reads them from the driver
+    * param work_dim (W low 16 bits, H high 16), and the runtime needs
+    * imageblock_base + W * H * imageblock_data_size bytes of threadgroup memory
+    * and refuses a dispatch with z > 1 (the element's address is
+    * (y * W + x) * size, a plane).
     */
    unsigned imageblock_data_size;
    unsigned imageblock_base;
 
    /* The largest x and y of an air.write_imageblock_slice_to_texture_2d whose size is
-    * a CONSTANT (0 = none, or only variable ones). A slice is the group's own block,
-    * so the dispatch refuses a threadgroup smaller than this by name; a variable size
-    * is clamped to the group in the shader itself.
+    * a CONSTANT (0 = none, or only variable ones): information only. The loop is cut
+    * to the block's W x H in the shader itself.
     */
    unsigned imageblock_slice_max[2];
 

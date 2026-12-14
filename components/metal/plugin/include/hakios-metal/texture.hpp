@@ -23,6 +23,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <tuple>
+#include <vector>
 
 #include "hakios-metal/a6xx.hpp"
 #include "hakios-metal/command.hpp"
@@ -312,6 +314,14 @@ public:
     uint64_t stencilPlaneBytes() const;
     PixelFormat format() const { return desc_.format; }
     TextureType type() const { return desc_.type; }
+    // Whether a texture of this format and type may carry shader-write usage at all (Texture::make refuses the bit anywhere
+    // else): uncompressed colour (blockW == 1), not depth, not two-plane, not multisample, not a cube. The dispatch serves a
+    // store through a texture whose usage lacks the bit only where this holds.
+    static bool storable(const FormatInfo& info, TextureType type) {
+        return info.blockW == 1 && info.blockH == 1 && !info.depth && !info.twoPlane && info.pvrtcBpp == 0 &&
+               type != TextureType::k2DMultisample && type != TextureType::kCube && type != TextureType::kCubeArray;
+    }
+    bool storable() const { return storable(info(), desc_.type); }
     uint32_t samples() const { return desc_.samples; }   // 1, or a multisample texture's 2 or 4 (each pixel's samples side by side)
     uint32_t depth() const { return desc_.depth; }
     uint32_t usage() const { return desc_.usage; }
@@ -400,6 +410,9 @@ private:
     // ...and the linear rows this processor writes and reads (replace, read): copied into the compressed layout by the
     // GPU before a draw samples the texture after they changed (CommandBuffer::draw, freshen)
     std::shared_ptr<Texture> staging_;
+    // linearCopy's pool: each twin with the flag that says a command buffer holds it
+    struct Twin { std::shared_ptr<Texture> texture; std::shared_ptr<std::atomic<bool>> busy; };
+    mutable std::vector<Twin> twins_;
     mutable std::atomic<bool> stale_{false};
     // set by CommandBuffer::generateMipmaps: levels past 0 hold a filtered chain (metal_glass_lod raises a sampler's minimum LOD only over such)
     mutable std::atomic<bool> mipsGenerated_{false};
@@ -407,6 +420,18 @@ public:
     bool mipsGenerated() const { return mipsGenerated_.load(std::memory_order_relaxed); }
     void markMipsGenerated() const { mipsGenerated_.store(true, std::memory_order_relaxed); }
     const Texture* staging() const { return staging_.get(); }
+    // A compressed texture's linear twin for a kernel that loads or stores it as an image (no UBWC through the IBO path
+    // before A7XX): the same format and size, readable, writable and drawable. Its rows are not kept current here: the
+    // dispatch copies the compressed texture into it first and, when the kernel stores, back after
+    // (CommandBuffer::dispatchAny). One command buffer owns a twin from this call until LEASE is let go (the buffer keeps
+    // it until it completes, or is destroyed): a second buffer that asks meanwhile gets another twin of its own, made
+    // when none is free, up to kMaxTwins of them; nullptr with *why when none can be had.
+    static constexpr size_t kMaxTwins = 3;
+    std::shared_ptr<Texture> linearCopy(Gpu& gpu, std::shared_ptr<void>* lease, std::string* why) const;
+    // This texture's descriptor signature (format, width, height, usage), Gpu::ImageSignature's
+    std::tuple<uint32_t, uint32_t, uint32_t, uint32_t> imageSignature() const {
+        return {uint32_t(desc_.format), desc_.width, desc_.height, desc_.usage};
+    }
     bool takeStale() const { return stale_.exchange(false); }   // true once a draw is to copy the rows in
     void markStale() const { stale_ = true; }
 private:

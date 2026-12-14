@@ -681,6 +681,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	BOOL _shadow;                       /* the rows are a copy of _iosurface's, refreshed when its seed moves (see below) */
 	uint32_t _shadowSeed;
 	uint8_t *_shadowBase;               /* ... and, for a copy something writes, the surface's rows as the copy last took them */
+	BOOL _shadowKernelWritten;          /* a kernel's dispatch stores into the copy (-hakiosKernelWritesShadow), whatever its usage says */
 	hakios_metal_texture *_turnedSurface; /* a framebuffer with a rotation: the surface itself, upright, that _texture is turned into */
 	unsigned _turn;                     /* ... by this a6xx_rotation (the 2D engine's, probe "2D rotation") */
 	HakiosMetalTexture *_parent;        /* a view: _texture is the parent's and is freed with it, not with the view... */
@@ -708,6 +709,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (void)hakiosTurnInto:(hakios_metal_cb *)cb;
 - (void)hakiosSetTurned:(hakios_metal_texture *)surface rotation:(unsigned)rotation;
 - (void)hakiosWriteBackShadow;
+- (void)hakiosKernelWritesShadow;
 static void hm_fps_shadow(BOOL in, double seconds);   /* metal_fps's count of the copies below */
 static void hm_fps_encoded(double seconds, BOOL held);   /* metal_fps: a buffer's making to its commit */
 static BOOL hm_timeline_on(void);   /* metal_fps=timeline */
@@ -1505,7 +1507,7 @@ HM_REFUSES_OUT_LOUD
 	unsigned _highestSampler;
 	NSMutableArray *_scratch;                   /* the buffers -setBytes: made, alive until -endEncoding */
 	NSUInteger _threadgroupLength;              /* setThreadgroupMemoryLength: at index 0, given to each dispatch */
-	NSUInteger _imageblockWidth;                /* setImageblockWidth:height: (0 = never set): a kernel's imageblock is its group's x by y */
+	NSUInteger _imageblockWidth;                /* setImageblockWidth:height: (0 = never set): the tile of a kernel's explicit imageblock, which covers its group (the group's x by y when never set) */
 	NSUInteger _imageblockHeight;
 	char _refused[160];                         /* a binding this encoder could not take: the dispatch is failed by it */
 }
@@ -6819,7 +6821,10 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 	} else if ([descriptor textureType] == MTLTextureType3D) {
 		texture = hakios_metal_texture_new_3d(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width], (unsigned)[descriptor height],
 						      (unsigned)[descriptor depth], (unsigned)usage);
-	} else if (hm_compress(descriptor, usage)) {
+	} else if (hm_compress(descriptor, usage) &&
+		   /* (a descriptor a kernel was found to address as an image, which a compressed texture costs a linear twin and two
+		    * copies a dispatch for: linear from then on, CoreAnimation re-creating the same backdrop textures every frame) */
+		   hakios_metal_device_image_signature(_gpu, coreFormat, (unsigned)[descriptor width], (unsigned)[descriptor height], (unsigned)usage) == 0) {
 		texture = hakios_metal_texture_new_compressed(_gpu, coreFormat, (unsigned)[descriptor width],
 							      (unsigned)[descriptor height], (unsigned)usage);
 		if (usage != MTLTextureUsageShaderRead) {
@@ -6916,7 +6921,8 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 	}
 	usage = [descriptor usage];
 	if (usage == MTLTextureUsageUnknown) {
-		usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+		/* Unknown is "any use": read, written by a kernel and drawn into, as -newTextureWithDescriptor: gives it */
+		usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
 	}
 	usage &= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
 	/*
@@ -7019,6 +7025,10 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 		 * App Library's snapshot (4512-byte rows) whatever usage it asked for -- goes back into the surface when its
 		 * command buffer completes (-hakiosWriteBackShadow); a render target is given wherever the format takes one,
 		 * as over an aligned surface above */
+		/* (the usage the client asked for, reported as it is: the core serves a kernel's store through any linear texture
+		 * whatever its usage -- CoreAnimation's blur kernels write textures it made ShaderRead|RenderTarget -- and a store
+		 * into this copy reaches the surface because the dispatch writes back a copy its kernel writes, whatever the bit,
+		 * on the kernel's own word that it stores there: -hakiosKernelWritesShadow) */
 		const MTLTextureUsage writes = [descriptor usage] & MTLTextureUsageShaderWrite;
 		MTLTextureUsage copyUsage = MTLTextureUsageShaderRead | writes | MTLTextureUsageRenderTarget;
 		hakios_metal_texture *copy = hakios_metal_texture_new_levels(_gpu, 2, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
@@ -7610,7 +7620,7 @@ HM_REFUSES_OUT_LOUD
 		[_parent hakiosWriteBackShadow];
 		return;
 	}
-	if (!_shadow || _iosurface == NULL || (_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) == 0) {
+	if (!_shadow || _iosurface == NULL || ((_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) == 0 && !_shadowKernelWritten)) {
 		return;
 	}
 	/* Only the bytes the GPU changed from the base go back. CoreAnimation draws one surface (the App Library's
@@ -7645,6 +7655,33 @@ HM_REFUSES_OUT_LOUD
 	_shadowBase = now;
 	_shadowSeed = IOSurfaceGetSeed(_iosurface);
 	hm_fps_shadow(NO, hm_now() - began);
+}
+
+/* A kernel is about to store into this copy (its dispatch says so; the copy's usage need not): from now on its rows go
+ * back into the surface when the command buffer completes. A copy made for reading took no base to tell its own writes
+ * from the surface's, so it is taken here -- the surface as the copy has it, while the surface has not moved since the
+ * copy was taken (the copy is current when -setTexture: refreshed it); one that has moved goes back whole. */
+- (void)hakiosKernelWritesShadow
+{
+	if (_parent != nil) {
+		[_parent hakiosKernelWritesShadow];
+		return;
+	}
+	if (!_shadow || _iosurface == NULL || _ycbcr != 0 || _shadowKernelWritten) {   /* (planes converted to RGBA are not written back) */
+		return;
+	}
+	_shadowKernelWritten = YES;
+	if (_shadowBase != NULL || IOSurfaceGetSeed(_iosurface) != _shadowSeed ||
+	    IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+		return;
+	}
+	const size_t bytes = IOSurfaceGetBytesPerRow(_iosurface) * IOSurfaceGetHeight(_iosurface);
+
+	_shadowBase = malloc(bytes);
+	if (_shadowBase != NULL) {
+		memcpy(_shadowBase, IOSurfaceGetBaseAddress(_iosurface), bytes);
+	}
+	IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, NULL);
 }
 
 - (void)hakiosShadow:(IOSurfaceRef)surface
@@ -7747,7 +7784,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 		(void)hakios_metal_texture_replace(_texture, 0, 0, hakios_metal_texture_width(_texture), hakios_metal_texture_height(_texture),
 						   IOSurfaceGetBaseAddress(_iosurface), (uint64_t)IOSurfaceGetBytesPerRow(_iosurface));
 		/* a copy something writes keeps what it took, for -hakiosWriteBackShadow to tell its own drawing from */
-		if ((_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) != 0) {
+		if ((_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) != 0 || _shadowKernelWritten) {
 			const size_t bytes = IOSurfaceGetBytesPerRow(_iosurface) * IOSurfaceGetHeight(_iosurface);
 
 			if (_shadowBase == NULL) {
@@ -8183,7 +8220,7 @@ HM_REFUSES_OUT_LOUD
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return hakios_metal_kernel_max_threads(_kernel); }
 - (NSUInteger)threadExecutionWidth          { return hakios_metal_kernel_execution_width(_kernel); }
 - (NSUInteger)staticThreadgroupMemoryLength { return hakios_metal_kernel_threadgroup_memory(_kernel); }
-/* an explicit imageblock is one element per thread, so a block of DIMENSIONS takes w * h * bytes; 0 for a kernel without one */
+/* an explicit imageblock is a W x H tile of elements, so a block of DIMENSIONS takes w * h * bytes; 0 for a kernel without one */
 - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dimensions
 {
 	return dimensions.width * dimensions.height * hakios_metal_kernel_imageblock_bytes(_kernel);
@@ -11979,17 +12016,9 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	[texture retain];
 	[_textures[index] release];
 	_textures[index] = texture;
-	/* a surface read through a copy: the copy as the surface is now, and what a kernel writes back into the surface
-	 * once the command buffer is done */
+	/* a surface read through a copy: the copy as the surface is now (what a kernel writes back into the surface is
+	 * arranged by the dispatch, for the copies its kernel stores into: -hakiosDispatch:...) */
 	[(HakiosMetalTexture *)texture hakiosRefreshShadow];
-	if ([(HakiosMetalTexture *)texture hakiosIsShadow] && ([(HakiosMetalTexture *)texture usage] & MTLTextureUsageShaderWrite) != 0) {
-		HakiosMetalTexture *written = [(HakiosMetalTexture *)texture retain];
-		[_commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-			(void)cb;
-			[written hakiosWriteBackShadow];
-			[written release];
-		}];
-	}
 	if (texture != nil && index + 1 > _highestTexture) {
 		_highestTexture = (unsigned)index + 1;
 	}
@@ -12073,8 +12102,11 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	}
 }
 
-/* An explicit-imageblock kernel's block is one element per thread of the group's x by y (nir_air.h), so a client that
- * sets another size is refused at the dispatch by name; a size that matches is the only one there is. */
+/* An explicit-imageblock kernel's block is the encoder's W x H tile of elements, independent of the threadgroup (CoreAnimation
+ * sets 16x32 for a group of 16x16 and 32x32 for 20x20): each thread writes the element at its own position and the kernel
+ * copies a slice back out. It is handed to the core at every dispatch (hakios_metal_cb_set_imageblock), which sizes the
+ * threadgroup memory as base + W * H * bytes, tells the shader W and H, and refuses by name a block smaller than the
+ * group in either dimension. Never set, the block is the group's own size. */
 - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height
 {
 	_imageblockWidth = width;
@@ -12107,16 +12139,6 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 		hakios_metal_cb_refuse(cb, _refused);
 		return;
 	}
-	if (_imageblockWidth != 0 && hakios_metal_kernel_imageblock_bytes([_pipeline hakiosKernel]) != 0 &&
-	    (_imageblockWidth != threads.width || _imageblockHeight != threads.height)) {
-		char why[160];
-
-		snprintf(why, sizeof(why), "an imageblock of %lux%lu was set but the threadgroup is %lux%lu; a kernel's imageblock is its group's size",
-			 (unsigned long)_imageblockWidth, (unsigned long)_imageblockHeight, (unsigned long)threads.width, (unsigned long)threads.height);
-		hm_print("refused: this dispatch, because %s; the command buffer is failed\n", why);
-		hakios_metal_cb_refuse(cb, why);
-		return;
-	}
 	for (unsigned i = 0; i < _highest; i++) {
 		buffers[i] = _buffers[i] != nil ? [_buffers[i] hakiosBuffer] : NULL;
 		offsets[i] = _offsets[i];
@@ -12133,6 +12155,23 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	 * buffer then ends in error with that sentence, and it is printed here as well. The arrays go up to their
 	 * watermarks: an entry past what the kernel declares is ignored there, as Metal ignores it. */
 	hakios_metal_cb_set_threadgroup_length(cb, (unsigned)_threadgroupLength);
+	hakios_metal_cb_set_imageblock(cb, (unsigned)_imageblockWidth, (unsigned)_imageblockHeight);
+	/* a copy of a surface's rows (-hakiosShadow:) the kernel stores into goes back into the surface when the command buffer
+	 * completes: the kernel's own declaration says which textures it writes, not the usage the client gave them (a copy only
+	 * read has no handler, and no diff of the whole surface on the CPU) */
+	for (unsigned i = 0; i < _highestTexture; i++) {
+		if (_textures[i] == nil || ![_textures[i] hakiosIsShadow] || hakios_metal_kernel_texture_written([_pipeline hakiosKernel], i) == 0) {
+			continue;
+		}
+		HakiosMetalTexture *written = [_textures[i] retain];
+
+		[written hakiosKernelWritesShadow];
+		[_commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+			(void)cb;
+			[written hakiosWriteBackShadow];
+			[written release];
+		}];
+	}
 	if (args != nil && ![args respondsToSelector:@selector(hakiosBuffer)]) {
 		hm_print("refused: an indirect dispatch whose argument buffer is not this device's; the command buffer is failed\n");
 		hakios_metal_cb_refuse(cb, "an indirect dispatch's argument buffer from another device");
