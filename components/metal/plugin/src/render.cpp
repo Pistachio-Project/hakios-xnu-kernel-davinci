@@ -598,7 +598,14 @@ bool clearWords(const FormatInfo& f, const double colour[4], ClearWords* out, st
     // (11- and 10-bit float channels through 16-bit float too: turnip's format_to_ifmt picks by the red channel's size)
     case FMT6_16_FLOAT: case FMT6_16_16_FLOAT: case FMT6_16_16_16_16_FLOAT: case FMT6_11_11_10_FLOAT: case FMT6_10_10_10_2_UNORM:
         out->ifmt = R2D_FLOAT16;
-        for (uint32_t i = 0; i < channels; i++) out->value[i] = halfOf(float(colour[i]));
+        for (uint32_t i = 0; i < channels; i++) {
+            // BGR10_XR stored as RGB10A2Unorm (xr10=1) holds 0..1: an extended-range clear colour is cut to it here rather than
+            // left to the 2D engine's convert, so what the words carry is what lands. Only that alias: a real RGB10A2Unorm
+            // target (and BGR10_XR with xr10 off, RGBA16Float) keeps its words as they were. NaN clamps to 0.
+            float c = float(colour[i]);
+            if (f.format == PixelFormat::kBGR10_XR && f.fmt6 == FMT6_10_10_10_2_UNORM) c = !(c > 0.0f) ? 0.0f : (c > 1.0f ? 1.0f : c);
+            out->value[i] = halfOf(c);
+        }
         return true;
     case FMT6_32_FLOAT: case FMT6_32_32_FLOAT: case FMT6_32_32_32_32_FLOAT:
         out->ifmt = R2D_FLOAT32;

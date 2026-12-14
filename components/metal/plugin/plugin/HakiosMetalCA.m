@@ -4171,6 +4171,21 @@ hm_boot_arg_uint(const char *name)
 	return (unsigned)strtoul(at + strlen(name), NULL, 0);
 }
 
+/* NAME's number when it starts the boot line or follows a space (so "xr10=" does not match "myxr10="); the first such one wins, 0 when absent */
+static unsigned
+hm_boot_arg_uint_word(const char *name)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	const char *at;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) return 0;
+	for (at = strstr(args, name); at != NULL; at = strstr(at + 1, name)) {
+		if (at == args || at[-1] == ' ') return (unsigned)strtoul(at + strlen(name), NULL, 0);
+	}
+	return 0;
+}
+
 /*
  * Whether DIR may hold this process's compiled stages: made 0700 when missing, and taken only when it is a directory
  * (not a link) of this process's user. The stages in it are machine code the GPU runs in the window server and loaded
@@ -4490,6 +4505,15 @@ hm_own_cache_dir(const char *dir)
 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
 	 * The chip id is asked of the kernel (hakios-metal reads it off the GPU's parameters), not written down. */
 	_name = [[NSString alloc] initWithFormat:@"Adreno (hakios-metal, chip %#llx)", (unsigned long long)hakios_metal_gpu_id(_gpu)];
+	{
+		/* boot-arg xr10=1 (short: the boot line is full; off by default): 554 and 550 stored in 4 bytes a pixel, see texture.cpp kXr10Rows.
+		 * The texture still reports the pixelFormat asked: hakios_metal_texture_format is the asked format, only the storage changes. */
+		const unsigned xr10 = hm_boot_arg_uint_word("xr10=");
+
+		hakios_metal_set_xr10(xr10 == 1);   /* latched by the first device: a later one cannot flip the formats of textures that exist */
+		if (xr10 == 1) hm_print("xr10=1: BGR10_XR as RGB10A2Unorm, RGB10A8_2P_XR10 as RGBA8Unorm (values clamp to 0..1)\n");
+		else if (xr10 != 0) hm_print("xr10=%u ignored (only xr10=1 enables it)\n", xr10);
+	}
 	if (hm_window_server() && hm_prewarm_gpu == NULL && (hm_prewarm_mb = hm_boot_arg_uint("metal_prewarm=")) != 0) {
 		char mb[16];
 

@@ -206,6 +206,18 @@ inline uint32_t blocksAcross(const FormatInfo& f, uint32_t width) { return (widt
 inline uint32_t blocksDown(const FormatInfo& f, uint32_t height) { return (height + f.blockH - 1) / f.blockH; }
 // nullptr when the format is not served
 const FormatInfo* formatInfo(PixelFormat format);
+// boot-arg xr10=1 (process-wide, set once at device creation, default off): 554 stored as RGB10A2Unorm and 550 as RGBA8Unorm,
+// 4 bytes a pixel, in place of RGBA16Float's 8 (texture.cpp, kXr10Rows, says what that costs). Set it before any texture of
+// those formats exists: a texture keeps the row it was made with. The first call latches the mode for the process; a later
+// call with another value is ignored (returns false, counted by xr10IgnoredSets). A texture over an IOSurface always has the
+// unaliased row (formatInfoUnaliased).
+bool setXr10(bool on);
+unsigned xr10IgnoredSets();
+void resetXr10ForTest();   // tests only: unlatch and switch off
+const FormatInfo* formatInfoUnaliased(PixelFormat format);   // the RGBA16Float rows, xr10 or not
+bool xr10On();
+// whether FORMAT is stored narrower than its alias today because xr10 is on
+bool xr10Alias(PixelFormat format);
 
 // the layout rule in one place, for the tests and for the plug-in's bufferBytesPerRow
 uint64_t texturePitch(const FormatInfo& format, uint32_t width);                    // align(width * cpp, 64 * cpp)

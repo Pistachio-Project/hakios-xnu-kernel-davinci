@@ -589,6 +589,8 @@ void hakios_metal_cb_set_gmem_tile_wfi(hakios_metal_cb *cb, int on);
 /* metal_overlap=N: closed passes given to the GPU as the buffer is encoded, N draws a slice (0: all at commit) */
 /* metal_glass_lod / metal_glass_nearmip: the blur and glass programs' samplers read LOD_QUARTERS/4 mip levels coarser, with a nearest mip filter */
 void hakios_metal_set_glass(int lod_quarters, int near_mip);
+/* boot-arg xr10=1 (default 0), once at device creation: BGR10_XR (554) stored as RGB10A2Unorm and RGB10A8_2P_XR10 (550) as RGBA8Unorm, 4 bytes a pixel instead of RGBA16Float's 8; values outside 0..1 clamp */
+void hakios_metal_set_xr10(int on);
 void hakios_metal_cb_set_overlap(hakios_metal_cb *cb, int draws);
 /* attachments a GMEM pass only clears are left out of the tiles and cleared by the 2D engine (boot-arg metal_gmem_clear2d=1) */
 void hakios_metal_cb_set_gmem_clear2d(hakios_metal_cb *cb, int on);

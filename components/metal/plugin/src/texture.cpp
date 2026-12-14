@@ -1,6 +1,7 @@
 #include "hakios-metal/texture.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <vector>
 #include <mutex>
@@ -191,7 +192,68 @@ uint32_t lodFixed(float lod) {
 
 }  // namespace
 
+// Boot-arg xr10=1 (default 0: the RGBA16Float rows above, exactly): the two Apple wide-colour formats whose real size is
+// 4 bytes a pixel or less are stored in 4 bytes, to halve the memory traffic of a blit or a draw into them.
+//  - BGR10_XR (554), no alpha: RGB10A2Unorm, alpha not read (hasAlpha false: SWIZ_W reads ONE). It is unorm, so the extended
+//    range (values below 0 or above 1) is CLAMPED to 0..1 on a write, by the RB or the 2D engine's float-to-unorm convert;
+//    ten bits of 0..1 are what the 10 bits of Apple's XR spend on the 0..1 part, plus its range outside it, which is lost.
+//  - RGB10A8_2P_XR10 (550), alpha: RGBA8Unorm in one plane. RGB10A2 would cut alpha to 2 bits (a soft shadow or a blur's
+//    edge bands visibly); RGBA8Unorm keeps 8-bit alpha and pays two bits of colour (8 bits instead of 10: banding in a slow
+//    gradient) and the same clamp to 0..1. Apple's 550 is 5 bytes; 4 is the nearest single-plane size.
+//  - BGRA10_XR (552) stays RGBA16Float: Apple's own is 8 bytes, and no 4-byte format has alpha and range.
+// Only the storage changes: .format stays the asked one, so Texture::format() and the plug-in's pixelFormat report it.
+// The bytes a client puts in (replace) or reads out (getBytes) are not Apple's packing in either mode; nothing reads them.
+constexpr FormatInfo kXr10Rows[] = {
+    {PixelFormat::kRGB10A8_2P_XR10, FMT6_8_8_8_8_UNORM, 4, WZYX, true, false, kElemFloat, "RGB10A8_2P_XR10 (as RGBA8Unorm)"},
+    {PixelFormat::kBGR10_XR, FMT6_10_10_10_2_UNORM, 4, WZYX, false, false, kElemFloat, "BGR10_XR (as RGB10A2Unorm)", false, false, false, 1, 1,
+     FMT6_10_10_10_2_UNORM_DEST},
+};
+std::atomic<int> gXr10{0};
+std::atomic<int> gXr10Latched{0};
+std::atomic<unsigned> gXr10Ignored{0};
+
+// The first call fixes the mode for the process (a texture keeps its row, and view()/xr10Alias() read the mode live, so a flip
+// later would split the two); a later call with another value is ignored and counted.
+bool setXr10(bool on) {
+    int expected = 0;
+    if (gXr10Latched.compare_exchange_strong(expected, 1)) {
+        gXr10.store(on ? 1 : 0, std::memory_order_relaxed);
+        return true;
+    }
+    if ((gXr10.load(std::memory_order_relaxed) != 0) == on) return true;
+    gXr10Ignored.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+unsigned xr10IgnoredSets() { return gXr10Ignored.load(std::memory_order_relaxed); }
+void resetXr10ForTest() {
+    gXr10.store(0, std::memory_order_relaxed);
+    gXr10Ignored.store(0, std::memory_order_relaxed);
+    gXr10Latched.store(0, std::memory_order_relaxed);
+}
+bool xr10On() { return gXr10.load(std::memory_order_relaxed) != 0; }
+bool xr10Alias(PixelFormat format) {
+    if (!xr10On()) return false;
+    for (const FormatInfo& f : kXr10Rows) {
+        if (f.format == format) return true;
+    }
+    return false;
+}
+// whether INFO is one of the narrow rows (whatever the switch says now)
+static bool isXr10Row(const FormatInfo* info) { return info >= std::begin(kXr10Rows) && info < std::end(kXr10Rows); }
+
+const FormatInfo* formatInfoUnaliased(PixelFormat format) {
+    for (const FormatInfo& f : kFormats) {
+        if (f.format == format) return &f;
+    }
+    return nullptr;
+}
+
 const FormatInfo* formatInfo(PixelFormat format) {
+    if (xr10On()) {
+        for (const FormatInfo& f : kXr10Rows) {
+            if (f.format == format) return &f;
+        }
+    }
     for (const FormatInfo& f : kFormats) {
         if (f.format == format) return &f;
     }
@@ -977,7 +1039,9 @@ bool Texture::isShaped(const KernelTexture& t) const {
 }
 
 std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, const TextureDesc& desc, std::string* why, const SurfacePlane* chroma) {
-    const FormatInfo* info = formatInfo(desc.format);
+    // a surface's bytes are CoreAnimation's or CoreVideo's, in their FourCC layout: 554 and 550 over one keep the RGBA16Float
+    // row they had before xr10, whatever the switch says (only textures this library allocates are stored narrower)
+    const FormatInfo* info = formatInfoUnaliased(desc.format);
     if (info == nullptr || desc.type != TextureType::k2D) {
         refuse(why, "a texture over IOSurface " + n(surfaceId) + " of type " + n(uint32_t(desc.type)) + " and pixel format " + n(uint32_t(desc.format)) +
                         ": a 2D texture of one of the served colour formats is what a surface takes");
@@ -1198,6 +1262,11 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
     }
     // another format reads the same bytes otherwise: the same size a pixel and a plain colour layout on both sides, as
     // Metal's own rule for views has it (a depth or two-plane layout is not rows of pixels a second format could name)
+    // (a stored-narrower xr10 alias is not the bits of any other format: no reinterpreting view either way)
+    if (info != nullptr && format != p.format() && (isXr10Row(info) || isXr10Row(p.info_))) {
+        refuse(why, asked + ": a texture stored under xr10=1 (" + p.info().name + ") has no view in another format");
+        return nullptr;
+    }
     if (info == nullptr || (format != p.format() && (info->depth || info->twoPlane || info->blockW > 1 || p.info().depth || p.info().twoPlane ||
                                                       p.info().blockW > 1 || info->bytesPerPixel != p.info().bytesPerPixel))) {
         refuse(why, asked + ": a view reads the texture's own format, or another uncompressed colour format of as many bytes a pixel");

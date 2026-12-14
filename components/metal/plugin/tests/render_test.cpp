@@ -2569,6 +2569,168 @@ TEST(a_clear_packs_the_colour_as_each_format_holds_it) {
     }
 }
 
+// xr10 is process-wide and latched: every test that sets it holds this, so a failing CHECK cannot leak the mode into the next test
+struct Xr10Scope {
+    explicit Xr10Scope(bool on) { resetXr10ForTest(); setXr10(on); }
+    ~Xr10Scope() { resetXr10ForTest(); }
+};
+
+// xr10=1: BGR10_XR (554) and RGB10A8_2P_XR10 (550) stored in 4 bytes a pixel; off, the RGBA16Float rows of today
+TEST(xr10_default_keeps_the_rgba16float_rows_and_the_switch_gives_four_byte_ones) {
+    using namespace a6xx;
+    CHECK(!xr10On());
+    const PixelFormat xr[3] = {PixelFormat::kRGB10A8_2P_XR10, PixelFormat::kBGRA10_XR, PixelFormat::kBGR10_XR};
+    // (a) default: all three are RGBA16Float, 8 bytes, WZYX; only 554 has no alpha
+    for (PixelFormat p : xr) {
+        const FormatInfo* f = formatInfo(p);
+        CHECK(f != nullptr && f->fmt6 == FMT6_16_16_16_16_FLOAT && f->bytesPerPixel == 8 && f->swap == WZYX && f->rbFmt == FMT6_NONE);
+        CHECK(f != nullptr && f->hasAlpha == (p != PixelFormat::kBGR10_XR));
+    }
+    // (b) on
+    Xr10Scope on(true);
+    const FormatInfo* f550 = formatInfo(PixelFormat::kRGB10A8_2P_XR10);
+    const FormatInfo* f552 = formatInfo(PixelFormat::kBGRA10_XR);
+    const FormatInfo* f554 = formatInfo(PixelFormat::kBGR10_XR);
+    CHECK(f550 != nullptr && f550->fmt6 == FMT6_8_8_8_8_UNORM && f550->bytesPerPixel == 4 && f550->hasAlpha && f550->rbFmt == FMT6_NONE &&
+          f550->element == kElemFloat && f550->format == PixelFormat::kRGB10A8_2P_XR10 && !f550->twoPlane);
+    CHECK(f552 != nullptr && f552->fmt6 == FMT6_16_16_16_16_FLOAT && f552->bytesPerPixel == 8 && f552->hasAlpha);
+    CHECK(f554 != nullptr && f554->fmt6 == FMT6_10_10_10_2_UNORM && f554->bytesPerPixel == 4 && !f554->hasAlpha &&
+          f554->rbFmt == FMT6_10_10_10_2_UNORM_DEST && f554->element == kElemFloat && f554->format == PixelFormat::kBGR10_XR);
+    CHECK(formatInfo(PixelFormat::kRGBA16Float)->bytesPerPixel == 8 && formatInfo(PixelFormat::kRGB10A2Unorm)->bytesPerPixel == 4);
+    // the allocation: half the bytes of the 8-byte alias (256x256: 1 MiB against 512 KiB)
+    CHECK_EQ(textureBytes(*f554, 256, 256), 262144u);
+    CHECK_EQ(textureBytes(*f552, 256, 256), 524288u);
+    CHECK_EQ(texturePitch(*f554, 100), 512u);
+    {
+        Rig r;
+        auto t = target(r, 256, 256, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGR10_XR);
+        CHECK(t != nullptr && t->buffer()->length() == 262144u && t->bytesPerRow() == 1024u);
+        // (c) the client's format comes back, not the storage's
+        CHECK(t->format() == PixelFormat::kBGR10_XR);
+        auto t0 = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGB10A8_2P_XR10);
+        CHECK(t0 != nullptr && t0->format() == PixelFormat::kRGB10A8_2P_XR10 && t0->info().bytesPerPixel == 4);
+        // no reinterpreting view of the narrower storage, and no surface for it
+        std::string why;
+        CHECK(Texture::view(t, PixelFormat::kRGB10A2Unorm, TextureType::k2D, 0, 1, 0, 1, &why) == nullptr);
+        CHECK(Texture::view(t, PixelFormat::kBGR10_XR, TextureType::k2D, 0, 1, 0, 1, &why) != nullptr);
+    }
+    // latched: a later device asking for the other value changes nothing (and is counted); asking for the same value is fine
+    CHECK(!setXr10(false));
+    CHECK(xr10On() && xr10IgnoredSets() == 1u && formatInfo(PixelFormat::kBGR10_XR)->bytesPerPixel == 4);
+    CHECK(setXr10(true));
+    CHECK_EQ(xr10IgnoredSets(), 1u);
+    // the unaliased lookup is the old row whatever the switch says
+    CHECK(formatInfoUnaliased(PixelFormat::kBGR10_XR)->bytesPerPixel == 8 && formatInfoUnaliased(PixelFormat::kRGB10A8_2P_XR10)->bytesPerPixel == 8);
+}
+
+// the default's whole point: nothing under xr10 off is different, so an unclamped clear into a real RGB10A2Unorm is the old words
+TEST(xr10_off_leaves_clear_words_and_surfaces_as_they_were) {
+    using namespace a6xx;
+    Xr10Scope off(false);
+    CHECK(!xr10On());
+    for (PixelFormat p : {PixelFormat::kRGB10A2Unorm, PixelFormat::kBGR10A2Unorm, PixelFormat::kRGB10A8_2P_XR10, PixelFormat::kBGRA10_XR, PixelFormat::kBGR10_XR}) {
+        Rig r;
+        auto t = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, p);
+        CHECK(t != nullptr);
+        if (t == nullptr) continue;
+        Encoded e(r, flatProgram(), clearPass(t.get(), 1.5, -0.5, 0.5, 2.0), wholeDraw());
+        CHECK(e.ok);
+        // the colour as it was handed over, half-float words unclamped (1.5 = 0x3e00, -0.5 = 0xb800)
+        if (p == PixelFormat::kRGB10A2Unorm || p == PixelFormat::kBGR10A2Unorm || p == PixelFormat::kRGB10A8_2P_XR10 || p == PixelFormat::kBGRA10_XR ||
+            p == PixelFormat::kBGR10_XR) {
+            const uint32_t w0 = e.reg(REG_A6XX_RB_2D_SRC_SOLID_C0);
+            CHECK(w0 == 0x3e00u);
+            CHECK_EQ(e.reg(REG_A6XX_RB_2D_SRC_SOLID_C0 + 1), 0xb800u);
+        }
+    }
+}
+
+// a texture over an IOSurface keeps the RGBA16Float row under xr10=1: an 8-byte 'RGhA' surface is what CoreAnimation hands out
+TEST(xr10_on_still_wraps_an_rgha_surface_as_rgba16float) {
+    Xr10Scope on(true);
+    for (PixelFormat p : {PixelFormat::kBGR10_XR, PixelFormat::kRGB10A8_2P_XR10, PixelFormat::kBGRA10_XR}) {
+        Rig r;
+        const uint32_t kRGhA = 0x52476841u;
+        r.fake->addSurface(9, 64, 64, 512, kRGhA);
+        TextureDesc d;
+        d.format = p;
+        d.width = d.height = 64;
+        d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        std::string why;
+        auto t = Texture::wrapSurface(*r.gpu, 9, d, &why);
+        CHECK(t != nullptr);
+        if (t == nullptr) { std::printf("       %s\n", why.c_str()); continue; }
+        CHECK(t->format() == p && t->info().bytesPerPixel == 8 && t->info().fmt6 == a6xx::FMT6_16_16_16_16_FLOAT);
+        CHECK(t->info().hasAlpha == (p != PixelFormat::kBGR10_XR));
+        // the same format's view of it is the whole of it again; an RGBA16Float view is the same bytes
+        CHECK(Texture::view(t, p, TextureType::k2D, 0, 1, 0, 1, &why) != nullptr);
+        CHECK(Texture::view(t, PixelFormat::kRGBA16Float, TextureType::k2D, 0, 1, 0, 1, &why) != nullptr);
+    }
+    // a 4-byte 'BGRA' surface is not 554's (8 bytes a pixel) now either
+    Rig r;
+    r.fake->addSurface(10, 64, 64, 256, 0x42475241u);
+    TextureDesc d;
+    d.format = PixelFormat::kBGR10_XR;
+    d.width = d.height = 64;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    std::string why;
+    CHECK(Texture::wrapSurface(*r.gpu, 10, d, &why) == nullptr);
+}
+
+// (d) a clear into each, through the 2D engine: the fill is four bytes a pixel, the stream is accepted whole, and an extended
+// range colour is cut to 0..1 in the words for 554 (RGB10A2 holds no more)
+TEST(xr10_clear_fills_four_byte_pixels_and_clamps_the_extended_range) {
+    using namespace a6xx;
+    Xr10Scope on(true);
+    for (PixelFormat p : {PixelFormat::kBGR10_XR, PixelFormat::kRGB10A8_2P_XR10}) {
+        Rig r;
+        auto t = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, p);
+        seed(*t);
+        auto cb = clearOnce(r, clearPass(t.get(), 1.5, -0.5, 0.5, 1.0));
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().fills, 1u);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        // the fake fills the pixel's bytes from the solid words (it does not pack 10_10_10_2: a half in each of the first two
+        // words, for 554); what it shows is the size: every one of the 64 x 64 pixels is four bytes, at the 4-byte pitch (256
+        // bytes a row, no padding), none left as the 0xa5 canary, all alike
+        CHECK_EQ(t->bytesPerRow(), 256u);
+        auto* b = static_cast<const uint8_t*>(t->contents());
+        uint32_t first;
+        memcpy(&first, b, 4);
+        CHECK(first != 0xa5a5a5a5u);
+        uint32_t differing = 0;
+        for (uint32_t y = 0; y < 64; y++) {
+            for (uint32_t x = 0; x < 64; x++) {
+                uint32_t px;
+                memcpy(&px, b + y * t->bytesPerRow() + 4 * x, 4);
+                differing += px != first;
+            }
+        }
+        CHECK_EQ(differing, 0u);
+        CHECK_EQ(t->buffer()->length(), uint64_t(256) * 64);   // the whole allocation is those pixels: nothing 8 bytes wide
+        // 554's four bytes are the clamped words: 1.5 -> half 1.0 (0x3c00), -0.5 -> 0, little-endian
+        if (p == PixelFormat::kBGR10_XR) CHECK_EQ(first, 0x00003c00u);
+    }
+    {
+        Rig r;
+        auto t = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGR10_XR);
+        Encoded e(r, flatProgram(), clearPass(t.get(), 1.5, -0.5, 0.5, 2.0), wholeDraw());
+        CHECK(e.ok);
+        CHECK_EQ(e.reg(REG_A6XX_RB_2D_DST_INFO) & 0xffu, uint32_t(FMT6_10_10_10_2_UNORM_DEST));
+        CHECK_EQ(e.reg(REG_A6XX_RB_2D_SRC_SOLID_C0), 0x3c00u);       // 1.5 cut to 1.0
+        CHECK_EQ(e.reg(REG_A6XX_RB_2D_SRC_SOLID_C0 + 1), 0u);        // -0.5 cut to 0
+        CHECK_EQ(e.reg(REG_A6XX_RB_2D_SRC_SOLID_C0 + 2), 0x3800u);   // 0.5
+        CHECK_EQ(e.reg(REG_A6XX_RB_2D_DST_PITCH), 4u);               // 256 bytes (64 x 4) in units of 64
+    }
+    {
+        // NaN never reaches the clamp: a non-finite clear colour is refused first (the clamp's own !(c > 0) form is a second guard)
+        Rig r;
+        auto t = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGR10_XR);
+        Encoded e(r, flatProgram(), clearPass(t.get(), std::nan(""), 0.5, 0.5, 1.0), wholeDraw());
+        CHECK(!e.ok);
+    }
+}
+
 TEST(a_clear_without_a_draw_is_a_pass_of_its_own) {
     using namespace a6xx;
     Rig r;
@@ -3182,6 +3344,35 @@ TEST(a_draw_samples_a_texture_through_the_fs_prefetch) {
 }
 
 // --- textures in the vertex stage: the VS_TEX tables ----------------------------------------------------------------------
+
+// a draw that samples a 554 texture reads W as ONE (no alpha stored): the descriptor the draw put in its table says so
+TEST(xr10_554_samples_alpha_as_one_in_a_draw) {
+    using namespace a6xx;
+    for (bool on : {false, true}) {
+        Xr10Scope scope(on);
+        Rig r;
+        auto t = target(r);
+        auto tex = target(r, 4, 4, kTextureUsageRead, PixelFormat::kBGR10_XR);
+        CHECK(tex != nullptr);
+        if (tex == nullptr) continue;
+        Sampler smp = nearestClamp();
+        RenderPass pass;
+        pass.color0 = t.get();
+        Bindings fsb;
+        fsb.textures = {tex.get()};
+        fsb.samplers = {&smp};
+        Encoded e(r, texProgram(), pass, wholeDraw(6), render::Options{}, Bindings{}, fsb);
+        CHECK(e.ok);
+        const TexConst want = tex->sampledDescriptor();
+        CHECK(memcmp(e.tableWords() + render::kTableFsAt / 4, want.dword, sizeof want.dword) == 0);
+        const uint32_t d0 = e.tableWords()[render::kTableFsAt / 4];
+        CHECK_EQ((d0 & A6XX_TEX_CONST_0_SWIZ_W__MASK) >> A6XX_TEX_CONST_0_SWIZ_W__SHIFT, uint32_t(A6XX_TEX_ONE));
+        CHECK_EQ((d0 & A6XX_TEX_CONST_0_FMT__MASK) >> A6XX_TEX_CONST_0_FMT__SHIFT, uint32_t(on ? FMT6_10_10_10_2_UNORM : FMT6_16_16_16_16_FLOAT));
+        auto cb = drawOnce(r, texProgram(), pass, wholeDraw(6), render::Options{}, Bindings{}, fsb);
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
 
 TEST(a_draw_samples_a_texture_in_the_vertex_stage) {
     using namespace a6xx;
