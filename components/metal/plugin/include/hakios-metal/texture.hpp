@@ -74,6 +74,12 @@ enum class PixelFormat : uint32_t {
     kBGRA8UnormSrgb = 81,
     kRG32Float = 105,
     kRGBA16Float = 115,
+    // Metal's private 550, MTLPixelFormatRGB10A8_2P_XR10: two planes (a 10-bit extended-range RGB one and an 8-bit alpha
+    // one) that CoreAnimation backs its wide-colour layers and blits with from Apple4 up (metal_profile=5..7; backboardd
+    // aborted on it at 7, davinci 2026-12-14). Nothing here reads its bytes (only a fragment function, in float, writes
+    // and samples it), so it is stored as the RGBA16Float it is read and written as: extended range is just a value
+    // outside 0..1 in a float, and the pixels cost 8 bytes where Apple's cost 5.
+    kRGB10A8_2P_XR10 = 550,
     kRG11B10Float = 92,
     kRGB10A2Unorm = 90,    // red in the low 10 bits, alpha in the top 2 (Gallium's R10G10B10A2_UNORM)
     kBGR10A2Unorm = 94,    // blue in the low 10 bits (B10G10R10A2_UNORM): the same layout, the swap WXYZ    // three unsigned floats packed in 32 bits, red in the low 11 (Gallium's R11G11B10_FLOAT): an HDR target
