@@ -4545,7 +4545,22 @@ hm_own_cache_dir(const char *dir)
  * Apple1, Apple2 and Common1 (measured: the line at the first queue), the least that MPS takes; the render test passes
  * as with 0, and SpringBoard then finishes its startup and stays up (logs/203759-run.log). What Apple2 promises beyond
  * Apple1 that is not served -- ASTC, say -- is refused where it is asked for, by name, as everything else is. */
-- (NSUInteger)featureProfile { return 1; }
+- (NSUInteger)featureProfile
+{
+	/* EXPERIMENT (davinci 2026-12-14): the iOS 27 hero wallpaper's CelosiaRenderer asks the device about its families,
+	 * argument buffers, sparse tiers and ray tracing, and never builds its scene on profile 1 (only CoreAnimation's
+	 * own pipelines were ever linked). Profile 5 is the first that claims Apple4; asked of that one process only,
+	 * since MPS and the rest are measured on 1. */
+	static int mercury = -1;
+
+	if (mercury < 0) {
+		unsigned n = hm_boot_arg_uint("metal_mercury_profile=");	/* default 5; 1 turns it off */
+		unsigned all = hm_boot_arg_uint("metal_profile=");		/* every process; absent: 1, Mercury's own 5 */
+
+		mercury = all ? (int)all : strcmp(getprogname(), "MercuryPosterExtension") == 0 ? (n ? (int)n : 5) : 1;
+	}
+	return (NSUInteger)mercury;
+}
 
 /* Not measured: nothing has asked the kernel what one allocation may be. It only has to be non-zero for initLimits
  * to accept it; a buffer longer than the kernel gives is refused at -newBufferWithLength:options:, with the reason. */
@@ -4559,6 +4574,13 @@ hm_own_cache_dir(const char *dir)
  * nothing (davinci 2026-12-14). -supportsTextureSampleCount: is _MTLDevice's tail call into this one.
  */
 - (BOOL)supportsSampleCount:(NSUInteger)count { return count == 1; }
+
+/* Tile shaders are Apple4's (an imageblock read in a fragment function, a kernel run over the tile): the families a
+ * higher profile claims make Apple's own -supportsTileShaders answer YES, CoreAnimation then builds its four tile-shader
+ * pipelines at start-up, the compiler here refuses an imageblock (air_to_nir.c, "interface: an imageblock input") and
+ * backboardd aborts with "Metal failed to build render pipeline with tile shader" (davinci 2026-12-14, metal_profile=7).
+ * Until the driver breaks a pass at the tile and runs the work as a kernel, the answer is NO whatever the family says. */
+- (BOOL)supportsTileShaders { return NO; }
 
 /* No render target here is rotated: the RB writes rows as they lie, and a turned framebuffer is drawn upright and laid
  * in by the 2D engine (-newTextureWithDescriptor:iosurface:plane:). backboardd does not ask this before it makes one --
@@ -5078,8 +5100,15 @@ hm_function_constants_declared(id function, hakios_metal_constant *out, unsigned
 	return n;
 }
 
+static void hm_name_format(unsigned format);
+
 - (id)hakiosRefuse:(NSError **)error what:(const char *)what why:(NSString *)why
 {
+	unsigned format = 0;
+	const char *at = strstr([why UTF8String], "pixel format ");
+
+	if (at != NULL && sscanf(at, "pixel format %u", &format) == 1 && format != 0)
+		hm_name_format(format);
 	hm_print("refused: %s: %s\n", what, [why UTF8String]);
 	if (error != NULL) {
 		*error = [NSError errorWithDomain:@"HakiosMetal" code:1 userInfo:@{ NSLocalizedDescriptionKey: why }];
@@ -6314,11 +6343,35 @@ hm_next_resource_id(void)
 	return __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);
 }
 
+/* a format this device does not serve is named by Metal's own table, once each: the hero wallpaper asked for 550, a
+ * number no header of the SDK in use has */
+static void
+hm_name_format(unsigned format)
+{
+	static unsigned named[16];
+	static unsigned named_count;
+	const char *(*get_name)(NSUInteger);
+
+	for (unsigned i = 0; i < named_count; i++)
+		if (named[i] == format)
+			return;
+	if (named_count >= 16)
+		return;
+	named[named_count++] = format;
+	get_name = (const char *(*)(NSUInteger))dlsym(RTLD_DEFAULT, "MTLPixelFormatGetName");
+	hm_print("pixel format %u is %s\n", format, get_name != NULL ? get_name(format) : "(no MTLPixelFormatGetName)");
+}
+
 /* the nil this device returns for a texture it cannot make, with the sentence that says why: Metal validates nothing before
  * this call (the base class has no -newTextureWithDescriptor: at all), so this line is the only account of the refusal */
 static id
 hm_refuse_texture(NSString *why)
 {
+	unsigned format = 0;
+	const char *at = strstr([why UTF8String], "pixel format ");
+
+	if (at != NULL && sscanf(at, "pixel format %u", &format) == 1 && format != 0)
+		hm_name_format(format);
 	hm_print("refused: a texture: %s\n", [why UTF8String]);
 	return nil;
 }
@@ -7144,6 +7197,7 @@ hm_refuse_sampler(NSString *why)
 	if (hakios_metal_texture_plan_bytes((unsigned)type, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
 					    (unsigned)[descriptor height], layers, (unsigned)[descriptor mipmapLevelCount],
 					    (unsigned)[descriptor sampleCount], (unsigned)usage, &bytes) != 0) {
+		hm_name_format((unsigned)descriptor.pixelFormat);
 		hm_print("refused: -heapTextureSizeAndAlignWithDescriptor: of %lux%lu, pixel format %lu, type %lu: %s; it answers 0 bytes\n",
 			 (unsigned long)[descriptor width], (unsigned long)[descriptor height], (unsigned long)[descriptor pixelFormat],
 			 (unsigned long)type, hakios_metal_error());
