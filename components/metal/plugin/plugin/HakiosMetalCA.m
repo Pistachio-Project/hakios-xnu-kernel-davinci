@@ -10183,6 +10183,13 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				if (hn != 0) hm_print("fps: ... completion handlers: %llu buffers, fence to handlers done avg %.2f ms, max %.2f ms\n", hn,
 						      (double)htotal / hn / 1e6, (double)hmax / 1e6);
 			}
+			{
+				unsigned long long twinIn, twinBack, twinBytes;
+
+				hakios_metal_twin_report(&twinIn, &twinBack, &twinBytes);
+				if (twinIn + twinBack != 0) hm_print("fps: ... twin copies %llu in / %llu back, %.1f MB (compute on compressed textures, in this window)\n",
+								     twinIn, twinBack, twinBytes / 1048576.0);
+			}
 			if (hm_async_free) {
 				unsigned long long closes, bytes, qmax, inl;
 

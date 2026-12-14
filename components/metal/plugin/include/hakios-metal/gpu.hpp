@@ -160,6 +160,9 @@ extern std::atomic<void (*)(const char*)> gPrewarmLog;
 // thread of the Gpu's, not by the thread that dropped them. The tally since the last call, any thread, counters only:
 // closes done there, their bytes, the most Bos waiting at once, and the ones done inline (queue full by bytes, memory short)
 extern std::atomic<uint64_t> gAsyncFreeCloses, gAsyncFreeBytes, gAsyncFreeQueueMax, gAsyncFreeInline, gAsyncFreeDeferred, gAsyncFreePendingMaxBytes;
+// compute dispatches on a compressed texture's linear twin (compute.cpp): copies of the compressed texture into the twin, copies of
+// a written twin back, and the bytes of both (width * height * bytes per pixel each); counters only, any thread
+extern std::atomic<uint64_t> gTwinCopiesIn, gTwinCopiesBack, gTwinBytes;
 void prewarmLog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 // the (size, flags) of memory the texture cache had to make afresh, as many at once as a 5 s window saw at most, kept in a file
 // (DIR/prewarm-sizes.txt) so that the next boot can make them ahead: what the first open of Control Center needed. The file is

@@ -180,6 +180,7 @@ void Gpu::release(Bo& bo) {
 }
 
 std::atomic<uint64_t> gAsyncFreeCloses{0}, gAsyncFreeBytes{0}, gAsyncFreeQueueMax{0}, gAsyncFreeInline{0};
+std::atomic<uint64_t> gTwinCopiesIn{0}, gTwinCopiesBack{0}, gTwinBytes{0};
 std::atomic<uint64_t> gAsyncFreeDeferred{0}, gAsyncFreePendingMaxBytes{0};   // (the texture-cache line: frees handed to the thread; the most bytes waiting at once)
 thread_local bool Gpu::freeWorker_ = false;
 

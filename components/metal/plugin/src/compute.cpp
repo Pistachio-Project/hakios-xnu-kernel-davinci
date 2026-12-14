@@ -9,6 +9,7 @@
 
 #include "hakios-metal/a6xx.hpp"
 #include "hakios-metal/command.hpp"
+#include "hakios-metal/gpu.hpp"
 #include "hakios-metal/texture.hpp"
 
 namespace hakios::metal {
@@ -791,6 +792,8 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
         if (!twinHandOff() || !blitInto(*t, 0, all, *twin, 0, all, false, render::Options{})) {
             return false;
         }
+        gTwinCopiesIn++;
+        gTwinBytes += uint64_t(t->width()) * t->height() * t->info().bytesPerPixel;
         keep(twin->buffer());
         resolved.textures[i] = twin.get();
         if (k.textures[i].write) twins.push_back({t, twin});
@@ -867,6 +870,8 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
         if (!twinHandOff() || !blitInto(*back.twin, 0, all, *back.compressed, 0, all, false, render::Options{})) {
             return false;
         }
+        gTwinCopiesBack++;
+        gTwinBytes += uint64_t(back.compressed->width()) * back.compressed->height() * back.compressed->info().bytesPerPixel;
     }
     return true;
 }

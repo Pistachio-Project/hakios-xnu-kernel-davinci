@@ -509,6 +509,13 @@ const Sampler* samplerById(uint64_t id) {
     return it != gSamplers.end() ? &it->second : nullptr;   // (an unordered_map's elements stay where they are)
 }
 
+size_t Texture::twinLimit() const {
+    const uint64_t bytes = std::max<uint64_t>(1, pitch_ * desc_.height * std::max<uint32_t>(1, desc_.depth));
+    size_t limit = kMinTwins;
+    while (limit < kMaxTwins && (limit + 1) * bytes <= kTwinBudget) limit++;
+    return limit;
+}
+
 std::shared_ptr<Texture> Texture::linearCopy(Gpu& gpu, std::shared_ptr<void>* lease, std::string* why) const {
     static std::mutex lock;
     std::lock_guard<std::mutex> guard(lock);
@@ -523,8 +530,9 @@ std::shared_ptr<Texture> Texture::linearCopy(Gpu& gpu, std::shared_ptr<void>* le
     for (const Twin& twin : twins_) {
         if (take(twin)) return twin.texture;
     }
-    if (twins_.size() >= kMaxTwins) {
-        refuse(why, "all " + n(kMaxTwins) + " linear twins of this " + n(desc_.width) + " x " + n(desc_.height) + " texture are in use by other command buffers");
+    const size_t limit = twinLimit();
+    if (twins_.size() >= limit) {
+        refuse(why, "all " + n(limit) + " linear twins of this " + n(desc_.width) + " x " + n(desc_.height) + " texture are in use by other command buffers");
         return nullptr;
     }
     TextureDesc d = desc_;

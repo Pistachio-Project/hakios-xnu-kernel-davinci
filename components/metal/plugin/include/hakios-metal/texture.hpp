@@ -426,7 +426,12 @@ public:
     // (CommandBuffer::dispatchAny). One command buffer owns a twin from this call until LEASE is let go (the buffer keeps
     // it until it completes, or is destroyed): a second buffer that asks meanwhile gets another twin of its own, made
     // when none is free, up to kMaxTwins of them; nullptr with *why when none can be had.
-    static constexpr size_t kMaxTwins = 3;
+    // The pool is a byte budget: at least kMinTwins, and more (up to kMaxTwins) while all the twins, the new one included,
+    // stay within kTwinBudget bytes of this texture's size: a small backdrop texture gets 8, a full-screen one 3.
+    static constexpr size_t kMinTwins = 3;
+    static constexpr size_t kMaxTwins = 8;
+    static constexpr uint64_t kTwinBudget = 16ull << 20;
+    size_t twinLimit() const;
     std::shared_ptr<Texture> linearCopy(Gpu& gpu, std::shared_ptr<void>* lease, std::string* why) const;
     // This texture's descriptor signature (format, width, height, usage), Gpu::ImageSignature's
     std::tuple<uint32_t, uint32_t, uint32_t, uint32_t> imageSignature() const {

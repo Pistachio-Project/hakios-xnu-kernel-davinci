@@ -529,6 +529,13 @@ void hakios_metal_async_free_deferred(unsigned long long* deferred, unsigned lon
     *max_pending_bytes = gAsyncFreePendingMaxBytes.exchange(0);
 }
 
+// the twin copies of compute dispatches on compressed textures since the last call: copies in, copies back, bytes of both. Counters only
+void hakios_metal_twin_report(unsigned long long* copies_in, unsigned long long* copies_back, unsigned long long* bytes) {
+    *copies_in = gTwinCopiesIn.exchange(0);
+    *copies_back = gTwinCopiesBack.exchange(0);
+    *bytes = gTwinBytes.exchange(0);
+}
+
 void hakios_metal_queue_prewarm(hakios_metal_queue* q) {
     if (q != nullptr) q->queue->requestPrewarm();
 }

@@ -1651,6 +1651,39 @@ uint64_t baseOf(const a6xx::TexConst& d) {
 }
 }  // namespace
 
+// The twin's cost is counted: each dispatch on a compressed texture copies it in (and back, if the kernel stores into it), each copy
+// w * h * 4 bytes here
+TEST(the_twin_copies_are_counted) {
+    Rig r;
+    auto c = writtenCompressedTarget(r);
+    if (c == nullptr) return;
+    const uint32_t groups[3] = {8, 4, 1}, local[3] = {8, 8, 1};
+    const uint64_t in0 = gTwinCopiesIn.load(), back0 = gTwinCopiesBack.load(), bytes0 = gTwinBytes.load();
+    Kernel fill = texFillLike();
+    fill.textures[0].element = kElemFloat;
+    for (int i = 0; i < 2; i++) {
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->dispatch(fill, groups, local, bind({}, {c.get()})));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+    }
+    CHECK_EQ(gTwinCopiesIn.load(), in0 + 2);
+    CHECK_EQ(gTwinCopiesBack.load(), back0 + 2);
+    CHECK_EQ(gTwinBytes.load(), bytes0 + 2 * 64 * 32 * 4 * 2);
+    // a kernel that only reads it as an image: one more copy in, none back
+    Kernel ro = fill;
+    ro.textures[0].write = false;
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->dispatch(ro, groups, local, bind({}, {c.get()})));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(gTwinCopiesIn.load(), in0 + 3);
+    CHECK_EQ(gTwinCopiesBack.load(), back0 + 2);
+    CHECK_EQ(gTwinBytes.load(), bytes0 + 5 * 64 * 32 * 4);
+}
+
 // The twin's two copies are each handed work in order: what was drawn or sampled is flushed and the texture caches invalidated
 // before the copy in; the kernel's own invalidate follows it; the kernel's stores are flushed, and the caches invalidated again,
 // before the copy back reads the twin; and the kernel's image descriptor names the twin's memory, not the compressed texture's.
@@ -1726,13 +1759,43 @@ TEST(a_twin_belongs_to_one_command_buffer_until_it_completes) {
     CHECK(a != nullptr && a->gpuAddress() == first);
     CHECK(b != nullptr && b->gpuAddress() == second);
     // the pool is bounded: past kMaxTwins asks that are all held, a dispatch is refused by name
-    auto third = c->linearCopy(*r.gpu, &l3, &why);
-    CHECK(third != nullptr);
+    std::vector<std::shared_ptr<void>> held;
+    std::vector<std::shared_ptr<Texture>> twins{a, b};
+    for (size_t i = 2; i < Texture::kMaxTwins; i++) {
+        held.emplace_back();
+        auto t = c->linearCopy(*r.gpu, &held.back(), &why);
+        CHECK(t != nullptr);
+        for (const auto& o : twins) CHECK(o != t);
+        twins.push_back(t);
+    }
+    CHECK_EQ(twins.size(), Texture::kMaxTwins);
     CHECK(c->linearCopy(*r.gpu, &l4, &why) == nullptr);
-    CHECK(has(why, "linear twins of this 64 x 32 texture are in use by other command buffers"));
-    CHECK(has(refused(r, fill, bind({}, {c.get()})), "no linear twin to load it through: all 3 linear twins"));
+    CHECK(has(why, "all 8 linear twins of this 64 x 32 texture are in use by other command buffers"));
+    CHECK(has(refused(r, fill, bind({}, {c.get()})), "no linear twin to load it through: all 8 linear twins"));
     l2.reset();   // one let go: it is the next one's
     CHECK(c->linearCopy(*r.gpu, &l4, &why) == b);
+}
+
+// A large texture's twin pool stays at kMinTwins: the byte budget lets only a small one grow
+TEST(a_large_texture_keeps_three_linear_twins) {
+    Rig r;
+    TextureDesc d;
+    d.format = PixelFormat::kRGBA8Unorm;
+    d.width = 2048;
+    d.height = 2048;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    d.compressed = true;
+    std::string why;
+    auto c = Texture::make(*r.gpu, d, &why);
+    if (c == nullptr) {
+        if (why.find("this build has none") != std::string::npos) std::printf("       (no Mesa in this build: %s; not run)\n", why.c_str());
+        else CHECK(c != nullptr);
+        return;
+    }
+    std::shared_ptr<void> l[4];
+    for (int i = 0; i < 3; i++) CHECK(c->linearCopy(*r.gpu, &l[i], &why) != nullptr);
+    CHECK(c->linearCopy(*r.gpu, &l[3], &why) == nullptr);
+    CHECK(has(why, "all 3 linear twins of this 2048 x 2048 texture"));
 }
 
 // The learned descriptors are a bounded set
