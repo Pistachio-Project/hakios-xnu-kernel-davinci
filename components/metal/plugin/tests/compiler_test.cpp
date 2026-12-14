@@ -1059,7 +1059,7 @@ TEST(an_explicit_imageblock_kernel_compiles_and_its_twins_are_refused_by_name) {
     const struct { const char* name; const char* needle; } twins[] = {
         {"imageblock_implicit", "IMPLICIT imageblock input"},
         {"imageblock_flag", "second i1 operand not the constant false"},
-        {"imageblock_lod", "mip level that is not the constant 0"},
+        {"imageblock_lodpast", "to mip level 9; levels 0 to 5 are served"},
     };
     for (const auto& t : twins) {
         std::vector<uint8_t> tb = bitcodeOf(t.name);
@@ -1069,6 +1069,75 @@ TEST(an_explicit_imageblock_kernel_compiles_and_its_twins_are_refused_by_name) {
         CHECK(compileAir(tb.data(), tb.size(), &tw, {}) == nullptr);
         CHECK(tw.find(t.needle) != std::string::npos);
         if (tw.find(t.needle) == std::string::npos) std::printf("       %s: %s\n", t.name, tw.c_str());
+    }
+}
+
+// A slice write to a mip level: the level is its own image slot (nir_air.h image_level_of), taken from the top of the 16
+// texture indices, and the kernel says which texture's level it is (KernelTexture::levelOf = index + 1). A level chosen
+// at run time (variable_blur_*'s, read from their uniforms) is a switch over the six levels, so all of 1..5 have slots and
+// level 0 is the texture's own index; a constant one (here 2) has the one slot and no level 0 at all.
+TEST(a_slice_written_to_a_runtime_or_constant_mip_level_gets_a_slot_for_each_level_it_can_name) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("imageblock_lod");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why, {});
+    CHECK(k != nullptr);
+    if (k == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK_EQ(uint32_t(k->kernel.textures[0].kind), uint32_t(kTexImage));
+    CHECK_EQ(uint32_t(k->kernel.textures[0].levelOf), 0u);
+    for (uint32_t l = 1; l < kImageLevels; l++) {
+        const KernelTexture& t = k->kernel.textures[16 - l];
+        CHECK_EQ(uint32_t(t.kind), uint32_t(kTexImage));
+        CHECK_EQ(uint32_t(t.levelOf), 1u);
+        CHECK_EQ(uint32_t(t.level), l);
+        CHECK_EQ(uint32_t(t.write), 1u);
+        CHECK_EQ(uint32_t(t.bits), 16u);
+    }
+    CHECK_EQ(uint32_t(k->kernel.textures[10].kind), uint32_t(kTexNone));
+    CHECK(k->listing.find("stib") != std::string::npos);
+
+    std::vector<uint8_t> kb = bitcodeOf("imageblock_lodk");
+    CHECK(!kb.empty());
+    if (kb.empty()) return;
+    std::string kw;
+    auto c = compileAir(kb.data(), kb.size(), &kw, {});
+    CHECK(c != nullptr);
+    if (c == nullptr) {
+        std::printf("       %s\n", kw.c_str());
+        return;
+    }
+    CHECK_EQ(uint32_t(c->kernel.textures[0].kind), uint32_t(kTexNone));
+    CHECK_EQ(uint32_t(c->kernel.textures[15].kind), uint32_t(kTexImage));
+    CHECK_EQ(uint32_t(c->kernel.textures[15].levelOf), 1u);
+    CHECK_EQ(uint32_t(c->kernel.textures[15].level), 2u);
+    CHECK_EQ(uint32_t(c->kernel.textures[14].kind), uint32_t(kTexNone));
+}
+
+// The SIMD width: air.get_simdgroup_size.i16 is the hardware's, like air.get_simd_width. The shuffle that takes it as its
+// window, simd_shuffle_and_fill_down, stays refused by name (the lane of `filling_data` that fills is unproven), and that
+// is what the seven compute_simd_blur_* kernels of QuartzCore stop at now.
+TEST(the_simdgroup_size_is_translated_and_the_shuffle_that_fills_is_refused_by_name) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("simd_size");
+    CHECK(!bc.empty());
+    if (!bc.empty()) {
+        std::string why;
+        auto k = compileAir(bc.data(), bc.size(), &why, {});
+        CHECK(k != nullptr);
+        if (k == nullptr) std::printf("       %s\n", why.c_str());
+    }
+    std::vector<uint8_t> fb = bitcodeOf("simd_fill");
+    CHECK(!fb.empty());
+    if (!fb.empty()) {
+        std::string fw;
+        CHECK(compileAir(fb.data(), fb.size(), &fw, {}) == nullptr);
+        CHECK(fw.find("air.simd_shuffle_and_fill_down") != std::string::npos);
+        CHECK(fw.find("filling_data") != std::string::npos);
     }
 }
 

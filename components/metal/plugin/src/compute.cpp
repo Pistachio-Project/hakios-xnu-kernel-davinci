@@ -228,10 +228,18 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     // texture's; a sampled texture is read through the texture table, an image stored (and loaded) through an IBO slot
     auto boundTexture = [&](uint32_t i, const Texture** out) -> bool {
         const KernelTexture& t = k.textures[i];
-        if (i >= bindings.textures.size() || bindings.textures[i] == nullptr) {
-            return refuse(why, std::string(k.name) + ": no texture bound at index " + n(i));
+        // a synthetic slot (a mip level of another index's texture, KernelTexture::levelOf) binds that texture
+        const uint32_t from = t.levelOf != 0 ? uint32_t(t.levelOf) - 1 : i;
+        if (from >= bindings.textures.size() || bindings.textures[from] == nullptr) {
+            return refuse(why, std::string(k.name) + ": no texture bound at index " + n(from) +
+                                   (from != i ? " (whose mip levels the kernel stores through)" : ""));
         }
-        const Texture* tex = bindings.textures[i];
+        const Texture* tex = bindings.textures[from];
+        if (t.levelOf != 0 && (tex->type() != TextureType::k2D || tex->levels() > kImageLevels)) {
+            return refuse(why, std::string(k.name) + " stores to mip levels of texture " + n(from) + " chosen at run time (it binds levels 0 to " +
+                                   n(kImageLevels - 1) + " of a 2D texture); texture " + n(from) + " is " +
+                                   (tex->type() != TextureType::k2D ? "of type " + n(uint32_t(tex->type())) : "a 2D texture of " + n(tex->levels()) + " levels"));
+        }
         // an image is stored through storageDescriptor, which knows the 2D, 2D-array and 3D layouts (and a cube's
         // faces, but Metal has no writable cube in a kernel's signature that reaches here as one); a sampled texture is
         // read through the same descriptor a draw uses, so every type a draw takes
@@ -302,7 +310,13 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
                 if (!boundTexture(i, &tex)) {
                     return false;
                 }
-                d = tex->storageDescriptor();
+                if (k.textures[i].levelOf != 0 && k.textures[i].level >= tex->levels()) {
+                    // a level the texture does not have: a store to it (the lod is a run-time value) lands in the sink, not in
+                    // another level's rows
+                    d = tex->sinkDescriptor(table + kTableHoleAt);
+                } else {
+                    d = tex->storageDescriptor(k.textures[i].level);
+                }
             } else {
                 d = bufferIbo(table + kTableHoleAt, 1);
             }

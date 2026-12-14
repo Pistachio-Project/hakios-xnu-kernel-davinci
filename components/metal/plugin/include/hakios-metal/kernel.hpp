@@ -78,7 +78,15 @@ struct KernelTexture {
                        // its own 1x1 texture there, and the slot may be sampled in more than one dimension (nir_air.h)
     uint8_t fbTarget;  // a slot a framebuffer fetch reads ([[color(n)]] as an argument): n + 1, and the draw binds colour
                        // attachment n there at the level it draws; 0 for any other slot (compiler.cpp: lowerFbRead)
+    uint8_t levelOf = 0;   // a SYNTHETIC image slot for a mip level: the Metal index of the texture whose level `level` is stored here, plus
+                       // one (0 for an ordinary slot). The front end gives a store to a level other than the constant 0 an image
+                       // index of its own per level (nir_air.h: image_level_of), taken from the top of the 16, so that a level
+                       // chosen at run time is a switch over images. The dispatch binds the texture at index levelOf - 1, level
+                       // `level`, at this slot, and has no texture of its own bound at it.
+    uint8_t level = 0;
 };
+// the levels (0 .. kImageLevels - 1) of a destination texture a kernel can choose among at run time (nir_air.h: AIR_IMAGE_LEVELS)
+constexpr uint32_t kImageLevels = 6;
 
 struct Kernel {
     // The shader binary: instructions, their padding to instrlen, and the NIR

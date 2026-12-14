@@ -366,6 +366,12 @@ public:
     // the descriptor a stib/ldib addresses it through, at IBO slot numSsbos + index: the same without PITCHALIGN,
     // MIPLVLS and SAMPLES (fd6_view.c:383-397)
     a6xx::TexConst storageDescriptor() const;
+    // ...of mip level L (a 2D texture's: the level's own address, size and pitch; level 0 is the one above). The caller
+    // checks L < levels() and the type is k2D
+    a6xx::TexConst storageDescriptor(uint32_t level) const;
+    // a 1 x 1 image of this texture's format over `address` (64 bytes of memory nothing names): where a store to a level the
+    // texture does not have lands, bounds-checked away by the descriptor's own size, whatever its coordinate
+    a6xx::TexConst sinkDescriptor(uint64_t address) const;
     // whether a shader that addresses a texture as T (its dim and array form) addresses this one as what it is: the
     // TP reads the descriptor's TYPE and DEPTH, not the instruction's dimension, so any other pairing reads wrong texels
     bool isShaped(const KernelTexture& t) const;

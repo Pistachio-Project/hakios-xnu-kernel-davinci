@@ -1,4 +1,4 @@
-; imageblock_lod: the slice write to a mip level that is not a constant: refused by name.
+; imageblock_lod: the slice write to a mip level chosen at RUN TIME (here the thread x, as variable_blur_* load it from their uniforms): a switch over the level slots.
 ; (a variant of imageblock_copy.ll; see it for what the rest is)
 ; imageblock_lod, the AIR side: a compute kernel with an EXPLICIT imageblock, the shape of CoreAnimation's
 ; backdrop_capture_compute_tile_lph (QuartzCore's default.metallib), as the LLVM IR a Metal compiler would emit for

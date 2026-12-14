@@ -1410,6 +1410,14 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
     auto out = std::make_unique<CompiledKernel>();
     uint32_t highestSampler = 0;
     if (!walkTextures(t.nir, out->kernel, &highestSampler, why)) return nullptr;
+    for (uint32_t s = 0; s < kMaxTextureSlots; s++) {
+        // the image slots the front end made for mip levels (nir_air.h): stores through them, named for the dispatch
+        if (t.info.image_level_of[s] == 0) continue;
+        KernelTexture& kt = out->kernel.textures[s];
+        if (kt.kind != kTexImage) continue;   // allocated and then not stored through (a refused translation does not get here)
+        kt.levelOf = uint8_t(t.info.image_level_of[s]);
+        kt.level = uint8_t(t.info.image_level[s]);
+    }
     if (!nullTextures(t, out->kernel, false, why)) return nullptr;
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
     if (!compileVariant(t, PassOrder::kCompute, why)) return nullptr;

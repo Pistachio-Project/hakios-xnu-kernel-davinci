@@ -425,7 +425,22 @@ struct air_shader_info {
     * is clamped to the group in the shader itself.
     */
    unsigned imageblock_slice_max[2];
+
+   /* MIP LEVELS AS IMAGE SLOTS. An image descriptor on this GPU names one mip
+    * level, so a store to a level the shader chooses at run time is a switch over
+    * images, one per level. For a texture [[texture(b)]] stored to at a level
+    * other than the constant 0, level L (1 <= L < AIR_IMAGE_LEVELS) is addressed
+    * through a SYNTHETIC image index s, taken from the top of the 16 texture
+    * indices and never one a declared argument uses: image_level_of[s] = b + 1
+    * (0 = s is no level alias) and image_level[s] = L. Level 0 stays at b. The
+    * runtime binds texture b's level L at slot s (compute.cpp).
+    */
+   unsigned image_level_of[16];
+   unsigned image_level[16];
 };
+
+/* levels 0 .. AIR_IMAGE_LEVELS - 1 of a destination texture can be chosen at run time */
+#define AIR_IMAGE_LEVELS 6
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call
  * this; `air_resource.sampler` is what it returns.

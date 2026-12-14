@@ -893,6 +893,91 @@ TEST(an_image_kernel_stores_into_a_2d_array_or_a_3d_texture_through_a_layered_de
     CHECK(has(refused(r, texFillLike(), bind({}, {arr.get()})), "tex_fill addresses texture 0 as 2D image; texture 0 is of type 3"));
 }
 
+// A kernel that stores to a mip level chosen at run time (variable_blur_*): the image at [[texture(0)]] is level 0, and each
+// level above is a synthetic slot taken from the top of the 16 (15 = level 1 ... 11 = level 5), bound to that texture's level
+// (KernelTexture::levelOf). A level the texture lacks is the sink, never another level's rows.
+TEST(a_kernel_storing_to_a_runtime_mip_level_gets_one_descriptor_per_level) {
+    using namespace a6xx;
+    Rig r;
+    auto mipped = [&](PixelFormat f, uint32_t levels, TextureType type = TextureType::k2D) {
+        TextureDesc d;
+        d.type = type;
+        d.format = f;
+        d.width = 64;
+        d.height = 32;
+        d.depth = type == TextureType::k2DArray ? 2 : 1;
+        d.mipLevels = levels;
+        d.usage = kTextureUsageRead | kTextureUsageWrite;
+        std::string why;
+        auto t = Texture::make(*r.gpu, d, &why);
+        CHECK(t != nullptr);
+        if (t == nullptr) std::fprintf(stderr, "       %s\n", why.c_str());
+        return t;
+    };
+    auto lodKernel = []() {
+        Kernel k = kernelLike("lod_store", 0, 16, 16, 0, 0);
+        k.textures[0] = image2dUint();
+        for (uint32_t l = 1; l < kImageLevels; l++) {
+            KernelTexture& t = k.textures[16 - l];
+            t = image2dUint();
+            t.levelOf = 1;
+            t.level = uint8_t(l);
+        }
+        return k;
+    };
+    auto three = mipped(PixelFormat::kRGBA32Uint, 3);
+    if (three == nullptr) return;
+    FakeGpu::Stats s = dispatched(r, lodKernel(), bind({}, {three.get()}));
+    CHECK_EQ(s.lastDispatch.ibos, 16u);
+    CHECK_EQ(s.lastDispatch.ibo.size(), size_t(16));
+    if (s.lastDispatch.ibo.size() != 16) return;
+    auto addressOf = [](const TexConst& d) {
+        return d.dword[4] | uint64_t(fieldOf(d.dword[5], A6XX_TEX_CONST_5_BASE_HI__MASK, A6XX_TEX_CONST_5_BASE_HI__SHIFT)) << 32;
+    };
+    auto widthOf = [](const TexConst& d) { return fieldOf(d.dword[1], A6XX_TEX_CONST_1_WIDTH__MASK, A6XX_TEX_CONST_1_WIDTH__SHIFT); };
+    auto heightOf = [](const TexConst& d) { return fieldOf(d.dword[1], A6XX_TEX_CONST_1_HEIGHT__MASK, A6XX_TEX_CONST_1_HEIGHT__SHIFT); };
+    auto pitchOf = [](const TexConst& d) { return fieldOf(d.dword[2], A6XX_TEX_CONST_2_PITCH__MASK, A6XX_TEX_CONST_2_PITCH__SHIFT); };
+    // level 0 as ever, levels 1 and 2 at slots 15 and 14 at their own address, size and pitch
+    CHECK_EQ(addressOf(s.lastDispatch.ibo[0]), three->gpuAddress());
+    for (uint32_t l = 1; l <= 2; l++) {
+        const TexConst& d = s.lastDispatch.ibo[16 - l];
+        const TextureLevel L = three->level(l);
+        CHECK_EQ(addressOf(d), three->levelAddress(l));
+        CHECK(three->levelAddress(l) != three->gpuAddress());
+        CHECK_EQ(widthOf(d), L.width);
+        CHECK_EQ(heightOf(d), L.height);
+        CHECK_EQ(pitchOf(d), uint32_t(L.pitch));
+        CHECK_EQ(L.width, 64u >> l);
+        CHECK_EQ(fieldOf(d.dword[2], A6XX_TEX_CONST_2_TYPE__MASK, A6XX_TEX_CONST_2_TYPE__SHIFT), uint32_t(A6XX_TEX_2D));
+    }
+    // levels 3, 4, 5 do not exist: each slot is the 1 x 1 sink, not a level that does
+    for (uint32_t l = 3; l < kImageLevels; l++) {
+        const TexConst& d = s.lastDispatch.ibo[16 - l];
+        CHECK_EQ(widthOf(d), 1u);
+        CHECK_EQ(heightOf(d), 1u);
+        CHECK(addressOf(d) != three->levelAddress(2));
+        CHECK(addressOf(d) != three->gpuAddress());
+    }
+    // a texture with more levels than the kernel can choose among, and one that is not a plain 2D texture, are refused by name
+    auto many = mipped(PixelFormat::kRGBA32Uint, 7);
+    if (many != nullptr) {
+        CHECK(has(refused(r, lodKernel(), bind({}, {many.get()})), "lod_store stores to mip levels of texture 0 chosen at run time (it binds levels 0 to 5 of a 2D texture); texture 0 is a 2D texture of 7 levels"));
+    }
+    auto arr = mipped(PixelFormat::kRGBA32Uint, 1, TextureType::k2DArray);
+    if (arr != nullptr) {
+        Kernel k = lodKernel();
+        k.textures[0].isArray = 1;
+        for (uint32_t l = 1; l < kImageLevels; l++) k.textures[16 - l].isArray = 1;
+        CHECK(has(refused(r, k, bind({}, {arr.get()})), "lod_store stores to mip levels of texture 0 chosen at run time"));
+    }
+    // a kernel with no level slots is as before, even for a texture of many levels
+    if (many != nullptr) {
+        Kernel k = texFillLike();
+        FakeGpu::Stats t = dispatched(r, k, bind({}, {many.get()}));
+        CHECK_EQ(t.lastDispatch.ibos, 1u);
+    }
+}
+
 TEST(a_dispatch_of_tex_copy_loads_the_texture_table_with_a_zero_slot_0_and_one_zero_sampler) {
     // in at [[texture(1)]]: TEX_CONST slot 1, slot 0 Gallium's zero dummy; out at [[texture(0)]]: IBO slot 0; no
     // sampler named, one zero TEX_SAMP loaded all the same for the isaml's s#0; NTEX = NSAMP = 3 > TEX_COUNT 2

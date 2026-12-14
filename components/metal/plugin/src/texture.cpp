@@ -1024,6 +1024,16 @@ a6xx::TexConst Texture::storageDescriptor() const {
     return d;
 }
 
+a6xx::TexConst Texture::storageDescriptor(uint32_t level) const {
+    if (level == 0) return storageDescriptor();
+    const TextureLevel L = this->level(level);
+    return image2d(levelAddress(level), L.width, L.height, uint32_t(L.pitch), info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb);
+}
+
+a6xx::TexConst Texture::sinkDescriptor(uint64_t address) const {
+    return image2d(address, 1, 1, 64, info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb);
+}
+
 bool Texture::isShaped(const KernelTexture& t) const {
     switch (desc_.type) {
     case TextureType::k1D: return t.dim == kTexDim1D && !t.isArray;

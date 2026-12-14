@@ -639,8 +639,15 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "fwidth")) {
       r = nir_fadd(&c->b, nir_fabs(&c->b, nir_ddx(&c->b, a[0])),
                    nir_fabs(&c->b, nir_ddy(&c->b, a[0])));
-   } else if (!strcmp(op, "get_simd_width") || !strcmp(op, "get_thread_execution_width")) {
+   } else if (!strcmp(op, "get_simd_width") || !strcmp(op, "get_thread_execution_width") ||
+              !strcmp(op, "get_simdgroup_size")) {
+      /* air.get_simdgroup_size.i16 (metal_simdgroup's __metal_get_simdgroup_size, the
+       * default `modulo` of simd_shuffle_and_fill_*): the hardware's own width, as the
+       * two above, in the width of the call's result type */
       r = nir_load_subgroup_size(&c->b);
+      const unsigned want = air_nir_bit_size(c, in->base.type);
+      if (want && want != r->bit_size)
+         r = nir_u2uN(&c->b, r, want);
    } else if (!strcmp(op, "all")) {
       r = nir_ball(&c->b, a[0]);
    } else if (!strcmp(op, "any")) {
@@ -2734,6 +2741,47 @@ imageblock_data_op(struct air_ctx *c, const struct air_inst *in)
    return true;
 }
 
+/* The image index through which level `level` of the image at Metal index `base` is
+ * stored: `base` itself for level 0, else a synthetic index (nir_air.h, image_level_of)
+ * allocated from the top of the 16 texture indices. Refused by name when every free index
+ * is taken, or one a declared argument uses would be needed.
+ */
+static bool
+level_image_index(struct air_ctx *c, unsigned base, unsigned level, unsigned *out)
+{
+   if (level == 0) {
+      *out = base;
+      return true;
+   }
+   struct air_shader_info *info = c->info;
+   for (unsigned s = 0; s < 16; s++) {
+      if (info->image_level_of[s] == base + 1 && info->image_level[s] == level) {
+         *out = s;
+         return true;
+      }
+   }
+   for (int s = 15; s >= 0; s--) {
+      if (info->image_level_of[s] != 0)
+         continue;
+      bool taken = false;
+      for (unsigned i = 0; i < info->num_resources; i++) {
+         const struct air_resource *r = &info->resources[i];
+         if ((r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE) &&
+             r->index == (unsigned)s)
+            taken = true;
+      }
+      if (taken)
+         break;   /* every index below is lower still: a declared argument is in the way */
+      info->image_level_of[s] = base + 1;
+      info->image_level[s] = level;
+      *out = s;
+      return true;
+   }
+   return air_error(c, "intrinsic: a store to mip levels of texture %u needs image indices "
+                       "from the top of the 16 and the declared textures (or earlier levels) "
+                       "leave none", base);
+}
+
 /* air.write_imageblock_slice_to_texture_2d.i16.v4f16|v4f32(
  *    tex, ptr slice, i1 true, <2 x i16> origin, <2 x i16> size,
  *    <2 x i16> dst, i16 lod, i1 false, i32 access)
@@ -2755,7 +2803,13 @@ imageblock_data_op(struct air_ctx *c, const struct air_inst *in)
  *    plus a buffer-provided offset in the kernels read (m241: constant-buffer
  *    words + a ushort2), not a size.
  *  - lod: i16 0 at 32 of the 35 sites; variable_blur_* (m114-m116, 3 kernels) pass a
- *    runtime lod and are refused, as air.write_texture to a nonzero level is.
+ *    RUNTIME lod, loaded from a field of their constant-buffer uniforms (m114: field 4, and
+ *    that minus 1 at its other site; m115/m116: field 1), unbounded in the AIR. Served as
+ *    a switch over levels 0 .. AIR_IMAGE_LEVELS - 1: each level is its own image slot
+ *    (level_image_index), `if (lod == L) store` per level, and a lod past them stores
+ *    nothing. A constant lod is the same with one slot. The runtime refuses (by name) a
+ *    destination texture with more levels than that, and gives a level the texture does
+ *    not have a sink (compute.cpp).
  *  - the i1 pair (true ... false): constant at all 35. Not provable what they
  *    select; any other value is refused by name.
  *  - the final i32: 2 where the destination argument is `write` and 3 where it
@@ -2820,9 +2874,17 @@ imageblock_write_op(struct air_ctx *c, const struct air_inst *in, const struct a
    if (!is_zero_vec(in->operands[4]))
       return air_error(c, "intrinsic: air.%s with a nonzero slice origin; only <0, 0> "
                           "occurs", what);
-   if (!air_const_uint(in->operands[7], &lod) || lod != 0)
-      return air_error(c, "intrinsic: air.%s to a mip level that is not the constant 0",
-                       what);
+   const bool lod_const = air_const_uint(in->operands[7], &lod);
+   nir_def *lod_ssa = NULL;
+   if (lod_const) {
+      if (lod >= AIR_IMAGE_LEVELS)
+         return air_error(c, "intrinsic: air.%s to mip level %u; levels 0 to %u are served",
+                          what, (unsigned)lod, AIR_IMAGE_LEVELS - 1);
+   } else {
+      lod_ssa = air_get_ssa(c, in->operands[7]);
+      if (!lod_ssa || lod_ssa->num_components != 1)
+         return air_error(c, "intrinsic: air.%s to a mip level that is not a scalar", what);
+   }
    if (!air_const_uint(in->operands[8], &flag_b) || flag_b != 0)
       return air_error(c, "intrinsic: air.%s with its second i1 operand not the constant "
                           "false, the only value that occurs and whose meaning is unproven",
@@ -2830,6 +2892,15 @@ imageblock_write_op(struct air_ctx *c, const struct air_inst *in, const struct a
    if (!air_const_uint(in->operands[9], &access) || (access != 2 && access != 3))
       return air_error(c, "intrinsic: air.%s with an access operand that is not 2 (write) "
                           "or 3 (read_write)", what);
+
+   /* the image index of every level this call can store to */
+   unsigned level_index[AIR_IMAGE_LEVELS] = {0};
+   for (unsigned l = 0; l < AIR_IMAGE_LEVELS; l++) {
+      if (lod_const && l != lod)
+         continue;
+      if (!level_image_index(c, tex.binding, l, &level_index[l]))
+         return false;
+   }
 
    nir_def *size = air_get_ssa(c, in->operands[5]);
    nir_def *dst = air_get_ssa(c, in->operands[6]);
@@ -2889,9 +2960,45 @@ imageblock_write_op(struct air_ctx *c, const struct air_inst *in, const struct a
                                 .align_mul = c->imageblock_data_size);
    nir_def *coord = nir_vec4(&c->b, nir_iadd(&c->b, x, dx), nir_iadd(&c->b, y, dy),
                              nir_imm_int(&c->b, 0), nir_imm_int(&c->b, 0));
-   nir_image_store(&c->b, nir_imm_int(&c->b, tex.binding), coord, nir_imm_int(&c->b, 0),
-                   v, nir_imm_int(&c->b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
-                   .image_array = false, .src_type = nir_type_float | bits);
+   if (lod_const) {
+      nir_image_store(&c->b, nir_imm_int(&c->b, level_index[lod]), coord, nir_imm_int(&c->b, 0),
+                      v, nir_imm_int(&c->b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+                      .image_array = false, .src_type = nir_type_float | bits);
+   } else {
+      /* a switch over the levels, in the same blocks and gotos (an `if` cannot be pushed
+       * into this unstructured function: nir_block_cf_tree_next asserts `structured`):
+       * test[l] jumps to store[l] when lod == l and on to the next test otherwise, and
+       * the last test falls through to join, which is what a lod past the levels does.
+       */
+      nir_def *lod32 = nir_u2u32(&c->b, lod_ssa);
+      nir_block *test[AIR_IMAGE_LEVELS], *store[AIR_IMAGE_LEVELS], *join;
+      for (unsigned l = 0; l < AIR_IMAGE_LEVELS; l++) {
+         nir_block **bl[2] = { &test[l], &store[l] };
+         for (unsigned j = 0; j < 2; j++) {
+            if (l == 0 && j == 0) {   /* test[0] is the body itself */
+               *bl[j] = body;
+               continue;
+            }
+            *bl[j] = nir_block_create(c->nir);
+            exec_node_insert_node_before(&exit->cf_node.node, &(*bl[j])->cf_node.node);
+            (*bl[j])->cf_node.parent = &c->b.impl->cf_node;
+         }
+      }
+      join = nir_block_create(c->nir);
+      exec_node_insert_node_before(&exit->cf_node.node, &join->cf_node.node);
+      join->cf_node.parent = &c->b.impl->cf_node;
+      for (unsigned l = 0; l < AIR_IMAGE_LEVELS; l++) {
+         c->b.cursor = nir_after_block(test[l]);
+         nir_goto_if(&c->b, store[l], nir_ieq_imm(&c->b, lod32, l),
+                     l + 1 < AIR_IMAGE_LEVELS ? test[l + 1] : join);
+         c->b.cursor = nir_after_block(store[l]);
+         nir_image_store(&c->b, nir_imm_int(&c->b, level_index[l]), coord, nir_imm_int(&c->b, 0),
+                         v, nir_imm_int(&c->b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+                         .image_array = false, .src_type = nir_type_float | bits);
+         nir_goto(&c->b, join);
+      }
+      c->b.cursor = nir_after_block(join);
+   }
    nir_store_var(&c->b, iv, nir_iadd_imm(&c->b, i, 1), 1);
    nir_goto(&c->b, head);
 
