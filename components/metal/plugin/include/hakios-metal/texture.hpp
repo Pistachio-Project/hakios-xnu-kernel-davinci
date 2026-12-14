@@ -80,6 +80,12 @@ enum class PixelFormat : uint32_t {
     // and samples it), so it is stored as the RGBA16Float it is read and written as: extended range is just a value
     // outside 0..1 in a float, and the pixels cost 8 bytes where Apple's cost 5.
     kRGB10A8_2P_XR10 = 550,
+    // BGRA10_XR (552) and BGR10_XR (554, no alpha: it reads 1): the public wide-colour formats, ten bits a channel in
+    // extended range, that the glass and blur pipelines render into from profile 5 up (backboardd aborted on 554,
+    // davinci 2026-12-14). Stored as RGBA16Float for the reason 550 is. The sRGB twins (553, 555) are not served: a
+    // float target cannot decode or encode sRGB.
+    kBGRA10_XR = 552,
+    kBGR10_XR = 554,
     kRG11B10Float = 92,
     kRGB10A2Unorm = 90,    // red in the low 10 bits, alpha in the top 2 (Gallium's R10G10B10A2_UNORM)
     kBGR10A2Unorm = 94,    // blue in the low 10 bits (B10G10R10A2_UNORM): the same layout, the swap WXYZ    // three unsigned floats packed in 32 bits, red in the low 11 (Gallium's R11G11B10_FLOAT): an HDR target

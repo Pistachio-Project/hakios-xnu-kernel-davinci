@@ -77,6 +77,8 @@ constexpr FormatInfo kFormats[] = {
     {PixelFormat::kBGRA8UnormSrgb, FMT6_8_8_8_8_UNORM, 4, WXYZ, true, true, kElemFloat, "BGRA8Unorm_sRGB"},
     {PixelFormat::kRGBA16Float, FMT6_16_16_16_16_FLOAT, 8, WZYX, true, false, kElemFloat, "RGBA16Float"},
     {PixelFormat::kRGB10A8_2P_XR10, FMT6_16_16_16_16_FLOAT, 8, WZYX, true, false, kElemFloat, "RGB10A8_2P_XR10 (as RGBA16Float)"},
+    {PixelFormat::kBGRA10_XR, FMT6_16_16_16_16_FLOAT, 8, WZYX, true, false, kElemFloat, "BGRA10_XR (as RGBA16Float)"},
+    {PixelFormat::kBGR10_XR, FMT6_16_16_16_16_FLOAT, 8, WZYX, false, false, kElemFloat, "BGR10_XR (as RGBA16Float)"},
     {PixelFormat::kRG11B10Float, FMT6_11_11_10_FLOAT, 4, WZYX, false, false, kElemFloat, "RG11B10Float"},
     {PixelFormat::kRGB10A2Unorm, FMT6_10_10_10_2_UNORM, 4, WZYX, true, false, kElemFloat, "RGB10A2Unorm", false, false, false, 1, 1, FMT6_10_10_10_2_UNORM_DEST},
     {PixelFormat::kBGR10A2Unorm, FMT6_10_10_10_2_UNORM, 4, WXYZ, true, false, kElemFloat, "BGR10A2Unorm", false, false, false, 1, 1, FMT6_10_10_10_2_UNORM_DEST},
