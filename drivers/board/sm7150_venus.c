@@ -1,7 +1,7 @@
 /*
  * The SM7150's video engine ("Venus", VPU5/IRIS1, HFI generation 1): Qualcomm's hardware H.264/HEVC decoder of the
  * Pixel 4a and, on the same SoC, of the Mi 9T (davinci: carveout 0x93400000, iris clock 192 MHz). Brought up in steps,
- * as the audio DSP was (adsp.c); boot-arg venus=N runs steps 1 to N once, about venus_delay seconds after the kernel
+ * as the audio DSP was (adsp.c). Boot-arg venus=N runs steps 1 to N once, about venus_delay seconds after the kernel
  * starts (default 60: after the modem and the audio DSP), and says what each did. Off unless venus is given.
  *
  *   1  PROBE   read only: the GCC video clocks, the SMMU's stream matches for the video SIDs (0x1080 mask 0x60), the
@@ -210,6 +210,37 @@ static void
 sleep_ms(uint32_t ms)
 {
 	delay_for_interval(ms, 1000 * 1000);
+}
+
+/*
+ * A bandwidth vote through sm7150_rpmh.c, made again while another driver holds its lock (EBUSY: a second at most):
+ * MM2/MM3 for the core (0 takes it back), or the crypto engine's path that TrustZone's PAS calls need (CE0/SN11/SN0).
+ */
+static int
+vote(bool crypto, uint32_t value)
+{
+	int error = EBUSY;
+
+	for (int tries = 0; tries < 20 && error == EBUSY; tries++) {
+		if (tries != 0) {
+			sleep_ms(50);
+		}
+		error = crypto ? hakios_rpmh_crypto_vote(value) : hakios_rpmh_bcm_votes(bcms, 2, value);
+	}
+	if (error != 0) {
+		say("venus: %s vote %u: errno %d\n", crypto ? "crypto engine path" : "MM2/MM3", value, error);
+	}
+	return error;
+}
+
+/*
+ * The crypto engine's path at its most around the PAS calls, then back to the least vote, as adsp.c's scm() does
+ * (Linux's qcom_scm_bw_enable/disable): left at its most it holds the NoCs up for good (rail_release in sm7150_rpmh.c).
+ */
+static void
+tz_bandwidth(bool on)
+{
+	(void)vote(true, on ? 0x3fff : 1);
 }
 
 static bool
@@ -555,7 +586,7 @@ power_off(void)
 		wr(gcc + GCC_VIDEO_AHB, rd(gcc + GCC_VIDEO_AHB) | GCC_HW_CTL);
 		ahb_hw_ctl_was = false;
 	}
-	(void)hakios_rpmh_bcm_votes(bcms, 2, 0);
+	(void)vote(false, 0);
 	say("venus: powered off (gcc_video_ahb %#010x, gcc_video_axi %#010x)\n", rd(gcc + GCC_VIDEO_AHB), rd(gcc + GCC_VIDEO_AXI));
 }
 
@@ -569,7 +600,7 @@ power_on(void)
 	uint32_t l = 0x14;
 	bool axi;
 
-	if (hakios_rpmh_bcm_votes(bcms, 2, BCM_ON_VOTE) != 0) {
+	if (vote(false, BCM_ON_VOTE) != 0) {
 		say("venus: STOP: no MM2/MM3 bandwidth\n");
 		return false;
 	}
@@ -671,12 +702,14 @@ fw_stop(void)
 		say("venus: STOP: the firmware may run and the power is not all on: left as it is\n");
 		return;
 	}
+	tz_bandwidth(true);
 	(void)pas("shutdown", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, PAS_VENUS, 0, 0);
+	tz_bandwidth(false);
 	fw_running = false;
 }
 
 static bool
-fw_start(void)
+fw_load(void)
 {
 	uint64_t mdt_size = 0, low = ~0ull, high = 0, total = 0;
 	const uint8_t *mdt = hakios_image_file("fw", "venus.mdt", &mdt_size, NULL);
@@ -718,7 +751,11 @@ fw_start(void)
 		return false;
 	}
 	memcpy((void *)header, mdt, (size_t)mdt_size);
-	(void)hakios_rpmh_crypto_vote(0x3fff);
+	if (!core_ok()) {
+		say("venus: STOP: a clock or GDSC went off before the load\n");
+		kmem_free(kernel_map, header, header_size);
+		return false;
+	}
 	/* clock_config_on_enable_vpu5: part of downstream's power on before the load */
 	wr(core + WRAP_CPU_CGCDIS, 0);
 	wr(core + WRAP_CPU_CLKCFG, 0);
@@ -775,6 +812,18 @@ fw_start(void)
 	}
 	say("venus: TRUSTZONE HAS AUTHENTICATED AND STARTED THE VIDEO FIRMWARE\n");
 	return true;
+}
+
+/* the load and start with the crypto engine's path voted up, down again whatever came of it */
+static bool
+fw_start(void)
+{
+	bool ok;
+
+	tz_bandwidth(true);
+	ok = fw_load();
+	tz_bandwidth(false);
+	return ok;
 }
 
 /* ---- step 4: the HFI queues and SYS_INIT ---- */

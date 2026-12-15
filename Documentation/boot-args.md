@@ -1243,8 +1243,8 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `venus` | as the audio DSP was (adsp.c); boot-arg venus=N runs steps 1 to N once, about venus_delay seconds after the kernel starts (default 60: after the modem and the audio DSP), and says what each did. |
-| `venus_delay` | Boot-arg venus=N runs steps 1 to N once, about venus_delay seconds after the kernel starts (default 60: after the modem and the audio DSP), and says what each did. |
+| `venus` | venus=N runs steps 1 to N once, about venus_delay seconds after the kernel starts (default 60: after the modem and the audio DSP), and says what each did. |
+| `venus_delay` | Venus=N runs steps 1 to N once, about venus_delay seconds after the kernel starts (default 60: after the modem and the audio DSP), and says what each did. |
 
 ### `bsd/dev/board/tfa9874.h`
 
