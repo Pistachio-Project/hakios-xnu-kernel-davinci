@@ -235,6 +235,23 @@ flash_root(const char *dev)
 				check(bind_dir("/hakios/jobs", "/System/Library/LaunchDaemons"), "image_jobs=1: this image's launchd jobs");
 			}
 			/*
+			 * hakios_vdec=1 (default off): this image's /videodecoders (our ExampleIPB.videodecoder and the two metallibs the
+			 * system's VideoDecoders has; root26-darwin.sh) over /System/Library/VideoDecoders, so VideoToolbox finds our
+			 * decoder (components/video/video_decoder.c). Without it the system's directory is left as it is.
+			 */
+			const char *vdec = boot_arg("hakios_vdec");
+			struct stat vdec_st;
+
+			if (vdec == NULL || strcmp(vdec, "1") != 0) {
+				printf("hakios: video decoders: the system's (hakios_vdec is not 1)\n");
+			} else if (stat("/hakios/videodecoders/ExampleIPB.videodecoder", &vdec_st) != 0) {
+				printf("hakios: video decoders: the system's (hakios_vdec=1, but no /hakios/videodecoders/ExampleIPB.videodecoder)\n");
+			} else if (bind_dir("/hakios/videodecoders", "/System/Library/VideoDecoders")) {
+				printf("hakios: video decoders: ours bound on /System/Library/VideoDecoders (hakios_vdec=1)\n");
+			} else {
+				printf("hakios: video decoders: the system's (bind of /hakios/videodecoders failed)\n");
+			}
+			/*
 			 * image_job_cache=1 (default 0: with /private/var the HFS volume kept between boots, SpringBoard never put up its
 			 * UI with this cache bound, run 112604 2026-12-15; fine on the memory filesystem): the job cache that goes with that list (/hakios/xpc, whole: Apple's other files in it
 			 * as they are, launchd.plist made by mkimage26.py write_job_cache from /hakios/jobs) over the system volume's

@@ -290,6 +290,13 @@ fi
 if [ -f "$OBJ/HakiosVideo" ]; then
 	mkdir -p "$T/lib"
 	cp "$OBJ/HakiosVideo" "$T/lib/ExampleIPB.videodecoder"
+	# the same directory whole, for init's bind over /System/Library/VideoDecoders (hakios_vdec=1; init.c, system image
+	# branch): Apple's decoders are in the shared cache, the directory itself holds the two metallibs, kept here
+	mkdir -p "$T/videodecoders"
+	cp "$OBJ/HakiosVideo" "$T/videodecoders/ExampleIPB.videodecoder"
+	for f in "$IOS"/rootfs/System/Library/VideoDecoders/*.metallib; do
+		[ -f "$f" ] && cp "$f" "$T/videodecoders/"
+	done
 fi
 # the Metal plug-in (darwin/userland/metal.sh), when it has been built: Metal opens it with boot-arg metal=1 through the
 # system image's /System/Library/Extensions/HakiosMetal.bundle (mkimage26.py)
