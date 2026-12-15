@@ -17,6 +17,11 @@
  * pointer in them is signed with address diversity and a discriminator of its field, which the structures below carry
  * (__ptrauth), so they are filled in at run time, where the compiler signs each store.
  *
+ * HEVC: 'hvc1' and 'hev1' are registered as well (the format's parameter sets, VPS, SPS and PPS, go to the kernel as Annex B
+ * as H.264's SPS and PPS do; the NAL length size is the hvcC's). Only 8-bit 4:2:0 Main (NV12, '420v') is taken: Main 10, 4:2:2
+ * and the rest are declined at the session's start, VideoToolbox's software decoder takes them. The kernel service decides
+ * whether the firmware has the codec (kIOReturnUnsupported: declined as well).
+ *
  * Decoding: the kernel's service HakiosVideo (iokit/Kernel/BoardVideo.cpp; boot-arg venus=7) does it. One session at
  * a time: when there is no service, or another session has it, the decoder declines (at the creation or the start of
  * the session) and VideoToolbox takes the software one. Each sample (AVCC: units with a 1-, 2- or 4-byte length) goes
@@ -67,6 +72,8 @@ extern const char *getprogname(void);
 #define kVTPropertyNotSupportedErr      (-12900)
 #define kVTAllocationFailedErr          (-12904)
 #define CODEC_H264                      0x61766331u     /* 'avc1' */
+#define CODEC_HVC1                      0x68766331u     /* 'hvc1' */
+#define CODEC_HEV1                      0x68657631u     /* 'hev1' */
 
 #if __has_feature(ptrauth_qualifier)
 #define FN(disc) __ptrauth(ptrauth_key_asia, 1, disc)
@@ -115,6 +122,7 @@ struct decoder {
 	VTVideoDecoderSession session;
 	CMVideoFormatDescriptionRef format;
 	io_connect_t kernel;
+	bool hevc;                      /* 'hvc1' or 'hev1' (else 'avc1') */
 	int32_t width, height;
 	uint32_t frames;
 	bool open, restart, told_emit;
@@ -183,9 +191,9 @@ say(const char *text)
 static bool
 kernel_open(struct decoder *d)
 {
-	const uint64_t in[3] = { (uint64_t)d->width, (uint64_t)d->height, d->zc ? 1 : 0 };
+	const uint64_t in[4] = { (uint64_t)d->width, (uint64_t)d->height, d->zc ? 1 : 0, d->hevc ? 1 : 0 };
 
-	return IOConnectCallScalarMethod(d->kernel, 0, in, 3, NULL, NULL) == KERN_SUCCESS;
+	return IOConnectCallScalarMethod(d->kernel, 0, in, 4, NULL, NULL) == KERN_SUCCESS;
 }
 
 /* ... and ended, the buffers lent to it let go (the kernel has unshown them from the core) */
@@ -309,6 +317,44 @@ put_int(CFMutableDictionaryRef d, CFStringRef key, int32_t value)
 	CFRelease(n);
 }
 
+/*
+ * Whether the HEVC format is what Venus decodes here: Main profile, 8-bit luma and chroma, 4:2:0 (-> NV12). From the hvcC
+ * the container gave (profile_idc, chroma_format_idc, bit depths: ISO/IEC 14496-15 8.3.3.1.2); where the format has none,
+ * from the SPS's profile_tier_level (the profile only: a Main stream has 8 bits). `why' says what was not.
+ */
+static bool
+hevc_is_main8(CMVideoFormatDescriptionRef format, const char **why)
+{
+	CFDictionaryRef atoms = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+	CFDataRef hvcc = atoms != NULL && CFGetTypeID(atoms) == CFDictionaryGetTypeID() ?
+	    (CFDataRef)CFDictionaryGetValue(atoms, CFSTR("hvcC")) : NULL;
+	const uint8_t *sps = NULL;
+	size_t sps_len = 0;
+
+	*why = NULL;
+	if (hvcc != NULL && CFGetTypeID(hvcc) == CFDataGetTypeID() && CFDataGetLength(hvcc) >= 22) {
+		const uint8_t *c = CFDataGetBytePtr(hvcc);
+
+		if ((c[1] & 0x1f) != 1 && !(c[2] & 0x40)) {     /* general_profile_idc 1, or compatibility flag 1 set */
+			*why = "not the Main profile";
+		} else if ((c[16] & 3) != 1) {
+			*why = "not 4:2:0";
+		} else if ((c[17] & 7) != 0 || (c[18] & 7) != 0) {
+			*why = "more than 8 bits (Main 10)";
+		}
+		return *why == NULL;
+	}
+	/* (the SPS: two bytes of NAL header, then vps_id and sub-layer count, then profile_space/tier/profile_idc, then the
+	 * 32 compatibility flags: profile 1 (Main) or flag 1) */
+	if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 1, &sps, &sps_len, NULL, NULL) != 0 || sps == NULL ||
+	    sps_len < 8 || ((sps[0] >> 1) & 0x3f) != 33) {
+		*why = "no hvcC and no SPS to read the profile from";
+	} else if ((sps[3] & 0x1f) != 1 && !(sps[4] & 0x40)) {
+		*why = "not the Main profile";
+	}
+	return *why == NULL;
+}
+
 /* NV12 as Venus writes it: rows of a multiple of 128 bytes, the chroma plane after a multiple of 32 rows */
 static OSStatus
 start_session(void *object, VTVideoDecoderSession session, CMVideoFormatDescriptionRef format)
@@ -328,8 +374,23 @@ start_session(void *object, VTVideoDecoderSession session, CMVideoFormatDescript
 	d->width = size.width;
 	d->height = size.height;
 	d->format = (CMVideoFormatDescriptionRef)CFRetain(format);
-	if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL, &count, &unit) != 0 || count == 0) {
-		say("hakios-video: no H.264 parameter sets in the format: declined\n");
+	const char *why = NULL;
+	OSStatus have = d->hevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, NULL, NULL, &count, &unit) :
+	    CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL, &count, &unit);
+
+	if (have == 0 && d->hevc && !hevc_is_main8(format, &why)) {
+		char line[160];
+
+		snprintf(line, sizeof(line), "hakios-video: %s: an HEVC stream that is %s: declined (software)\n", getprogname(),
+		    why);
+		say(line);
+		CFRelease(surface);
+		CFRelease(a);
+		return kVTCouldNotFindVideoDecoderErr;
+	}
+	if (have != 0 || count == 0) {
+		say(d->hevc ? "hakios-video: no HEVC parameter sets in the format: declined\n" :
+		    "hakios-video: no H.264 parameter sets in the format: declined\n");
 		CFRelease(surface);
 		CFRelease(a);
 		return kVTCouldNotFindVideoDecoderErr;
@@ -339,7 +400,8 @@ start_session(void *object, VTVideoDecoderSession session, CMVideoFormatDescript
 		const uint8_t *set = NULL;
 		size_t len = 0;
 
-		if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &set, &len, NULL, NULL) == 0 && set != NULL) {
+		if ((d->hevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, i, &set, &len, NULL, NULL) :
+		    CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &set, &len, NULL, NULL)) == 0 && set != NULL) {
 			uint8_t *more = realloc(d->params, d->params_len + 4 + len);
 
 			if (more == NULL) {
@@ -687,6 +749,7 @@ create_instance(FourCharCode codec, CFAllocatorRef allocator, VTVideoDecoderRef 
 		return status != 0 ? status : kVTAllocationFailedErr;
 	}
 	((struct decoder *)CMBaseObjectGetDerivedStorage(*out))->kernel = kernel;
+	((struct decoder *)CMBaseObjectGetDerivedStorage(*out))->hevc = codec != CODEC_H264;
 	return 0;
 }
 
@@ -720,6 +783,12 @@ ExampleIPBDecoderRegister(void)
 	info = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
 	    &kCFTypeDictionaryValueCallBacks);
 	status = VTRegisterVideoDecoderWithInfo(CODEC_H264, info, create_instance);
+	if (status == 0) {
+		status = VTRegisterVideoDecoderWithInfo(CODEC_HVC1, info, create_instance);
+	}
+	if (status == 0) {
+		status = VTRegisterVideoDecoderWithInfo(CODEC_HEV1, info, create_instance);
+	}
 	CFRelease(info);
 	return status;
 }

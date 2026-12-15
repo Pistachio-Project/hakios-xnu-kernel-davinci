@@ -7,7 +7,10 @@
  * the core free). Another client's open is told kIOReturnBusy, and its VideoToolbox session takes the software
  * decoder. Everything is scalars (externalMethod):
  *
- *   0 open    in: width, height
+ *   0 open    in: width, height; optionally 1 for zero copy (below) and the codec, 0 H.264 (the default), 1 HEVC (Main,
+ *             8-bit 4:2:0); kIOReturnUnsupported: not a codec of the firmware (the client takes the software decoder).
+ *             With boot-arg venus_auto=1 the first open starts the core (about a second) and the last close lets it
+ *             go down venus_idle seconds later (sm7150_venus.c)
  *   1 decode  in: address and length of one access unit (Annex B) in the caller's memory, its tag, 1 = end of stream
  *   2 frame   in: the IOSurface to put the next decoded frame into (0: thrown away), how long to wait (ms)
  *             out: its tag, its flags, its size (width << 16 | height); kIOReturnNotReady: none yet; kIOReturnNoFrames
@@ -42,7 +45,7 @@ struct hakios_venus_dst {
 };
 
 extern "C" {
-int hakios_venus_open(uint32_t width, uint32_t height, int zc);
+int hakios_venus_open(uint32_t width, uint32_t height, int zc, uint32_t codec);
 int hakios_venus_lend(uint32_t sid, uint64_t va, uint64_t bytes, uint32_t ystride, uint64_t coff);
 int hakios_venus_take(uint32_t ms, uint32_t *sid, uint64_t *tag, uint32_t *flags, uint32_t *size, int *filled);
 void hakios_venus_close(void);
@@ -159,6 +162,7 @@ fromErrno(int error)
 	case ENODEV: return kIOReturnNoDevice;
 	case ENXIO: return kIOReturnNotOpen;
 	case ENOSPC: return kIOReturnNoSpace;
+	case ENOTSUP: return kIOReturnUnsupported;
 	default: return kIOReturnIOError;
 	}
 }
@@ -323,7 +327,7 @@ HakiosVideoUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
 	IOReturn ret = kIOReturnSuccess;
 
 	(void)dispatch, (void)target, (void)reference;
-	if (selector > 5 || (args->scalarInputCount != ins[selector] && !(selector == 0 && args->scalarInputCount == 3)) ||
+	if (selector > 5 || (args->scalarInputCount != ins[selector] && !(selector == 0 && (args->scalarInputCount == 3 || args->scalarInputCount == 4))) ||
 	    args->scalarOutputCount < outs[selector]) {
 		return kIOReturnBadArgument;
 	}
@@ -333,7 +337,8 @@ HakiosVideoUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
 		if (gVideoOwner != NULL) {
 			ret = kIOReturnBusy;
 		} else if ((ret = fromErrno(hakios_venus_open((uint32_t)args->scalarInput[0], (uint32_t)args->scalarInput[1],
-		    args->scalarInputCount == 3 && args->scalarInput[2] == 1))) ==
+		    args->scalarInputCount >= 3 && args->scalarInput[2] == 1,
+		    args->scalarInputCount == 4 && args->scalarInput[3] == 1 ? 0x2000u : 2u /* HFI_CODEC_ */))) ==
 		    kIOReturnSuccess) {
 			gVideoOwner = this;
 		}
