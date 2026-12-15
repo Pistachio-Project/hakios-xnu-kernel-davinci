@@ -2470,7 +2470,7 @@ icons_cache_fix(void)
 	}
 	has_info = stat(ICONS_CACHE "/__cache_info__", &info) == 0;
 	has_index = stat(ICONS_CACHE "/store.index", &index) == 0;
-	printf("init: icons_cache: mode %o owner %u:%u acl %zu bytes, __cache_info__ %s (%lld bytes), store.index %s (%lld bytes)\n",
+	printf("init: icons_cache: mode 0%x owner %u:%u acl %zu bytes, __cache_info__ %s (%lld bytes), store.index %s (%lld bytes)\n",
 	    (unsigned)st.st_mode, (unsigned)st.st_uid, (unsigned)st.st_gid, size, has_info ? "there" : "missing",
 	    has_info ? (long long)info.st_size : 0LL, has_index ? "there" : "missing", has_index ? (long long)index.st_size : 0LL);
 	if (!fix) {
