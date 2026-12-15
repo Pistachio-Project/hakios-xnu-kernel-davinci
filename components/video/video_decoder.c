@@ -68,8 +68,15 @@ extern const char *getprogname(void);
 #define kVTAllocationFailedErr          (-12904)
 #define CODEC_H264                      0x61766331u     /* 'avc1' */
 
+#if __has_feature(ptrauth_qualifier)
 #define FN(disc) __ptrauth(ptrauth_key_asia, 1, disc)
 #define DP(disc) __ptrauth(ptrauth_key_asda, 1, disc)
+#else
+/* built as arm64 (no ld64 on the host: env.sh's DARWIN_LLD=1) the qualifier is not available; the A76 has no PAC and
+ * the image's code is PAC-stripped, so VideoToolbox reads these pointers unsigned as stored */
+#define FN(disc)
+#define DP(disc)
+#endif
 
 /* CoreMedia's base class, version 1 (H264H8's: equal and the barrier empty) */
 struct base_class {
