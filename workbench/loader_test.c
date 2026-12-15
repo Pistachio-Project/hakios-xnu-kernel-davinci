@@ -1056,26 +1056,34 @@ smem_make(uint32_t fmt, uint32_t serial, int from_top, uint32_t pad)
 	memset(smem_area, 0, sizeof(smem_area));
 	memcpy(smem_area + table, "$TOC", 4);
 	smem_put32(table + 4, 1);
-	smem_put32(table + 8, 2);
-	/* a partition of two hosts first, then the global one */
+	smem_put32(table + 8, 3);
+	/* a partition of two hosts first, an empty line of the global one (passed over), then the global one */
 	smem_put32(table + 32, 0x9000);
 	smem_put32(table + 36, 0x1000);
 	smem_put16(table + 44, 1);
 	smem_put16(table + 46, 2);
-	smem_put32(table + 80, part);
-	smem_put32(table + 84, psize);
 	smem_put16(table + 92, 0xfffe);
 	smem_put16(table + 94, 0xfffe);
-	smem_put32(table + 96, 64);
+	smem_put32(table + 128, part);
+	smem_put32(table + 132, psize);
+	smem_put16(table + 140, 0xfffe);
+	smem_put16(table + 142, 0xfffe);
+	smem_put32(table + 144, 64);
+	/* the header, 32 bytes as drivers/board/smem.h's struct smem_partition: magic, hosts, size, the two free marks, 3 words */
 	memcpy(smem_area + part, "$PRT", 4);
+	smem_put16(part + 4, 0xfffe);
+	smem_put16(part + 6, 0xfffe);
 	smem_put32(part + 8, psize);
+	smem_put32(part + 20, 0xa5a5a5a5u);                             /* (reserved words: never taken for an entry) */
+	smem_put32(part + 24, 0xa5a5a5a5u);
+	smem_put32(part + 28, 0xa5a5a5a5u);
 	if (!from_top) {
 		/* an entry of another item first, then socinfo's */
-		smem_put16(part + 24, 0xa5a5);
-		smem_put16(part + 26, 100);
-		smem_put32(part + 28, 32);
-		smem_put16(part + 34, 0);
-		entry_at = 24 + 16 + 32;
+		smem_put16(part + 32, 0xa5a5);
+		smem_put16(part + 34, 100);
+		smem_put32(part + 36, 32);
+		smem_put16(part + 42, 0);
+		entry_at = 32 + 16 + 32;
 		smem_put16(part + entry_at, 0xa5a5);
 		smem_put16(part + entry_at + 2, 137);
 		smem_put32(part + entry_at + 4, size);
@@ -1087,7 +1095,7 @@ smem_make(uint32_t fmt, uint32_t serial, int from_top, uint32_t pad)
 	} else {
 		uint32_t at = psize - 64;                                       /* (cache line 64: 16 rounds up to 64) */
 
-		smem_put32(part + 12, 24);
+		smem_put32(part + 12, 32);
 		smem_put32(part + 16, psize - 64 - size);
 		smem_put16(part + at, 0xa5a5);
 		smem_put16(part + at + 2, 137);
@@ -1106,25 +1114,31 @@ unit_hardware(void)
 
 	for (int top = 0; top < 2; top++) {
 		for (uint32_t pad = 0; pad < 8; pad += 4) {
-			smem_make(0x0001000c, 0xdeadbeef, top, pad);
+			smem_make(0x0000000e, 0xdeadbeef, top, pad);
 			serial = fmt = 0;
-			CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &fmt) == 1 && serial == 0xdeadbeef && fmt == 0x0001000c,
+			CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &fmt) == 1 && serial == 0xdeadbeef && fmt == 0x0000000e,
 			    "socinfo's serial found (from the %s, %u padding): %x", top ? "top" : "bottom", pad, serial);
 		}
 	}
+	smem_make(0x0000000a, 0xdeadbeef, 0, 0);
+	CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &other) == 1 && serial == 0xdeadbeef, "version 0.10, the first with serial_num");
+	smem_make(0x00000009, 0xdeadbeef, 0, 0);
+	CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &other) == 0, "version 0.9 has no serial_num: none");
 	smem_make(0x00010008, 0xdeadbeef, 0, 0);
 	CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &other) == 0, "a version without serial_num gives none");
-	smem_make(0x0001000c, 0, 0, 0);
+	smem_make(0x0001000e, 0xdeadbeef, 0, 0);
+	CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &other) == 0, "a major version not known gives none");
+	smem_make(0x0000000e, 0, 0, 0);
 	CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &other) == 0, "a serial of 0 is none");
-	smem_make(0x0001000c, 0xffffffffu, 0, 0);
+	smem_make(0x0000000e, 0xffffffffu, 0, 0);
 	CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &other) == 0, "a serial of all ones is none");
-	smem_make(0x0001000c, 5, 0, 0);
+	smem_make(0x0000000e, 5, 0, 0);
 	smem_area[SMEM_AREA - 0x1000] = 'X';
 	CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &other) == 0, "no table, no serial");
-	smem_make(0x0001000c, 5, 0, 0);
+	smem_make(0x0000000e, 5, 0, 0);
 	smem_put32(0x1000 + 8, 0x7fffffff);
 	CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &other) == 0, "a partition that lies about itself");
-	smem_make(0x0001000c, 5, 0, 0);
+	smem_make(0x0000000e, 5, 0, 0);
 	smem_put32(0x1000 + 12, 0x40000000);
 	CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &other) == 0, "a free mark outside the partition");
 	memset(smem_area, 0, sizeof(smem_area));
@@ -1146,6 +1160,24 @@ unit_hardware(void)
 
 		CHECK(unit_is_identity_argument(a + 4, a) && !unit_is_identity_argument(a, a) && !unit_is_identity_argument(a + 5, a),
 		    "identity= found at the start of a word");
+	}
+	CHECK(unit_argument_given("a=1 identity=xyz") == 1 && unit_argument_given("myidentity=0011223344556677") == 0 &&
+	    unit_argument_given("") == 0, "an identity= word, of whatever value");
+	{
+		char out[64];
+		const char *rest;
+		unsigned n;
+
+		memset(out, 0, sizeof(out));
+		n = unit_line_without_identity("rd=md0 identity=0011223344556677  -v identity=random", out, 2, 40, &rest);
+		CHECK(n == 2 + 10 && memcmp(out + 2, "rd=md0 -v ", 10) == 0 && *rest == 0, "identity= words left out: %u \"%s\"", n, out + 2);
+		memset(out, 0, sizeof(out));
+		n = unit_line_without_identity("abcd identity=0011223344556677", out, 0, 5, &rest);
+		CHECK(n == 5 && *rest == 0, "a line that fits without identity= is not cut: %u \"%s\"", n, rest);
+		n = unit_line_without_identity("abcdef identity=0011223344556677", out, 0, 5, &rest);
+		CHECK(n == 5 && strcmp(rest, "f identity=0011223344556677") == 0, "one that does not is: \"%s\"", rest);
+		n = unit_line_without_identity("xidentity=1 a", out, 0, 40, &rest);
+		CHECK(n == 13 && memcmp(out, "xidentity=1 a", 13) == 0, "only the word identity=");
 	}
 }
 

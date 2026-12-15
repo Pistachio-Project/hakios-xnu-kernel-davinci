@@ -148,6 +148,18 @@ unit_random_requested(const char *args)
 	return 0;
 }
 
+/* a word identity=... among the boot arguments, whatever follows the =: 1 */
+static int
+unit_argument_given(const char *args)
+{
+	for (const char *c = args; *c; c++) {
+		if ((c == args || c[-1] == ' ') && unit_word_begins(c, "identity=")) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 /* C is the start of a word of the boot arguments that begins identity= (START: the arguments' first character) */
 static int
 unit_is_identity_argument(const char *c, const char *start)
@@ -156,16 +168,48 @@ unit_is_identity_argument(const char *c, const char *start)
 }
 
 /*
+ * ARGS copied to OUT[N...] without its words identity=... (the loader's own), as far as MAX characters of OUT: the new N, and
+ * in REST where the copy stopped (its end: all copied). A word identity= past the last that fits is passed over all the same,
+ * so a line that fits without it is never cut.
+ */
+static unsigned
+unit_line_without_identity(const char *args, char *out, unsigned n, unsigned max, const char **rest)
+{
+	const char *c = args;
+
+	while (*c) {
+		if (unit_is_identity_argument(c, args)) {
+			while (*c && *c != ' ') {
+				c++;
+			}
+			while (*c == ' ') {
+				c++;
+			}
+			continue;
+		}
+		if (n >= max) {
+			break;
+		}
+		out[n++] = *c++;
+	}
+	*rest = c;
+	return n;
+}
+
+/*
  * A stable seed from this phone's hardware. SMEM (the memory the SoC's processors share, laid out by the boot loader as
  * Linux drivers/soc/qcom/smem.c reads it; drivers/board/smem.h) holds item 137, socinfo, whose field serial_num (from
- * version 0.9 of the structure) is the SoC's own serial number, the same at every boot. Read only: AREA is the memory
- * (SIZE bytes, each read one byte: other processors write there, and device memory takes no wider unaligned read), and
- * everything is checked to lie inside it. 1 and the serial (and the structure's version in FMT), or 0.
+ * version 0.10 of the structure: Linux include/linux/soc/qcom/socinfo.h) is the SoC's own serial number, the same at
+ * every boot. Read only: AREA is the memory (SIZE bytes, each read one byte: other processors write there, and device
+ * memory takes no wider unaligned read), and everything is checked to lie inside it. 1 and the serial (and the
+ * structure's version in FMT), or 0.
  */
 #define UNIT_SMEM_TABLE         0x1000u
 #define UNIT_SMEM_GLOBAL        0xfffeu
+#define UNIT_SMEM_PARTITION     32u             /* a partition's header (smem.h's struct smem_partition): its first entry follows */
 #define UNIT_SMEM_SOCINFO       137u
-#define UNIT_SOCINFO_SERIAL_AT  96u             /* fmt, id, version, build_id[32], 8 words of 2..7, 5 of 8: foundry_id; then serial_num */
+#define UNIT_SOCINFO_SERIAL_AT  96u             /* fmt, id, ver, build_id[32], 12 words of versions 2..8, foundry_id (9); then serial_num (10) */
+#define UNIT_SOCINFO_SERIAL_FMT 10u             /* the first version of the structure with serial_num */
 
 static uint32_t
 unit_smem_u32(const volatile uint8_t *p)
@@ -198,14 +242,16 @@ unit_smem_socinfo_serial(const volatile uint8_t *area, uint32_t size, uint32_t *
 	for (uint32_t i = 0; i < count; i++) {
 		const volatile uint8_t *e = t + 32 + i * 48;
 
-		if (unit_smem_u16(e + 12) == UNIT_SMEM_GLOBAL && unit_smem_u16(e + 14) == UNIT_SMEM_GLOBAL) {
+		/* (an entry with nothing in it is passed over, as smem.h does) */
+		if (unit_smem_u16(e + 12) == UNIT_SMEM_GLOBAL && unit_smem_u16(e + 14) == UNIT_SMEM_GLOBAL && unit_smem_u32(e) != 0 &&
+		    unit_smem_u32(e + 4) != 0) {
 			offset = unit_smem_u32(e);
 			psize = unit_smem_u32(e + 4);
 			cacheline = unit_smem_u32(e + 16);
 			break;
 		}
 	}
-	if (offset == 0 || psize < 24 || offset > table_at || psize > table_at - offset) {
+	if (offset == 0 || psize < UNIT_SMEM_PARTITION || offset > table_at || psize > table_at - offset) {
 		return 0;
 	}
 	part = area + offset;
@@ -218,7 +264,7 @@ unit_smem_socinfo_serial(const volatile uint8_t *area, uint32_t size, uint32_t *
 		return 0;
 	}
 	/* from the bottom: an entry (canary, item, size, padding of data, padding of header, 16 bytes), then its item */
-	for (at = 24; at + 16 <= free_uncached;) {
+	for (at = UNIT_SMEM_PARTITION; at + 16 <= free_uncached;) {
 		const volatile uint8_t *e = part + at;
 		uint32_t esize = unit_smem_u32(e + 4), pdata = unit_smem_u16(e + 8), phead = unit_smem_u16(e + 10);
 
@@ -258,8 +304,8 @@ unit_smem_socinfo_serial(const volatile uint8_t *area, uint32_t size, uint32_t *
 		return 0;
 	}
 	*fmt = unit_smem_u32(area + found);
-	if ((*fmt >> 16) > 1 || (*fmt & 0xffff) < 9) {
-		return 0;               /* (a structure without serial_num: its word there is something else) */
+	if ((*fmt >> 16) != 0 || (*fmt & 0xffff) < UNIT_SOCINFO_SERIAL_FMT) {
+		return 0;               /* (no serial_num in this version, or a major version not known: that word is something else) */
 	}
 	*serial = unit_smem_u32(area + found + UNIT_SOCINFO_SERIAL_AT);
 	return *serial != 0 && *serial != 0xffffffffu;

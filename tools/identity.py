@@ -20,7 +20,8 @@ Which seed the loader takes, in this order:
   nothing           a stable seed from the phone's hardware: the SoC serial number in SMEM's socinfo (item 137, field
                     serial_num), read only, hashed with a fixed salt (salted_seed() below; never the number itself), so the
                     phone is the same device at every boot with nothing on the boot line. When SMEM has no such number
-                    the loader says so ("identity: no hardware seed") and takes a random seed.
+                    the loader says so ("identity: no hardware seed") and takes a random seed. Only a board the loader
+                    knows reads SMEM (SM7150's, at 0x86000000): QEMU and a phone no board file names get a random one.
 identity= is the loader's: it is left off the line the kernel is given.
 """
 import argparse
