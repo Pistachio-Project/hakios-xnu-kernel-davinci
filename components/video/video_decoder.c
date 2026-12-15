@@ -3,9 +3,9 @@
  *
  * How VideoToolbox finds it: _vtLoadVideoDecodersGuts dlopen()s a fixed list of decoders and calls each one's register
  * function. Apple's are in the dyld shared cache; one place on the list is a decoder no iOS build ships,
- * /System/Library/VideoDecoders/ExampleIPB.videodecoder with ExampleIPBDecoderRegister. init binds
- * /hakios/videodecoders over that directory (system_image_video(); the two metallibs the image has there are copied
- * beside us), so this file is loaded where iOS 27 decodes video: videocodecd, for applications too.
+ * /System/Library/VideoDecoders/ExampleIPB.videodecoder with ExampleIPBDecoderRegister. On davinci the image links that
+ * name to /hakios/lib/ExampleIPB.videodecoder (darwin/tools/mkimage26.py), so this file is loaded where iOS 27 decodes
+ * video: videocodecd, for applications too.
  *
  * Which decoder a session gets: every registered decoder for the codec is sorted by its rating, and a hardware one
  * (kVTVideoDecoder_IsHardwareAccelerated true, as AppleAVD registers) comes before the software one (H264SW registers
@@ -25,8 +25,11 @@
  * pool (the IOSurface named to the kernel, which copies the frame into its planes), each emitted to the VideoToolbox
  * frame its tag says before that sample's decode returns. Finishing the delayed frames ends the stream (end of stream,
  * all frames taken), and the next sample starts the session again.
- * boot-arg hakios_vdec=1 (off by default; with venus=7): used. Without it the decoder always declines. Says once per process when it decodes, and why it declines when it does.
-  */
+ * boot-arg hakios_vdec=1 (off by default; with venus=7): used. Without it nothing is registered: VideoToolbox never
+ * sees this decoder and its own software one decodes, as on an image without the file. With it, says once per process
+ * when it decodes, and why it declines when it does (no service: venus=7 not given or not up, or the kernel turned
+ * the service off after clients died holding it, BoardVideo.cpp).
+ */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
@@ -127,6 +130,20 @@ static struct base_class base_class;
 static struct decoder_class decoder_class;
 static struct vtable vtable;
 static int enabled, zero_copy;
+
+/* whether `word' (NAME=VALUE) is one of the boot-args, as a word of its own */
+static bool
+boot_arg(const char *args, const char *word)
+{
+	size_t n = strlen(word);
+
+	for (const char *at = strstr(args, word); at != NULL; at = strstr(at + 1, word)) {
+		if ((at == args || at[-1] == ' ') && (at[n] == '\0' || at[n] == ' ')) {
+			return true;
+		}
+	}
+	return false;
+}
 
 /* the kernel's service, opened (MACH_PORT_NULL: none) */
 static io_connect_t
@@ -316,13 +333,22 @@ start_session(void *object, VTVideoDecoderSession session, CMVideoFormatDescript
 		size_t len = 0;
 
 		if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &set, &len, NULL, NULL) == 0 && set != NULL) {
-			d->params = realloc(d->params, d->params_len + 4 + len);
+			uint8_t *more = realloc(d->params, d->params_len + 4 + len);
+
+			if (more == NULL) {
+				CFRelease(surface);
+				CFRelease(a);
+				return kVTAllocationFailedErr;
+			}
+			d->params = more;
 			memcpy(d->params + d->params_len, "\0\0\0\1", 4);
 			memcpy(d->params + d->params_len + 4, set, len);
 			d->params_len += 4 + len;
 		}
 	}
-	d->kernel = open_service();
+	if (d->kernel == MACH_PORT_NULL) {
+		d->kernel = open_service();
+	}
 	if (d->kernel != MACH_PORT_NULL) {
 		d->zc = zero_copy;
 		d->open = kernel_open(d);
@@ -541,10 +567,17 @@ decode_frame(void *object, VTVideoDecoderFrame frame, CMSampleBufferRef sample, 
 	if (!d->open) {
 		return VTDecoderSessionEmitDecodedFrame(d->session, frame, kVTCouldNotFindVideoDecoderErr, 0, NULL);
 	}
-	/* Annex B: the parameter sets before the first sample, a start code in place of every unit's length */
-	if (d->annexb_room < len * 2 + d->params_len + 64) {
-		d->annexb_room = len * 2 + d->params_len + 64;
-		d->annexb = realloc(d->annexb, d->annexb_room);
+	/* Annex B: the parameter sets before the first sample, a start code in place of every unit's length. A unit takes
+	 * at least one byte of the sample (its length) and becomes at most four more than it is: four times the sample is
+	 * room for any sample, a malformed one of empty units with 1-byte lengths too */
+	if (d->annexb_room < len * 4 + d->params_len + 64) {
+		uint8_t *more = realloc(d->annexb, len * 4 + d->params_len + 64);
+
+		if (more == NULL) {
+			return VTDecoderSessionEmitDecodedFrame(d->session, frame, kVTAllocationFailedErr, 0, NULL);
+		}
+		d->annexb = more;
+		d->annexb_room = len * 4 + d->params_len + 64;
 	}
 	sample_bytes = malloc(len + 1);
 	if (d->annexb == NULL || sample_bytes == NULL || CMBlockBufferCopyDataBytes(block, 0, len, sample_bytes) != 0) {
@@ -624,24 +657,30 @@ static OSStatus
 create_instance(FourCharCode codec, CFAllocatorRef allocator, VTVideoDecoderRef *out)
 {
 	static int told;
-	io_service_t service;
+	/* (opened before anything of VideoToolbox's is called through our structures: a process that dies from here on
+	 * with it open is counted by the kernel, which stops opening after a few -- a crash loop ends in software) */
+	io_connect_t kernel = enabled ? open_service() : MACH_PORT_NULL;
 	char line[160];
+	OSStatus status;
 
 	*out = NULL;
-	service = enabled ? IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HakiosVideo")) : MACH_PORT_NULL;
 	if (!told) {
 		told = 1;
 		snprintf(line, sizeof(line), "hakios-video: %s (%d) asked for a '%c%c%c%c' decoder; %s\n", getprogname(), getpid(),
 		    codec >> 24, (codec >> 16) & 0xff, (codec >> 8) & 0xff, codec & 0xff,
-		    service != MACH_PORT_NULL ? "the hardware's" : enabled ? "no HakiosVideo service (venus=7): declined" :
-		    "hakios_vdec=1 not given: declined");
+		    kernel != MACH_PORT_NULL ? "the hardware's" : "no HakiosVideo service (venus=7), or it is off: declined");
 		say(line);
 	}
-	if (service == MACH_PORT_NULL) {
+	if (kernel == MACH_PORT_NULL) {
 		return kVTCouldNotFindVideoDecoderErr;
 	}
-	IOObjectRelease(service);
-	return CMDerivedObjectCreate(allocator, &vtable, VTVideoDecoderGetClassID(), out);
+	status = CMDerivedObjectCreate(allocator, &vtable, VTVideoDecoderGetClassID(), out);
+	if (status != 0 || *out == NULL) {
+		IOServiceClose(kernel);
+		return status != 0 ? status : kVTAllocationFailedErr;
+	}
+	((struct decoder *)CMBaseObjectGetDerivedStorage(*out))->kernel = kernel;
+	return 0;
 }
 
 __attribute__((visibility("default"))) OSStatus
@@ -653,8 +692,11 @@ ExampleIPBDecoderRegister(void)
 	size_t size = sizeof(args) - 1;
 	OSStatus status;
 
-	enabled = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "hakios_vdec=1") != NULL;   /* off by default */
-	zero_copy = strstr(args, "hakios_vzc=0") == NULL;      /* (the kernel copying each frame: to compare) */
+	enabled = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && boot_arg(args, "hakios_vdec=1");   /* off by default */
+	if (!enabled) {
+		return 0;       /* (nothing registered: VideoToolbox's own decoders alone, as without this file) */
+	}
+	zero_copy = !boot_arg(args, "hakios_vzc=0");     /* hakios_vzc=0: the kernel copies each frame instead (to compare) */
 	base_class.version = 1;
 	base_class.storage = sizeof(struct decoder);
 	base_class.invalidate = invalidate;

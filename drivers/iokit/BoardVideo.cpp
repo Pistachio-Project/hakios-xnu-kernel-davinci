@@ -23,6 +23,10 @@
  * The frame is copied by the kernel from the core's buffer into the surface's planes (NV12, the layout the client
  * asked VideoToolbox's pool for: rows of a multiple of 128 bytes, the chroma plane after a multiple of 32 rows). The
  * surface's memory must be the kernel's (a surface made by IOSurface.framework), not memory of the client's own.
+ *
+ * Crash loops: a client whose process dies with the service open (its connection not closed: videocodecd crashed in
+ * our decoder, or in VideoToolbox called through it) is counted. After VIDEO_DEATHS of them the service opens for nobody
+ * until the next boot, and the decoder declines, so every session from then on is VideoToolbox's software one.
  */
 #include <IOKit/IOLib.h>
 #include <IOKit/IOKitKeys.h>
@@ -50,6 +54,8 @@ void HakiosVideoStart(void);
 static IOLock * gVideoLock;
 static void * gVideoOwner;              /* the user client whose session there is */
 static MiniIOSurface * gLent[64];       /* zero copy: surfaces the core may write (held) */
+static volatile SInt32 gVideoDeaths;    /* clients that died with the service open (this boot) */
+#define VIDEO_DEATHS    3
 
 /* (with gVideoLock held) the lent surface `sid' no longer held: NULL when there was none, else it (held by the caller) */
 static MiniIOSurface *
@@ -123,12 +129,16 @@ class HakiosVideoUserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(HakiosVideoUserClient);
 
+	bool closedByClient;            /* clientClose() before the connection went: not a death */
+
 	IOReturn frame(uint32_t sid, uint32_t ms, uint64_t * out);
 	IOReturn lend(uint32_t sid);
 	IOReturn take(uint32_t ms, uint64_t * out);
 
 public:
+	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn clientDied(void) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
 	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
 };
@@ -153,9 +163,33 @@ fromErrno(int error)
 	}
 }
 
+/* the open refused once VIDEO_DEATHS clients have died holding the service (IOServiceOpen fails: the decoder declines) */
+bool
+HakiosVideoUserClient::start(IOService * provider)
+{
+	if (gVideoDeaths >= VIDEO_DEATHS) {
+		return false;
+	}
+	return IOUserClient::start(provider);
+}
+
+/* (also called when the connection's last send right goes after a close: counted only without one) */
+IOReturn
+HakiosVideoUserClient::clientDied(void)
+{
+	if (!closedByClient) {
+		SInt32 n = OSIncrementAtomic(&gVideoDeaths) + 1;
+
+		IOLog("HakiosVideo: a client died with the service open (%d of %d)%s\n", (int)n, VIDEO_DEATHS,
+		    n >= VIDEO_DEATHS ? ": the service is off until the next boot, decoding is VideoToolbox's software" : "");
+	}
+	return IOUserClient::clientDied();
+}
+
 IOReturn
 HakiosVideoUserClient::clientClose(void)
 {
+	closedByClient = true;
 	IOLockLock(gVideoLock);
 	if (gVideoOwner == this) {
 		hakios_venus_close();
@@ -183,11 +217,11 @@ HakiosVideoUserClient::frame(uint32_t sid, uint32_t ms, uint64_t * out)
 			return kIOReturnNotFound;
 		}
 		const struct minisurf_plane * y = &s->planes[0], * c = &s->planes[1];
-		uint64_t room = s->info.allocSize;
 
+		/* (holds(): from pixels(), which is info.offset after the memory's start) */
 		if (s->client != NULL || s->kbase == NULL || s->info.planeCount < 2 ||
-		    (uint64_t)y->offset + (uint64_t)y->bytesPerRow * y->height > room ||
-		    (uint64_t)c->offset + (uint64_t)c->bytesPerRow * c->height > room) {
+		    !s->holds(y->offset, (uint64_t)y->bytesPerRow * y->height) ||
+		    !s->holds(c->offset, (uint64_t)c->bytesPerRow * c->height)) {
 			MiniIOSurfaceDrop(s);
 			return kIOReturnBadArgument;
 		}

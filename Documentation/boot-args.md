@@ -8,7 +8,7 @@ beside the code, so the file named in each heading has the full explanation.
 - Pass them with `--boot-arg NAME=VALUE` to the boot tool, or in the loader's command line.
 - An argument that is not given leaves its feature off unless the text says otherwise: drivers of a phone's
   hardware do nothing until asked.
-- 32 arguments have no comment naming them yet and show "—".
+- 31 arguments have no comment naming them yet and show "—".
 - To document an argument, write a comment with `name=` in it next to where it is read, then run `make docs`.
 - Measured results and statuses go in `Documentation/boot-args.notes` (`name: text`), which `make docs` keeps.
 - Apple's own boot arguments (`debug=`, `serial=`, `-v` ...) work as in any XNU and are not listed.
@@ -1046,13 +1046,13 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `hakios_vdec` | hakios_vdec=1 (off by default; with venus=7): used. |
-| `hakios_vzc` | — |
+| `hakios_vzc` | hakios_vzc=0: the kernel copies each frame instead (to compare) |
 
 ### `components/video/vttest.c`
 
 | Argument | What the source says |
 | --- | --- |
-| `vttest` | vttest=1 asks for it; nothing otherwise (rc.jobs.ssh starts it). |
+| `vttest` | vttest=1 asks for it; nothing otherwise (every image's job list starts it: root26-darwin.sh). |
 
 ### `components/wallpaper/inject_poster.c`
 

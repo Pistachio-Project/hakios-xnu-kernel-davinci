@@ -16,8 +16,8 @@
  *              image version asked; then shut down as step 3.
  *   5  SESSION an H.264 decoder session opened (SESSION_INIT) and closed (SESSION_END).
  *   6  DECODE  venus-test.h264 (the image's fw/: a 320x240 clip of ffmpeg's testsrc, 10 frames) decoded in split mode
- *              (UBWC reference frames on OUTPUT, linear NV12 on OUTPUT2), buffers in 40 MiB of low memory at IOVA
- *              0x40400000; each frame's luma CRC32 said, to compare with ffmpeg's decode of the same clip.
+ *              (UBWC reference frames on OUTPUT, linear NV12 on OUTPUT2), buffers in wired kernel memory shown at
+ *              IOVA 0x40400000; each frame's luma CRC32 said, to compare with ffmpeg's decode of the same clip.
  *   7  SERVICE the HakiosVideo IOKit service (drivers/iokit/BoardVideo.cpp) for VideoToolbox's decoder of ours
  *              (components/video/video_decoder.c; boot-arg hakios_vdec=1 as well, it is off without): the core stays
  *              running, one H.264 session at a time, decoded into VideoToolbox's own surfaces (hakios_vzc=0: copied).
@@ -1543,8 +1543,9 @@ dec_packet(int n)
 			dc.ready[dc.nready++].flags = p[8];
 			b->fw = true;   /* (ours until it is taken: not given back below) */
 			b = NULL;
-		} else if (frame && b != NULL && p[13] != 0 && !(p[8] & F_DROP) && dc.frames < dc.want && !dc.hold) {
-			frame_out(p[23], p);
+		} else if (!dc.service && frame && b != NULL && p[13] != 0 && !(p[8] & F_DROP) && dc.frames < dc.want &&
+		    !dc.hold) {
+			frame_out(p[23], p);    /* (step 6 only: a lent surface is not in host(), and the service never says frames) */
 		}
 		if (p[8] & F_EOS) {
 			dc.eos = true;
@@ -1742,6 +1743,9 @@ reconfig(void)
 	if (!q_write(flush) || !q_wait(M_FLUSH_DONE, 1000)) {
 		return false;
 	}
+	/* (frames not yet taken are of the outputs about to be replaced: dropped, their buffers given back with the rest --
+	 * lent ones as unwritten -- so that no later take finds a stale address, perhaps a new surface's slot) */
+	dc.nready = 0;
 	if (dc.rw != dc.w || dc.rh != dc.h) {
 		dc.w = dc.rw;
 		dc.h = dc.rh;
@@ -2138,8 +2142,12 @@ hakios_venus_frame(uint32_t ms, const struct hakios_venus_dst *dst, uint64_t *ta
 	dc.nready--;
 	memmove(&dc.ready[0], &dc.ready[1], sizeof(dc.ready[0]) * (unsigned)dc.nready);
 	*size = (dc.w << 16) | dc.h;
-	bflush(iova, dc.ystride * dc.yscan * 3 / 2);
-	src = host(iova);
+	b = find_vb(dc.opb, dc.nopb, iova);
+	/* (only from an output of the present layout, big enough for it: never read past a buffer) */
+	src = b != NULL && b->size >= dc.ystride * dc.yscan * 3 / 2 ? host(iova) : NULL;
+	if (src != NULL) {
+		bflush(iova, dc.ystride * dc.yscan * 3 / 2);
+	}
 	w = dc.w;
 	h = dc.h;
 	if (src != NULL && dst != NULL && dst->y != NULL && dst->c != NULL) {
@@ -2151,7 +2159,6 @@ hakios_venus_frame(uint32_t ms, const struct hakios_venus_dst *dst, uint64_t *ta
 			    MIN(w, dst->c_stride));
 		}
 	}
-	b = find_vb(dc.opb, dc.nopb, iova);
 	if (b != NULL) {
 		b->fw = false;
 		if (!dc.eos) {
