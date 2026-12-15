@@ -623,6 +623,43 @@ out:
 }
 
 /*
+ * A bandwidth vote on named BCMs (the video engine's MM2 and MM3): `vote` (0..16383, the BCMs' own units) as average and
+ * peak on each; 0 takes the vote back (commit, not valid: Linux tcs_cmd_gen with x = y = 0). Never an ARC (MX, CX):
+ * those are hakios_rpmh_arc_votes(), and a wrong one of them resets the phone.
+ */
+int
+hakios_rpmh_bcm_votes(const char *const *names, unsigned n, uint32_t vote)
+{
+	uint32_t addresses[4] = {0}, values[4];
+	int error;
+
+	if (n == 0 || n > 4 || vote > 0x3fffu) {
+		return EINVAL;
+	}
+	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
+		return EBUSY;
+	}
+	error = EIO;
+	if (rh_poisoned) {
+		printf("rpmh: previous uncertain transaction; refusing further access\n");
+		goto out;
+	}
+	error = rh_map();
+	for (unsigned i = 0; i < n && !error; i++) {
+		error = rh_lookup(names[i], RH_BCM, &addresses[i]);
+		values[i] = vote ? BCM_VOTE(vote, vote) : BCM_COMMIT;
+	}
+	if (!error) {
+		error = rh_send(addresses, values, n, "BCM bandwidth");
+	}
+out:
+	printf("rpmh: bandwidth vote %u on %s%s%s: %s (errno %d)\n", vote, names[0], n > 1 ? " and " : "", n > 1 ? names[1] : "",
+	    error ? "FAILED" : "ok", error);
+	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+	return error;
+}
+
+/*
  * Boot-arg rail_release=S: S seconds after boot the votes made for the remote processors' start dropped, as Linux drops
  * its proxy votes once a remote processor has handed over (qcom_q6v5 handover): cx and mss (the modem, TURBO 384),
  * lcx and lmx (the audio DSP, 384) and the crypto engine's path (CE0, SN11, SN0, for the PAS calls). Held for good

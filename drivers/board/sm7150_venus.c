@@ -1,0 +1,1200 @@
+/*
+ * The SM7150's video engine ("Venus", VPU5/IRIS1, HFI generation 1): Qualcomm's hardware H.264/HEVC decoder of the
+ * Pixel 4a and, on the same SoC, of the Mi 9T (davinci: carveout 0x93400000, iris clock 192 MHz). Brought up in steps,
+ * as the audio DSP was (adsp.c). Boot-arg venus=N runs steps 1 to N once, about venus_delay seconds after the kernel
+ * starts (default 60: after the modem and the audio DSP), and says what each did. Off unless venus is given.
+ *
+ *   1  PROBE   read only: the GCC video clocks, the SMMU's stream matches for the video SIDs (0x1080 mask 0x60), the
+ *              MM2/MM3 BCMs in cmd-db; the video clock controller only when its AHB clock is on.
+ *   2  POWER   MM2 + MM3 bandwidth, gcc_video_ahb (HW_CTL cleared) and gcc_video_axi, video PLL0 at 384 MHz (L 0x14; the
+ *              Pixel's L 0x19 is not used on davinci), the iris clock 192 MHz, GDSCs mvsc and mvs0, the branch clocks;
+ *              the wrapper's HW version read; then everything off again in the opposite order.
+ *   3  FIRMWARE venus.mdt and venus.bNN (the image's fw/) into the carveout at 0x93400000, authenticated and started by
+ *              TrustZone (PAS 9), the video memory protection set; the core's status read; then PAS shutdown.
+ *   4  HFI     the queue block (3 MiB of the loader's low memory) shown to the core at IOVA 0x40000000 through an SMMU
+ *              bank of its own (SIDs 0x1080 mask 0x60), the queue table, CTRL_INIT; SYS_INIT and the firmware's
+ *              image version asked; then shut down as step 3.
+ *
+ * The register facts and the order are Yofuness/ios-sunfish's (MIT; phone/wifi/venus_core.c, docs/features/video.md:
+ * the iOS 16.5 port of this phone, which decoded H.264 and HEVC with it), there from downstream msm-4.14's
+ * videocc-sdmmagpie.c and msm_vidc venus_hfi.c. Their rules against hard resets are kept as code: no access to the
+ * video clock controller while gcc_video_ahb is off, none to the core unless every clock and GDSC it needs is on, no
+ * MX/CX vote.
+ */
+#include <kern/clock.h>
+#include <kern/startup.h>
+#include <kern/thread.h>
+#include <kern/thread_call.h>
+#include <machine/machine_routines.h>
+#include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc */
+#include <pexpert/pexpert.h>
+#include <stdarg.h>
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/errno.h>
+#include "board.h"
+#include "mmio.h"
+#include "scm.h"
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern void loader_log_putc(char c);
+extern kern_return_t thread_terminate(thread_t);
+extern int hakios_rpmh_bcm_votes(const char *const *names, unsigned n, uint32_t vote);       /* sm7150_rpmh.c */
+extern int hakios_rpmh_crypto_vote(uint32_t vote);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
+extern uint64_t kvtophys(vm_offset_t va);
+extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);  /* image.c */
+extern uint64_t hakios_lowdma_take(size_t bytes, uint8_t **virt);      /* MiniIOSurface.cpp: below 4 GiB, write-combined */
+struct hakios_smmu_space;                                               /* sm7150_mpss.c */
+extern struct hakios_smmu_space *hakios_sm7150_smmu_space(const uint32_t *sids, const uint32_t *masks, unsigned n, uint64_t iova,
+    uint64_t size);
+extern bool hakios_sm7150_smmu_space_map(struct hakios_smmu_space *sp, uint64_t iova, uint64_t pa, uint64_t bytes);
+extern int hakios_sm7150_smmu_space_bank(const struct hakios_smmu_space *sp);
+extern void hakios_sm7150_smmu_space_fault(const struct hakios_smmu_space *sp, uint32_t *fsr, uint64_t *far, uint32_t *gfsr,
+    uint32_t *gfsynr1);
+
+/* the global clock controller's video clocks */
+#define GCC_BASE                0x00100000u
+#define GCC_SIZE                0x000f0000u
+#define GCC_VIDEO_AHB           0xb004u         /* gcc_video_ahb_clk: the video clock controller's and the GDSCs' parent */
+#define GCC_VIDEO_AXI           0xb01cu
+#define GCC_VIDEO_XO            0xb028u         /* read only */
+#define GCC_TBU_SF_VOTE         0x7d044u        /* hlos1 vote of mnoc_sf_0_tbu, which carries SIDs 0x1000-0x13ff: read only */
+#define GCC_HW_CTL              (1u << 1)
+#define EFUSE_VIDEO             0x00786018u     /* bit 10: multipipe disabled (PLL L 0x14) */
+#define EFUSE_NO_MPIPE          (1u << 10)
+
+/* the video clock controller (videocc-sdmmagpie.c) */
+#define VCC_BASE                0x0ab00000u
+#define VCC_SIZE                0x1000u         /* registers up to 0xb94 */
+#define PLL0                    0x42cu          /* Fabia */
+#define PLL_MODE                (PLL0 + 0x00)
+#define PLL_L                   (PLL0 + 0x04)
+#define PLL_USER                (PLL0 + 0x0c)
+#define PLL_USER_U              (PLL0 + 0x10)
+#define PLL_CONFIG              (PLL0 + 0x14)
+#define PLL_CONFIG_U            (PLL0 + 0x18)
+#define PLL_TEST_U              (PLL0 + 0x20)
+#define PLL_OPMODE              (PLL0 + 0x2c)
+#define PLL_OUTCTRL             (1u << 0)
+#define PLL_RESET_N             (1u << 2)
+#define PLL_VOTE_FSM            (1u << 20)
+#define PLL_UPDATE_BYPASS       (1u << 23)
+#define PLL_LOCK                (1u << 31)
+#define PLL_RUN                 1u
+#define PLL_OUTPUTS             7u
+#define IRIS_RCG                0x7f0u          /* video_cc_iris_clk_src; PLL0 main is source 1 */
+#define IRIS_CFG                (IRIS_RCG + 4)
+#define GDSC_MVSC               0x814u
+#define GDSC_MVS0               0x874u
+#define GDSC_MVS1               0x8b4u          /* CVP: not used */
+#define GDSC_SW_COLLAPSE        (1u << 0)
+#define GDSC_HW_CONTROL         (1u << 1)
+#define GDSC_PWR_ON             (1u << 31)
+#define CBCR_EN                 (1u << 0)
+#define CLK_OFF                 (1u << 31)
+#define VIDEO_CC_XO             0x984u          /* critical: read only */
+
+/* the core and its wrapper */
+#define CORE_BASE               0x0aa00000u
+#define CORE_SIZE               0x000e4000u
+#define WRAP_HW_VERSION         0xe0000u
+#define WRAP_INTR_STATUS        0xe000cu
+#define WRAP_CPU_CLKCFG         0xe2000u        /* clock_config_on_enable_vpu5 (venus_hfi.c) */
+#define WRAP_CPU_CGCDIS         0xe2010u
+#define WRAP_CPU_STATUS         0xe2014u
+#define CPU_CS                  0xd2000u
+#define CS_DSP_QTBL_ADDR        (CPU_CS + 0x34) /* setup_dsp_uc_memmap_vpu5 */
+#define CS_DSP_UC_ADDR          (CPU_CS + 0x38)
+#define CS_DSP_UC_SIZE          (CPU_CS + 0x3c)
+#define CTRL_INIT               (CPU_CS + 0x48)
+#define CTRL_STATUS             (CPU_CS + 0x4c) /* bit 0 init done, 7:1 an error (4: a bad UC region) */
+#define QTBL_INFO               (CPU_CS + 0x50)
+#define QTBL_ADDR               (CPU_CS + 0x54)
+#define VERSION_INFO            (CPU_CS + 0x58)
+#define SFR_ADDR                (CPU_CS + 0x5c)
+#define UC_ADDR                 (CPU_CS + 0x64)
+#define UC_SIZE                 (CPU_CS + 0x68)
+#define IC_SOFTINT              0xdf018u        /* bit 15: the host's doorbell to the core */
+#define SOFTINT_H2A             (1u << 15)
+#define ST_INIT                 1u
+#define ST_ERROR                0xfeu
+
+/* the HFI queues (venus_hfi.h): a table, three queues (commands, messages, debug), the SFR page; 1 MiB aligned */
+#define VIDEO_SIDS              0x1080u         /* venus_ns: 0x1080 with mask 0x60; never 0x1081/0x1083/0x1084 */
+#define VIDEO_SID_MASK          0x60u
+#define IOVA_BASE               0x40000000ull   /* inside the non-secure pool 0x25800000-0xe0000000 */
+#define IOVA_SIZE               0x10000000ull   /* 256 MiB */
+#define QSHARED                 0x300000u
+#define QTBL_SIZE               0x1c8u
+#define QHDR0                   0x120u
+#define QHDR_SIZE               0x38u
+#define QSIZE                   0xc8000u
+#define QWORDS                  (QSIZE / 4)
+#define SFR_OFF                 0x2fe000u
+#define SFR_SIZE                0x1000u
+#define QH_RX_REQ               0x20u
+#define QH_READ                 0x30u
+#define QH_WRITE                0x34u
+#define HFI_CMD_SYS_INIT        0x10001u
+#define HFI_CMD_SYS_GET_PROPERTY 0x10006u
+#define HFI_MSG_SYS_INIT_DONE   0x20001u
+#define HFI_MSG_SYS_DEBUG       0x20004u
+#define HFI_MSG_SYS_PROPERTY_INFO 0x2000au
+#define HFI_MSG_EVENT_NOTIFY    0x21001u
+#define HFI_PROPERTY_SYS_IMAGE_VERSION 0x6u
+#define HFI_PROPERTY_PARAM_CODEC_SUPPORTED 0x1009u              /* { dec_codecs, enc_codecs } (mainline hfi_helper.h:444,1034) */
+#define HFI_PROPERTY_PARAM_MAX_SESSIONS_SUPPORTED 0x1010u      /* { max_sessions } */
+
+/* the firmware: TrustZone's PAS 9, into the carveout the tree reserves (pil_video_region) */
+#define PAS_VENUS               9
+#define FW_MEMORY               0x93400000ull   /* xiaomi-sdmmagpie.dts pil_video_region (no-map), inside the loader's reserved block */
+#define FW_SIZE                 0x00500000ull
+#define MDT_RELOC               (1u << 27)
+#define MDT_TYPE_HASH           (2u << 24)
+#define SCM_MP_VIDEO_VAR        SCM_CALL(12, 8) /* TZBSP_MEM_PROTECT_VIDEO_VAR: the content-protected ranges */
+#define CP_SIZE                 0x25800000u     /* (venus_hfi.c __protect_cp_mem: where the non-secure pool starts) */
+#define CP_NONPIXEL_START       0x01000000u
+#define CP_NONPIXEL_SIZE        0x24800000u
+#define LOAD_CHUNK              (64 * 1024)
+#define WIMG_WCOMB              0x6u    /* VM_WIMG_WCOMB (osfmk/arm/memory_types.h) */
+
+/* the application processors' SMMU: read only here */
+#define SMMU_BASE               0x15000000u
+#define SMMU_SMR(i)             (0x800u + 4 * (i))
+#define SMMU_S2CR(i)            (0xc00u + 4 * (i))
+
+struct branch {
+	const char *name;
+	uint32_t offset;
+	bool voted;             /* BRANCH_VOTED in videocc-sdmmagpie.c: no CLK_OFF wait when it is turned off */
+};
+
+/* turned on in this order, off in the opposite one; the CVP's (mvs1) are left alone */
+static const struct branch branches[] = {
+	{ "mvsc_ctl_axi", 0x9cc, false },
+	{ "mvs0_axi", 0x9ec, false },
+	{ "mvsc_core", 0x850, false },
+	{ "mvs0_core", 0x890, true },
+	{ "venus_ahb", 0xa6c, false },
+	{ "iris_ahb", 0x8f4, true },
+};
+#define BRANCHES (sizeof(branches) / sizeof(branches[0]))
+
+static const char *const bcms[] = { "MM3", "MM2" };
+#define BCM_ON_VOTE             1u              /* the least bandwidth that is a vote (Yofuness's x = y = 1) */
+
+static vm_offset_t gcc, vcc, core, efuse, smmu;
+static bool ahb_hw_ctl_was;
+
+static void say(const char *format, ...) __printflike(1, 2);
+
+static void
+say(const char *format, ...)
+{
+	char line[256];
+	va_list arguments;
+
+	va_start(arguments, format);
+	vsnprintf(line, sizeof(line), format, arguments);
+	va_end(arguments);
+	printf("%s", line);
+	for (const char *c = line; *c != 0; c++) {
+		loader_log_putc(*c);
+	}
+}
+
+static void
+sleep_ms(uint32_t ms)
+{
+	delay_for_interval(ms, 1000 * 1000);
+}
+
+/*
+ * A bandwidth vote through sm7150_rpmh.c, made again while another driver holds its lock (EBUSY: a second at most):
+ * MM2/MM3 for the core (0 takes it back), or the crypto engine's path that TrustZone's PAS calls need (CE0/SN11/SN0).
+ */
+static int
+vote(bool crypto, uint32_t value)
+{
+	int error = EBUSY;
+
+	for (int tries = 0; tries < 20 && error == EBUSY; tries++) {
+		if (tries != 0) {
+			sleep_ms(50);
+		}
+		error = crypto ? hakios_rpmh_crypto_vote(value) : hakios_rpmh_bcm_votes(bcms, 2, value);
+	}
+	if (error != 0) {
+		say("venus: %s vote %u: errno %d\n", crypto ? "crypto engine path" : "MM2/MM3", value, error);
+	}
+	return error;
+}
+
+/*
+ * The crypto engine's path at its most around the PAS calls, then back to the least vote, as adsp.c's scm() does
+ * (Linux's qcom_scm_bw_enable/disable): left at its most it holds the NoCs up for good (rail_release in sm7150_rpmh.c).
+ */
+static void
+tz_bandwidth(bool on)
+{
+	(void)vote(true, on ? 0x3fff : 1);
+}
+
+static bool
+ahb_on(void)
+{
+	return !(rd(gcc + GCC_VIDEO_AHB) & CLK_OFF);
+}
+
+/* the video clock controller, only while gcc_video_ahb runs (an access with it off hangs the bus) */
+static bool
+vcc_rd(uint32_t offset, uint32_t *value)
+{
+	if (!ahb_on()) {
+		say("venus: STOP: gcc_video_ahb is off (%#010x): the video clock controller is not read\n", rd(gcc + GCC_VIDEO_AHB));
+		return false;
+	}
+	*value = rd(vcc + offset);
+	return true;
+}
+
+static bool
+vcc_update(uint32_t offset, uint32_t mask, uint32_t value)
+{
+	uint32_t old;
+
+	if (!vcc_rd(offset, &old)) {
+		return false;
+	}
+	wr(vcc + offset, (old & ~mask) | (value & mask));
+	return true;
+}
+
+/* waits up to `ms` for (register & mask) == want; false on a timeout or when the AHB clock stopped */
+static bool
+vcc_wait(uint32_t offset, uint32_t mask, uint32_t want, uint32_t ms)
+{
+	uint32_t value = 0;
+
+	for (uint32_t i = 0; i <= ms * 10; i++) {
+		if (!vcc_rd(offset, &value)) {
+			return false;
+		}
+		if ((value & mask) == want) {
+			return true;
+		}
+		delay(100);
+	}
+	return false;
+}
+
+/* everything the core's registers need, on */
+static bool
+core_ok(void)
+{
+	uint32_t v;
+
+	if (!ahb_on() || (rd(gcc + GCC_VIDEO_AXI) & CLK_OFF)) {
+		return false;
+	}
+	if (!vcc_rd(GDSC_MVSC, &v) || !(v & GDSC_PWR_ON) || !vcc_rd(GDSC_MVS0, &v) || !(v & GDSC_PWR_ON)) {
+		return false;
+	}
+	for (unsigned i = 0; i < BRANCHES; i++) {
+		if (!vcc_rd(branches[i].offset, &v) || (v & CLK_OFF)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static const char *
+clock_state(uint32_t cbcr)
+{
+	return (cbcr & CLK_OFF) ? "off" : "on";
+}
+
+/* ---- step 1: what is there, read only ---- */
+
+static void
+step_probe(void)
+{
+	static const struct { const char *name; uint32_t offset; } gccs[] = {
+		{ "gcc_video_ahb", GCC_VIDEO_AHB }, { "gcc_video_axi", GCC_VIDEO_AXI }, { "gcc_video_xo", GCC_VIDEO_XO },
+	};
+	uint32_t smrs, matched = 0, valid = 0;
+
+	for (unsigned i = 0; i < 3; i++) {
+		uint32_t v = rd(gcc + gccs[i].offset);
+
+		say("venus: %s %#010x: %s, enable %u, hw_ctl %u\n", gccs[i].name, v, clock_state(v), v & 1, (v >> 1) & 1);
+	}
+	say("venus: mnoc_sf_0_tbu vote %#010x (power %s); efuse %#010x (multipipe %s)\n", rd(gcc + GCC_TBU_SF_VOTE),
+	    (rd(gcc + GCC_TBU_SF_VOTE) >> 31) ? "on" : "OFF", rd(efuse), (rd(efuse) & EFUSE_NO_MPIPE) ? "disabled" : "allowed");
+	smrs = rd(smmu + 0x20) & 0xff;
+	for (uint32_t i = 0; i < smrs && i < 128; i++) {
+		uint32_t smr = rd(smmu + SMMU_SMR(i)), id = smr & 0x7fff, mask = (smr >> 16) & 0x7fff;
+
+		if (!(smr >> 31)) {
+			continue;
+		}
+		valid++;
+		for (uint32_t sid = 0x1080; sid <= 0x10ff; sid++) {
+			if (((id ^ sid) & ~mask & 0x7fff) == 0) {
+				uint32_t s2cr = rd(smmu + SMMU_S2CR(i));
+
+				say("venus: SMMU SMR%u %#010x matches the video SID %#x: S2CR %#010x (type %u, bank %u)\n", i, smr, sid,
+				    s2cr, (s2cr >> 16) & 3, s2cr & 0xff);
+				matched++;
+				break;
+			}
+		}
+	}
+	say("venus: SMMU: %u stream matches, %u valid, %u for the video SIDs\n", smrs, valid, matched);
+	if (!ahb_on()) {
+		say("venus: the video clock controller not read: its AHB clock is off\n");
+		return;
+	}
+	{
+		uint32_t mode = 0, l = 0, op = 0, rcg = 0, cfg = 0, v = 0;
+
+		(void)vcc_rd(PLL_MODE, &mode);
+		(void)vcc_rd(PLL_L, &l);
+		(void)vcc_rd(PLL_OPMODE, &op);
+		(void)vcc_rd(IRIS_RCG, &rcg);
+		(void)vcc_rd(IRIS_CFG, &cfg);
+		say("venus: PLL0 mode %#010x (lock %u, out %u, fsm %u), L %#x, opmode %u; iris clock cmd %#010x cfg %#010x "
+		    "(source %u, divider field %u)\n", mode, mode >> 31, mode & 1, (mode >> 20) & 1, l & 0xffff, op, rcg, cfg,
+		    (cfg >> 8) & 7, cfg & 0x1f);
+		(void)vcc_rd(GDSC_MVSC, &v);
+		say("venus: GDSC mvsc %#010x", v);
+		(void)vcc_rd(GDSC_MVS0, &v);
+		say(", mvs0 %#010x", v);
+		(void)vcc_rd(GDSC_MVS1, &v);
+		say(", mvs1 %#010x\n", v);
+		for (unsigned i = 0; i < BRANCHES; i++) {
+			(void)vcc_rd(branches[i].offset, &v);
+			say("venus: clock %s %#010x: %s\n", branches[i].name, v, clock_state(v));
+		}
+		(void)vcc_rd(VIDEO_CC_XO, &v);
+		say("venus: clock xo %#010x: %s\n", v, clock_state(v));
+	}
+}
+
+/* ---- step 2: power ---- */
+
+static bool
+gcc_clock_on(uint32_t offset, const char *name, bool quiet)
+{
+	if (!(rd(gcc + offset) & CBCR_EN)) {
+		wr(gcc + offset, rd(gcc + offset) | CBCR_EN);
+	}
+	for (int i = 0; i < 100; i++) {
+		if (!(rd(gcc + offset) & CLK_OFF)) {
+			say("venus: %s on (%#010x)\n", name, rd(gcc + offset));
+			return true;
+		}
+		sleep_ms(1);
+	}
+	if (!quiet) {
+		say("venus: %s still off after 100 ms (%#010x)\n", name, rd(gcc + offset));
+	}
+	return false;
+}
+
+static bool
+branch_on(const struct branch *b)
+{
+	uint32_t v;
+
+	if (!vcc_rd(b->offset, &v) || (!(v & CBCR_EN) && !vcc_update(b->offset, CBCR_EN, CBCR_EN))) {
+		return false;
+	}
+	if (!vcc_wait(b->offset, CLK_OFF, 0, 100)) {
+		(void)vcc_rd(b->offset, &v);
+		say("venus: STOP: clock %s still off after 100 ms (%#010x)\n", b->name, v);
+		return false;
+	}
+	return true;
+}
+
+static void
+branch_off(const struct branch *b)
+{
+	uint32_t v;
+
+	if (!vcc_rd(b->offset, &v) || !(v & CBCR_EN)) {
+		return;
+	}
+	(void)vcc_update(b->offset, CBCR_EN, 0);
+	if (b->voted) {
+		delay(10);
+	} else if (!vcc_wait(b->offset, CLK_OFF, CLK_OFF, 100)) {
+		say("venus: clock %s did not stop in 100 ms, going on\n", b->name);
+	}
+}
+
+static bool
+gdsc_on(uint32_t offset, const char *name)
+{
+	uint32_t v;
+
+	if (!vcc_rd(offset, &v)) {
+		return false;
+	}
+	if (v & GDSC_HW_CONTROL) {      /* in hardware mode the domain may collapse under us: software mode, as downstream */
+		(void)vcc_update(offset, GDSC_HW_CONTROL, 0);
+		if (!vcc_rd(offset, &v) || (v & GDSC_HW_CONTROL)) {
+			say("venus: STOP: GDSC %s stays in hardware control (%#010x)\n", name, v);
+			return false;
+		}
+	}
+	if (!(v & GDSC_PWR_ON) || (v & GDSC_SW_COLLAPSE)) {
+		(void)vcc_update(offset, GDSC_SW_COLLAPSE, 0);
+	}
+	if (!vcc_wait(offset, GDSC_PWR_ON, GDSC_PWR_ON, 100)) {
+		(void)vcc_rd(offset, &v);
+		say("venus: STOP: GDSC %s not on after 100 ms (%#010x)\n", name, v);
+		return false;
+	}
+	(void)vcc_rd(offset, &v);
+	say("venus: GDSC %s on (%#010x)\n", name, v);
+	return true;
+}
+
+static void
+gdsc_off(uint32_t offset, const char *name)
+{
+	uint32_t v;
+
+	if (!vcc_rd(offset, &v) || ((v & GDSC_SW_COLLAPSE) && !(v & GDSC_PWR_ON))) {
+		return;
+	}
+	(void)vcc_update(offset, GDSC_SW_COLLAPSE, GDSC_SW_COLLAPSE);
+	if (!vcc_wait(offset, GDSC_PWR_ON, 0, 100)) {
+		say("venus: GDSC %s still on after 100 ms, going on\n", name);
+	}
+}
+
+/* clk_fabia_pll_configure + alpha_pll_fabia_enable with video_pll0_config (videocc-sdmmagpie.c) */
+static bool
+pll_on(uint32_t l)
+{
+	uint32_t mode = 0, op = 0, now = 0;
+
+	if (!vcc_rd(PLL_MODE, &mode) || !vcc_rd(PLL_OPMODE, &op) || !vcc_rd(PLL_L, &now)) {
+		return false;
+	}
+	if (mode & PLL_VOTE_FSM) {
+		say("venus: STOP: PLL0 is in vote mode (%#010x)\n", mode);
+		return false;
+	}
+	if ((op & PLL_RUN) && (mode & PLL_OUTCTRL)) {
+		if ((now & 0xffff) == l) {
+			say("venus: PLL0 runs already at L %#x\n", l);
+			return true;
+		}
+		say("venus: STOP: PLL0 runs at L %#x, not %#x\n", now & 0xffff, l);
+		return false;
+	}
+	if (mode & ~(PLL_RESET_N | PLL_UPDATE_BYPASS | PLL_LOCK)) {
+		say("venus: STOP: PLL0 neither in reset nor in standby (mode %#010x)\n", mode);
+		return false;
+	}
+	wr(vcc + PLL_L, l);
+	wr(vcc + PLL_CONFIG, 0x20485699);
+	wr(vcc + PLL_CONFIG_U, 0x00002067);
+	wr(vcc + PLL_USER, 0x00000001);
+	wr(vcc + PLL_USER_U, 0x00004805);
+	wr(vcc + PLL_TEST_U, 0x40000000);
+	(void)vcc_update(PLL_MODE, PLL_UPDATE_BYPASS, PLL_UPDATE_BYPASS);
+	(void)vcc_update(PLL_MODE, PLL_RESET_N, PLL_RESET_N);
+	(void)vcc_update(PLL_MODE, PLL_OUTCTRL, 0);
+	wr(vcc + PLL_OPMODE, 0);
+	(void)vcc_update(PLL_MODE, PLL_RESET_N, PLL_RESET_N);
+	wr(vcc + PLL_OPMODE, PLL_RUN);
+	if (!vcc_wait(PLL_MODE, PLL_LOCK, PLL_LOCK, 100)) {
+		(void)vcc_rd(PLL_MODE, &mode);
+		say("venus: STOP: PLL0 did not lock in 100 ms (mode %#010x): back to standby\n", mode);
+		wr(vcc + PLL_OPMODE, 0);
+		return false;
+	}
+	(void)vcc_update(PLL_USER, PLL_OUTPUTS, PLL_OUTPUTS);
+	(void)vcc_update(PLL_MODE, PLL_OUTCTRL, PLL_OUTCTRL);
+	(void)vcc_rd(PLL_MODE, &mode);
+	say("venus: PLL0 locked, L %#x (%u MHz; mode %#010x)\n", l, l * 192 / 10, mode);
+	return true;
+}
+
+static void
+pll_off(void)
+{
+	uint32_t mode = 0, op = 0;
+
+	if (!vcc_rd(PLL_MODE, &mode) || !vcc_rd(PLL_OPMODE, &op) || (mode & PLL_VOTE_FSM) ||
+	    (!(mode & PLL_OUTCTRL) && !(op & PLL_RUN))) {
+		return;
+	}
+	(void)vcc_update(PLL_MODE, PLL_OUTCTRL, 0);
+	(void)vcc_update(PLL_USER, PLL_OUTPUTS, 0);
+	wr(vcc + PLL_OPMODE, 0);
+}
+
+/* the iris clock's source and divider (clk_rcg2_configure, no M/N) */
+static bool
+iris_clock(uint32_t source, uint32_t divider_field)
+{
+	uint32_t cfg = 0, cmd = 0;
+
+	if (!vcc_rd(IRIS_CFG, &cfg)) {
+		return false;
+	}
+	cfg &= ~((7u << 8) | 0x1fu | (3u << 12) | (1u << 20));
+	wr(vcc + IRIS_CFG, cfg | source << 8 | divider_field);
+	(void)vcc_update(IRIS_RCG, 1, 1);
+	if (!vcc_wait(IRIS_RCG, 1, 0, 100)) {
+		(void)vcc_rd(IRIS_RCG, &cmd);
+		say("venus: STOP: the iris clock did not take its new source (cmd %#010x)\n", cmd);
+		return false;
+	}
+	return true;
+}
+
+static void
+power_off(void)
+{
+	uint32_t cfg = 0;
+
+	if (ahb_on()) {
+		for (unsigned i = BRANCHES; i-- > 0;) {
+			branch_off(&branches[i]);
+		}
+		gdsc_off(GDSC_MVS0, "mvs0");
+		gdsc_off(GDSC_MVSC, "mvsc");
+		if (vcc_rd(IRIS_CFG, &cfg) && ((cfg >> 8) & 7) == 1) {
+			(void)iris_clock(0, 1);         /* off the PLL before it stops (downstream enable_safe_config) */
+		}
+		pll_off();
+	}
+	if (rd(gcc + GCC_VIDEO_AXI) & CBCR_EN) {
+		wr(gcc + GCC_VIDEO_AXI, rd(gcc + GCC_VIDEO_AXI) & ~CBCR_EN);
+	}
+	if (ahb_hw_ctl_was) {   /* gcc_video_ahb itself stays enabled (critical in mainline): only its hardware control back */
+		wr(gcc + GCC_VIDEO_AHB, rd(gcc + GCC_VIDEO_AHB) | GCC_HW_CTL);
+		ahb_hw_ctl_was = false;
+	}
+	(void)vote(false, 0);
+	say("venus: powered off (gcc_video_ahb %#010x, gcc_video_axi %#010x)\n", rd(gcc + GCC_VIDEO_AHB), rd(gcc + GCC_VIDEO_AXI));
+}
+
+static bool
+power_on(void)
+{
+	/*
+	 * davinci (Mi 9T): Android bound only vidc1, allowed 200 MHz (android-dmesg.txt:591-593), so the iris clock is
+	 * PLL0/2 = 192 MHz (L 0x14) whatever the efuse says (step 1 prints it); the faster L 0x19 (240 MHz) is not used.
+	 */
+	uint32_t l = 0x14;
+	bool axi;
+
+	if (vote(false, BCM_ON_VOTE) != 0) {
+		say("venus: STOP: no MM2/MM3 bandwidth\n");
+		return false;
+	}
+	if (rd(gcc + GCC_VIDEO_AHB) & GCC_HW_CTL) {     /* so that CLK_OFF says what the clock does */
+		ahb_hw_ctl_was = true;
+		wr(gcc + GCC_VIDEO_AHB, (rd(gcc + GCC_VIDEO_AHB) & ~GCC_HW_CTL) | CBCR_EN);
+	}
+	if (!gcc_clock_on(GCC_VIDEO_AHB, "gcc_video_ahb", false)) {
+		power_off();
+		return false;
+	}
+	axi = gcc_clock_on(GCC_VIDEO_AXI, "gcc_video_axi", true);       /* may only show on once the GDSCs are */
+	if (!pll_on(l) || !iris_clock(1, 3) || !gdsc_on(GDSC_MVSC, "mvsc") || !gdsc_on(GDSC_MVS0, "mvs0") ||
+	    (!axi && !gcc_clock_on(GCC_VIDEO_AXI, "gcc_video_axi", false))) {
+		power_off();
+		return false;
+	}
+	for (unsigned i = 0; i < BRANCHES; i++) {
+		if (!branch_on(&branches[i])) {
+			power_off();
+			return false;
+		}
+	}
+	if (!core_ok()) {
+		say("venus: STOP: a clock or GDSC went off before the core was read\n");
+		power_off();
+		return false;
+	}
+	say("venus: POWERED: the wrapper's HW version %#010x\n", rd(core + WRAP_HW_VERSION));
+	return true;
+}
+
+/* ---- step 3: the firmware, through TrustZone ---- */
+
+struct elf32_phdr {
+	uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align;
+};
+
+static bool fw_running;         /* TrustZone holds the image and may have started it: PAS shutdown before power off */
+
+static int
+pas(const char *what, uint64_t command, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third)
+{
+	uint64_t answer = ~0ull;
+	int status = hakios_scm_call(SCM_64 | SCM_SIP | command, arguments, first, second, third, &answer);
+
+	say("venus: TrustZone %s: %d, answer %#llx\n", what, status, answer);
+	return status != 0 ? status : (int)answer;
+}
+
+/* bytes into the carveout (zeros when data is NULL), a write-combined window at a time */
+static bool
+fw_write(uint64_t offset, const uint8_t *data, uint64_t length)
+{
+	while (length != 0) {
+		uint64_t phys = FW_MEMORY + offset, base = phys & ~(uint64_t)PAGE_MASK;
+		uint64_t n = MIN(MIN(length, (uint64_t)LOAD_CHUNK), base + LOAD_CHUNK - phys);
+		volatile uint8_t *window;
+
+		if (offset + length > FW_SIZE) {
+			return false;
+		}
+		window = (volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)base, LOAD_CHUNK, WIMG_WCOMB);
+		if (window == NULL) {
+			return false;
+		}
+		for (uint64_t b = 0; b < n; b++) {
+			window[phys - base + b] = data != NULL ? data[b] : 0;
+		}
+		ml_io_unmap((vm_offset_t)window, LOAD_CHUNK);
+		offset += n;
+		length -= n;
+		if (data != NULL) {
+			data += n;
+		}
+	}
+	return true;
+}
+
+static void
+core_status(const char *when)
+{
+	if (!core_ok()) {
+		say("venus: %s: the core not read (a clock or GDSC is off)\n", when);
+		return;
+	}
+	say("venus: %s: CTRL_STATUS %#010x, VERSION_INFO %#010x, CPU_STATUS %#010x, INTR_STATUS %#010x\n", when,
+	    rd(core + CTRL_STATUS), rd(core + VERSION_INFO), rd(core + WRAP_CPU_STATUS), rd(core + WRAP_INTR_STATUS));
+}
+
+/* TrustZone gives the image up; only with the power on (collapsing under a live core hangs the bus) */
+static void
+fw_stop(void)
+{
+	if (!fw_running) {
+		return;
+	}
+	if (!core_ok()) {
+		say("venus: STOP: the firmware may run and the power is not all on: left as it is\n");
+		return;
+	}
+	tz_bandwidth(true);
+	(void)pas("shutdown", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, PAS_VENUS, 0, 0);
+	tz_bandwidth(false);
+	fw_running = false;
+}
+
+static bool
+fw_load(void)
+{
+	uint64_t mdt_size = 0, low = ~0ull, high = 0, total = 0;
+	const uint8_t *mdt = hakios_image_file("fw", "venus.mdt", &mdt_size, NULL);
+	const struct elf32_phdr *ph;
+	uint32_t count;
+	bool relocatable = false;
+	vm_offset_t header = 0;
+	vm_size_t header_size;
+	int status;
+
+	if (mdt == NULL || mdt_size < 52 || memcmp(mdt, "\177ELF\1", 5) != 0) {
+		say("venus: no venus.mdt in the image's fw/ (ios27/extract-firmware.sh)\n");
+		return false;
+	}
+	count = mdt[44] | mdt[45] << 8;
+	if (count < 2 || count > 32 || 52 + 32ull * count > mdt_size) {
+		say("venus: venus.mdt has %u segments: not an image\n", count);
+		return false;
+	}
+	ph = (const struct elf32_phdr *)(mdt + 52);
+	for (uint32_t i = 0; i < count; i++) {
+		if (ph[i].type != 1 || ph[i].memsz == 0 || (ph[i].flags & (7u << 24)) == MDT_TYPE_HASH) {
+			continue;
+		}
+		relocatable |= (ph[i].flags & MDT_RELOC) != 0;
+		low = MIN(low, (uint64_t)ph[i].paddr);
+		high = MAX(high, (uint64_t)ph[i].paddr + ph[i].memsz);
+	}
+	if (low >= high || high - low > FW_SIZE || (!relocatable && (low < FW_MEMORY || high > FW_MEMORY + FW_SIZE))) {
+		say("venus: the image (%#llx-%#llx, %s) does not fit the carveout %#llx+%#llx\n", low, high,
+		    relocatable ? "relocatable" : "fixed", FW_MEMORY, FW_SIZE);
+		return false;
+	}
+	say("venus: venus.mdt: %u segments, %#llx-%#llx, %s\n", count, low, high, relocatable ? "relocatable" : "fixed");
+	/* the header goes to TrustZone by its physical address: one run of pages */
+	header_size = round_page(mdt_size);
+	if (kmem_alloc_contig(kernel_map, &header, header_size, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) !=
+	    KERN_SUCCESS) {
+		return false;
+	}
+	memcpy((void *)header, mdt, (size_t)mdt_size);
+	if (!core_ok()) {
+		say("venus: STOP: a clock or GDSC went off before the load\n");
+		kmem_free(kernel_map, header, header_size);
+		return false;
+	}
+	/* clock_config_on_enable_vpu5: part of downstream's power on before the load */
+	wr(core + WRAP_CPU_CGCDIS, 0);
+	wr(core + WRAP_CPU_CLKCFG, 0);
+	(void)pas("is PAS 9 supported", SCM_PAS_IS_SUPPORTED, SCM_ONE_VALUE, PAS_VENUS, 0, 0);
+	status = pas("the header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_VENUS, kvtophys(header), 0);
+	kmem_free(kernel_map, header, header_size);
+	if (status != 0) {
+		return false;
+	}
+	fw_running = true;      /* (TrustZone holds the header: shut down from here on) */
+	if (relocatable && pas("the place", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_VENUS, FW_MEMORY, FW_SIZE) != 0) {
+		return false;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		uint64_t at = relocatable ? ph[i].paddr - low : ph[i].paddr - FW_MEMORY, size = 0;
+		const uint8_t *data;
+		char name[16];
+
+		if (ph[i].type != 1 || ph[i].memsz == 0 || (ph[i].flags & (7u << 24)) == MDT_TYPE_HASH) {
+			continue;
+		}
+		if (ph[i].filesz != 0) {
+			snprintf(name, sizeof(name), "venus.b%02u", i);
+			data = hakios_image_file("fw", name, &size, NULL);
+			if (data == NULL || size < ph[i].filesz || !fw_write(at, data, ph[i].filesz)) {
+				say("venus: %s missing, short or not written\n", name);
+				return false;
+			}
+			total += ph[i].filesz;
+		}
+		if (ph[i].memsz > ph[i].filesz && !fw_write(at + ph[i].filesz, NULL, ph[i].memsz - ph[i].filesz)) {
+			return false;
+		}
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	say("venus: %llu bytes loaded at %#llx\n", total, FW_MEMORY);
+	if (!core_ok()) {       /* authenticating and starting it unpowered resets the phone */
+		say("venus: STOP: a clock or GDSC went off before the start\n");
+		return false;
+	}
+	if (pas("authenticate and start", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, PAS_VENUS, 0, 0) != 0) {
+		return false;
+	}
+	{
+		uint64_t answer = ~0ull;
+
+		status = hakios_scm_call4(SCM_64 | SCM_SIP | SCM_MP_VIDEO_VAR, 4, 0, CP_SIZE, CP_NONPIXEL_START, CP_NONPIXEL_SIZE,
+		    &answer);
+		say("venus: TrustZone video memory protection (0, %#x, %#x, %#x): %d, answer %#llx\n", CP_SIZE, CP_NONPIXEL_START,
+		    CP_NONPIXEL_SIZE, status, answer);
+		if (status != 0) {
+			return false;
+		}
+	}
+	say("venus: TRUSTZONE HAS AUTHENTICATED AND STARTED THE VIDEO FIRMWARE\n");
+	return true;
+}
+
+/* the load and start with the crypto engine's path voted up, down again whatever came of it */
+static bool
+fw_start(void)
+{
+	bool ok;
+
+	tz_bandwidth(true);
+	ok = fw_load();
+	tz_bandwidth(false);
+	return ok;
+}
+
+/* ---- step 4: the HFI queues and SYS_INIT ---- */
+
+static struct hakios_smmu_space *space;
+static void say_codecs(void);
+static volatile uint32_t *qb;           /* the queue block, write-combined */
+static uint64_t qb_pa;
+static uint32_t pkt[1024];
+
+static uint32_t
+q_iova(uint32_t offset)
+{
+	return (uint32_t)(IOVA_BASE + offset);
+}
+
+static volatile uint32_t *
+q_hdr(unsigned i)
+{
+	return qb + (QHDR0 + QHDR_SIZE * i) / 4;
+}
+
+static volatile uint32_t *
+q_ring(unsigned i)
+{
+	return qb + (QTBL_SIZE + QSIZE * i) / 4;
+}
+
+static bool
+q_write(const uint32_t *w)
+{
+	volatile uint32_t *h = q_hdr(0);
+	uint32_t n = w[0] / 4, r = h[QH_READ / 4], wi = h[QH_WRITE / 4], room;
+
+	if (n == 0 || r >= QWORDS || wi >= QWORDS) {
+		say("venus: the command queue is broken (read %u, write %u)\n", r, wi);
+		return false;
+	}
+	room = wi >= r ? QWORDS - (wi - r) : r - wi;
+	if (room <= n) {
+		say("venus: the command queue is full\n");
+		return false;
+	}
+	for (uint32_t k = 0; k < n; k++) {
+		q_ring(0)[(wi + k) % QWORDS] = w[k];
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	h[QH_WRITE / 4] = (wi + n) % QWORDS;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	if (h[QH_RX_REQ / 4] == 1 && core_ok()) {       /* the doorbell, only if the firmware asked for one */
+		wr(core + IC_SOFTINT, SOFTINT_H2A);
+	}
+	return true;
+}
+
+/* one packet of queue i (1 messages, 2 debug) into pkt: its words, 0 when empty, -1 when broken */
+static int
+q_read(unsigned i)
+{
+	volatile uint32_t *h = q_hdr(i);
+	uint32_t r = h[QH_READ / 4], wi = h[QH_WRITE / 4], size, n;
+
+	if (r == wi) {
+		h[QH_RX_REQ / 4] = i == 1;
+		return 0;
+	}
+	if (r >= QWORDS || wi >= QWORDS) {
+		return -1;
+	}
+	size = q_ring(i)[r];
+	n = size / 4;
+	if (n == 0 || n > sizeof(pkt) / 4) {
+		h[QH_READ / 4] = wi;
+		return -1;
+	}
+	for (uint32_t k = 0; k < n; k++) {
+		pkt[k] = q_ring(i)[(r + k) % QWORDS];
+	}
+	h[QH_RX_REQ / 4] = (r + n) % QWORDS != wi ? 0 : (i == 1);
+	h[QH_READ / 4] = (r + n) % QWORDS;
+	return (int)n;
+}
+
+static void
+say_debug(int n)
+{
+	char text[200];
+	size_t len;
+
+	if (pkt[1] != HFI_MSG_SYS_DEBUG || n <= 6) {
+		say("venus: debug packet %#x (%u bytes)\n", pkt[1], pkt[0]);
+		return;
+	}
+	len = MIN((size_t)pkt[3], MIN(sizeof(text) - 1, 4u * (size_t)n - 24));
+	memcpy(text, &pkt[6], len);
+	text[len] = 0;
+	for (size_t k = 0; k < len && text[k] != 0; k++) {
+		if (text[k] < 0x20 || text[k] > 0x7e) {
+			text[k] = ' ';
+		}
+	}
+	say("venus: firmware: %s\n", text);
+}
+
+static void
+say_sfr(void)
+{
+	char text[160];
+	uint32_t size = qb[SFR_OFF / 4];
+
+	memcpy(text, (const void *)(qb + SFR_OFF / 4 + 1), sizeof(text) - 1);
+	text[sizeof(text) - 1] = 0;
+	for (size_t k = 0; k < sizeof(text) - 1 && text[k] != 0; k++) {
+		if (text[k] < 0x20 || text[k] > 0x7e) {
+			text[k] = ' ';
+		}
+	}
+	say("venus: the firmware's failure record (%u): %s\n", size, text[0] ? text : "(empty)");
+}
+
+static void
+say_fault(void)
+{
+	uint32_t fsr, gfsr, gfsynr1;
+	uint64_t far;
+
+	hakios_sm7150_smmu_space_fault(space, &fsr, &far, &gfsr, &gfsynr1);
+	say("venus: SMMU: bank FSR %#x FAR %#llx, global FSR %#x SYNR1 %#x\n", fsr, far, gfsr, gfsynr1);
+}
+
+/* the debug queue drained, then the message queue until a packet of type `want' (0: only drained) */
+static bool
+q_wait(uint32_t want, uint32_t ms)
+{
+	for (uint32_t t = 0; t <= ms; t++) {
+		int n;
+
+		while ((n = q_read(2)) > 0) {
+			say_debug(n);
+		}
+		while ((n = q_read(1)) > 0) {
+			if (pkt[1] == HFI_MSG_EVENT_NOTIFY && n > 3 && pkt[3] == 1) {
+				say("venus: the firmware reports a system error (%#x %#x)\n", pkt[4], pkt[5]);
+				say_sfr();
+				return false;
+			}
+			if (want != 0 && pkt[1] == want) {
+				return true;
+			}
+			say("venus: message %#x (%u bytes)\n", pkt[1], pkt[0]);
+		}
+		if (n < 0) {
+			say("venus: a queue is broken\n");
+			return false;
+		}
+		if (want == 0 && t >= ms) {
+			return true;
+		}
+		sleep_ms(1);
+	}
+	say("venus: no message %#x in %u ms\n", want, ms);
+	return false;
+}
+
+static bool
+hfi_start(void)
+{
+	static const uint32_t sids[1] = { VIDEO_SIDS }, masks[1] = { VIDEO_SID_MASK };
+	uint8_t *virt = NULL;
+	uint32_t status = 0, waited;
+
+	if (space == NULL) {
+		space = hakios_sm7150_smmu_space(sids, masks, 1, IOVA_BASE, IOVA_SIZE);
+	}
+	if (space != NULL) {
+		say("venus: SMMU context bank %d chosen for SIDs %#x/%#x, IOVA %#llx+%#llx\n", hakios_sm7150_smmu_space_bank(space),
+		    VIDEO_SIDS, VIDEO_SID_MASK, (unsigned long long)IOVA_BASE, (unsigned long long)IOVA_SIZE);
+	}
+	if (qb == NULL) {
+		qb_pa = hakios_lowdma_take(QSHARED, &virt);
+		qb = (volatile uint32_t *)virt;
+	}
+	if (space == NULL || qb == NULL || !hakios_sm7150_smmu_space_map(space, IOVA_BASE, qb_pa, QSHARED)) {
+		say("venus: no address space or no queue memory (space %s, queues %#llx)\n", space ? "made" : "NOT made", qb_pa);
+		return false;
+	}
+	for (uint32_t k = 0; k < QSHARED / 4; k++) {
+		qb[k] = 0;
+	}
+	/* __interface_queues_init: the table's header, then each queue's */
+	qb[0] = 0;
+	qb[1] = QTBL_SIZE;
+	qb[2] = QHDR0;
+	qb[3] = QHDR_SIZE;
+	qb[4] = 3;
+	qb[5] = 3;
+	for (unsigned i = 0; i < 3; i++) {
+		volatile uint32_t *h = q_hdr(i);
+
+		h[0] = 1;                               /* status: active */
+		h[1] = q_iova(QTBL_SIZE + QSIZE * i);   /* the queue's device address */
+		h[2] = 0x01010000u | i;                 /* type */
+		h[3] = QWORDS;
+		h[6] = 1;                               /* rx watermark */
+		h[7] = 1;                               /* tx watermark */
+		h[8] = i == 2 ? 0 : 1;                  /* rx_req */
+	}
+	qb[SFR_OFF / 4] = SFR_SIZE;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	if (!core_ok()) {
+		return false;
+	}
+	wr(core + UC_ADDR, q_iova(0));
+	wr(core + UC_SIZE, QSHARED);
+	wr(core + QTBL_ADDR, q_iova(0));
+	wr(core + QTBL_INFO, 1);
+	wr(core + SFR_ADDR, q_iova(SFR_OFF));
+	wr(core + CS_DSP_QTBL_ADDR, q_iova(0));
+	wr(core + CS_DSP_UC_ADDR, q_iova(0));
+	wr(core + CS_DSP_UC_SIZE, QSHARED);
+	wr(core + CTRL_INIT, 1);
+	for (waited = 0; waited < 1000; waited++) {
+		status = rd(core + CTRL_STATUS);
+		if (status & (ST_INIT | ST_ERROR)) {
+			break;
+		}
+		sleep_ms(1);
+	}
+	say("venus: CTRL_STATUS %#010x after %u ms (queues at %#llx, seen at %#x)\n", status, waited, qb_pa, q_iova(0));
+	if (!(status & ST_INIT) || (status & ST_ERROR)) {
+		say_fault();
+		say_sfr();
+		return false;
+	}
+	{
+		const uint32_t sys_init[3] = { 12, HFI_CMD_SYS_INIT, 1 };       /* HFI_VIDEO_ARCH_OX */
+		const uint32_t version[4] = { 16, HFI_CMD_SYS_GET_PROPERTY, 1, HFI_PROPERTY_SYS_IMAGE_VERSION };
+
+		if (!q_write(sys_init) || !q_wait(HFI_MSG_SYS_INIT_DONE, 1000)) {
+			say_fault();
+			say_sfr();
+			return false;
+		}
+		say("venus: SYS_INIT done: error %#x, %u properties\n", pkt[2], pkt[3]);
+		if (pkt[2] != 0) {
+			return false;
+		}
+		say_codecs();
+		if (q_write(version) && q_wait(HFI_MSG_SYS_PROPERTY_INFO, 1000) && pkt[0] >= 16 + 128) {
+			char text[129];
+
+			memcpy(text, &pkt[4], 128);
+			text[128] = 0;
+			for (int k = 0; k < 128 && text[k] != 0; k++) {
+				if (text[k] < 0x20 || text[k] > 0x7e) {
+					text[k] = ' ';
+				}
+			}
+			say("venus: THE FIRMWARE ANSWERS: image version \"%s\"\n", text);
+		}
+		(void)q_wait(0, 50);
+	}
+	return true;
+}
+
+/*
+ * The codec masks of SYS_INIT_DONE (decides what the block can do on this SKU): the properties start at pkt[4], the first
+ * one normally HFI_PROPERTY_PARAM_CODEC_SUPPORTED (as mainline's hfi_parser.c walks them). Their sizes vary, so anything
+ * but a first-word match is a scan for the id and said so. Bits: H.264 0x2, VP8 0x1000, HEVC 0x2000, VP9 0x4000 (decode
+ * and encode masks separately; MPEG2 0x8, VC1 0x20...). Read only; the raw first words are printed as the ground truth.
+ */
+static void
+say_codecs(void)
+{
+	uint32_t n = MIN(pkt[0] / 4, (uint32_t)(sizeof(pkt) / sizeof(pkt[0])));
+	uint32_t at = 0, sessions = 0;
+	bool have_sessions = false;
+
+	say("venus: SYS_INIT_DONE words: %#x %#x %#x %#x %#x %#x %#x %#x (of %u)\n", pkt[4], pkt[5], pkt[6], pkt[7], pkt[8],
+	    pkt[9], pkt[10], pkt[11], n);
+	for (uint32_t i = 4; i + 2 < n; i++) {
+		if (pkt[i] == HFI_PROPERTY_PARAM_CODEC_SUPPORTED) {
+			at = i;
+			break;
+		}
+	}
+	if (at == 0) {
+		say("venus: codecs: property %#x not in the answer\n", HFI_PROPERTY_PARAM_CODEC_SUPPORTED);
+		return;
+	}
+	for (uint32_t i = at + 3; i + 1 < n; i++) {
+		if (pkt[i] == HFI_PROPERTY_PARAM_MAX_SESSIONS_SUPPORTED) {
+			sessions = pkt[i + 1];
+			have_sessions = true;
+			break;
+		}
+	}
+	say("venus: codecs: decode %#x, encode %#x, max sessions %u%s%s\n", pkt[at + 1], pkt[at + 2], sessions,
+	    have_sessions ? "" : " (property not found)", at == 4 ? "" : " (found by scan, not first: layout unverified)");
+}
+
+/* ---- the run ---- */
+
+static void
+venus_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	uint32_t steps = 0, wait_s = 60;
+
+	PE_parse_boot_argn("venus", &steps, sizeof(steps));
+	PE_parse_boot_argn("venus_delay", &wait_s, sizeof(wait_s));
+	sleep_ms(wait_s * 1000);
+	gcc = ml_io_map(GCC_BASE, GCC_SIZE);
+	vcc = ml_io_map(VCC_BASE, VCC_SIZE);
+	core = ml_io_map(CORE_BASE, CORE_SIZE);
+	efuse = ml_io_map(trunc_page(EFUSE_VIDEO), PAGE_SIZE) + (EFUSE_VIDEO & PAGE_MASK);
+	smmu = ml_io_map(SMMU_BASE, PAGE_SIZE);
+	if (!gcc || !vcc || !core || !efuse || !smmu) {
+		say("venus: the registers could not be mapped\n");
+		thread_terminate(current_thread());
+		return;
+	}
+	say("venus: the video engine, steps 1 to %u\n", steps);
+	step_probe();
+	if (steps >= 2 && power_on()) {
+		if (steps >= 3) {
+			bool started = fw_start();
+
+			core_status("after the start");
+			if (started && steps >= 4) {
+				bool up = hfi_start();
+
+				core_status("after the HFI start");
+				say("venus: step 4 %s\n", up ? "done: SYS_INIT answered" : "FAILED");
+			}
+			fw_stop();
+			say("venus: step 3 %s\n", started ? "done: the firmware started and was shut down" : "FAILED");
+		}
+		if (!fw_running) {
+			power_off();
+			say("venus: step 2 done: powered on and off\n");
+		}
+	}
+	say("venus: done\n");
+	thread_terminate(current_thread());
+}
+
+static thread_call_t venus_call;
+
+static void
+venus_go(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	thread_t thread;
+	uint32_t steps = 0;
+
+	if (!hakios_board_has(HAKIOS_HAS_WIFI_WCN3990)) {
+		return;         /* the SM7150 boards with the modem Wi-Fi feature only: the Pixel 4a and davinci */
+	}
+	if (PE_parse_boot_argn("venus", &steps, sizeof(steps)) && steps != 0 &&
+	    kernel_thread_start(venus_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+}
+
+__startup_func
+static void
+hakios_venus_sm7150_init(void)
+{
+	uint64_t deadline;
+
+	venus_call = thread_call_allocate(venus_go, NULL);
+	clock_interval_to_deadline(3, NSEC_PER_SEC, &deadline);
+	thread_call_enter_delayed(venus_call, deadline);
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, hakios_venus_sm7150_init);
