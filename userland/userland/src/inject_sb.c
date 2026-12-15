@@ -2443,6 +2443,131 @@ home_screen_keep_visible(void)
 
 
 /*
+ * Control Center's material rebuilt only when it must be (boot-arg sb_ccbg=1 log, =2 skip; default off).
+ * Each warm open of Control Center runs a trait pass whose registry block calls -[UIView _invalidateBackground] (UIKitCore
+ * 0x184804170) on ~31 views: 105-110 ms of material and glass rebuild in a 256-275 ms turn (run 212247, steps 16/18). The
+ * two callers that may be skipped are known by their return address: the trait registry's block (0x1847f45b0, after its
+ * objc_msgSend) and _invalidateBackgroundForVisibilityChange's Swift tail call (0x184804148). A view in Control Center's
+ * window whose whole trait collection equals the one its material was last built for is skipped; one in a hidden or
+ * detached window (the dismiss) is skipped without comparing and without storing, so the next visible call compares with the
+ * collection of the last build. The first call per view, and every other caller, run the original. The collection is stored
+ * (retained by an associated object of the view, not the other way round) after the original returns: no tail call.
+ */
+#define CCBG_SITE_REGISTRY 0x1847f45b0UL
+#define CCBG_SITE_VISIBILITY 0x184804148UL
+#define CCBG_LOG_CALLS 60
+#define CCBG_SAY_EVERY 50
+
+static void (*original_invalidate_background)(id, SEL);
+static int ccbg_mode;
+static char ccbg_key;
+static Class ccbg_window_class;
+static unsigned ccbg_skipped, ccbg_ran, ccbg_registry, ccbg_visibility, ccbg_other, ccbg_logged, ccbg_calls;
+
+static const char *
+ccbg_desc(id object, char *buffer, size_t length)
+{
+	id description = object ? ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName("description")) : NULL;
+	const char *utf8 = description ? ((const char *(*)(id, SEL))objc_msgSend)(description, sel_registerName("UTF8String")) : NULL;
+
+	snprintf(buffer, length, "%s", utf8 ? utf8 : "(nil)");
+	return buffer;
+}
+
+static void
+ccbg_invalidate_background(id self, SEL selector)
+{
+	uintptr_t site = ((uintptr_t)__builtin_return_address(0) & 0x7fffffffffUL) - slide;
+	bool allowed = site == CCBG_SITE_REGISTRY || site == CCBG_SITE_VISIBILITY;
+	id window, stored, tc = NULL;
+	bool hidden, equal = false, in_cc;
+
+	if (!pthread_main_np()) {
+		original_invalidate_background(self, selector);
+		return;
+	}
+	window = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("window"));
+	stored = objc_getAssociatedObject(self, &ccbg_key);
+	in_cc = window != NULL && ccbg_window_class != NULL &&
+	    ((BOOL (*)(id, SEL, Class))objc_msgSend)(window, sel_registerName("isKindOfClass:"), ccbg_window_class);
+	if (!in_cc && !(window == NULL && stored != NULL)) {
+		original_invalidate_background(self, selector);
+		return;
+	}
+	hidden = window == NULL || ((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isHidden"));
+	if (!hidden || ccbg_mode == 1) {
+		tc = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("traitCollection"));
+	}
+	if (tc != NULL && stored != NULL) {
+		equal = ((BOOL (*)(id, SEL, id))objc_msgSend)(tc, sel_registerName("isEqual:"), stored);
+	}
+	ccbg_calls++;
+	if (site == CCBG_SITE_REGISTRY) {
+		ccbg_registry++;
+	} else if (site == CCBG_SITE_VISIBILITY) {
+		ccbg_visibility++;
+	} else {
+		ccbg_other++;
+	}
+	if (ccbg_mode == 1 && ccbg_logged < CCBG_LOG_CALLS) {
+		char now[160], before[160];
+
+		ccbg_logged++;
+		say("hakios: sb_ccbg: call %u site=%#lx class=%s hidden=%d key=%d stored=%d equal=%d now=%s was=%s\n", ccbg_calls,
+		    (unsigned long)site, class_getName(object_getClass(self)), hidden,
+		    window ? (int)((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isKeyWindow")) : -1, stored != NULL,
+		    equal, ccbg_desc(tc, now, sizeof(now)), stored ? ccbg_desc(stored, before, sizeof(before)) : "(none)");
+	}
+	if (ccbg_mode == 2 && allowed && stored != NULL && (hidden || equal)) {
+		ccbg_skipped++;
+		if (ccbg_calls % CCBG_SAY_EVERY == 1 || ccbg_skipped == 1) {
+			say("hakios: sb_ccbg: skipped %u, ran %u (registry %u, visibility %u, other %u)\n", ccbg_skipped, ccbg_ran,
+			    ccbg_registry, ccbg_visibility, ccbg_other);
+		}
+		return;
+	}
+	ccbg_ran++;
+	original_invalidate_background(self, selector);
+	if (!hidden && tc != NULL) {
+		objc_setAssociatedObject(self, &ccbg_key, tc, OBJC_ASSOCIATION_RETAIN);
+	}
+	if (ccbg_mode == 2 && ccbg_calls % CCBG_SAY_EVERY == 1) {
+		say("hakios: sb_ccbg: skipped %u, ran %u (registry %u, visibility %u, other %u)\n", ccbg_skipped, ccbg_ran,
+		    ccbg_registry, ccbg_visibility, ccbg_other);
+	}
+}
+
+static void
+cc_background_skip(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	const char *at;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || (at = strstr(arguments, "sb_ccbg=")) == NULL ||
+	    (at != arguments && at[-1] != ' ')) {
+		return;
+	}
+	ccbg_mode = at[strlen("sb_ccbg=")] - '0';
+	if (ccbg_mode != 1 && ccbg_mode != 2) {
+		return;
+	}
+	ccbg_window_class = objc_getClass("SBControlCenterWindow");
+	if (ccbg_window_class == NULL) {
+		say("hakios: sb_ccbg: SBControlCenterWindow not found; left alone\n");
+		return;
+	}
+#if defined(HAKIOS_IOS27)
+	if (replace_method("UIView", "_invalidateBackground", 0x184804170UL, (IMP)ccbg_invalidate_background,
+	    (IMP *)&original_invalidate_background)) {
+		say("hakios: sb_ccbg: -[UIView _invalidateBackground] replaced (mode %d)\n", ccbg_mode);
+	}
+#else
+	say("hakios: sb_ccbg: only for iOS 27's UIKitCore; left alone\n");
+#endif
+}
+
+/*
  * The occlusion update at the end of a layout transition run later (boot-arg sb_occl_defer=MS; 0 or unset = off).
  * -[SBHomeScreenController layoutStateTransitionCoordinator:transitionDidEndWithTransitionContext:] calls
  * -[SBHomeScreenController _updateVisibleIconsAfterOcclusionChange] synchronously: the main-thread turn after the app launch
@@ -3141,6 +3266,7 @@ hakios_springboard_init(void)
 	home_screen_keep_visible();
 	occlusion_update_defer();
 	cc_status_bar_reuse();
+	cc_background_skip();
 	keyboard_reload_skip();
 	sb_clip_hold_install();
 	/*
