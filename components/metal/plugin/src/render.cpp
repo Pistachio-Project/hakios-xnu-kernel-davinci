@@ -3963,6 +3963,37 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         if (!piece(render::kTableBytes, &passTable, &why)) {
             return fail(std::string("no memory for the pass's table: ") + why);
         }
+        // A memoryless attachment a sysmem head draws on that nothing has written yet, and whose pass reads it (a fetch, or a blend or write
+        // mask that keeps the old pixels), reads its scratch: a buffer the texture cache recycled, not zeroed (Texture::tryBindScratch), with
+        // what some other texture left in it. The tiles' bin holds nothing of the kind, nor did the first scratch of a boot (the kernel's zeros):
+        // the lock-screen clock drew right at first and over leftovers after. Its head fills it with zeros, as a Clear of 0 would (not an
+        // attachment the pass clears, nor one a pass wrote: its pixels are the app's). Only attachments the first draw reads: a pass that
+        // writes one whole (CoreAnimation's full-screen ones) moves no byte more.
+        uint32_t zeroFill = 0;
+        for (uint32_t i = 0; i < kMaxColorOutputs && memoryless_ != 0 && (!gmem || dual); i++) {
+            const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
+            if (((memoryless_ >> i) & 1) == 0 || t->memoryValid() || (i == 0 ? pass.load : pass.more[i - 1].load) == LoadAction::kClear) continue;
+            const ColorBlend& cb = i == 0 ? program.blend : program.moreBlend[i - 1];
+            const bool drawn = ((render::drawnAttachments(program, pass) >> i) & 1) != 0;
+            if (((fetched >> i) & 1) != 0 || (drawn && (cb.enabled || (cb.writeMask & 0xf) != 0xf))) zeroFill |= 1u << i;
+        }
+        RenderPass zeroPass;
+        if (zeroFill != 0) {
+            zeroPass = pass;
+            for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+                if (((zeroFill >> i) & 1) == 0) continue;
+                LoadAction& la = i == 0 ? zeroPass.load : zeroPass.more[i - 1].load;
+                double* cc = i == 0 ? zeroPass.clearColor : zeroPass.more[i - 1].clearColor;
+                render::ClearWords w;
+                std::string unused;
+                cc[0] = cc[1] = cc[2] = cc[3] = 0;
+                if (!render::clearWords((i == 0 ? pass.color0 : pass.more[i - 1].texture)->info(), cc, &w, &unused)) {
+                    zeroFill &= ~(1u << i);   // (a format with no fill words: left as it was)
+                    continue;
+                }
+                la = LoadAction::kClear;
+            }
+        }
         for (uint32_t i = 0; i < kMaxColorOutputs && memoryless_ != 0 && (mlReal || !(gmem && !dual)); i++) {
             // (a pass drawn in sysmem, or recorded so too: its memoryless attachments' scratch now, where the draw can still be refused)
             const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
@@ -4005,8 +4036,8 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
                 }
             }
         }
-        if (!render::encodeBegin(head, pass, passTable.gpuAddress(), passTable.contents(), &why, options, gmemClears_ | deferred, &pendingFillPass_, fill) ||
-            (dual && !render::encodeBegin(headSys, pass, passTable.gpuAddress(), passTable.contents(), &why, options, 0, &pendingFillPass_, fill))) {
+        if (!render::encodeBegin(head, gmem ? pass : (zeroFill != 0 ? zeroPass : pass), passTable.gpuAddress(), passTable.contents(), &why, options, gmemClears_ | deferred, &pendingFillPass_, fill) ||
+            (dual && !render::encodeBegin(headSys, zeroFill != 0 ? zeroPass : pass, passTable.gpuAddress(), passTable.contents(), &why, options, 0, &pendingFillPass_, fill))) {
             gmemClears_ = 0;
             return refuseWork(why);
         }

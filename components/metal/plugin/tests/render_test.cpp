@@ -8230,6 +8230,49 @@ TEST(a_binned_pass_that_skips_empty_bins_still_resolves_every_tile) {
     CHECK_EQ(mid, 100u * 300u);
 }
 
+// A sysmem pass that reads a memoryless attachment nothing has written (a fetch of it): its scratch is recycled memory, not zeroed, so the
+// head fills it with zeros first (the lock-screen clock drew over leftovers). One that is cleared, or already written, or not read, is not.
+TEST(a_sysmem_pass_zero_fills_a_memoryless_attachment_it_fetches_before_any_pass_wrote_it) {
+    const Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+    auto fillsOf = [&](LoadAction load, bool fetching, bool memoryless, int frames) {
+        Rig r;
+        std::shared_ptr<Texture> t;
+        if (memoryless) {
+            t = memorylessTarget(r);
+        } else {
+            TextureDesc d;
+            d.format = PixelFormat::kRGBA8Unorm;
+            d.width = d.height = 64;
+            d.usage = kTextureUsageRenderTarget;
+            std::string why;
+            t = Texture::make(*r.gpu, d, &why);
+        }
+        CHECK(t != nullptr);
+        RenderPass a;
+        a.color0 = t.get();
+        a.load = load;
+        a.store = StoreAction::kDontCare;
+        uint32_t last = 0;
+        for (int f = 0; f < frames; f++) {
+            const uint32_t before = r.fake->stats().fills;
+            auto cb = r.queue->commandBuffer();
+            cb->setGmem(false);
+            CHECK(cb->draw(fetching ? fb : flatProgram(), a, wholeDraw(6), Bindings{}, Bindings{}));
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(r.fake->stats().faults, 0u);
+            last = r.fake->stats().fills - before;
+        }
+        return last;
+    };
+    CHECK_EQ(fillsOf(LoadAction::kDontCare, true, true, 1), 1u);    // fetched, never written: zeros
+    CHECK_EQ(fillsOf(LoadAction::kDontCare, true, true, 2), 0u);    // ...once: the pass before it wrote it
+    CHECK_EQ(fillsOf(LoadAction::kDontCare, false, true, 1), 0u);   // not read: no byte moved
+    CHECK_EQ(fillsOf(LoadAction::kClear, true, true, 1), 1u);       // its own Clear alone
+    CHECK_EQ(fillsOf(LoadAction::kDontCare, true, false, 1), 0u);   // a real texture is the app's
+}
+
 // ---- a memoryless attachment the encoder's later draws go on over (the lock-screen clock: its RG32Float mask, Clear then Loads)
 // Two draws into one memoryless attachment that do not join (their options differ): the tiles of the first held it alone, so the pass that follows
 // loaded nothing and drew over what the tiles last had. It is stored now, as for a split, and the second pass loads what the first drew.
