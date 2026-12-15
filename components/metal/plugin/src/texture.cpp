@@ -671,19 +671,29 @@ uint64_t Texture::scratchesMade() { return gScratchesMade.load(); }
 // the memory a memoryless texture has none of until a pass must put pixels there: a buffer of the Gpu's texture cache (given back to it
 // when the buffer goes, newBuffer's RECYCLE), not zeroed. Made once per texture and kept until it is gone: a command buffer that uses it
 // holds it too (CommandBuffer::keep), so a texture freed under a running pass leaves its scratch to the buffer
-const std::shared_ptr<Buffer>& Texture::bindScratch() const {
+bool Texture::tryBindScratch(std::string* why) const {
+    if (buffer_ != nullptr || scratchRaw_.load(std::memory_order_acquire) != nullptr) return true;
     std::lock_guard<std::mutex> g(gScratchLock);
     if (scratch_ == nullptr) {
-        std::string why;
-        std::shared_ptr<Buffer> b = gpu_ != nullptr ? newBuffer(*gpu_, bytes_, &why, true) : nullptr;
+        std::shared_ptr<Buffer> b = gpu_ != nullptr ? newBuffer(*gpu_, bytes_, why, true) : nullptr;
         if (b == nullptr) {
-            // (no memory for a texture that has none of its own: the allocation failed under a draw that cannot be refused from here)
-            std::fprintf(stderr, "hakios-metal: no scratch for a memoryless texture of %llu bytes: %s\n", (unsigned long long)bytes_, why.c_str());
-            std::abort();
+            if (gpu_ == nullptr) refuse(why, "a memoryless texture with no device to bind it memory");
+            return false;
         }
         scratch_ = std::move(b);
         scratchRaw_.store(scratch_.get(), std::memory_order_release);
         gScratchesMade++;
+    }
+    return true;
+}
+
+const std::shared_ptr<Buffer>& Texture::bindScratch() const {
+    std::string why;
+    if (!tryBindScratch(&why)) {
+        // (no memory for a texture that has none of its own, asked for where the work cannot be refused any more: the command buffer's
+        // own paths bind it first with tryBindScratch and fail the work instead, so this is a caller outside them)
+        std::fprintf(stderr, "hakios-metal: no scratch for a memoryless texture of %llu bytes: %s\n", (unsigned long long)bytes_, why.c_str());
+        std::abort();
     }
     return scratch_;
 }

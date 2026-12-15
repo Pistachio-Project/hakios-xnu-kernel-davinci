@@ -6711,8 +6711,8 @@ hm_memoryless_load_dropped(void)
 	return on;
 }
 /* boot-arg metal_memoryless=1: a MTLStorageModeMemoryless colour texture is made with no memory at all (hakios_metal_texture_new_memoryless). A
- * GMEM pass keeps it in its tiles and loads and stores nothing of it; a pass that must draw it in sysmem (metal_gmem=0, fewer draws than
- * metal_gmem_draws, a draw the tiles cannot replay) binds it a pooled scratch buffer from the texture cache on first need. Off by default:
+ * GMEM pass keeps it in its tiles and loads and stores nothing of it; a pass that must draw it in sysmem (tiled rendering off, fewer draws
+ * than metal_gmem_draws, a draw the tiles cannot replay) binds it a pooled scratch buffer from the texture cache on first need. Off by default:
  * the texture is then real shared memory as before (the kept pool below). A texture the core refuses as memoryless (layered, 3D, mipped, multisample,
  * depth, compressed, written by a kernel) takes that old path too. The fps report's "memoryless" line says how many were made, how many
  * passes kept one in tiles alone, the bytes of tile loads and stores and of memory that saved, and the scratches made for fallbacks. */
@@ -10342,10 +10342,15 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 			}
 			hm_print("fps: ... rt8: %u textures stored as 8-bit (fmt115 %u, fmt65 %u), %u excluded (%s)\n", a + b, a, b, k, k ? reasons : "none");
 		}
-		if (hm_memoryless_real() && __atomic_load_n(&hm_memoryless_made_real, __ATOMIC_RELAXED) != hm_memoryless_reported) {
-			uint64_t scratches, gmem_only, not_moved, not_allocated;
+		static uint64_t hm_memoryless_gmem_reported, hm_memoryless_scratch_reported;
+		uint64_t scratches = 0, gmem_only = 0, not_moved = 0, not_allocated = 0;
 
-			hakios_metal_memoryless_stats(&scratches, &gmem_only, &not_moved, &not_allocated);
+		/* (every window in which a texture was made, a pass kept one in its tiles, or a scratch was bound: the totals since the process began) */
+		if (hm_memoryless_real()) hakios_metal_memoryless_stats(&scratches, &gmem_only, &not_moved, &not_allocated);
+		if (hm_memoryless_real() && (__atomic_load_n(&hm_memoryless_made_real, __ATOMIC_RELAXED) != hm_memoryless_reported ||
+					     gmem_only != hm_memoryless_gmem_reported || scratches != hm_memoryless_scratch_reported)) {
+			hm_memoryless_gmem_reported = gmem_only;
+			hm_memoryless_scratch_reported = scratches;
 			hm_memoryless_reported = __atomic_load_n(&hm_memoryless_made_real, __ATOMIC_RELAXED);
 			hm_print("fps: ... memoryless (metal_memoryless=1): %u textures made with no memory, %llu attachments kept in tiles alone (%.1f MB of tile "
 				 "loads and stores not moved, %.1f MB not allocated), %llu scratch buffers bound for sysmem passes\n", hm_memoryless_reported,

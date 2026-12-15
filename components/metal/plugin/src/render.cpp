@@ -3789,7 +3789,7 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         }
     }
     clk.mark(render::phase::kPlan);
-    // A GMEM pass that no sysmem recording stands beside encodes a memoryless attachment's address as 0 and binds it no memory (Texture::Unbacked):
+    // A GMEM pass that no sysmem recording stands beside encodes a memoryless attachment's address as the Gpu's sink and binds it no memory (Texture::Unbacked):
     // its tiles neither load nor store it. Any other pass -- sysmem, or recorded both ways -- binds the scratch as it asks for the address
     uint32_t memoryless_ = 0;
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
@@ -3821,6 +3821,13 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         if (!piece(render::kTableBytes, &passTable, &why)) {
             return fail(std::string("no memory for the pass's table: ") + why);
         }
+        for (uint32_t i = 0; i < kMaxColorOutputs && memoryless_ != 0 && !(gmem && !dual); i++) {
+            // (a pass drawn in sysmem, or recorded so too: its memoryless attachments' scratch now, where the draw can still be refused)
+            const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
+            if (((memoryless_ >> i) & 1) != 0 && !t->tryBindScratch(&why)) {
+                return fail("no memory for a memoryless attachment's scratch: " + why);
+            }
+        }
         if (gmem) {
             for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
                 const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
@@ -3848,7 +3855,10 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
                 if (t == nullptr || !t->memoryless() || t->hasBacking()) continue;
                 const LoadAction la = i == 0 ? pass.load : pass.more[i - 1].load;
                 if (((fill >> i) & 1) != 0 || (la == LoadAction::kClear && (((gmemClears_ | deferred) >> i) & 1) == 0)) {
-                    (void)t->buffer();
+                    if (!t->tryBindScratch(&why)) {
+                        gmemClears_ = 0;
+                        return fail("no memory for a memoryless attachment's scratch: " + why);
+                    }
                     t->setMemoryValid();
                 }
             }
@@ -4372,6 +4382,13 @@ void CommandBuffer::closePass() {
                 if (t == nullptr || !t->memoryless()) continue;
                 if (((load >> i) & 1) != 0 && !t->memoryValid()) load &= ~(1u << i);
                 if ((((load | store) >> i) & 1) != 0) {
+                    std::string why;
+                    if (!t->tryBindScratch(&why)) {
+                        // (the split's store has nowhere to go: the draws were encoded for tiles and cannot be kept)
+                        retirePass();
+                        fail("no memory for a memoryless attachment's scratch: " + why);
+                        return;
+                    }
                     use(*t->buffer(), true);
                     keep(t->buffer());
                     if ((store >> i) & 1) t->setMemoryValid();
@@ -4539,6 +4556,10 @@ bool CommandBuffer::clear(const RenderPass& pass, const render::Options& options
     }
     closePass();
     std::string why;
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {   // (a memoryless attachment is cleared in its scratch)
+        const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
+        if (t != nullptr && !t->tryBindScratch(&why)) return fail("no memory for a memoryless attachment's scratch: " + why);
+    }
     Piece table;
     if (!piece(render::kTableBytes, &table, &why)) {
         return fail(std::string("no memory for the pass's table: ") + why);

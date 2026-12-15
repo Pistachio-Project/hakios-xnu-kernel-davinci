@@ -350,6 +350,9 @@ public:
     // Whether its scratch holds pixels a pass wrote (a sysmem pass, a split pass's store, a clear): only then does a Load read it
     bool memoryValid() const { return valid_.load(std::memory_order_acquire); }
     void setMemoryValid() const { valid_.store(true, std::memory_order_release); }
+    // Binds a memoryless texture's scratch now if it has none (a no-op for any other texture): false with the reason when no memory is
+    // left, for a caller that can still refuse its work. buffer() and gpuAddress() bind it too, but cannot fail (they abort)
+    bool tryBindScratch(std::string* why) const;
     // Inside one of these (this thread, nested ones count) gpuAddress() of a memoryless texture with no memory bound answers an address in the
     // Gpu's sink buffer (one for all of its memoryless textures, as large as the largest) instead of binding scratch: for the encoding of a
     // GMEM pass, whose registers name the target's memory but which no tile loads from or stores to (RB_MRT_BASE is the sysmem pass's; a tile
