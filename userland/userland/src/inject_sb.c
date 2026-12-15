@@ -2626,7 +2626,7 @@ home_screen_keep_visible(void)
 
 
 /*
- * Control Center's material rebuilt only when it must be (boot-arg sb_ccbg=1 log, =2 skip, =3 skip with printed-trait equality; default off).
+ * Control Center's material rebuilt only when it must be (boot-arg sb_ccbg=1 log, =2 skip, =3 skip with printed-trait equality; default 3; sb_ccbg=0 off).
  * Each warm open of Control Center runs a trait pass whose registry block calls -[UIView _invalidateBackground] (UIKitCore
  * 0x184804170): 31 samples (105-110 ms) of material and glass rebuild in a 256-275 ms turn (run 212247, steps 16/18), 18-22
  * of them a forced layoutBelowIfNeeded under it. The one caller that may be skipped is known by its return address: the
@@ -2958,11 +2958,12 @@ cc_background_skip(void)
 	size_t size = sizeof(arguments) - 1;
 	const char *at;
 
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || (at = strstr(arguments, "sb_ccbg=")) == NULL ||
-	    (at != arguments && at[-1] != ' ')) {
-		return;
+	/* default 3 (12-16 A/B, 3+2 runs: SpringBoard CPU about a third lower, GPU and fps alike); sb_ccbg=0 turns it off */
+	ccbg_mode = 3;
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && (at = strstr(arguments, "sb_ccbg=")) != NULL &&
+	    (at == arguments || at[-1] == ' ')) {
+		ccbg_mode = at[strlen("sb_ccbg=")] - '0';
 	}
-	ccbg_mode = at[strlen("sb_ccbg=")] - '0';
 	if (ccbg_mode < 1 || ccbg_mode > 3) {
 		return;
 	}
