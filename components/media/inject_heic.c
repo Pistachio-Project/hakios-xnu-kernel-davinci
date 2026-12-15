@@ -16,7 +16,7 @@
  * 16.5's mediaserverd. Registration is per process: a tile compression session of a process that may not use the
  * codec itself (CoreMedia/SeparateCodecProcess) runs in videocodecd, so both processes are named in inject.conf.
  *
- * Only with boot-arg heic_sw=1 (heic_sw=2 also lists the HEVC encoders VideoToolbox then has, "hakios: heic: ...").
+ * On by default (heic_sw=1; heic_sw=0 leaves chronod as iOS has it; heic_sw=2 also lists the HEVC encoders VideoToolbox then has, "hakios: heic: ...").
  * A process that is neither chronod nor videocodecd, or a boot without the argument, is left alone.
  */
 #include <CoreFoundation/CoreFoundation.h>
@@ -51,7 +51,8 @@ say(const char *format, ...)
 	}
 }
 
-/* heic_sw=N of kern.bootargs: N, or 0 when it is not there */
+/* heic_sw=N of kern.bootargs: N, or 1 when it is not there (default since 2026-12-15: runs 160316/161242, chronod's
+ * 177 failed HEIC writes a boot gone; heic_sw=0 turns it off) */
 static int
 heic_sw(void)
 {
@@ -60,14 +61,14 @@ heic_sw(void)
 	const char *p;
 
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
-		return 0;
+		return 1;
 	}
 	arguments[size < sizeof(arguments) ? size : sizeof(arguments) - 1] = '\0';
 	p = strstr(arguments, "heic_sw=");
 	if (p != NULL && (p == arguments || p[-1] == ' ') && p[8] >= '0' && p[8] <= '9') {
 		return p[8] - '0';
 	}
-	return 0;
+	return 1;
 }
 
 static void
