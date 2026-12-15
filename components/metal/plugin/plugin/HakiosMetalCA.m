@@ -7894,7 +7894,7 @@ HM_REFUSES_OUT_LOUD
 	 * whole copy back then put its stale rows over what the other pass drew: black bands that moved from frame to
 	 * frame. Against the base, each copy carries only its own drawing, and passes into different parts merge. */
 	const size_t bytes = IOSurfaceGetBytesPerRow(_iosurface) * IOSurfaceGetHeight(_iosurface);
-	const double began = hm_now();
+	const double began = hm_fps_on() ? hm_now() : 0.0;   /* (read only for metal_fps, which alone uses it) */
 	uint8_t *now = malloc(bytes);
 
 	if (now == NULL || IOSurfaceLock(_iosurface, 0, NULL) != kIOReturnSuccess) {
@@ -7919,7 +7919,9 @@ HM_REFUSES_OUT_LOUD
 	free(_shadowBase);
 	_shadowBase = now;
 	_shadowSeed = IOSurfaceGetSeed(_iosurface);
-	hm_fps_shadow(NO, hm_now() - began);
+	if (began != 0.0) {
+		hm_fps_shadow(NO, hm_now() - began);
+	}
 }
 
 /* A kernel is about to store into this copy (its dispatch says so; the copy's usage need not): from now on its rows go
@@ -8042,7 +8044,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	if (IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
 		return;
 	}
-	const double began = hm_now();
+	const double began = hm_fps_on() ? hm_now() : 0.0;   /* (read only for metal_fps, which alone uses it) */
 	if (_ycbcr != 0) {
 		[self hakiosConvertYCbCr];
 	} else {
@@ -8062,7 +8064,9 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	}
 	IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, NULL);
 	_shadowSeed = seed;
-	hm_fps_shadow(YES, hm_now() - began);
+	if (began != 0.0) {
+		hm_fps_shadow(YES, hm_now() - began);
+	}
 }
 
 - (void)hakiosSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane
@@ -9928,13 +9932,13 @@ hm_thread_cpu_report(double span)
 static void
 hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 {
-	const double now = hm_now();
 	const bool hold = hm_print_defer_on();
 	double windowSpan = 0;   /* (set when this call made a window's report: the thread line follows it, after the lock) */
 
 	if (!hm_fps_on()) {
 		return;
 	}
+	const double now = hm_now();
 	pthread_mutex_lock(&hm_fps.lock);
 	if (hold) hm_print_hold();
 	if (hm_fps.since == 0) {
