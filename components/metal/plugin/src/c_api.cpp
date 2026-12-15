@@ -1521,6 +1521,8 @@ void hakios_metal_cb_set_gmem(hakios_metal_cb* cb, int on) {
     cb->cb->setGmem(on != 0);
 }
 
+void hakios_metal_memoryless_trace(unsigned lines) { hakios::metal::setMemorylessTrace(lines); }
+
 void hakios_metal_cb_set_gmem_off(hakios_metal_cb* cb, unsigned bits) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, bits] { cb->cb->setGmemOff(bits); });
     cb->cb->setGmemOff(bits);

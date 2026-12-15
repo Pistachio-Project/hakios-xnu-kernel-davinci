@@ -606,6 +606,8 @@ void hakios_metal_cb_counts(hakios_metal_cb *cb, unsigned *passes, unsigned *dra
 void hakios_metal_cb_set_gmem(hakios_metal_cb *cb, int on);
 /* GMEM's refinements turned off (CommandBuffer::setGmemOff's bits: 1 whole area, 2 every attachment, 4 fetch barrier) */
 void hakios_metal_cb_set_gmem_off(hakios_metal_cb *cb, unsigned bits);
+/* the first LINES closed passes that hold a memoryless attachment print how they went to stderr (boot-arg metal_mltrace=N); 0: none */
+void hakios_metal_memoryless_trace(unsigned lines);
 /* GMEM or sysmem for each of CB's passes by what such passes cost the queue before (CommandBuffer::setGmemTuned) */
 void hakios_metal_cb_set_gmem_tuned(hakios_metal_cb *cb, int on);
 /* GMEM only for a pass whose like had at least DRAWS draws the last time (CommandBuffer::setGmemMinDraws); 0: off */

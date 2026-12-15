@@ -8229,3 +8229,70 @@ TEST(a_binned_pass_that_skips_empty_bins_still_resolves_every_tile) {
         for (uint32_t x = 400; x < 700; x++) mid += std::memcmp(px + y * out->bytesPerRow() + x * 4, "\x5a\x5a\x5a\x5a", 4) == 0;
     CHECK_EQ(mid, 100u * 300u);
 }
+
+// ---- a memoryless attachment the encoder's later draws go on over (the lock-screen clock: its RG32Float mask, Clear then Loads)
+// Two draws into one memoryless attachment that do not join (their options differ): the tiles of the first held it alone, so the pass that follows
+// loaded nothing and drew over what the tiles last had. It is stored now, as for a split, and the second pass loads what the first drew.
+TEST(a_pass_that_goes_on_over_a_memoryless_attachment_without_joining_stores_it) {
+    Rig r;
+    auto t = memorylessTarget(r);
+    RenderPass a;
+    a.color0 = t.get();
+    a.load = LoadAction::kClear;
+    a.store = StoreAction::kDontCare;
+    RenderPass b = a;
+    b.load = LoadAction::kLoad;
+    render::Options o1, o2;
+    o2.dedupRegs = false;   // (another set of options: the draw cannot join the open pass)
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}, o1));
+    CHECK(!t->hasBacking());
+    CHECK(cb->draw(flatProgram(), b, wholeDraw(), Bindings{}, Bindings{}, o2));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK_EQ(cb->counts().passes, 2u);
+    CHECK_EQ(cb->counts().memorylessContinued, 1u);
+    CHECK(t->hasBacking() && t->memoryValid());   // (stored into a scratch by the first pass's tiles, loaded by the second's)
+}
+
+// A pass of the same kind of attachment that does NOT continue another (a Clear of its own, a new encoder) is stored by nothing, as before
+TEST(a_pass_that_clears_a_memoryless_attachment_of_its_own_leaves_the_one_before_unstored) {
+    Rig r;
+    auto t = memorylessTarget(r);
+    RenderPass a;
+    a.color0 = t.get();
+    a.load = LoadAction::kClear;
+    a.store = StoreAction::kDontCare;
+    render::Options o1, o2;
+    o2.dedupRegs = false;
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}, o1));
+    CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}, o2));   // (a Clear again: another encoder)
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(cb->counts().memorylessContinued, 0u);
+    CHECK(!t->hasBacking());
+}
+
+// metal_memoryless=2 (kGmemMemorylessReal): a GMEM pass binds the scratch and stores what its tiles wrote, as real memory is
+TEST(memoryless_real_mode_binds_a_scratch_and_stores_what_the_tiles_wrote) {
+    Rig r;
+    auto t = memorylessTarget(r);
+    RenderPass a;
+    a.color0 = t.get();
+    a.load = LoadAction::kClear;
+    a.store = StoreAction::kDontCare;
+    auto cb = r.queue->commandBuffer();
+    cb->setGmemOff(CommandBuffer::kGmemMemorylessReal);
+    CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    const auto s = r.fake->stats();
+    CHECK_EQ(s.faults, 0u);
+    CHECK(t->hasBacking() && t->memoryValid());
+    CHECK_EQ(s.tileStores, 1u);
+}
