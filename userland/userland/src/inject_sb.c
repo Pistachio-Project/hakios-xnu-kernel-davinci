@@ -478,6 +478,133 @@ plain_vibrancy(void)
 	say("hakios: SpringBoard: no GPU draws, vibrant views are plain (the lock screen's clock is white)\n");
 }
 
+/* ---- the lock screen's clock, traced ----------------------------------------------------------- */
+
+/*
+ * boot-arg clock_trace=1 says, every 10 s for two minutes, which views make the lock screen's clock and how they stand. A diagnostic, off by default (run 213100: the poster's date and quick actions are drawn, the time is not). Every 10 s
+ * for two minutes it walks the windows and, under each view whose class name holds "Prominent" (CSProminentDisplayView,
+ * CSProminentTimeView ...), says for the view and its subviews up to 8 deep: class, hidden, alpha, frame, the layer's
+ * class, opacity, compositing filter, filters, background filters and mask, and where the class answers them the
+ * text, the font, usesGlassMaterial and the style the poster gave. That tells which view draws the digits and
+ * whether it is there, visible and through which filter. Nothing is changed.
+ */
+static id
+ct_get(id object, const char *name)
+{
+	SEL sel = sel_registerName(name);
+
+	if (object == nil || !((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, sel_registerName("respondsToSelector:"), sel)) {
+		return nil;
+	}
+	return ((id (*)(id, SEL))objc_msgSend)(object, sel);
+}
+
+static void
+ct_text(id object, char *out, size_t size)
+{
+	id description = object != nil ? ct_get(object, "description") : nil;
+	const char *utf8 = description != nil ? ((const char *(*)(id, SEL))objc_msgSend)(description, sel_registerName("UTF8String")) : NULL;
+
+	snprintf(out, size, "%s", utf8 != NULL ? utf8 : "-");
+}
+
+static void
+ct_view(id view, int depth, int *budget)
+{
+	char a[200], b[200], c[200], d[200];
+	id layer = ct_get(view, "layer");
+	CGRect frame = ((CGRect (*)(id, SEL))objc_msgSend)(view, sel_registerName("frame"));
+	BOOL hidden = ((BOOL (*)(id, SEL))objc_msgSend)(view, sel_registerName("isHidden"));
+	double alpha = ((double (*)(id, SEL))objc_msgSend)(view, sel_registerName("alpha"));
+	id subviews = ct_get(view, "subviews");
+	unsigned long count = subviews != nil ? ((unsigned long (*)(id, SEL))objc_msgSend)(subviews, sel_registerName("count")) : 0;
+
+	if ((*budget)-- <= 0) {
+		return;
+	}
+	ct_text(ct_get(layer, "compositingFilter"), a, sizeof(a));
+	ct_text(ct_get(layer, "filters"), b, sizeof(b));
+	ct_text(ct_get(layer, "backgroundFilters"), c, sizeof(c));
+	ct_text(ct_get(layer, "mask"), d, sizeof(d));
+	say("hakios: clock_trace: %*s%s hidden=%d alpha=%.2f frame=%.0f,%.0f %.0fx%.0f layer=%s opacity=%.2f comp=%s filters=%s bgfilters=%s mask=%s\n",
+	    depth * 2, "", object_getClassName(view), hidden, alpha, frame.origin.x, frame.origin.y, frame.size.width, frame.size.height,
+	    layer != nil ? object_getClassName(layer) : "-", layer != nil ? (double)((float (*)(id, SEL))objc_msgSend)(layer, sel_registerName("opacity")) : 0.0,
+	    a, b, c, d);
+	if (ct_get(view, "text") != nil || ct_get(view, "font") != nil) {
+		ct_text(ct_get(view, "text"), a, sizeof(a));
+		ct_text(ct_get(view, "font"), b, sizeof(b));
+		say("hakios: clock_trace: %*s  text=%s font=%s\n", depth * 2, "", a, b);
+	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(view, sel_registerName("respondsToSelector:"), sel_registerName("usesGlassMaterial"))) {
+		say("hakios: clock_trace: %*s  usesGlassMaterial=%d\n", depth * 2, "",
+		    ((BOOL (*)(id, SEL))objc_msgSend)(view, sel_registerName("usesGlassMaterial")));
+	}
+	static const char *const styles[] = { "titleStyleConfiguration", "titleContentStyle", "contentStyle", "style", "timeStyle", "titleStyle" };
+	for (unsigned i = 0; i < sizeof(styles) / sizeof(styles[0]); i++) {
+		id style = depth <= 1 ? ct_get(view, styles[i]) : nil;
+		if (style != nil) {
+			ct_text(style, a, sizeof(a));
+			say("hakios: clock_trace: %*s  %s=%s\n", depth * 2, "", styles[i], a);
+		}
+	}
+	if (depth < 8) {
+		for (unsigned long i = 0; i < count; i++) {
+			ct_view(((id (*)(id, SEL, unsigned long))objc_msgSend)(subviews, sel_registerName("objectAtIndex:"), i), depth + 1, budget);
+		}
+	}
+}
+
+static void
+ct_find(id view, int depth, int *found)
+{
+	if (strstr(object_getClassName(view), "Prominent") != NULL) {
+		int budget = 80;
+
+		(*found)++;
+		ct_view(view, 0, &budget);
+		return;
+	}
+	id subviews = ct_get(view, "subviews");
+	unsigned long count = subviews != nil ? ((unsigned long (*)(id, SEL))objc_msgSend)(subviews, sel_registerName("count")) : 0;
+
+	for (unsigned long i = 0; depth < 40 && i < count; i++) {
+		ct_find(((id (*)(id, SEL, unsigned long))objc_msgSend)(subviews, sel_registerName("objectAtIndex:"), i), depth + 1, found);
+	}
+}
+
+static void
+clock_trace(int round)
+{
+	Class window_class = objc_getClass("UIWindow");
+	id windows = window_class != Nil ? ((id (*)(Class, SEL, BOOL, BOOL))objc_msgSend)(window_class,
+	    sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:"), YES, NO) : nil;
+	unsigned long count = windows != nil ? ((unsigned long (*)(id, SEL))objc_msgSend)(windows, sel_registerName("count")) : 0;
+	int found = 0;
+
+	say("hakios: clock_trace: round %d, %lu windows\n", round, count);
+	for (unsigned long i = 0; i < count; i++) {
+		ct_find(((id (*)(id, SEL, unsigned long))objc_msgSend)(windows, sel_registerName("objectAtIndex:"), i), 0, &found);
+	}
+	say("hakios: clock_trace: round %d, %d prominent views\n", round, found);
+	if (round < 12) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			clock_trace(round + 1);
+		});
+	}
+}
+
+static void
+clock_trace_install(void)
+{
+	if (!boot_arg_is_set("clock_trace=1")) {
+		return;
+	}
+	say("hakios: SpringBoard: clock_trace=1 (the lock screen's prominent views said every 10 s, 12 times, from 30 s on)\n");
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		clock_trace(1);
+	});
+}
+
 /* ---- the side button's long press ---------------------------------------------------------------- */
 
 /*
@@ -3168,6 +3295,7 @@ hakios_springboard_init(void)
 	snapshot_format = replace_method_of_kind('+', "XBApplicationSnapshotManifestImpl", "_outputFormatForSnapshot:",
 	    0x1f1c91480UL, (IMP)snapshot_output_format, NULL);
 	plain_vibrancy();
+	clock_trace_install();
 	replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL, (IMP)lock_long_press,
 	    (IMP *)&original_lock_long_press);
 	poster_switcher = replace_method("SBMainDisplayPolicyAggregator", "_allowsCapabilityPosterSwitcherWithExplanation:",
