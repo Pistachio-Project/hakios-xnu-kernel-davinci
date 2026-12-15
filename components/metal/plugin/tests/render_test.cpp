@@ -7935,6 +7935,7 @@ TEST(a_clear_or_a_sampled_read_of_a_memoryless_texture_binds_scratch) {
     CHECK_EQ(r.fake->stats().faults, 0u);
     CHECK(t->hasBacking() && t->memoryValid());
     CHECK(t->gpuAddress() != 0);
+}
 
 TEST(a_tile_resolve_of_a_loaded_multisample_pass_covers_the_whole_window_not_the_draws_area) {
     // Metal resolves the whole attachment: a pass that Loads its samples and draws into a corner still resolves every pixel. Tiled over
