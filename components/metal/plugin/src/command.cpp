@@ -384,8 +384,9 @@ std::vector<std::pair<const Gpu*, std::shared_ptr<Buffer>>> gRecentSurfaces;   /
 struct SurfaceStats { uint64_t fast = 0, live = 0, fresh = 0, calls = 0; };
 SurfaceStats gSurfStats;
 void noteSurface(uint64_t SurfaceStats::*which) {
+    static const bool asked = getenv("HAKIOS_METAL_RECENT_SURFACES") != nullptr;   // (looked up once: not on every wrap)
     gSurfStats.*which += 1;
-    if (++gSurfStats.calls % 256 != 0 || getenv("HAKIOS_METAL_RECENT_SURFACES") == nullptr) return;
+    if (++gSurfStats.calls % 256 != 0 || !asked) return;
     const SurfaceStats& s = gSurfStats;
     fprintf(stderr, "HakiosMetal: recent surfaces: keep %zu, %llu wraps: %llu hit (%.1f %%), %llu live buffer, %llu fresh from the kernel (kept now %zu)\n",
             recentSurfaceLimit(), (unsigned long long)s.calls, (unsigned long long)s.fast, 100.0 * double(s.fast) / double(s.calls),
