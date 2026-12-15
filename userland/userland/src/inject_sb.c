@@ -2476,7 +2476,9 @@ occl_update_visible(id self, SEL selector)
 		return;
 	}
 	if (occl_depth > 0) {
-		occl_deferred++;
+		if (occl_deferred++ == 0) {
+			say("hakios: sb_occl_defer: first deferral (%u ms)\n", occl_ms);
+		}
 		if (occl_pending == NULL) {
 			unsigned generation = ++occl_generation;
 
@@ -2503,6 +2505,7 @@ occl_update_visible(id self, SEL selector)
 		occl_generation++;
 		CFRelease((CFTypeRef)target);
 		occl_merged++;
+		occl_say();
 	}
 	original_update_visible(self, selector);
 }
