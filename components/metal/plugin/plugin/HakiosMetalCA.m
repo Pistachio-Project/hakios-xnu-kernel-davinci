@@ -4607,6 +4607,9 @@ hm_own_cache_dir(const char *dir)
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_inflight=")) != NULL) {
 			setenv("HAKIOS_METAL_INFLIGHT", at + strlen("metal_inflight=") , 1);   /* (to the next space, atoi-style: strtoul stops there) */
 		}
+		/* boot-arg metal_recent_surfaces=N: the surface buffers kept past their last user, 1 to 64 (default 4); with it a line of the hit rate
+		 * ("HakiosMetal: recent surfaces: keep N, ...") every 256 wraps. Upstream HakiOS (71710d62) went to 16. */
+		if ((at = strstr(args, "metal_recent_surfaces=")) != NULL) setenv("HAKIOS_METAL_RECENT_SURFACES", at + strlen("metal_recent_surfaces="), 1);
 		if (hm_boot_arg_set("metal_waiter_qos=0")) setenv("HAKIOS_METAL_WAITER_QOS", "0", 1);
 		/* boot-arg metal_async_submit=1: the submit ioctl is made by a submitter thread of the core's queue (default 0: on the committing thread) */
 		if (hm_boot_arg_set("metal_async_submit=1")) setenv("HAKIOS_METAL_ASYNC_SUBMIT", "1", 1);
