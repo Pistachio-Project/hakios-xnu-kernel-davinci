@@ -31,6 +31,8 @@
 #include "hakios-metal/pm4.hpp"
 
 namespace hakios::metal {
+// metal_mltrace=N: the first N closed passes that hold a memoryless attachment say how they went (render.cpp: closePass); 0: none
+void setMemorylessTrace(unsigned lines);
 
 // HAKIOS_METAL_FULL_STATE=1 in the environment: CommandBuffer::setFullState from the start (read once)
 bool envFullState();
@@ -168,7 +170,7 @@ public:
     // What the buffer holds, counted as it is recorded: passes opened (each a pass start, its flushes and the wait for
     // idle at its tail, which is a fixed cost whatever is drawn), the draws in them, and dispatches, copies and clears
     // (each a pass of its own). What a frame's GPU time goes to is read off these beside the time (metal_fps).
-    struct Counts { uint64_t gmemLoadBytes = 0, gmemStoreBytes = 0, splitStoreBytes = 0; uint32_t splitPasses = 0; uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0, msaaPasses = 0, tileResolves = 0, resolveBlits = 0; };   // (msaaPasses: multisample GMEM passes; tileResolves: attachments resolved by their tiles; resolveBlits: by the 2D engine after the pass; gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
+    struct Counts { uint64_t gmemLoadBytes = 0, gmemStoreBytes = 0, splitStoreBytes = 0; uint32_t splitPasses = 0, continuedStores = 0; uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0, msaaPasses = 0, tileResolves = 0, resolveBlits = 0; };   // (msaaPasses: multisample GMEM passes; tileResolves: attachments resolved by their tiles; resolveBlits: by the 2D engine after the pass; gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
     bool queueBinningOk() const;
     const Counts& counts() const { return counts_; }
     // With profiling on, the command processor writes its always-on counter (CP_ALWAYS_ON_COUNTER, 19.2 MHz) at the start
@@ -226,7 +228,9 @@ public:
                       kGmemUncondDraws = 1u << 24,
                       // (an attachment the pass neither stores nor reads, written all the same, keeps its bin and its writes, as before:
                       // GmemPlan::dead; the plug-in's metal_deadmrt=0)
-                      kGmemKeepDead = 1u << 31 };   // (with gmem_clear2d: the Clears of unkept, untouched attachments done as before, not left)
+                      kGmemKeepDead = 1u << 31,
+                      // (a memoryless attachment of a GMEM pass bound scratch and stored with what the tiles wrote, as real memory is; the plug-in's metal_memoryless=2)
+                      kGmemMemorylessReal = 1u << 30 };   // (with gmem_clear2d: the Clears of unkept, untouched attachments done as before, not left)
     void setGmemOff(uint32_t bits) { gmemOff_ = bits; }
     // GMEM or sysmem for each pass by CommandQueue::preferGmem (each pass stamped for it) rather than GMEM whenever a
     // pass can have it: what the plug-in asks; off by default, so that a test gets the mode it asks for
@@ -475,6 +479,10 @@ private:
         const Texture* resolveTo[kMaxColorOutputs] = {};
         uint32_t resolveLevel[kMaxColorOutputs] = {};
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
+        // the attachments (ORIGIN_DEAD, a mask) this pass goes on over from an earlier one of its encoder that had them dead (GmemPlan::dead),
+        // and that one's like: a fetch of one here is noted there (CommandQueue::noteRead), as its own draws' fetches are (render.cpp: drawWith)
+        uint64_t originKind = 0;
+        uint32_t originOrdinal = 0, originDead = 0;
     };
     void closePass();
     // A linear twin's copies of a compressed render target (dispatchAny) are by the 2D engine and read or written by the

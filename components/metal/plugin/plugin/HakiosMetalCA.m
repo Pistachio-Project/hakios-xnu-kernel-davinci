@@ -6920,7 +6920,9 @@ hm_memoryless_load_dropped(void)
  * GMEM pass keeps it in its tiles and loads and stores nothing of it; a pass that must draw it in sysmem (tiled rendering off, fewer draws
  * than metal_gmem_draws, a draw the tiles cannot replay) binds it a pooled scratch buffer from the texture cache on first need. On by default
  * since 2026-12-15 (runs 163936, 171721, 191903: GPU time 22-25 s against 24-30, fps alike); metal_memoryless=0: real shared memory as before
- * (the kept pool below). A texture the core refuses as memoryless (layered, 3D, mipped, multisample,
+ * (the kept pool below). metal_memoryless=2 is a bisect for the lock-screen clock: made lazily all the same, but drawn as real memory is (scratch
+ * bound, what the tiles wrote stored). metal_mltrace=N: the first N closed passes with a memoryless attachment print one line each (tiles or
+ * sysmem, draws, written/read/load/store masks, and per attachment whether its scratch held pixels before the pass). A texture the core refuses as memoryless (layered, 3D, mipped, multisample,
  * depth, compressed, written by a kernel) takes that old path too. The fps report's "memoryless" line says how many were made, how many
  * passes kept one in tiles alone, the bytes of tile loads and stores and of memory that saved, and the scratches made for fallbacks. */
 static BOOL
@@ -6928,7 +6930,10 @@ hm_memoryless_real(void)
 {
 	static int on = -1;
 
-	if (on < 0) on = !hm_boot_arg_set("metal_memoryless=0");
+	if (on < 0) {
+		on = !hm_boot_arg_set("metal_memoryless=0");
+		if (hm_boot_arg_set("metal_mltrace=")) hakios_metal_memoryless_trace(hm_boot_arg_uint("metal_mltrace="));
+	}
 	return on;
 }
 static unsigned hm_memoryless_made_real, hm_memoryless_reported;
@@ -9943,8 +9948,19 @@ hm_fps_draws(void)
  * the event, as before (nothing with 64 or 128)), for a bisect.
  * metal_gmem_cycle=N,N,...@SECONDS instead: each of those values in turn, SECONDS (20 when not given) each, from the
  * first command buffer on, and around again -- several settings timed in one boot, each change printed */
+static unsigned hm_gmem_off_base(void);
 static unsigned
 hm_gmem_off(void)
+{
+	/* metal_memoryless=2: memoryless textures made lazily, but their tiles as real memory's (kGmemMemorylessReal, 1 << 30): a bisect for
+	 * the lock-screen clock (the sink address, the dropped loads and stores of the tiles-alone way, against the lazy allocation) */
+	static int real = -1;
+
+	if (real < 0) real = hm_boot_arg_set("metal_memoryless=2");
+	return hm_gmem_off_base() | (real ? 1u << 30 : 0);
+}
+static unsigned
+hm_gmem_off_base(void)
 {
 	static int bits = -1;
 	static unsigned cycle[8], cycleCount, cycleSeconds = 20, shown = ~0u;
