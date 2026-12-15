@@ -8,6 +8,11 @@ tags yet, so the current work is one section.
 
 ### For whoever brings up a phone
 
+- **A phone keeps its identity with nothing on the boot line.** Without `identity=` the loader used to take a random seed at every boot,
+  so Darwin saw another device each time and per-device caches (iconservicesagent's icon cache, named by a UUID of the build and the
+  device ID) were thrown away and drawn again. It now hashes the SoC's serial number (SMEM item 137, socinfo, read only, with a fixed
+  salt: the number itself is never kept or shown) into the seed. `identity=HEX` still wins and `identity=random` gives the old
+  behaviour. `identity=` is no longer passed to the kernel. `tools/identity.py --soc-serial HEX` says what a number gives.
 - **The battery can be read from the PMIC itself instead of a snapshot that never changes.** The loader's cache is what Qualcomm's
   UEFI saw before the kernel started: a 4-minute Mi 9T run read 98%, 4302 mV, -84 mA and 35 C thirty-seven times, so iOS showed a
   frozen percentage and charge state. `battery_native=1` (`=2` only looks) reads the PM6150's QGauge (voltage, current), the SDAM

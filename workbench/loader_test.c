@@ -1026,13 +1026,136 @@ unit(void)
 	CHECK(unit_seed_from_args("myidentity=0011223344556677", &seed) == 0, "another argument whose name ends so");
 }
 
+/* an SMEM area as the boot loader lays it out (drivers/board/smem.h; workbench/smem_test.c builds the same): the table at the
+ * end, the global partition with socinfo (item 137) as its first or only item, in the part from the bottom or from the top */
+#define SMEM_AREA       0x10000u
+static uint8_t smem_area[SMEM_AREA];
+
+static void
+smem_put32(uint32_t at, uint32_t v)
+{
+	for (unsigned i = 0; i < 4; i++) {
+		smem_area[at + i] = (uint8_t)(v >> (8 * i));
+	}
+}
+
+static void
+smem_put16(uint32_t at, uint32_t v)
+{
+	smem_area[at] = (uint8_t)v;
+	smem_area[at + 1] = (uint8_t)(v >> 8);
+}
+
+/* fmt and serial go into a 112-byte item; FROM_TOP: the item is in the cached part; PAD: bytes of padding before it */
+static void
+smem_make(uint32_t fmt, uint32_t serial, int from_top, uint32_t pad)
+{
+	const uint32_t table = SMEM_AREA - 0x1000, part = 0x1000, psize = 0x8000, size = 112 + pad;
+	uint32_t entry_at;
+
+	memset(smem_area, 0, sizeof(smem_area));
+	memcpy(smem_area + table, "$TOC", 4);
+	smem_put32(table + 4, 1);
+	smem_put32(table + 8, 2);
+	/* a partition of two hosts first, then the global one */
+	smem_put32(table + 32, 0x9000);
+	smem_put32(table + 36, 0x1000);
+	smem_put16(table + 44, 1);
+	smem_put16(table + 46, 2);
+	smem_put32(table + 80, part);
+	smem_put32(table + 84, psize);
+	smem_put16(table + 92, 0xfffe);
+	smem_put16(table + 94, 0xfffe);
+	smem_put32(table + 96, 64);
+	memcpy(smem_area + part, "$PRT", 4);
+	smem_put32(part + 8, psize);
+	if (!from_top) {
+		/* an entry of another item first, then socinfo's */
+		smem_put16(part + 24, 0xa5a5);
+		smem_put16(part + 26, 100);
+		smem_put32(part + 28, 32);
+		smem_put16(part + 34, 0);
+		entry_at = 24 + 16 + 32;
+		smem_put16(part + entry_at, 0xa5a5);
+		smem_put16(part + entry_at + 2, 137);
+		smem_put32(part + entry_at + 4, size);
+		smem_put16(part + entry_at + 10, pad);
+		smem_put32(part + 12, entry_at + 16 + pad + size);              /* free_uncached */
+		smem_put32(part + 16, psize);                                   /* free_cached */
+		smem_put32(part + entry_at + 16 + pad + 0, fmt);
+		smem_put32(part + entry_at + 16 + pad + 96, serial);
+	} else {
+		uint32_t at = psize - 64;                                       /* (cache line 64: 16 rounds up to 64) */
+
+		smem_put32(part + 12, 24);
+		smem_put32(part + 16, psize - 64 - size);
+		smem_put16(part + at, 0xa5a5);
+		smem_put16(part + at + 2, 137);
+		smem_put32(part + at + 4, size);
+		smem_put32(part + at - size, fmt);
+		smem_put32(part + at - size + 96, serial);
+	}
+}
+
+/* the seed of the hardware (src/unit.c): found where socinfo is, only from a structure that has the serial, salted, not the number */
+static void
+unit_hardware(void)
+{
+	uint32_t serial = 0, fmt = 0, other = 0;
+	uint64_t seed, seed2;
+
+	for (int top = 0; top < 2; top++) {
+		for (uint32_t pad = 0; pad < 8; pad += 4) {
+			smem_make(0x0001000c, 0xdeadbeef, top, pad);
+			serial = fmt = 0;
+			CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &fmt) == 1 && serial == 0xdeadbeef && fmt == 0x0001000c,
+			    "socinfo's serial found (from the %s, %u padding): %x", top ? "top" : "bottom", pad, serial);
+		}
+	}
+	smem_make(0x00010008, 0xdeadbeef, 0, 0);
+	CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &other) == 0, "a version without serial_num gives none");
+	smem_make(0x0001000c, 0, 0, 0);
+	CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &other) == 0, "a serial of 0 is none");
+	smem_make(0x0001000c, 0xffffffffu, 0, 0);
+	CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &other) == 0, "a serial of all ones is none");
+	smem_make(0x0001000c, 5, 0, 0);
+	smem_area[SMEM_AREA - 0x1000] = 'X';
+	CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &other) == 0, "no table, no serial");
+	smem_make(0x0001000c, 5, 0, 0);
+	smem_put32(0x1000 + 8, 0x7fffffff);
+	CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &other) == 0, "a partition that lies about itself");
+	smem_make(0x0001000c, 5, 0, 0);
+	smem_put32(0x1000 + 12, 0x40000000);
+	CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &other) == 0, "a free mark outside the partition");
+	memset(smem_area, 0, sizeof(smem_area));
+	CHECK(unit_smem_socinfo_serial(smem_area, SMEM_AREA, &serial, &other) == 0, "an empty area");
+	CHECK(unit_smem_socinfo_serial(smem_area, 100, &serial, &other) == 0, "an area too small");
+
+	seed = unit_seed_from_serial(0xdeadbeef);
+	seed2 = unit_seed_from_serial(0xdeadbeee);
+	CHECK(seed == unit_seed_from_serial(0xdeadbeef) && seed != seed2, "the same serial, the same seed; another, another");
+	CHECK(seed != 0xdeadbeefULL && (seed >> 32) != 0, "not the serial itself");
+	CHECK(seed == 0x00344e90bca7fa2eULL, "the seed the tools say of it: %llx", (unsigned long long)seed);
+
+	CHECK(unit_random_requested("rd=md0 identity=random debug=1") == 1 && unit_random_requested("identity=random") == 1,
+	    "identity=random read");
+	CHECK(unit_random_requested("identity=randomx") == 0 && unit_random_requested("xidentity=random") == 0 &&
+	    unit_random_requested("identity=0011223344556677") == 0, "only the word identity=random");
+	{
+		const char *a = "x=1 identity=0011223344556677 y=2";
+
+		CHECK(unit_is_identity_argument(a + 4, a) && !unit_is_identity_argument(a, a) && !unit_is_identity_argument(a + 5, a),
+		    "identity= found at the start of a word");
+	}
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "memory_and_strings", memory_and_strings }, { "device_tree", device_tree }, { "identity", identity },
 		{ "identity_given", identity_given }, { "identity_from_mkidentity", identity_from_mkidentity },
-		{ "unit", unit }, { "clock_as_seconds", clock_as_seconds }, { "nvram", nvram }, { "payload", payload }, { "packed_payload", packed_payload },
+		{ "unit", unit }, { "unit_hardware", unit_hardware }, { "clock_as_seconds", clock_as_seconds }, { "nvram", nvram }, { "payload", payload }, { "packed_payload", packed_payload },
 		{ "payload_damaged_ones", payload_damaged_ones }, { "kernel_checked", kernel_checked }, { "device_tree_full", device_tree_full },
 		{ "command_numbers", command_numbers },
 	};

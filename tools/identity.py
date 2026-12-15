@@ -4,6 +4,8 @@
   tools/identity.py NAME          this phone's seed, made at random the first time and kept after: the boot
                                   argument identity=SEED, and what the loader makes of it
   tools/identity.py --seed SEED   what a seed gives
+  tools/identity.py --soc-serial HEX
+                                  the seed the loader makes of a SoC serial number (what it does with no identity=)
 
 The loader (arch/arm64/boot/src/unit.c) takes all of a unit's identity from one 64-bit seed: the serial number (10
 characters, digits and capitals without I and O, as Apple's randomised ones), the logic board's serial (17),
@@ -11,6 +13,15 @@ the ECID (52 bits), the Wi-Fi and Bluetooth addresses (unicast, locally administ
 hash. Given the same seed at every boot, the phone stays the same device to Darwin; without one it is another at
 each. A seed is kept per phone in $XDG_CONFIG_HOME/hakios/identity/NAME (~/.config/... by default), outside
 any checkout: it is this phone's own, and not for a repository.
+
+Which seed the loader takes, in this order:
+  identity=HEX      that seed (16 hex digits): what this tool keeps per phone
+  identity=random   a random one, another device at every boot (the loader's old way without a seed)
+  nothing           a stable seed from the phone's hardware: the SoC serial number in SMEM's socinfo (item 137, field
+                    serial_num), read only, hashed with a fixed salt (salted_seed() below; never the number itself), so the
+                    phone is the same device at every boot with nothing on the boot line. When SMEM has no such number
+                    the loader says so ("identity: no hardware seed") and takes a random seed.
+identity= is the loader's: it is left off the line the kernel is given.
 """
 import argparse
 import os
@@ -34,6 +45,18 @@ class SplitMix64:
         z = ((z ^ (z >> 30)) * 0xbf58476d1ce4e5b9) & MASK
         z = ((z ^ (z >> 27)) * 0x94d049bb133111eb) & MASK
         return z ^ (z >> 31)
+
+
+SALT = b'hakios/unit-identity/v1/socinfo-serial\0'
+
+
+def salted_seed(serial):
+    """The seed the loader makes of a SoC serial number (unit_seed_from_serial()): FNV-1a of the salt and the number's
+    four bytes, little endian, then one SplitMix64 step."""
+    h = 0xcbf29ce484222325
+    for byte in SALT + (serial & 0xffffffff).to_bytes(4, 'little'):
+        h = ((h ^ byte) * 0x100000001b3) & MASK
+    return SplitMix64(h).next()
 
 
 def unit(seed):
@@ -93,8 +116,11 @@ def main(argv):
     p = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])
     p.add_argument('name', nargs='?', help='the phone (its package name)')
     p.add_argument('--seed', help='16 hex digits: say what this seed gives instead')
+    p.add_argument('--soc-serial', help='the SoC serial number in hex: the seed the loader makes of it')
     options = p.parse_args(argv)
-    if options.seed is not None:
+    if options.soc_serial is not None:
+        print(describe(salted_seed(int(options.soc_serial, 16))))
+    elif options.seed is not None:
         if len(options.seed) != 16 or any(c not in '0123456789abcdefABCDEF' for c in options.seed):
             raise SystemExit('a seed is 16 hex digits')
         print(describe(int(options.seed, 16)))
