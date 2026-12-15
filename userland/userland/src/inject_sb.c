@@ -453,18 +453,21 @@ gpu_draws(void)
  *
  * gpu_draws() asks about OpenGL ES (libhakios-gl), not about the Metal device the window server has on the phone, so
  * there it says no and the clock was plain. Boot-arg clock_vibrancy=1 leaves the views as iOS has them (the vibrant
- * clock and the toned-down wallpaper, drawn by the window server's Metal); default off (plain white, as before).
+ * clock and the toned-down wallpaper, drawn by the window server's Metal); with metal=1 that is the default (clock_vibrancy=0:
+ * plain white, as before).
  */
 static bool boot_arg_is_set(const char *word);
 
 static void
 plain_vibrancy(void)
 {
-	if (boot_arg_is_set("clock_vibrancy=1")) {
+	/* the window server draws with Metal (boot-arg metal=1, the davinci default): the vibrant clock is drawn right
+	 * there (run 190310, 2026-12-15), so it is left as iOS has it unless clock_vibrancy=0 asks for the plain one */
+	if (boot_arg_is_set("clock_vibrancy=1") || (boot_arg_is_set("metal=1") && !boot_arg_is_set("clock_vibrancy=0"))) {
 		/* the key an earlier boot set is in the restored /private/var (var_store), so take it out, not only leave it */
 		CFPreferencesSetAppValue(CFSTR("BSUIVibrancyEffectViewDisabled"), NULL, kCFPreferencesCurrentApplication);
 		CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
-		say("hakios: SpringBoard: clock_vibrancy=1, vibrant views left as iOS draws them (the saved switch removed)\n");
+		say("hakios: SpringBoard: vibrant views left as iOS draws them (Metal or clock_vibrancy=1; the saved switch removed)\n");
 		return;
 	}
 	if (gpu_draws()) {
