@@ -594,7 +594,7 @@ int hakios_metal_library_type(hakios_metal_library* l, unsigned i) {
 
 static FunctionConstants constantsOf(const hakios_metal_constant* c, unsigned count) {
     FunctionConstants out;
-    for (unsigned i = 0; c != nullptr && i < count; i++) out.push_back(FunctionConstant{c[i].index, c[i].bits});
+    for (unsigned i = 0; c != nullptr && i < count; i++) out.push_back(FunctionConstant{c[i].index, c[i].bits, c[i].bits_hi});
     return out;
 }
 

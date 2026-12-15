@@ -524,6 +524,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         key = 0xcbf29ce484222325ull;
         for (size_t i = 0; i < size; i++) key = (key ^ static_cast<const uint8_t*>(bitcode)[i]) * 0x100000001b3ull;
         for (const FunctionConstant& f : supplied) key = (key ^ (uint64_t(f.index) * 0x9e3779b97f4a7c15ull ^ f.bits)) * 0x100000001b3ull;
+        for (const FunctionConstant& f : supplied) if (f.bitsHi != 0) key = (key ^ (uint64_t(f.index) * 0x9e3779b97f4a7c15ull ^ f.bitsHi)) * 0x100000001b3ull;
         for (const LinkedFunction& l : tLinked) {
             for (uint8_t b : l.bitcode) key = (key ^ b) * 0x100000001b3ull;
             for (char ch : l.name) key = (key ^ uint8_t(ch)) * 0x100000001b3ull;
@@ -542,6 +543,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
             for (unsigned i = 0; i < numConstants; i++) {
                 if (constants[i].index == f.index) {
                     constants[i].bits = f.bits;
+                    constants[i].bits_hi = f.bitsHi;
                     constants[i].supplied = true;
                 }
             }
@@ -553,6 +555,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         for (const LinkedFunction& l : tLinked) linked.push_back(air_stitch_function{l.name.c_str(), l.bitcode.data(), l.bitcode.size()});
         options.linked = linked.empty() ? nullptr : linked.data();
         options.num_linked = unsigned(linked.size());
+        options.unlinked_calls_undef = getenv("HAKIOS_METAL_UNLINKED_UNDEF") != nullptr;   // (host tools: tools/chain-spec.py)
         options.imageblock_no_zero = !imageblockZeroOn();
         options.imageblock_serial_slice = !imageblockParallelOn();
         const char* error = nullptr;

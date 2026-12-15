@@ -16,6 +16,12 @@
 //     IR3_SHADER_DEBUG=disasm the listing of one specialisation is what comes out); -k: the bytes of a constant
 //     buffer known at compile time, as the plug-in specialises an uber shader for what its buffer holds (with -f:
 //     the compile timed, and the words it came to)
+//     -s INDEX=W0,W1,W2,W3: a 16-byte constant (RenderBox's uint4 _shader_state) as four 32-bit words, word 0 first
+//     (the bytes -[MTLFunction specializationAirScript] holds; the plug-in puts them in hakios_metal_constant bits/bits_hi);
+//     -S SCRIPT.bin: every constant of such a script (the FlatBuffers "AIRC" buffer, as the plug-in's rbtrace lines give it
+//     in hex: tools/chain-spec.py hex2bin makes SCRIPT.bin of them)
+//     -p VERTEX.air -F FORMAT (with -a): the pair as the driver links a pipeline for colour pixel format FORMAT (the plug-in's
+//     "linked V+F for pixel format N" lines), and the words of its vertex and fragment stages as the plug-in's "ir3:" line says
 //   sweep -a MODULE.air [-c ...] [-k ...] [-l NAME=FILE]: one fragment function's module as it is (LLVM's 0x0B17C0DE wrapper),
 //     compiled once and timed -- a module no metallib holds, as tools/airdump.py takes it out of a run's log
 //
@@ -38,11 +44,91 @@
 #include <vector>
 
 #include "hakios-metal/compiler.hpp"
+#include "hakios-metal/hakios_metal.h"
 #include "hakios-metal/metallib.hpp"
 
 using namespace hakios::metal;
 
 namespace {
+// The bytes of a MTLDataType value, as HakiosMetalCA.m's hm_data_type_bytes says them (0: not a value of up to 16 bytes).
+unsigned dataTypeBytes(unsigned t) {
+    switch (t) {
+    case 3: case 29: case 33: return 4;                    // float, int, uint
+    case 4: case 30: case 34: return 8;                    // float2, int2, uint2
+    case 5: case 31: case 35: return 12;                   // float3, int3, uint3
+    case 6: case 32: case 36: return 16;                   // float4, int4, uint4
+    case 16: case 37: case 41: return 2;                   // half, short, ushort
+    case 17: case 38: case 42: case 46: case 50: return 4;  // half2, short2, ushort2, char2, uchar2
+    case 18: case 39: case 43: return 6;                   // half3, short3, ushort3
+    case 19: case 40: case 44: return 8;                   // half4, short4, ushort4
+    case 45: case 49: case 53: return 1;                   // char, uchar, bool
+    case 47: case 51: case 55: return 3;                   // char3, uchar3, bool3
+    case 48: case 52: case 56: return 4;                   // char4, uchar4, bool4
+    case 54: return 2;                                     // bool2
+    default: return 0;
+    }
+}
+
+FunctionConstant constantOfBytes(unsigned index, const uint8_t* v, unsigned bytes) {
+    FunctionConstant f{index, 0, 0};
+    std::memcpy(&f.bits, v, bytes < 8 ? bytes : 8);
+    if (bytes > 8) std::memcpy(&f.bitsHi, v + 8, bytes - 8);
+    return f;
+}
+
+// The constants of a specialisation script (-[_MTLFunctionInternal specializationAirScript]): a FlatBuffers buffer with the
+// file identifier "AIRC", read as HakiosMetalCA.m's hm_script_constants reads it, with the values of up to 16 bytes.
+bool scriptConstants(const std::vector<uint8_t>& buf, FunctionConstants* out, std::string* name) {
+    const uint8_t* b = buf.data();
+    const size_t size = buf.size();
+    auto fits = [&](uint64_t o, uint64_t n) { return o + n <= size; };
+    auto field = [&](uint64_t t, unsigned k) -> uint64_t {
+        int32_t so;
+        if (!fits(t, 4)) return 0;
+        std::memcpy(&so, b + t, 4);
+        const uint64_t vt = t - int64_t(so);
+        uint16_t vlen, off;
+        if (!fits(vt, 4)) return 0;
+        std::memcpy(&vlen, b + vt, 2);
+        if (4 + 2 * k + 2 > vlen || !fits(vt + 4 + 2 * k, 2)) return 0;
+        std::memcpy(&off, b + vt + 4 + 2 * k, 2);
+        return off != 0 ? t + off : 0;
+    };
+    auto follow = [&](uint64_t p) -> uint64_t {
+        uint32_t o;
+        if (p == 0 || !fits(p, 4)) return 0;
+        std::memcpy(&o, b + p, 4);
+        return fits(p + o, 1) ? p + o : 0;
+    };
+    if (size < 8 || std::memcmp(b + 4, "AIRC", 4) != 0) return false;
+    uint32_t root, n;
+    std::memcpy(&root, b, 4);
+    const uint64_t sub = follow(field(root, 2));
+    const uint64_t vec = sub != 0 ? follow(field(sub, 2)) : 0;
+    if (vec == 0 || !fits(vec, 4)) return false;
+    if (name != nullptr) {
+        const uint64_t nm = follow(field(sub, 0));
+        uint32_t len = 0;
+        if (nm != 0 && fits(nm, 4)) {
+            std::memcpy(&len, b + nm, 4);
+            if (fits(nm + 4, len)) name->assign(reinterpret_cast<const char*>(b + nm + 4), len);
+        }
+    }
+    std::memcpy(&n, b + vec, 4);
+    for (uint32_t e = 0; e < n && fits(vec + 4 + 4 * e, 4); e++) {
+        const uint64_t et = follow(vec + 4 + 4 * e);
+        if (et == 0) break;
+        const uint64_t fi = field(et, 0), ft = field(et, 1), fv = follow(field(et, 2));
+        uint16_t index = 0;
+        if (ft == 0 || fv == 0) continue;
+        if (fi != 0 && fits(fi, 2)) std::memcpy(&index, b + fi, 2);
+        const unsigned bytes = dataTypeBytes(b[ft]);
+        if (bytes == 0 || !fits(fv, bytes)) continue;
+        out->push_back(constantOfBytes(index, b + fv, bytes));
+    }
+    return true;
+}
+
 // compile in a child: true when it compiled; else *why is the refusal, or "the compiler aborted: " and the last line
 // the child printed (Mesa's assertion)
 FunctionConstants gConstants;
@@ -170,7 +256,8 @@ int main(int argc, char** argv) {
     unsigned threads = 0;
     std::vector<Compiled> compiled;
     std::deque<std::vector<uint8_t>> kept;
-    std::string only, air;
+    std::string only, air, vertexAir;
+    unsigned format = 0;
     std::vector<std::string> files;
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "-v") == 0) {
@@ -188,6 +275,25 @@ int main(int argc, char** argv) {
                 return 2;
             }
             gConstants.push_back(FunctionConstant{index, uint64_t(value)});
+        } else if (std::strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
+            unsigned index = 0, w[4] = {0, 0, 0, 0};
+            if (std::sscanf(argv[++i], "%u=%i,%i,%i,%i", &index, (int*)&w[0], (int*)&w[1], (int*)&w[2], (int*)&w[3]) < 2) {
+                std::fprintf(stderr, "sweep: -s takes INDEX=W0,W1,W2,W3, not %s\n", argv[i]);
+                return 2;
+            }
+            gConstants.push_back(constantOfBytes(index, reinterpret_cast<const uint8_t*>(w), 16));
+        } else if (std::strcmp(argv[i], "-S") == 0 && i + 1 < argc) {
+            std::ifstream sf(argv[++i], std::ios::binary);
+            const std::vector<uint8_t> sb((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+            std::string fname;
+            if (!scriptConstants(sb, &gConstants, &fname)) {
+                std::fprintf(stderr, "sweep: -S: %s is not a specialisation script (an AIRC buffer)\n", argv[i]);
+                return 2;
+            }
+        } else if (std::strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
+            vertexAir = argv[++i];
+        } else if (std::strcmp(argv[i], "-F") == 0 && i + 1 < argc) {
+            format = unsigned(std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "-a") == 0 && i + 1 < argc) {
             air = argv[++i];
         } else if (std::strcmp(argv[i], "-l") == 0 && i + 1 < argc) {
@@ -236,6 +342,22 @@ int main(int argc, char** argv) {
         std::ifstream in(air, std::ios::binary);
         const std::vector<uint8_t> bc((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         std::string why;
+        if (!vertexAir.empty()) {
+            std::ifstream vin(vertexAir, std::ios::binary);
+            const std::vector<uint8_t> vbc((std::istreambuf_iterator<char>(vin)), std::istreambuf_iterator<char>());
+            std::vector<hakios_metal_constant> cs;
+            for (const FunctionConstant& f : gConstants) cs.push_back(hakios_metal_constant{f.index, f.bits, f.bitsHi});
+            hakios_metal_program* program = hakios_metal_program_new_bitcode_constants(vbc.data(), vbc.size(), nullptr, 0, bc.data(), bc.size(),
+                                                                                       cs.data(), unsigned(cs.size()), format);
+            if (program == nullptr) {
+                std::printf("sweep: %s + %s: REFUSED: %s\n", vertexAir.c_str(), air.c_str(), hakios_metal_error());
+                return 1;
+            }
+            std::printf("sweep: ir3: %s: vertex %u words; fragment %u words (pixel format %u)\n", hakios_metal_program_name(program),
+                        hakios_metal_program_stage_words(program, 0), hakios_metal_program_stage_words(program, 1), format);
+            hakios_metal_program_free(program);
+            return 0;
+        }
         const auto t0 = std::chrono::steady_clock::now();
         auto st = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why, gConstants, 0, gHaveKnown ? &gKnown : nullptr);
         const auto t1 = std::chrono::steady_clock::now();

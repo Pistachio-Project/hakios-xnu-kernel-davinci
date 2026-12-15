@@ -1032,14 +1032,17 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
        * first thing that would tell a wrong packing from a right one is a
        * pipeline that sets one of these two constants.
        */
-      if (comps * bits > 64)
+      if (comps * bits > 128)
          return air_error(c, "interface: a function constant of %u components of %u bits, "
-                             "which does not fit the one word air_constant_value carries",
+                             "which does not fit the two words air_constant_value carries",
                           comps, bits), NULL;
       nir_def *fields[NIR_MAX_VEC_COMPONENTS];
       for (unsigned i = 0; i < comps; i++) {
          uint64_t mask = bits >= 64 ? ~0ull : (1ull << bits) - 1;
-         fields[i] = nir_imm_intN_t(&c->b, (v->bits >> (i * bits)) & mask,
+         unsigned at = i * bits;
+         /* (a component never straddles the two words: widths are powers of two) */
+         uint64_t w = at >= 64 ? v->bits_hi : v->bits;
+         fields[i] = nir_imm_intN_t(&c->b, (w >> (at % 64)) & mask,
                                     as_bool ? 8 : bits);
       }
       res = nir_vec(&c->b, fields, comps);
@@ -1179,6 +1182,24 @@ md_key_int(const struct air_md *node, const char *key, uint64_t *out)
 {
    int i = md_key(node, key);
    return i >= 0 && md_int(node, i + 1, out);
+}
+
+static bool static_global_value(struct air_ctx *c, const struct air_global *g, uint64_t *out);
+
+/* An integer metadata operand that is a number, or the address of a program-scope integer the module's air.static_init
+ * constructors compute from the function constants (RenderBox's `[[color(RB::Shader::Constant::...)]]`: the attribute's
+ * index is `__metal_implicit_attr_int_expr_N`, a global the constructor fills from `_shader_state`). Apple's own
+ * specialisation replaces such a global with its number; here the constructor is evaluated for it (static_global_value).
+ */
+static bool
+md_int_or_static(struct air_ctx *c, const struct air_md *node, unsigned i, uint64_t *out)
+{
+   if (md_int(node, i, out))
+      return true;
+   if (!node || i >= node->num_ops || !node->ops[i] || node->ops[i]->kind != AIR_MD_VALUE ||
+       node->ops[i]->value->kind != AIR_VALUE_GLOBAL)
+      return false;
+   return static_global_value(c, (const struct air_global *)node->ops[i]->value, out);
 }
 
 /* the operand after the key, when it is a nested node: the shape Apple uses for
@@ -2522,7 +2543,7 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          return true;
       }
       uint64_t n = 0;
-      if (!md_int(node, rt_in + 1, &n))
+      if (!md_int_or_static(c, node, rt_in + 1, &n))
          return air_error(c, "interface: an air.render_target input without a target");
       if (n >= MAX_DRAW_BUFFERS)
          return air_error(c, "interface: air.render_target input %u", (unsigned)n);
@@ -2650,7 +2671,8 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    int rt = md_key(node, "air.render_target");
    if (rt >= 0) {
       uint64_t n = 0, dual = 0;
-      md_int(node, rt + 1, &n);
+      if (!md_int_or_static(c, node, rt + 1, &n))
+         return air_error(c, "interface: an air.render_target output without a target");
       md_int(node, rt + 2, &dual);
       location = FRAG_RESULT_DATA0 + n;
       index = dual;
@@ -4932,6 +4954,17 @@ air_call_function(struct air_ctx *c, const struct air_inst *in, const struct air
          return false;
    }
 
+   if (c->options && c->options->unlinked_calls_undef && f->is_declaration && linked_name_of(c, f)) {
+      const struct air_type *urt = f->fn_type->elem;
+      air_note(c, "a call of %s, which the pipeline links nothing for, is undef (host tool)", name);
+      if (urt && urt->kind != AIR_TYPE_VOID) {
+         if (urt->kind == AIR_TYPE_STRUCT || urt->kind == AIR_TYPE_POINTER)
+            return air_error(c, "intrinsic: an unlinked call returning an aggregate or a pointer");
+         air_set(c, &in->base, air_val_ssa(c, nir_undef(&c->b, air_nir_components(urt), air_nir_bit_size(c, urt))));
+      }
+      return true;
+   }
+
    /* a pointer coming back: call_in_place */
    if (!f->is_declaration && f->num_blocks && type_has_pointer(f->fn_type->elem, 8))
       return call_in_place(c, in, f, argv);
@@ -6366,6 +6399,256 @@ function_constant_index(struct air_ctx *c, const struct air_global *g)
       return -1;
    }
    return -1;
+}
+
+/* -- the value of a program-scope integer, from the static initializers ------------------------------------------------
+ *
+ * A tiny interpreter for the air.static_init constructors of one module: enough integer arithmetic to say what a
+ * constructor stores into a global from the function constants (loads of an externally initialized global, extractelement,
+ * the binops, casts, icmp and select, a call of air.normalize_function_constant_predicate). It runs only a constructor of one
+ * block (a switch is the uber shaders', whose attributes are numbers already); everything else it meets gives "not known",
+ * and only the value the caller asked for must be known. This is what the interface (which runs before the constructors are
+ * translated) needs for an `air.render_target` whose index is such a global.
+ */
+struct sev_val {
+   const struct air_value *v;
+   uint64_t w[4];
+   bool ok;
+};
+struct sev {
+   struct air_ctx *c;
+   struct sev_val *vals;
+   unsigned n, cap;
+   const struct air_global *stored[32];
+   uint64_t stored_w[32];
+   bool stored_ok[32];
+   unsigned nstored;
+};
+
+static unsigned
+sev_bits(const struct air_type *t)
+{
+   if (t && t->kind == AIR_TYPE_VECTOR && t->elem)
+      t = t->elem;
+   return t && t->kind == AIR_TYPE_INT ? t->bits : 64;
+}
+
+static uint64_t
+sev_mask(unsigned bits)
+{
+   return bits >= 64 ? ~0ull : (1ull << bits) - 1;
+}
+
+/* operand V as a vector of lanes: false when it is not known */
+static bool
+sev_get(struct sev *e, const struct air_value *v, uint64_t w[4])
+{
+   w[0] = w[1] = w[2] = w[3] = 0;
+   if (v->kind == AIR_VALUE_CONSTANT) {
+      const struct air_constant *k = (const struct air_constant *)v;
+      if (k->ckind == AIR_CONST_INT || k->ckind == AIR_CONST_NULL) {
+         w[0] = k->ckind == AIR_CONST_INT ? k->u : 0;
+         return true;
+      }
+      if (k->ckind == AIR_CONST_UNDEF || k->ckind == AIR_CONST_POISON)
+         return true;
+      return false;
+   }
+   for (unsigned i = 0; i < e->n; i++) {
+      if (e->vals[i].v == v) {
+         memcpy(w, e->vals[i].w, sizeof(e->vals[i].w));
+         return e->vals[i].ok;
+      }
+   }
+   return false;
+}
+
+static void
+sev_set(struct sev *e, const struct air_value *v, const uint64_t w[4], bool ok)
+{
+   if (e->n == e->cap) {
+      e->cap = e->cap ? e->cap * 2 : 64;
+      e->vals = reralloc(e->c->mem_ctx, e->vals, struct sev_val, e->cap);
+   }
+   e->vals[e->n].v = v;
+   memcpy(e->vals[e->n].w, w, sizeof(e->vals[e->n].w));
+   e->vals[e->n].ok = ok;
+   e->n++;
+}
+
+/* the constant bytes a function constant global holds, as lanes of its type */
+static bool
+sev_load_fc(struct sev *e, const struct air_global *g, const struct air_type *t, uint64_t w[4])
+{
+   int idx = function_constant_index(e->c, g);
+   const struct air_constant_value *cv = NULL;
+   if (idx < 0 || !e->c->options)
+      return false;
+   for (unsigned i = 0; i < e->c->options->num_constants; i++)
+      if (e->c->options->constants[i].index == (unsigned)idx)
+         cv = &e->c->options->constants[i];
+   if (!cv)
+      return false;
+   w[0] = w[1] = w[2] = w[3] = 0;
+   if (t->kind == AIR_TYPE_VECTOR) {
+      unsigned bits = sev_bits(t);
+      if (t->count * bits > 128)
+         return false;
+      for (unsigned i = 0; i < t->count && i < 4; i++) {
+         unsigned at = i * bits;
+         w[i] = ((at >= 64 ? cv->bits_hi : cv->bits) >> (at % 64)) & sev_mask(bits);
+      }
+      return true;
+   }
+   if (t->kind != AIR_TYPE_INT || t->bits > 64)
+      return false;
+   w[0] = cv->bits & sev_mask(t->bits);
+   return true;
+}
+
+static bool
+sev_inst(struct sev *e, const struct air_inst *in)
+{
+   uint64_t a[4], b[4], r[4] = {0, 0, 0, 0}, cnd[4];
+   const unsigned bits = sev_bits(in->base.type);
+   const uint64_t mask = sev_mask(bits);
+   bool ok = false;
+
+   switch (in->op) {
+   case AIR_OP_LOAD: {
+      const struct air_value *p = in->operands[0];
+      if (p->kind != AIR_VALUE_GLOBAL)
+         break;
+      const struct air_global *g = (const struct air_global *)p;
+      if (g->externally_initialized) {
+         ok = sev_load_fc(e, g, in->base.type, r);
+         break;
+      }
+      for (unsigned i = 0; i < e->nstored; i++)
+         if (e->stored[i] == g) {
+            r[0] = e->stored_w[i];
+            ok = e->stored_ok[i];
+         }
+      break;
+   }
+   case AIR_OP_EXTRACTELT:
+      if (sev_get(e, in->operands[0], a) && sev_get(e, in->operands[1], b) && b[0] < 4) {
+         r[0] = a[b[0]] & mask;
+         ok = true;
+      }
+      break;
+   case AIR_OP_CAST:
+      if (!sev_get(e, in->operands[0], a))
+         break;
+      switch (in->sub) {
+      case AIR_CAST_TRUNC: case AIR_CAST_ZEXT: case AIR_CAST_BITCAST:
+         r[0] = a[0] & mask;
+         ok = true;
+         break;
+      case AIR_CAST_SEXT: {
+         unsigned from = sev_bits(in->operands[0]->type);
+         r[0] = (uint64_t)(((int64_t)(a[0] << (64 - from))) >> (64 - from)) & mask;
+         ok = from <= 64;
+         break;
+      }
+      }
+      break;
+   case AIR_OP_BINOP:
+      if (!sev_get(e, in->operands[0], a) || !sev_get(e, in->operands[1], b))
+         break;
+      ok = true;
+      switch (in->sub) {
+      case AIR_BINOP_ADD: r[0] = a[0] + b[0]; break;
+      case AIR_BINOP_SUB: r[0] = a[0] - b[0]; break;
+      case AIR_BINOP_MUL: r[0] = a[0] * b[0]; break;
+      case AIR_BINOP_SHL: r[0] = b[0] < bits ? a[0] << b[0] : 0; break;
+      case AIR_BINOP_LSHR: r[0] = b[0] < bits ? (a[0] & mask) >> b[0] : 0; break;
+      case AIR_BINOP_AND: r[0] = a[0] & b[0]; break;
+      case AIR_BINOP_OR: r[0] = a[0] | b[0]; break;
+      case AIR_BINOP_XOR: r[0] = a[0] ^ b[0]; break;
+      default: ok = false;
+      }
+      r[0] &= mask;
+      break;
+   case AIR_OP_CMP:
+      if (!sev_get(e, in->operands[0], a) || !sev_get(e, in->operands[1], b))
+         break;
+      {
+         unsigned ob = sev_bits(in->operands[0]->type);
+         uint64_t m = sev_mask(ob), x = a[0] & m, y = b[0] & m;
+         ok = true;
+         switch (in->sub) {
+         case AIR_ICMP_EQ: r[0] = x == y; break;
+         case AIR_ICMP_NE: r[0] = x != y; break;
+         case AIR_ICMP_UGT: r[0] = x > y; break;
+         case AIR_ICMP_UGE: r[0] = x >= y; break;
+         case AIR_ICMP_ULT: r[0] = x < y; break;
+         case AIR_ICMP_ULE: r[0] = x <= y; break;
+         default: ok = false;
+         }
+      }
+      break;
+   case AIR_OP_SELECT:
+      if (sev_get(e, in->operands[0], cnd) && sev_get(e, in->operands[1], a) && sev_get(e, in->operands[2], b)) {
+         r[0] = (cnd[0] & 1) ? a[0] : b[0];
+         ok = true;
+      }
+      break;
+   case AIR_OP_CALL: {
+      const struct air_value *callee = in->operands[0];
+      if (callee->kind == AIR_VALUE_FUNCTION && callee->name &&
+          !strncmp(callee->name, "air.normalize_function_constant_predicate", 41) &&
+          in->num_operands > 1 && sev_get(e, in->operands[1], a)) {
+         r[0] = (a[0] & mask) != 0;
+         ok = true;
+      }
+      break;
+   }
+   case AIR_OP_STORE: {
+      const struct air_value *p = in->operands[1];
+      bool vok = sev_get(e, in->operands[0], a);
+      if (p->kind == AIR_VALUE_GLOBAL && e->nstored < 32) {
+         e->stored[e->nstored] = (const struct air_global *)p;
+         e->stored_w[e->nstored] = a[0];
+         e->stored_ok[e->nstored] = vok;
+         e->nstored++;
+      }
+      return true;
+   }
+   default:
+      break;
+   }
+   if (in->base.type && in->base.type->kind != AIR_TYPE_VOID)
+      sev_set(e, &in->base, r, ok);
+   return true;
+}
+
+/* what the module's constructors store into G, or false when that cannot be worked out here */
+static bool
+static_global_value(struct air_ctx *c, const struct air_global *g, uint64_t *out)
+{
+   struct sev e = {.c = c};
+   bool seen = false;
+
+   for (unsigned i = 0; i < c->m->num_functions; i++) {
+      const struct air_function *f = c->m->functions[i];
+      if (f->is_declaration || !f->section || strcmp(f->section, "air.static_init"))
+         continue;
+      if (f->num_blocks != 1)
+         continue;
+      for (unsigned k = 0; k < f->blocks[0].num_insts; k++)
+         sev_inst(&e, f->blocks[0].insts[k]);
+      seen = true;
+   }
+   if (!seen)
+      return false;
+   for (unsigned i = e.nstored; i-- > 0;) {
+      if (e.stored[i] == g) {
+         *out = e.stored_w[i];
+         return e.stored_ok[i];
+      }
+   }
+   return false;
 }
 
 /* The NAME and the required-ness of a function constant, by index: the other

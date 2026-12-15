@@ -2045,8 +2045,8 @@ hm_dump_function(const char *label, id function, const char *key, const hakios_m
 		hm_print("dump refused-%s %s %06lx %s\n", label, [[function name] UTF8String], (unsigned long)o, line);
 	}
 	for (unsigned i = 0; i < count; i++) {
-		hm_print("dump constant-%s %s %u %#llx\n", label, [[function name] UTF8String], constants[i].index,
-			 (unsigned long long)constants[i].bits);
+		hm_print("dump constant-%s %s %u %#llx hi %#llx\n", label, [[function name] UTF8String], constants[i].index,
+			 (unsigned long long)constants[i].bits, (unsigned long long)constants[i].bits_hi);
 	}
 }
 
@@ -5445,8 +5445,20 @@ hm_data_type_bytes(MTLDataType t)
 	case MTLDataTypeShort3: case MTLDataTypeUShort3: case MTLDataTypeHalf3: return 6;
 	case MTLDataTypeShort4: case MTLDataTypeUShort4: case MTLDataTypeHalf4: case MTLDataTypeInt2: case MTLDataTypeUInt2: case MTLDataTypeFloat2:
 	case MTLDataTypeLong: case MTLDataTypeULong: return 8;
-	default: return 0;   /* wider than the word the front end takes: left out, and the module refuses what it cannot fold */
+	case MTLDataTypeInt3: case MTLDataTypeUInt3: case MTLDataTypeFloat3: return 12;
+	case MTLDataTypeInt4: case MTLDataTypeUInt4: case MTLDataTypeFloat4: return 16;   /* RenderBox's 16-byte _shader_state: the second word, bits_hi */
+	default: return 0;   /* wider than the two words the front end takes: left out, and the module refuses what it cannot fold */
 	}
+}
+
+/* BYTES (at most 16) of a constant's value into OUT, the low eight as bits and the rest as bits_hi */
+static void
+hm_set_constant_bytes(hakios_metal_constant *out, const void *v, unsigned bytes)
+{
+	out->bits = 0;
+	out->bits_hi = 0;
+	memcpy(&out->bits, v, bytes < 8 ? bytes : 8);
+	if (bytes > 8) memcpy(&out->bits_hi, (const uint8_t *)v + 8, bytes - 8);
 }
 
 /* A specialised function's values as Metal hands them to its compiler: -[_MTLFunctionInternal specializationAirScript],
@@ -5516,8 +5528,7 @@ hm_script_constants(const uint8_t *b, size_t size, hakios_metal_constant *out, u
 		bytes = hm_data_type_bytes((MTLDataType)b[ft]);
 		if (bytes == 0 || !HM_FITS(fv, bytes)) continue;
 		out[count].index = index;
-		out[count].bits = 0;
-		memcpy(&out[count].bits, b + fv, bytes);
+		hm_set_constant_bytes(&out[count], b + fv, bytes);
 		count++;
 	}
 	return count;
@@ -5572,8 +5583,7 @@ hm_function_constants_declared(id function, hakios_metal_constant *out, unsigned
 			continue;
 		}
 		out[n].index = (unsigned)[c index];
-		out[n].bits = 0;
-		memcpy(&out[n].bits, v, bytes);
+		hm_set_constant_bytes(&out[n], v, bytes);
 		n++;
 	}
 	HM_ONCE("function constants: %s declares %lu and was given %u of them (the first function seen with constants)\n",
@@ -6506,7 +6516,7 @@ hm_pipeline_note(double ms)
 			NSMutableString *fc = [NSMutableString string];
 
 			for (unsigned i = 0; i < fsCount; i++) {
-				if (fsConstants[i].bits != 0) [fc appendFormat:@" %u=%llu", fsConstants[i].index, (unsigned long long)fsConstants[i].bits];
+				if (fsConstants[i].bits != 0 || fsConstants[i].bits_hi != 0) [fc appendFormat:@" %u=%llu+%llu<<64", fsConstants[i].index, (unsigned long long)fsConstants[i].bits, (unsigned long long)fsConstants[i].bits_hi];
 			}
 			hm_dump_refused("vs", vs);
 			hm_dump_refused("fs", fs);
@@ -6563,7 +6573,8 @@ hm_pipeline_note(double ms)
 		NSMutableString *zero = [NSMutableString string];
 
 		for (unsigned i = 0; i < count; i++) {
-			if (fc[i].bits != 0) [set appendFormat:@" %u=%llu", fc[i].index, (unsigned long long)fc[i].bits];
+			if (fc[i].bits != 0 || fc[i].bits_hi != 0) [set appendFormat:@" %u=%llu%@", fc[i].index, (unsigned long long)fc[i].bits,
+									   fc[i].bits_hi != 0 ? [NSString stringWithFormat:@"+%llu<<64", (unsigned long long)fc[i].bits_hi] : @""];
 			else [zero appendFormat:@",%u", fc[i].index];
 		}
 		hm_note_constants(program, set);
@@ -13450,6 +13461,7 @@ hm_spec_queue(void)
 				for (NSUInteger i = 0; i < [key length] && n + 3 < sizeof(what); i++) n += (size_t)snprintf(what + n, sizeof(what) - n, "%02x", k[i]);
 				for (unsigned i = 0; i < _fsConstantCount && n + 24 < sizeof(what); i++) {
 					n += (size_t)snprintf(what + n, sizeof(what) - n, " %u=%llx", _fsConstants[i].index, (unsigned long long)_fsConstants[i].bits);
+					if (_fsConstants[i].bits_hi != 0) n += (size_t)snprintf(what + n, sizeof(what) - n, " %u.hi=%llx", _fsConstants[i].index, (unsigned long long)_fsConstants[i].bits_hi);
 				}
 				uint64_t fnv = 0xcbf29ce484222325ull;
 				const uint8_t *a = [_fsAir bytes];

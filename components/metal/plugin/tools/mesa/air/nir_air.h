@@ -463,6 +463,8 @@ struct air_sampler_state air_decode_sampler_state(uint64_t word);
 struct air_constant_value {
    unsigned index;     /* the function constant's index */
    uint64_t bits;      /* its value, as the bits of its type */
+   uint64_t bits_hi;   /* bits 64..127 of a value of up to 128 bits (a 4 x 32 bit vector: RenderBox's
+                        * `_shader_state` uint4), zero otherwise */
 
    /*
     * Whether the PIPELINE actually supplied that value, which is not the same question
@@ -629,6 +631,11 @@ struct air_to_nir_options {
     * is overwritten before the barrier anyway is skipped at run time when the group covers the block
     * (air_imageblock_zero). Set this for the old form (boot-arg metal_ib_parallel=0).
     */
+   /* HOST TOOLS ONLY (never the driver): a call of a visible function the pipeline links nothing for is undef, not a
+    * refusal. Apple's specialisation folds the branch that makes such a call away (RenderBox's `custom_blend`, behind
+    * has_custom_blend); this front end translates the branch before it knows it is dead, so a host run that gives the
+    * function constants (tools/chain-spec.py) asks for it. The result is the compile of the module as specialised. */
+   bool unlinked_calls_undef;
    bool imageblock_serial_slice;
 };
 
