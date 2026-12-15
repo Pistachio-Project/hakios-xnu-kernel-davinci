@@ -185,6 +185,10 @@ uint32_t log2u(uint32_t v) {
     return r;
 }
 
+// TEX_CONST_2.PITCHALIGN of the layout texturePitch chose (fdl6_view_init: layout->pitchalign - 6): log2(cpp), save a
+// tiled cpp-2 depth image's 2 (fdl6_tile_alignment's pitchalign 2 for cpp 2, the 256-byte rows texturePitch gives it)
+uint32_t layoutPitchAlign(const FormatInfo& f) { return f.depth && f.bytesPerPixel == 2 ? 2u : log2u(f.bytesPerPixel); }
+
 // a level of detail as the 12-bit unsigned 4.8 fixed point the TEX_SAMP fields hold: Mesa's encoder is uint32_t(val * 256.0),
 // which for Metal's default lodMaxClamp of FLT_MAX is undefined in C, so the value is clamped to the field first, as
 // turnip clamps it (tu_sampler.cc:66-67: MIN2(..., 4095/256))
@@ -1045,7 +1049,7 @@ bool Texture::readSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uin
 a6xx::TexConst Texture::sampledDescriptor() const {
     // PITCHALIGN = log2(pitch alignment / 64) = log2(cpp) for the pitch texturePitch chose (fd6_layout.c:194-201, fd6_view.c:244);
     // a surface's rows carry the alignment their pitch has, wrapSurface worked it out
-    a6xx::TexConst d = texture2d(gpuAddress(), desc_.width, desc_.height, uint32_t(pitch_), pitchAlign_ != ~0u ? pitchAlign_ : log2u(info_->bytesPerPixel),
+    a6xx::TexConst d = texture2d(gpuAddress(), desc_.width, desc_.height, uint32_t(pitch_), pitchAlign_ != ~0u ? pitchAlign_ : layoutPitchAlign(*info_),
                                  info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb, desc_.mipLevels, desc_.mipLevels > 1 ? buffer_->length() : 0);
     if (desc_.type == TextureType::k1D) {
         d.dword[2] = (d.dword[2] & ~A6XX_TEX_CONST_2_TYPE__MASK) | A6XX_TEX_CONST_2_TYPE(A6XX_TEX_1D);
@@ -1115,7 +1119,7 @@ a6xx::TexConst Texture::levelDescriptor(uint32_t level) const {
     // RB wrote there compressed, which linear rows over the same memory would read as noise)
     if (ubwc_) return sampledDescriptor();
     const TextureLevel L = this->level(level);
-    a6xx::TexConst d = texture2d(levelAddress(level), L.width, L.height, uint32_t(L.pitch), pitchAlign_ != ~0u ? pitchAlign_ : log2u(info_->bytesPerPixel),
+    a6xx::TexConst d = texture2d(levelAddress(level), L.width, L.height, uint32_t(L.pitch), pitchAlign_ != ~0u ? pitchAlign_ : layoutPitchAlign(*info_),
                                  info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb);
     d.dword[0] = swizzleWord(d.dword[0]);
     return d;

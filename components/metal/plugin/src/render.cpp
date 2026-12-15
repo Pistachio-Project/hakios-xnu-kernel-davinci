@@ -1836,15 +1836,15 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     for (uint32_t i = 0; gPass && i < numRt; i++) {
         // (an unwritten slot with no attachment of its own names another attachment's memory: valid, and never written.
         // In a pass of depth alone it names the depth texture's, as RGBA8 -- 4 bytes a pixel as Depth32Float's plane is,
-        // so its rows are the depth's rows -- which RB_MRT_CONTROL 0 never lets it write; memory the pass owns rather
-        // than address 0, which nothing maps)
+        // so its rows are the depth's rows; R16Unorm for Depth16Unorm's 2 -- which RB_MRT_CONTROL 0 never lets it write;
+        // memory the pass owns rather than address 0, which nothing maps)
         // (a dead one -- Options::deadMrt, its bin none -- as a slot with no attachment: its own format's rows from GMEM base 0 ran past
         // the bins into the CCU's colour cache, origin/common 957b6417)
         const Attachment a = ((o.deadMrt >> i) & 1) ? Attachment{} : attachmentOf(pass, i);
         const Texture* named = a.texture != nullptr ? a.texture : firstAttachment(pass) != pass.depth ? firstAttachment(pass) : nullptr;
         if (named == nullptr) {
-            const FormatInfo& rgba = *formatInfo(PixelFormat::kRGBA8Unorm);
             const Texture& d = *pass.depth;
+            const FormatInfo& rgba = *formatInfo(d.info().bytesPerPixel == 2 ? PixelFormat::kR16Unorm : PixelFormat::kRGBA8Unorm);
             mrts[i] = MrtWords{rbMrtBufInfo(rgba.fmt6, TILE6_LINEAR, rgba.swap), rbMrtPitch(uint32_t(d.bytesPerRow())), rbMrtArrayPitch(uint32_t(d.buffer()->length())),
                                uint32_t(d.gpuAddress()), uint32_t(d.gpuAddress() >> 32), 0, spFsMrtReg(rgba.fmt6, false, false), false};
             continue;

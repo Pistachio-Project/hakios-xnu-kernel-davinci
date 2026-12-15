@@ -1995,7 +1995,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             const uint64_t pitchUnit = depthFormat == DEPTH6_16 ? std::max<uint64_t>(256, 128 * d.samples) : 256 * d.samples;
             if (base % 4096 != 0 || pitch % pitchUnit != 0 || pitch < width * bytesPerSample * d.samples || at(base, rows * pitch) == nullptr) {
                 fault(text("the depth buffer at %#llx with a pitch of %llu bytes, ", base, pitch) + text("%llu rows, ", rows) +
-                      text("%llu sample(s): not 4096-aligned, not a multiple of 256 a sample, narrower than the window, or outside every buffer", d.samples));
+                      text("%llu sample(s): not 4096-aligned, ", d.samples) + text("not a multiple of %llu bytes, narrower than the window, or outside every buffer", pitchUnit));
                 return false;
             }
             if (test != ((reg(REG_A6XX_GRAS_SU_DEPTH_CNTL) & A6XX_GRAS_SU_DEPTH_CNTL_Z_TEST_ENABLE) != 0) || (write && !test)) {

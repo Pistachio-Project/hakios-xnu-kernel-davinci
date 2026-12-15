@@ -3719,6 +3719,8 @@ TEST(a_depth16unorm_texture_is_tiled_at_cpp_two) {
         CHECK_EQ((c.dword[0] & A6XX_TEX_CONST_0_FMT__MASK) >> A6XX_TEX_CONST_0_FMT__SHIFT, uint32_t(FMT6_16_UNORM));
         CHECK_EQ(uint64_t(c.dword[4]), uint64_t(uint32_t(sd->gpuAddress())));
         CHECK_EQ((c.dword[2] & A6XX_TEX_CONST_2_PITCH__MASK) >> A6XX_TEX_CONST_2_PITCH__SHIFT, uint32_t(sd->bytesPerRow()));
+        // PITCHALIGN the layout's: fdl6's pitchalign 2 for a tiled cpp-2 image (256-byte rows), not log2(cpp) = 1
+        CHECK_EQ((c.dword[2] & A6XX_TEX_CONST_2_PITCHALIGN__MASK) >> A6XX_TEX_CONST_2_PITCHALIGN__SHIFT, 2u);
     }
 }
 
@@ -3834,6 +3836,39 @@ TEST(a_multisample_depth16_is_drawn_and_cleared_in_sysmem) {
     // two samples: cpp 4, pitch to 256
     auto z2 = msTargetOf(PixelFormat::kDepth16Unorm, 2);
     CHECK_EQ(z2->bytesPerRow(), 256u);
+}
+
+// a pass of Depth16Unorm alone (a shadow map, a depth pre-pass): the window the depth texture's, DEPTH6_16 in both
+// registers, the never-written MRT named over the depth's own memory, and the fake GPU runs it with no fault; then the
+// depth sampled through its FMT6_16_UNORM descriptor at the layout's PITCHALIGN
+TEST(a_pass_of_depth16_alone_draws_depth) {
+    using namespace a6xx;
+    Rig r;
+    auto d = depth16Target(r, 100, 40, kTextureUsageRenderTarget | kTextureUsageRead);
+    CHECK(d != nullptr);
+    if (d == nullptr) return;
+    RenderPass pass;
+    pass.depth = d.get();
+    pass.depthLoad = LoadAction::kClear;
+    pass.clearDepth = 1.0;
+    Draw dr = wholeDraw();
+    dr.depth = DepthState{1, true};
+    Encoded e(r, flatProgram(), pass, dr);
+    CHECK(e.ok);
+    if (!e.ok) std::printf("       %s\n", e.error.c_str());
+    CHECK_EQ(e.reg(REG_A6XX_RB_MRT_CONTROL), 0u);
+    CHECK_EQ(e.reg(REG_A6XX_RB_DEPTH_BUFFER_INFO), uint32_t(DEPTH6_16));
+    CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO), uint32_t(DEPTH6_16));
+    CHECK_EQ(e.reg(REG_A6XX_GRAS_SC_WINDOW_SCISSOR_BR), A6XX_GRAS_SC_WINDOW_SCISSOR_BR_X(99) | A6XX_GRAS_SC_WINDOW_SCISSOR_BR_Y(39));
+    auto cb = drawOnce(r, flatProgram(), pass, dr);
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    CHECK_EQ(r.fake->stats().lastDraw.depthBase, d->gpuAddress());
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    const TexConst c = d->sampledDescriptor();
+    CHECK_EQ((c.dword[0] & A6XX_TEX_CONST_0_FMT__MASK) >> A6XX_TEX_CONST_0_FMT__SHIFT, uint32_t(FMT6_16_UNORM));
+    CHECK_EQ((c.dword[2] & A6XX_TEX_CONST_2_PITCH__MASK) >> A6XX_TEX_CONST_2_PITCH__SHIFT, 256u);   // 200 bytes to 256
+    CHECK_EQ((c.dword[2] & A6XX_TEX_CONST_2_PITCHALIGN__MASK) >> A6XX_TEX_CONST_2_PITCHALIGN__SHIFT, 2u);
 }
 
 TEST(a_depth16_attachment_wrong_for_the_pipeline_is_refused_by_name) {
@@ -3955,9 +3990,9 @@ TEST(the_fake_refuses_a_depth_draw_that_does_not_hold_together) {
     CHECK(has(twin(render::Options{}, [](Encoded& e, std::vector<uint32_t>& w) { w[e.findReg(REG_A6XX_GRAS_SU_DEPTH_CNTL)] = 0; }),
               "the test enable must agree, and a write needs the test"));
     CHECK(has(twin(render::Options{}, [](Encoded& e, std::vector<uint32_t>& w) { w[e.findReg(REG_A6XX_RB_DEPTH_BUFFER_BASE)] += 64; }),
-              "not 4096-aligned, not a multiple of 256 a sample, narrower than the window, or outside every buffer"));
+              "not 4096-aligned, not a multiple of 256 bytes, narrower than the window, or outside every buffer"));
     CHECK(has(twin(render::Options{}, [](Encoded& e, std::vector<uint32_t>& w) { w[e.findReg(REG_A6XX_RB_DEPTH_BUFFER_PITCH)] = 2; }),
-              "not 4096-aligned, not a multiple of 256 a sample, narrower than the window, or outside every buffer"));
+              "not 4096-aligned, not a multiple of 256 bytes, narrower than the window, or outside every buffer"));
     CHECK(has(twin(render::Options{}, [](Encoded& e, std::vector<uint32_t>& w) { w[e.findReg(REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO)] = 0; }),
               "depth format 4 in RB_DEPTH_BUFFER_INFO and 0 in GRAS_SU_DEPTH_BUFFER_INFO"));
     // unmutated, the same stream passes (each refusal above is its mutation's)
