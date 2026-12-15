@@ -94,6 +94,16 @@ struct air_val {
    struct air_ptr ptr;
    unsigned num_elems;
    struct air_val **elems;
+
+   /* A FUNCTION as a value: an AIR_VAL_PTR of class AIR_PTR_NONE with one of these set, and a call through
+    * it a call of that function. Neither is the null function pointer, which has no bytes either way.
+    *   fn         a function of the module, used as a value instead of called (RenderBox hands its linked
+    *              custom_fn down to sample_custom as a function pointer): called by its name
+    *   linked_fn  1 + the place of a linked function among the pipeline's (options->linked): what a visible
+    *              function table's handle names (air.get_function_pointer_visible_function_table)
+    */
+   const struct air_function *fn;
+   unsigned linked_fn;
 };
 
 /* One member of an argument buffer, as `air.struct_type_info` declares it and
@@ -134,6 +144,15 @@ struct air_argbuf {
 };
 
 struct linked_fn;   /* air_to_nir.c: a linked function's module, read and planned */
+
+/* a visible function table the shader takes (air.visible_function_table): bound as a device buffer at BINDING, a
+ * resource of the shader only once something lowers a read of it (air_function_table_used) -- the argument is
+ * there whatever the function constants say, and a pipeline that never reads it must not be asked to bind one */
+struct air_vft {
+   unsigned binding, param;
+   const struct air_md *node;
+   bool used;
+};
 
 struct air_ctx {
    void *mem_ctx;
@@ -183,6 +202,8 @@ struct air_ctx {
     * their globals planned before the body is translated (linked_prepare_all) */
    struct linked_fn *linked;
    unsigned num_linked;
+   struct air_vft *vfts;
+   unsigned num_vfts;
 
    /* pointers stored into scratch at a constant byte offset (scratch_ptr_store): a pointer has no bytes, so the
     * resolution is kept here, keyed by the offset + 1, and a load of a pointer from the same offset gives it back */
@@ -303,6 +324,11 @@ bool air_error(struct air_ctx *c, const char *fmt, ...) PRINTFLIKE(2, 3);
 /* value bookkeeping */
 struct air_val *air_val_ssa(struct air_ctx *c, nir_def *def);
 struct air_val *air_val_ptr(struct air_ctx *c, struct air_ptr ptr);
+/* the value of `select i1 COND, ptr A, ptr B` between two pointers (or functions): A where COND holds */
+struct air_val *air_val_ptr_select(struct air_ctx *c, nir_def *cond, struct air_val *a, struct air_val *b);
+/* a read of the visible function table bound at BINDING is being lowered: it becomes a resource of the shader
+ * (once), and its bit is set in air_shader_info.function_tables. False, with the error set, when it cannot */
+bool air_function_table_used(struct air_ctx *c, unsigned binding);
 struct air_val *air_get(struct air_ctx *c, const struct air_value *v);
 void air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val);
 

@@ -368,6 +368,15 @@ struct air_shader_info {
     */
    unsigned fbfetch_targets;
 
+   /* The visible function tables the shader reads (air.visible_function_table: RenderBox's uber_fragment,
+    * CoreImage's ubershader), one bit per buffer index, each a device buffer of eight-byte handles the
+   * runtime binds as it binds a buffer there (setFragmentVisibleFunctionTable:atBufferIndex:). The low
+    * word of a handle is one more than the place of the function among the functions the pipeline links
+    * (air_to_nir_options.linked, in that order), and zero is no function; a call through an entry is the
+    * call of that linked function, chosen at run time among them (air_intrinsics.c). A table the shader
+    * declares and never reads is not here and is not a resource. */
+   uint32_t function_tables;
+
    /* The raster order groups the shader declares on its resources, one bit
     * each; 0 when it declares none.
     *

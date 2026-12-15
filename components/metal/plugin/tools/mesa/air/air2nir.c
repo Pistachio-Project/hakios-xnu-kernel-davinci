@@ -11,6 +11,7 @@
  *   air2nir --list FILE.metallib     the functions of a container
  *   air2nir --report FILE...         one line per module, for components/metal/tools/air/corpus.py
  *   air2nir --interface FILE [FUNC]  what the shader expects of the runtime
+*   (--link NAME=FILE, before the mode, links a visible function, as MTLLinkedFunctions does)
  *                                    (air_shader_info), key=value per line
  *
  * FILE is a .metallib (then FUNCTION picks one; without it, every function)
@@ -134,6 +135,11 @@ stage_name(int stage)
 static const struct air_stitch_graph *stitch = NULL;
 static struct air_stitch_function *stitch_fns = NULL;
 static unsigned num_stitch_fns = 0;
+
+/* --link NAME=FILE: a visible function the pipeline links (MTLLinkedFunctions), by name, from the bitcode of FILE;
+ * a call of NAME.MTL_VISIBLE_FN_REF, and the handle k + 1 of a visible function table's entry, name the k-th given */
+static struct air_stitch_function linked_fns[8];
+static unsigned num_linked_fns = 0;
 
 /* -- evaluating a shader by folding it -------------------------------------
  *
@@ -386,7 +392,8 @@ eval_module(const struct module_ref *mod)
                                         .library_wrapper = library_wrapper,
                                         .stitch = stitch,
                                         .stitch_functions = stitch_fns,
-                                        .num_stitch_functions = num_stitch_fns };
+                                        .num_stitch_functions = num_stitch_fns,
+                                        .linked = linked_fns, .num_linked = num_linked_fns };
    struct air_shader_info info;
    nir_shader *nir = air_to_nir(ctx, mod->bitcode, mod->size, NULL, &options,
                                 &default_options, &info, &err);
@@ -501,7 +508,8 @@ interface_module(const struct module_ref *mod)
                                         .library_wrapper = library_wrapper,
                                         .stitch = stitch,
                                         .stitch_functions = stitch_fns,
-                                        .num_stitch_functions = num_stitch_fns };
+                                        .num_stitch_functions = num_stitch_fns,
+                                        .linked = linked_fns, .num_linked = num_linked_fns };
    struct air_shader_info info;
    nir_shader *nir = air_to_nir(ctx, mod->bitcode, mod->size, NULL, &options,
                                 &default_options, &info, &err);
@@ -599,7 +607,8 @@ report_one(const struct module_ref *mod)
                                         .library_wrapper = library_wrapper,
                                         .stitch = stitch,
                                         .stitch_functions = stitch_fns,
-                                        .num_stitch_functions = num_stitch_fns };
+                                        .num_stitch_functions = num_stitch_fns,
+                                        .linked = linked_fns, .num_linked = num_linked_fns };
    if (num_fc)
       printf("\tfc=%u", num_fc);
 
@@ -644,10 +653,33 @@ main(int argc, char **argv)
    int i = 1;
    const char *stitch_text = NULL;
    while (i < argc && (!strcmp(argv[i], "--library") ||
+                       (!strcmp(argv[i], "--link") && i + 1 < argc) ||
                        (!strcmp(argv[i], "--fc") && i + 1 < argc) ||
                        (!strcmp(argv[i], "--stitch") && i + 1 < argc))) {
       if (!strcmp(argv[i], "--library")) {
          library_wrapper = true, i++;
+      } else if (!strcmp(argv[i], "--link")) {
+         const char *eq = strchr(argv[i + 1], '=');
+         FILE *lf = eq ? fopen(eq + 1, "rb") : NULL;
+         if (!lf || num_linked_fns == ARRAY_SIZE(linked_fns)) {
+            fprintf(stderr, "air2nir: --link NAME=FILE: cannot read the file, or more than %u\n",
+                    (unsigned)ARRAY_SIZE(linked_fns));
+            return 2;
+         }
+         fseek(lf, 0, SEEK_END);
+         long n = ftell(lf);
+         fseek(lf, 0, SEEK_SET);
+         uint8_t *bytes = malloc(n > 0 ? n : 1);
+         if (n <= 0 || fread(bytes, 1, n, lf) != (size_t)n) {
+            fprintf(stderr, "air2nir: --link: short read of %s\n", eq + 1);
+            return 2;
+         }
+         fclose(lf);
+         linked_fns[num_linked_fns].name = strndup(argv[i + 1], eq - argv[i + 1]);
+         linked_fns[num_linked_fns].bitcode = bytes;
+         linked_fns[num_linked_fns].size = n;
+         num_linked_fns++;
+         i += 2;
       } else if (!strcmp(argv[i], "--fc")) {
          unsigned idx = 0;
          unsigned long long val = 0;
@@ -681,7 +713,7 @@ main(int argc, char **argv)
       mode = INTERFACE, i++;
    if (i >= argc) {
       fprintf(stderr,
-              "usage: air2nir [--library] [--stitch GRAPH] "
+              "usage: air2nir [--library] [--stitch GRAPH] [--link NAME=FILE] "
               "[--ll | --list | --report | --eval | --interface] "
               "FILE [FUNCTION]\n"
               "       GRAPH is \"f(in0); g(n0)\": one node per `;', arguments inN, nN, "
@@ -782,7 +814,8 @@ main(int argc, char **argv)
                                             .library_wrapper = library_wrapper,
                                             .stitch = stitch,
                                             .stitch_functions = stitch_fns,
-                                            .num_stitch_functions = num_stitch_fns };
+                                            .num_stitch_functions = num_stitch_fns,
+                                        .linked = linked_fns, .num_linked = num_linked_fns };
       struct air_shader_info info;
       nir_shader *nir = air_to_nir(ctx, mods[k].bitcode, mods[k].size, NULL, &options,
                                    &default_options, &info, &err);

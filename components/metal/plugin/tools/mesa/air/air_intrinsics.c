@@ -3715,6 +3715,60 @@ air_imageblock_zero(struct air_ctx *c)
    return cont;
 }
 
+/* -- visible function tables ------------------------------------------------
+ *
+ * `ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) table, i32 index)`: the function pointer at
+ * INDEX of a visible function table (RenderBox's uber_fragment behind its has_function_table constant, CoreImage's
+ * ubershader), and a call through the result is the call of a function this pipeline linked.
+ *
+ * What the table holds is the runtime's: eight bytes an entry, the low word of which is one more than the place of
+ * the function among the functions the pipeline links (air_to_nir_options.linked; setFunction:atIndex: writes it,
+ * HakiosMetalVisibleFunctionTable) and zero for no function. So the pointer is a choice among those functions by
+ * that word -- a chain of selects ending in the null function, which a handle that names nothing falls to -- and
+ * call_through_pointer (air_to_nir.c) turns the choice into the branches that call each.
+ *
+ * A table that is the null pointer (a gate the translator did decide) or a pipeline that links nothing has no
+ * function a handle could name: the pointer is the null function, and no table is read, so none is bound.
+ */
+static bool
+function_table_op(struct air_ctx *c, const struct air_inst *in)
+{
+   struct air_val *table = in->num_operands > 1 ? air_get(c, in->operands[1]) : NULL;
+   if (!table)
+      return false;
+   struct air_val *null_fn = air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_NONE });
+   const struct air_to_nir_options *o = c->options;
+   if (table->kind == AIR_VAL_PTR && table->ptr.class == AIR_PTR_NONE) {
+      air_set(c, &in->base, null_fn);
+      return true;
+   }
+   if (table->kind != AIR_VAL_PTR || table->ptr.class != AIR_PTR_SSBO)
+      return air_error(c, "intrinsic: air.get_function_pointer_visible_function_table of something that is "
+                          "not a table");
+   if (!o || !o->num_linked) {
+      air_set(c, &in->base, null_fn);
+      return true;
+   }
+   nir_def *index = in->num_operands > 2 ? air_get_ssa(c, in->operands[2]) : NULL;
+   if (!index)
+      return false;
+   if (!air_function_table_used(c, table->ptr.binding))
+      return false;
+   static const struct air_type u32 = { .kind = AIR_TYPE_INT, .bits = 32 };
+   struct air_ptr at = air_ptr_add(c, table->ptr, nir_imul_imm(&c->b, nir_u2u32(&c->b, index), 8));
+   nir_def *handle = air_load_ptr(c, at, &u32, 4);
+   if (!handle)
+      return false;
+   struct air_val *chosen = null_fn;
+   for (int k = (int)o->num_linked - 1; k >= 0; k--) {
+      struct air_val *leaf = air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_NONE });
+      leaf->linked_fn = (unsigned)k + 1;
+      chosen = air_val_ptr_select(c, nir_ieq_imm(&c->b, handle, k + 1), leaf, chosen);
+   }
+   air_set(c, &in->base, chosen);
+   return true;
+}
+
 /* -- the dispatcher ----------------------------------------------------- */
 
 bool
@@ -3744,6 +3798,8 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return atomic_op(c, in, &n);
    if (!strcmp(n.part[0], "discard_fragment"))
       return discard_op(c, in);
+   if (!strcmp(n.part[0], "get_function_pointer_visible_function_table"))
+      return function_table_op(c, in);
 
    bool handled = false;
    /* before math_op, which resolves every argument as a number: these take a

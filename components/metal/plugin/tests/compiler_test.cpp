@@ -1868,6 +1868,79 @@ TEST(a_stage_that_calls_a_function_it_only_declares_compiles_with_it_linked) {
     }
 }
 
+// A call through a visible function table (vft_fs: RenderBox's uber_fragment behind has_function_table, CoreImage's
+// ubershader): Adreno has no indirect call, so it compiles to a switch over the functions the pipeline links, on the
+// low word of the entry's handle -- one more than the function's place in the linked order, zero for none. The table
+// is a device buffer of the shader only when something reads it, and a pipeline that links nothing has nothing a
+// handle could name. (components/metal/plugin/tools/mesa/air/air_intrinsics.c, function_table_op.)
+TEST(a_call_through_a_visible_function_table_compiles_to_a_switch_over_the_linked_functions) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: nothing compiled)\n");
+        return;
+    }
+    std::vector<uint8_t> fs = bitcodeOf("vft_fs"), a = bitcodeOf("vft_fn_a"), b = bitcodeOf("vft_fn_b");
+    CHECK(!fs.empty() && !a.empty() && !b.empty());
+    if (fs.empty() || a.empty() || b.empty()) return;
+    auto tables = [](const CompiledStage& s) {
+        int n = 0;
+        for (const Resource& r : s.resources)
+            if (r.kind == Resource::kDeviceBuffer && r.index == 3 && r.read && !r.write) n++;
+        return n;
+    };
+    std::string why;
+    std::shared_ptr<CompiledStage> none = compileStage(fs.data(), fs.size(), &why);
+    CHECK(none != nullptr);
+    if (none == nullptr) std::printf("       %s\n", why.c_str());
+    if (none == nullptr) return;
+    CHECK_EQ(tables(*none), 0);   // links nothing: the null function, no table read, none to bind
+    std::shared_ptr<CompiledStage> two, swapped, one;
+    {
+        LinkedScope scope({LinkedFunction{"custom_fn", a}, LinkedFunction{"custom_fn2", b}});
+        two = compileStage(fs.data(), fs.size(), &why);
+        CHECK(two != nullptr);
+        if (two == nullptr) std::printf("       %s\n", why.c_str());
+    }
+    {
+        // the order is the handle numbering: the same two functions the other way round are another stage
+        LinkedScope scope({LinkedFunction{"custom_fn2", b}, LinkedFunction{"custom_fn", a}});
+        swapped = compileStage(fs.data(), fs.size(), &why);
+        CHECK(swapped != nullptr);
+    }
+    {
+        LinkedScope scope({LinkedFunction{"custom_fn", a}});
+        one = compileStage(fs.data(), fs.size(), &why);
+        CHECK(one != nullptr);
+    }
+    if (two == nullptr || swapped == nullptr || one == nullptr) return;
+    CHECK_EQ(tables(*two), 1);
+    CHECK_EQ(tables(*swapped), 1);
+    CHECK_EQ(tables(*one), 1);
+    CHECK(two->words != none->words);
+    CHECK(two->words != swapped->words);
+    CHECK(two->words != one->words);
+    CHECK(two->name != swapped->name || two->words != swapped->words);
+}
+
+// A function used as a value, called through a pointer (fnptr_fs: RenderBox hands custom_fn to custom_effect_color so):
+// the call of the function by its name, which linked_fs makes directly -- the same stage, word for word.
+TEST(a_function_handed_down_as_a_pointer_is_called_as_if_by_name) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: nothing compiled)\n");
+        return;
+    }
+    std::vector<uint8_t> direct = bitcodeOf("linked_fs"), through = bitcodeOf("fnptr_fs"), fn = bitcodeOf("linked_fn");
+    CHECK(!direct.empty() && !through.empty() && !fn.empty());
+    if (direct.empty() || through.empty() || fn.empty()) return;
+    LinkedScope scope({LinkedFunction{"custom_fn", fn}});
+    std::string why;
+    std::shared_ptr<CompiledStage> a = compileStage(direct.data(), direct.size(), &why);
+    std::shared_ptr<CompiledStage> b = compileStage(through.data(), through.size(), &why);
+    CHECK(a != nullptr && b != nullptr);
+    if (b == nullptr) std::printf("       %s\n", why.c_str());
+    if (a == nullptr || b == nullptr) return;
+    CHECK(a->words == b->words);
+}
+
 TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
     if (!hasCompiler()) {
         std::printf("       (no compiler in this build: the cache did not run)\n");

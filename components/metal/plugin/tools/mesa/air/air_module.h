@@ -242,6 +242,10 @@ struct air_function {
    struct air_block *blocks;
    unsigned num_values;            /* per-function value numbers in use, all kinds */
    uint64_t strtab_offset, strtab_size;
+   /* A declaration made by the translator for a call through a visible function table: 1 + the place of the
+    * linked function it calls among the functions the pipeline links (air_to_nir_options.linked), else 0.
+    * Never set by the reader. */
+   unsigned linked_index;
 };
 
 enum air_md_kind {
