@@ -616,6 +616,25 @@ TEST(compiler_matches_the_stage_fixtures) {
             CHECK_EQ(s->stage.numSamplerPrefetch, 0u);   // a computed coordinate: an ordinary sam
         }
     }
+    // seventeen constexpr samplers, sixteen of one state and one of another (RenderBox's uber_fragment: fifteen, six
+    // distinct, past two API samplers): one index a distinct state, so two samplers, 0 and 1 -- one a global took the
+    // seventeenth index, past the sixteen the table holds, and the stage was refused
+    {
+        std::vector<uint8_t> bc = bitcodeOf("tri_csamp17_fs");
+        std::string why;
+        auto s = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why);
+        CHECK(s != nullptr);
+        if (s == nullptr) std::printf("       tri_csamp17_fs: %s\n", why.c_str());
+        if (s != nullptr) {
+            CHECK_EQ(s->inlineSamplers.size(), size_t(2));
+            if (s->inlineSamplers.size() == 2) {
+                CHECK_EQ(s->inlineSamplers[0].first, 0u);
+                CHECK_EQ(s->inlineSamplers[1].first, 1u);
+                CHECK(memcmp(s->inlineSamplers[0].second.words, s->inlineSamplers[1].second.words, 16) != 0);
+            }
+            CHECK_EQ(s->stage.k.samplerMask, 3u);
+        }
+    }
     // vertex pulling from a device buffer: an ldib through IBO 0 of the 3D table
     auto dposVs = compareStageWithFixture("tri_dpos_vs", kernels::tri_dpos_vs_air, "tri_dpos_vs", "ldib");
     if (dposVs) {

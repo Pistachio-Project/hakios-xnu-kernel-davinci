@@ -3597,7 +3597,9 @@ reports.
    framebuffer origin is the top-left; the frontend emits no flips, the runtime's viewport and
    rasterizer state must say this.
 7. **Inline samplers** (`constexpr sampler` in the source, `!air.sampler_states`) are created by
-   the runtime and bound after the API's samplers.
+   the runtime and bound after the API's samplers, one index per distinct state word: globals with
+   the same word share it (RenderBox's uber_fragment declares 15 with 6 distinct words, which one
+   index each put past the 16-entry sampler table).
    *(Done on this side now, and checked: the frontend assigns the index, passes the state word
    through **and** hands over its fields decoded — `air_resource.sampler`, section 3.3 — and the
    behaviour those fields describe was verified against Apple's own rules on softpipe and on the

@@ -6783,13 +6783,15 @@ plan_globals(struct air_ctx *c)
           * four-bit field, and ~0u there asserts in ir3's encoder. The index
           * goes after the API's samplers, and the runtime creates the sampler
           * from the state word (components/metal/docs/air.md section 7.7).
+          *
+          * One index per distinct state word, not per global: the sampler
+          * table holds 16 and every function inlined into the module brings
+          * its own `constexpr sampler` globals, most of them the same state.
+          * RenderBox's uber_fragment declares 15 (6 distinct words) on top of
+          * its 2 API samplers; with its has_function_table constant on, the
+          * last of them came to index 16 and the pipeline was refused.
           */
-         unsigned next = 0;
-         for (unsigned k = 0; k < c->info->num_resources; k++)
-            if (c->info->resources[k].kind == AIR_RESOURCE_SAMPLER)
-               next = MAX2(next, c->info->resources[k].index + 1);
          pl->class = AIR_PTR_SAMPLER;
-         pl->binding = next;
 
          uint64_t word = 0;
          if (g->init && !air_const_uint(g->init, &word)) {
@@ -6808,6 +6810,22 @@ plan_globals(struct air_ctx *c)
                return;
             }
          }
+         bool shared = false;
+         unsigned next = 0;
+         for (unsigned k = 0; k < c->info->num_resources; k++) {
+            const struct air_resource *r = &c->info->resources[k];
+            if (r->kind != AIR_RESOURCE_SAMPLER)
+               continue;
+            if (r->inline_sampler && r->sampler_state == word) {
+               pl->binding = r->index;
+               shared = true;
+               break;
+            }
+            next = MAX2(next, r->index + 1);
+         }
+         if (shared)
+            continue;
+         pl->binding = next;
          struct air_shader_info *info = c->info;
          info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource,
                                     info->num_resources + 1);
