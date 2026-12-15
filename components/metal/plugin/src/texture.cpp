@@ -90,6 +90,9 @@ constexpr FormatInfo kFormats[] = {
     // Z32_FLOAT is FMT6_32_FLOAT to the TP and the 2D engine (fd6_format_table.c:330 VT(Z32_FLOAT, 32_FLOAT, WZYX)) and
     // DEPTH6_32 to the RB (fd6_pipe2depth)
     {PixelFormat::kDepth32Float, FMT6_32_FLOAT, 4, WZYX, false, false, kElemFloat, "Depth32Float", true},
+    // Z16_UNORM is FMT6_16_UNORM to the TP and the 2D engine (fd6_format_table.c VT(Z16_UNORM, 16_UNORM, WZYX)) and DEPTH6_16
+    // to the RB (fd6_pipe2depth); laid out as fdl6 lays a cpp-2 tiled image (pitch to 256 bytes, rows to 16: texturePitch)
+    {PixelFormat::kDepth16Unorm, FMT6_16_UNORM, 2, WZYX, false, false, kElemFloat, "Depth16Unorm", true},
     // the S8 plane read as its own image (fdl6_view_init over a stencil layout): FMT6_8_UINT, tiled as the plane is laid
     // out (TILE6_3, its rows to 32, its pitch to 128) -- "depth" here for the tiling, which a stencil view shares
     {PixelFormat::kX32Stencil8, FMT6_8_UINT, 1, WZYX, false, false, kElemUint, "X32_Stencil8", true},
@@ -266,7 +269,8 @@ uint64_t texturePitch(const FormatInfo& format, uint32_t width) {
     // fd6_layout.c:181-201 for a layout the driver chooses: pitchalign = cpp_shift, then pitch0 = align(width * cpp,
     // 1 << (pitchalign + 6)) = align(width * cpp, 64 * cpp); so a row is a multiple of 64 pixels
     // (a block format counts blocks across, as fdl_set_pitchalign does: nblocksx * cpp, cpp the block's bytes)
-    uint64_t unit = 64ull * format.bytesPerPixel;
+    // (a tiled cpp-2 depth image is the exception: fdl6_tile_alignment sets pitchalign 2 for cpp 2, so 256 bytes, not 128)
+    uint64_t unit = format.depth && format.bytesPerPixel == 2 ? 256ull : 64ull * format.bytesPerPixel;
     return (uint64_t(blocksAcross(format, width)) * format.bytesPerPixel + unit - 1) / unit * unit;
 }
 
@@ -431,7 +435,7 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     // 2D texture is refused at its draw by the type, a texture2d_ms read is served as such)
     if (multisample && (info->stencil || info->blockW > 1 || desc.mipLevels != 1 || (desc.usage & ~kTextureUsageRead) != kTextureUsageRenderTarget)) {
         refuse(why, std::string("a multisample ") + info->name + " texture of " + n(desc.mipLevels) + " levels with usage " + n(desc.usage) +
-                        ": one level of an uncompressed colour format or Depth32Float, a render target (4) alone, is served (a stencil plane is "
+                        ": one level of an uncompressed colour format, Depth32Float or Depth16Unorm, a render target (4) alone, is served (a stencil plane is "
                         "laid out apart and not for samples here)");
         return false;
     }

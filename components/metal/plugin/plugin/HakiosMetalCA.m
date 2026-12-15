@@ -5799,8 +5799,8 @@ hm_set_vertex_descriptor(hakios_metal_program *program, MTLVertexDescriptor *vd)
 	/* blending and the write mask are hakios-metal's (hakios_metal_program_set_blend after the compile), dual-source
 	 * factors included: the draw takes a stage's [[color(0), index(1)]] as the second source */
 	if ([d depthAttachmentPixelFormat] != MTLPixelFormatInvalid && [d depthAttachmentPixelFormat] != MTLPixelFormatDepth32Float &&
-	    [d depthAttachmentPixelFormat] != MTLPixelFormatDepth32Float_Stencil8) {
-		return [NSString stringWithFormat:@"a depth attachment pixel format of %lu; Depth32Float (252) and Depth32Float_Stencil8 "
+	    [d depthAttachmentPixelFormat] != MTLPixelFormatDepth16Unorm && [d depthAttachmentPixelFormat] != MTLPixelFormatDepth32Float_Stencil8) {
+		return [NSString stringWithFormat:@"a depth attachment pixel format of %lu; Depth16Unorm (250), Depth32Float (252) and Depth32Float_Stencil8 "
 						  "(260) are the depth formats served", (unsigned long)[d depthAttachmentPixelFormat]];
 	}
 	/* the stencil is the S8 plane of a Depth32Float_Stencil8 texture, so a stencil format is that one, alone or with the
@@ -7229,7 +7229,8 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 		HM_ONCE("a texture was asked for with usage Unknown (0); it is given shader read, shader write and render target, the "
 			"three uses one has here\n");
 		usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
-		if ([descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8) {
+		if ([descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth16Unorm ||
+		    [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8) {
 			usage = MTLTextureUsageRenderTarget;   /* a depth texture is tiled and is an attachment alone (hakios-metal's texture.hpp) */
 		}
 		{
@@ -7726,7 +7727,8 @@ hm_refuse_sampler(NSString *why)
 {
 	MTLTextureUsage usage = [descriptor usage] & ~(MTLTextureUsage)MTLTextureUsagePixelFormatView;
 	const MTLTextureType type = [descriptor textureType];
-	const BOOL depth = [descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8;
+	const BOOL depth = [descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth16Unorm ||
+			   [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8;
 	const unsigned layers = type == MTLTextureType2DArray || type == MTLTextureType1DArray ? (unsigned)[descriptor arrayLength] :
 				type == MTLTextureTypeCubeArray ? (unsigned)[descriptor arrayLength] * 6 : type == MTLTextureTypeCube ? 6 :
 				type == MTLTextureType3D ? (unsigned)[descriptor depth] : 1;

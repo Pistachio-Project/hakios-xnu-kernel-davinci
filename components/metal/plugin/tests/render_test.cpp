@@ -3676,6 +3676,185 @@ TEST(a_draw_tests_and_writes_depth_through_its_attachment) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
+// Depth16Unorm (MTLPixelFormatDepth16Unorm 250: MercuryPosterExtension's hero wallpaper): turnip's Z16_UNORM. The same tiled
+// TILE6_3 layout at cpp 2 (fdl6_tile_alignment: pitchalign 2 so the pitch is a multiple of 256 bytes, rows to 16), DEPTH6_16 (1)
+// in RB_DEPTH_BUFFER_INFO and GRAS_SU_DEPTH_BUFFER_INFO, FMT6_16_UNORM (21) to the TP and the 2D engine, cleared as R2D_FLOAT32
+// with the depth's float bits (r2d_clear_value / format_to_ifmt)
+namespace {
+std::shared_ptr<Texture> depth16Target(Rig& r, uint32_t w = 64, uint32_t h = 64, uint32_t usage = kTextureUsageRenderTarget) {
+    return target(r, w, h, usage, PixelFormat::kDepth16Unorm);
+}
+}  // namespace
+
+TEST(a_depth16unorm_texture_is_tiled_at_cpp_two) {
+    using namespace a6xx;
+    Rig r;
+    auto d = depth16Target(r, 48, 20);
+    CHECK(d != nullptr);
+    CHECK_EQ(d->bytesPerRow(), 256u);               // 48 * 2 = 96 to 256 bytes (not 128: pitchalign 2 for cpp 2)
+    CHECK_EQ(d->buffer()->length(), 8192u);         // 20 rows counted to 32 (alignment 16), 4096-aligned
+    auto wide = depth16Target(r, 130, 20);
+    CHECK_EQ(wide->bytesPerRow(), 512u);            // 260 bytes to 256s
+    CHECK_EQ(wide->buffer()->length(), 16384u);
+    CHECK_EQ(d->info().bytesPerPixel, 2u);
+    uint16_t px = 0;
+    std::string why;
+    CHECK(!d->replace(0, 0, 1, 1, &px, 2, &why));
+    CHECK(has(why, "a Depth16Unorm texture is tiled (TILE6_3): its bytes are not rows the CPU can address"));
+    TextureDesc td;
+    td.format = PixelFormat::kDepth16Unorm;
+    td.width = td.height = 16;
+    td.usage = kTextureUsageRenderTarget | kTextureUsageWrite;
+    CHECK(Texture::make(*r.gpu, td, &why) == nullptr);
+    CHECK(has(why, "a Depth16Unorm texture with usage 6"));
+    // sampled: TILE6_3 with TILE_ALL, FMT6_16_UNORM (fd6_format_table: Z16_UNORM is 16_UNORM to the TP), depth in x, w reads one
+    td.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto sd = Texture::make(*r.gpu, td, &why);
+    CHECK(sd != nullptr);
+    if (sd != nullptr) {
+        const TexConst c = sd->sampledDescriptor();
+        CHECK_EQ(uint32_t(FMT6_16_UNORM), 21u);
+        CHECK_EQ((c.dword[0] & A6XX_TEX_CONST_0_TILE_MODE__MASK) >> A6XX_TEX_CONST_0_TILE_MODE__SHIFT, uint32_t(TILE6_3));
+        CHECK((c.dword[3] & A6XX_TEX_CONST_3_TILE_ALL) != 0);
+        CHECK_EQ((c.dword[0] & A6XX_TEX_CONST_0_FMT__MASK) >> A6XX_TEX_CONST_0_FMT__SHIFT, uint32_t(FMT6_16_UNORM));
+        CHECK_EQ(uint64_t(c.dword[4]), uint64_t(uint32_t(sd->gpuAddress())));
+        CHECK_EQ((c.dword[2] & A6XX_TEX_CONST_2_PITCH__MASK) >> A6XX_TEX_CONST_2_PITCH__SHIFT, uint32_t(sd->bytesPerRow()));
+    }
+}
+
+TEST(a_draw_clears_tests_and_writes_depth16_through_its_attachment) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    auto d = depth16Target(r);
+    CHECK_EQ(d->bytesPerRow(), 256u);
+    CHECK_EQ(d->buffer()->length(), 16384u);
+    for (double clear : {1.0, 0.5, 0.0}) {
+        RenderPass pass;
+        pass.color0 = t.get();
+        pass.depth = d.get();
+        pass.depthLoad = LoadAction::kClear;
+        pass.clearDepth = clear;
+        Draw dr = wholeDraw();
+        dr.depth = DepthState{1, true};
+        Encoded e(r, flatProgram(), pass, dr);
+        CHECK(e.ok);
+        if (!e.ok) std::printf("       %s\n", e.error.c_str());
+        // DEPTH6_16 (1) in both, pitch 256 >> 6, layer 16384 >> 6, the base
+        CHECK_EQ(e.reg(REG_A6XX_RB_DEPTH_BUFFER_INFO), 1u);
+        CHECK_EQ(e.reg(REG_A6XX_RB_DEPTH_BUFFER_PITCH), 4u);
+        CHECK_EQ(e.reg(REG_A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH), 256u);
+        CHECK_EQ(uint64_t(e.reg(REG_A6XX_RB_DEPTH_BUFFER_BASE)) | uint64_t(e.reg(REG_A6XX_RB_DEPTH_BUFFER_BASE + 1)) << 32, d->gpuAddress());
+        CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO), 1u);
+        CHECK_EQ(e.reg(REG_A6XX_RB_DEPTH_CNTL), 0x47u);
+        // the Clear: one CP_BLIT into FMT6_16_UNORM (21) TILE6_3, R2D_FLOAT32 (4), the float's bits in SOLID_C0
+        size_t blit = e.find(CP_BLIT);
+        CHECK(blit != size_t(-1) && e.find(CP_BLIT, blit + 1) == size_t(-1));
+        CHECK_EQ(e.reg(REG_A6XX_RB_2D_DST_INFO), 21u | 3u << 8);
+        CHECK_EQ(e.reg(REG_A6XX_RB_2D_BLIT_CNTL), 21u << 8 | 4u << 24 | 0xf0u << 16 | 0x80u);   // COLOR_FORMAT, IFMT, MASK 0xf, SOLID_COLOR
+        CHECK_EQ(e.reg(REG_A6XX_SP_2D_DST_FORMAT) & A6XX_SP_2D_DST_FORMAT_COLOR_FORMAT__MASK, 21u << A6XX_SP_2D_DST_FORMAT_COLOR_FORMAT__SHIFT);
+        const float f = float(clear);
+        uint32_t bits;
+        memcpy(&bits, &f, 4);
+        CHECK_EQ(e.reg(REG_A6XX_RB_2D_SRC_SOLID_C0), bits);
+        CHECK_EQ(e.reg(REG_A6XX_RB_2D_DST_PITCH), 256u >> 6);
+        CHECK_EQ(uint64_t(e.reg(REG_A6XX_RB_2D_DST)) | uint64_t(e.reg(REG_A6XX_RB_2D_DST + 1)) << 32, d->gpuAddress());
+        // through the command buffer: the fake judges the depth attachment (DEPTH6_16, 2 bytes a sample) and the fill
+        auto cb = drawOnce(r, flatProgram(), pass, dr);
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+        CHECK_EQ(r.fake->stats().lastDraw.depthBase, d->gpuAddress());
+    }
+    CHECK_EQ(r.fake->stats().tiledFills, 3u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    // a pass that loads the depth (no clear) writes no fill; one that only clears the depth is a pass of its own
+    RenderPass keep;
+    keep.color0 = t.get();
+    keep.depth = d.get();
+    keep.depthLoad = LoadAction::kLoad;
+    Draw dr = wholeDraw();
+    dr.depth = DepthState{1, true};
+    Encoded k(r, flatProgram(), keep, dr);
+    CHECK(k.ok);
+    CHECK_EQ(k.find(CP_BLIT), size_t(-1));
+    CHECK_EQ(k.reg(REG_A6XX_RB_DEPTH_BUFFER_INFO), 1u);
+    // a Depth32Float beside it is still DEPTH6_32 (the control)
+    auto d32 = depthTarget(r);
+    keep.depth = d32.get();
+    Encoded k32(r, flatProgram(), keep, dr);
+    CHECK(k32.ok);
+    CHECK_EQ(k32.reg(REG_A6XX_RB_DEPTH_BUFFER_INFO), 4u);
+    CHECK_EQ(k32.reg(REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO), 4u);
+}
+
+TEST(a_multisample_depth16_is_drawn_and_cleared_in_sysmem) {
+    using namespace a6xx;
+    Rig r;
+    auto msTargetOf = [&](PixelFormat f, uint32_t samples) {
+        TextureDesc md;
+        md.type = TextureType::k2DMultisample;
+        md.format = f;
+        md.samples = samples;
+        md.width = md.height = 64;
+        md.usage = kTextureUsageRenderTarget;
+        std::string why;
+        auto t = Texture::make(*r.gpu, md, &why);
+        CHECK(t != nullptr);
+        return t;
+    };
+    auto ms = msTargetOf(PixelFormat::kRGBA8Unorm, 4);
+    auto z = msTargetOf(PixelFormat::kDepth16Unorm, 4);
+    CHECK(ms != nullptr && z != nullptr);
+    if (ms == nullptr || z == nullptr) return;
+    // fdl6's cpp 2 * 4 = 8: the pitch to 64 such texels, 512 bytes (the single-sample 256 is the special case of cpp 2 alone)
+    CHECK_EQ(z->bytesPerRow(), 512u);
+    CHECK_EQ(z->buffer()->length(), 64u * 512);
+    RenderPass pass;
+    pass.color0 = ms.get();
+    pass.depth = z.get();
+    pass.depthLoad = LoadAction::kClear;
+    pass.clearDepth = 0.25;
+    Program p = flatProgram();
+    p.samples = 4;
+    Draw dr = wholeDraw();
+    dr.depth = DepthState{1, true};
+    Encoded e(r, p, pass, dr);
+    CHECK(e.ok);
+    if (!e.ok) std::printf("       %s\n", e.error.c_str());
+    CHECK_EQ(e.reg(REG_A6XX_RB_DEPTH_BUFFER_INFO), 1u);
+    CHECK_EQ(e.reg(REG_A6XX_RB_DEPTH_BUFFER_PITCH), 8u);
+    CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO), 1u);
+    CHECK_EQ(e.reg(REG_A6XX_RB_2D_DST_INFO), 21u | 3u << 8);
+    CHECK_EQ(e.reg(REG_A6XX_RB_2D_SRC_SOLID_C0), 0x3e800000u);
+    auto cb = drawOnce(r, p, pass, dr);
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    CHECK_EQ(r.fake->stats().lastDraw.samples, 4u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    // two samples: cpp 4, pitch to 256
+    auto z2 = msTargetOf(PixelFormat::kDepth16Unorm, 2);
+    CHECK_EQ(z2->bytesPerRow(), 256u);
+}
+
+TEST(a_depth16_attachment_wrong_for_the_pipeline_is_refused_by_name) {
+    Rig r;
+    auto t = target(r);
+    auto d = depth16Target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    pass.depth = d.get();
+    Draw dr = wholeDraw();
+    dr.depth = DepthState{1, true};
+    Encoded e(r, flatProgram(), pass, dr);
+    CHECK(e.ok);
+    // a colour texture as the depth attachment says both formats served
+    RenderPass bad = pass;
+    bad.depth = t.get();
+    Encoded b(r, flatProgram(), bad, dr);
+    CHECK(!b.ok);
+    expectRefusal(b.error, "a RGBA8Unorm texture as the depth attachment: Depth32Float (252) and Depth16Unorm (250) are served");
+}
+
 // A pass of depth alone (a shadow map's; SpringBoard's Siri orb has one): no colour attachment, so the window is the
 // depth texture's, the FS's [[color(0)]] is written nowhere (RB_MRT_CONTROL 0, no output register), and the MRT
 // registers name the depth texture's memory, which nothing lets them write. The control first: the same draw with a colour attachment writes colour.
@@ -3730,7 +3909,7 @@ TEST(a_draw_refuses_a_depth_setup_it_cannot_serve) {
     dr.depth = DepthState{1, true};
     refused(r, flatProgram(), pass, dr, "a depth test (compare 1, write) with no depth attachment");
     pass.depth = colour.get();
-    refused(r, flatProgram(), pass, dr, "a RGBA8Unorm texture as the depth attachment: Depth32Float (252) is served");
+    refused(r, flatProgram(), pass, dr, "a RGBA8Unorm texture as the depth attachment: Depth32Float (252) and Depth16Unorm (250) are served");
     pass.depth = small.get();
     refused(r, flatProgram(), pass, dr, "a 32 x 32 depth attachment (level 0) beside a 64 x 64 colour attachment (level 0): a depth attachment smaller than the colour leaves pixels without one");
     pass.depth = d.get();

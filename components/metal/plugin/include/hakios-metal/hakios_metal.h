@@ -445,7 +445,7 @@ struct hakios_metal_render_pass {
 	unsigned store_action;            /* MTLStoreAction: DontCare 0, Store 1; others refused */
 	double clear_color[4];            /* MTLClearColor, read only for Clear: RGBA; whole numbers 0..2^32-1 for a Uint attachment */
 	float blend_color[4];             /* -setBlendColorRed:green:blue:alpha:, the encoder's state each draw reads (0 by default) */
-	/* the depth attachment (a Depth32Float texture, 252, made with render-target usage alone) or NULL, its MTLLoadAction
+	/* the depth attachment (a Depth32Float (252) or Depth16Unorm (250) texture, made with render-target usage alone) or NULL, its MTLLoadAction
 	 * and MTLStoreAction, and the clear depth (0 to 1) read for a Clear */
 	hakios_metal_texture *depth;
 	unsigned depth_load_action, depth_store_action;
