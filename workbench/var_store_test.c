@@ -514,6 +514,22 @@ not_zero(off_t where, uint64_t n)
 	return count;
 }
 
+int fflush(void *); /* (the host's: what printf holds is let go before and after the capture) */
+
+/* whether S holds WHAT (libmini has no strstr) */
+static int
+has(const char *s, const char *what)
+{
+	size_t n = strlen(what);
+
+	for (; *s != 0; s++) {
+		if (strncmp(s, what, n) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 int
 main(void)
 {
@@ -1048,6 +1064,32 @@ main(void)
 		CHECK(is_skipped("mobile/Library/Logs") && is_skipped("db/powerlog") && !is_skipped("mobile/Library/Caches") &&
 		    !is_skipped("mobile/Library/Preferences") && !is_skipped("db/hakios-metal-cache"),
 		    "the diagnostic list leaves out logs and keeps the caches and the preferences");
+		CHECK(!is_skipped("db/hakios-metal-caches/501"), "the plug-in's stage cache of uid 501 is kept");
+		/* watch on a store that cannot be written names the boot-arg that makes it writable, and only when it is missing */
+		for (int with = 0; with < 2; with++) {
+			static char said[512];
+			int fds[2], saved_out = dup(1);
+			ssize_t got;
+
+			boot_line = with ? "var_store=1 ufs_write=1" : "var_store=1";
+			CHECK(pipe(fds) == 0, "a pipe for what watch prints");
+			fflush(NULL);
+			dup2(fds[1], 1);
+			watch(1);
+			fflush(NULL);
+			dup2(saved_out, 1);
+			close(saved_out);
+			close(fds[1]);
+			memset(said, 0, sizeof(said));
+			got = read(fds[0], said, sizeof(said) - 1);
+			if (got < 0) {
+				said[0] = 0;
+			}
+			close(fds[0]);
+			CHECK(has(said, "nothing would be saved"), "watch says nothing would be saved (%s)", said);
+			CHECK(has(said, "ufs_write=1 missing") == !with, "and names ufs_write=1 only when the boot line lacks it (%s)", said);
+		}
+		boot_line = "var_store=1";
 		new_hash = old_hash = NULL;
 		already = NULL;
 	}

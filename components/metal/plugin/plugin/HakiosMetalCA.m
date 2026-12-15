@@ -88,6 +88,7 @@
 #import <Foundation/Foundation.h>
 #include <sys/sysctl.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
 #include <sys/resource.h>
 #include <fcntl.h>
 #include <notify.h>
@@ -4572,6 +4573,13 @@ hm_own_cache_dir(const char *dir)
 			dir = mine;
 		}
 		if (dir != NULL) {
+			struct statfs fsb;
+
+			/* (var_store saves a memory filesystem's files only through a writable flash: without ufs_write=1 every stage compiled
+			 * this boot is lost at shutdown, and the next boot compiles them again -- told once, as nothing else says so) */
+			if (statfs(dir, &fsb) == 0 && strcmp(fsb.f_fstypename, "ramfs") == 0 && !hm_boot_arg_set("ufs_write=1")) {
+				hm_print("shader cache: %s is in memory and var_store cannot save it (no ufs_write=1): stages compiled this boot are lost at shutdown\n", dir);
+			}
 			setenv("HAKIOS_METAL_CACHE", dir, 0);
 		}
 		if (!hm_boot_arg_set("metal_pipe_warm=0")) {   /* default on since 2026-12-09: icons and titles much faster (user, run 204940) */
@@ -6066,7 +6074,7 @@ hm_pipeline_note(double ms)
 	static struct timespec last;
 	static unsigned long long lastMiss, lastHit;
 	struct timespec now;
-	unsigned long long hits, seed, misses, compileMs, loadMs, noCache, saveFailed, prefetched;
+	unsigned long long hits, seed, misses, compileMs, loadMs, noCache, saveFailed, prefetched, cacheWritten, cacheBytes, cacheFull;
 	double at;
 
 	hm_cache_notes();
@@ -6085,9 +6093,10 @@ hm_pipeline_note(double ms)
 	}
 	last = now;
 	hakios_metal_compile_stats(&hits, &seed, &misses, &compileMs, &loadMs, &noCache, &saveFailed, &prefetched);
+	hakios_metal_cache_write_stats(&cacheWritten, &cacheBytes, &cacheFull);
 	hm_print("shader cache: %u pipelines built so far (%.0f ms in all, %.1f ms the slowest); stages: %llu from the cache dir, %llu from the "
-		 "seed, %llu compiled (%llu ms), %llu loads took %llu ms, %llu with no cache dir, %llu cache writes failed; %llu of the loads from the read-ahead (not the flash); since the last line: %llu hits, %llu compiles, "
-		 "%.0f ms in pipelines\n", pipelines, totalMs, worstMs, hits, seed, misses, compileMs, hits + seed, loadMs, noCache, saveFailed, prefetched,
+		 "seed, %llu compiled (%llu ms), %llu loads took %llu ms, %llu with no cache dir, %llu cache writes failed, %llu written (%llu bytes), %llu skipped (cache full); %llu of the loads from the read-ahead (not the flash); since the last line: %llu hits, %llu compiles, "
+		 "%.0f ms in pipelines\n", pipelines, totalMs, worstMs, hits, seed, misses, compileMs, hits + seed, loadMs, noCache, saveFailed, cacheWritten, cacheBytes, cacheFull, prefetched,
 		 hits + seed - lastHit, misses - lastMiss, sinceMs);
 	lastHit = hits + seed;
 	lastMiss = misses;

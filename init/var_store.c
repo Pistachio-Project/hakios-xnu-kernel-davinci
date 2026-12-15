@@ -2442,8 +2442,8 @@ watch(int seconds)
 
 	fd = open(DEVICE, O_RDWR, 0);
 	if (fd < 0) {
-		printf("var_store: %s cannot be written (%s): nothing would be saved\n", DEVICE,
-		    strerror(errno));
+		printf("var_store: %s cannot be written (%s): nothing would be saved%s\n", DEVICE,
+		    strerror(errno), boot_arg_is("ufs_write", "1") ? "" : " (boot-arg ufs_write=1 missing)");
 		return 0;
 	}
 	{

@@ -7,6 +7,8 @@
 #include <thread>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <tuple>
 #include <unistd.h>
 #include <algorithm>
 #include <cstddef>
@@ -2291,4 +2293,363 @@ TEST(a_helper_that_reads_the_imageblock_keeps_the_zero_pass) {
     unsetenv("HAKIOS_METAL_IB_PARALLEL");
     CHECK(on != nullptr && off != nullptr);
     if (on != nullptr && off != nullptr) CHECK(on->listing == off->listing);
+}
+
+// ---- the writable stage cache across processes and its limits (stageCacheSave) ----
+
+namespace {
+
+std::vector<std::string> cacheFilesIn(const std::string& d) {
+    std::vector<std::string> out;
+    if (DIR* dir = opendir(d.c_str())) {
+        while (dirent* e = readdir(dir)) {
+            if (e->d_name[0] != '.') out.push_back(e->d_name);
+        }
+        closedir(dir);
+    }
+    return out;
+}
+
+size_t countSuffix(const std::vector<std::string>& v, const char* suffix) {
+    size_t n = 0, k = strlen(suffix);
+    for (const std::string& s : v) n += s.size() >= k && s.compare(s.size() - k, k, suffix) == 0;
+    return n;
+}
+
+void removeCacheDir(const std::string& d) {
+    for (const std::string& n : cacheFilesIn(d)) remove((d + "/" + n).c_str());
+    rmdir(d.c_str());
+}
+
+}  // namespace
+
+// A process of its own, run by the test below with a cache directory in the environment: it tells the name its stage
+// has and whether the stage came from the directory (HM_TEST_CHILD names the file it reports into; unset, it is a no-op).
+TEST(stage_cache_child_probe) {
+    const char* report = getenv("HM_TEST_CHILD");
+    if (report == nullptr || !hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("tri_flat_vs");
+    std::string why;
+    const std::string name = stageCacheFileName(bc.data(), bc.size(), {}, 0, nullptr);
+    const uint64_t hits0 = compileStats().hitsCache, miss0 = compileStats().misses;
+    auto s = compileStage(bc.data(), bc.size(), &why);
+    if (FILE* f = fopen(report, "w")) {
+        fprintf(f, "%s %d %llu %llu\n", name.c_str(), s != nullptr, (unsigned long long)(compileStats().hitsCache - hits0),
+                (unsigned long long)(compileStats().misses - miss0));
+        fclose(f);
+    }
+}
+
+TEST(a_stage_saved_by_one_process_is_a_hit_in_another_with_the_same_name) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the cache did not run)\n");
+        return;
+    }
+    char base[] = "/tmp/hakios-metal-xproc-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    chmod(base, 0700);
+    const std::string report = std::string(base) + ".report";
+    auto child = [&](const char* order) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            unlink(report.c_str());
+            setenv("HAKIOS_METAL_CACHE", base, 1);
+            unsetenv("HAKIOS_METAL_CACHE_SEED");
+            setenv("HM_TEST_CHILD", report.c_str(), 1);
+            // (a different environment order: the name must not depend on what the process happens to hold)
+            setenv(order, "x", 1);
+            execl("/proc/self/exe", "tests", "stage_cache_child_probe", (char*)nullptr);
+            _exit(127);
+        }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        std::string name;
+        int ok = 0;
+        unsigned long long hit = 0, miss = 0;
+        char buf[128] = "";
+        if (FILE* f = fopen(report.c_str(), "r")) {
+            if (fscanf(f, "%127s %d %llu %llu", buf, &ok, &hit, &miss) != 4) ok = -1;
+            fclose(f);
+        }
+        return std::make_tuple(std::string(buf), ok, hit, miss);
+    };
+    auto a = child("AAA_ORDER");
+    auto b = child("ZZZ_ORDER");
+    CHECK(std::get<1>(a) == 1 && std::get<1>(b) == 1);
+    CHECK(std::get<0>(a) == std::get<0>(b) && !std::get<0>(a).empty());
+    CHECK_EQ(std::get<3>(a), 1ull);   // the first boot compiles ...
+    CHECK_EQ(std::get<2>(b), 1ull);   // ... and the second finds it
+    CHECK_EQ(std::get<3>(b), 0ull);
+    const auto files = cacheFilesIn(base);
+    CHECK_EQ(files.size(), size_t(1));
+    CHECK_EQ(countSuffix(files, ".stage"), size_t(1));
+    unlink(report.c_str());
+    removeCacheDir(base);
+}
+
+TEST(two_processes_saving_one_stage_at_once_leave_a_whole_file_and_no_temporaries) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the cache did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_flat_vs");
+    CHECK(!bc.empty());
+    char base[] = "/tmp/hakios-metal-race-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    chmod(base, 0700);
+    const std::string name = stageCacheFileName(bc.data(), bc.size(), {}, 0, nullptr);
+    for (int round = 0; round < 20; round++) {
+        for (const std::string& n : cacheFilesIn(base)) remove((std::string(base) + "/" + n).c_str());
+        pid_t kids[2];
+        for (int k = 0; k < 2; k++) {
+            kids[k] = fork();
+            if (kids[k] == 0) {
+                setenv("HAKIOS_METAL_CACHE", base, 1);
+                unsetenv("HAKIOS_METAL_CACHE_SEED");
+                std::string why;
+                // (this process's own count of the directory is made at its first save: the files there at the start)
+                auto s = compileStage(bc.data(), bc.size(), &why);
+                _exit(s != nullptr && compileStats().saveFailed == 0 ? 0 : 1);
+            }
+        }
+        for (pid_t k : kids) {
+            int st = 0;
+            waitpid(k, &st, 0);
+            CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        }
+        const auto files = cacheFilesIn(base);
+        CHECK_EQ(countSuffix(files, ".tmp"), size_t(0));
+        CHECK_EQ(countSuffix(files, ".stage"), size_t(1));
+        // the survivor loads: a new process-less read through the cache
+        setenv("HAKIOS_METAL_CACHE", base, 1);
+        unsetenv("HAKIOS_METAL_CACHE_SEED");
+        CHECK(cachedStage(bc.data(), bc.size()) != nullptr);
+    }
+    unsetenv("HAKIOS_METAL_CACHE");
+    removeCacheDir(base);
+    (void)name;
+}
+
+// the temporary's name holds the pid; a symlink planted at it is not followed
+TEST(a_symlink_planted_at_the_temporary_name_is_not_followed) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the cache did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_flat_vs");
+    CHECK(!bc.empty());
+    char base[] = "/tmp/hakios-metal-link-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    chmod(base, 0700);
+    const std::string victim = std::string(base) + ".victim";
+    FILE* v = fopen(victim.c_str(), "w");
+    CHECK(v != nullptr);
+    if (v == nullptr) return;
+    fputs("untouched", v);
+    fclose(v);
+    const std::string name = stageCacheFileName(bc.data(), bc.size(), {}, 0, nullptr);
+    pid_t pid = fork();
+    if (pid == 0) {
+        // every temporary name this process (and its main thread) could use, as symlinks to the victim
+        const std::string tmp = std::string(base) + name + "." + std::to_string(getpid()) + "." +
+                                std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id())) + ".tmp";
+        if (symlink(victim.c_str(), tmp.c_str()) != 0) _exit(3);
+        setenv("HAKIOS_METAL_CACHE", base, 1);
+        unsetenv("HAKIOS_METAL_CACHE_SEED");
+        std::string why;
+        auto s = compileStage(bc.data(), bc.size(), &why);
+        // the symlink is an EEXIST: unlinked and retried once, so the save may succeed -- never through the link
+        _exit(s != nullptr ? 0 : 2);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    char got[32] = "";
+    if (FILE* f = fopen(victim.c_str(), "r")) {
+        if (fgets(got, sizeof(got), f) == nullptr) got[0] = 0;
+        fclose(f);
+    }
+    CHECK(strcmp(got, "untouched") == 0);
+    // (a planted link to a directory that cannot be entered: the open fails without following -- counted as failed)
+    removeCacheDir(base);
+    unlink(victim.c_str());
+}
+
+TEST(the_stage_cache_directory_is_bounded_and_an_unwritable_one_is_counted) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the cache did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_flat_vs");
+    CHECK(!bc.empty());
+    char base[] = "/tmp/hakios-metal-full-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    chmod(base, 0700);
+    // a directory that holds almost the whole 1 MB the limit gives: the stage is compiled, and not saved
+    const std::string filler = std::string(base) + "/filler.stage";
+    FILE* f = fopen(filler.c_str(), "wb");
+    CHECK(f != nullptr);
+    if (f == nullptr) return;
+    CHECK(ftruncate(fileno(f), 1024 * 1024 - 8) == 0);
+    fclose(f);
+    pid_t pid = fork();
+    if (pid == 0) {
+        setenv("HAKIOS_METAL_CACHE", base, 1);
+        unsetenv("HAKIOS_METAL_CACHE_SEED");
+        setenv("HAKIOS_METAL_CACHE_MAX_MB", "1", 1);
+        std::string why;
+        auto s = compileStage(bc.data(), bc.size(), &why);
+        _exit(s != nullptr && compileStats().skippedFull == 1 && compileStats().written == 0 && compileStats().saveFailed == 0 ? 0 : 1);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    const auto files = cacheFilesIn(base);
+    CHECK_EQ(files.size(), size_t(1));   // the filler alone: no stage, no partial file, no temporary
+    // an unwritable directory (root ignores the mode: only checked for another user)
+    if (geteuid() != 0) {
+        remove(filler.c_str());
+        chmod(base, 0500);
+        pid = fork();
+        if (pid == 0) {
+            setenv("HAKIOS_METAL_CACHE", base, 1);
+            unsetenv("HAKIOS_METAL_CACHE_SEED");
+            std::string why;
+            auto s = compileStage(bc.data(), bc.size(), &why);
+            _exit(s != nullptr && compileStats().saveFailed == 1 && compileStats().written == 0 ? 0 : 1);
+        }
+        waitpid(pid, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        chmod(base, 0700);
+    }
+    removeCacheDir(base);
+}
+
+// the rule that a file of another owner or one others can write is not believed stays as it was
+TEST(a_cached_stage_that_others_can_write_is_not_believed) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the cache did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_flat_vs");
+    CHECK(!bc.empty());
+    char base[] = "/tmp/hakios-metal-believe-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    chmod(base, 0700);
+    setenv("HAKIOS_METAL_CACHE", base, 1);
+    unsetenv("HAKIOS_METAL_CACHE_SEED");
+    std::string why;
+    CHECK(compileStage(bc.data(), bc.size(), &why) != nullptr);
+    const auto files = cacheFilesIn(base);
+    CHECK_EQ(files.size(), size_t(1));
+    if (files.size() == 1) {
+        const std::string p = std::string(base) + "/" + files[0];
+        CHECK(cachedStage(bc.data(), bc.size()) != nullptr);
+        chmod(p.c_str(), 0666);
+        CHECK(cachedStage(bc.data(), bc.size()) == nullptr);
+        chmod(p.c_str(), 0620);
+        CHECK(cachedStage(bc.data(), bc.size()) == nullptr);
+    }
+    unsetenv("HAKIOS_METAL_CACHE");
+    removeCacheDir(base);
+}
+
+// ---- the file write itself (stageCacheWriteFile), which every build has ----
+
+TEST(stage_cache_write_files_whole_and_the_temporary_names_the_process) {
+    char base[] = "/tmp/hakios-metal-wf-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    chmod(base, 0700);
+    const std::string path = std::string(base) + "/00112233445566778899aabbccddeeff.stage";
+    const std::string data(5000, 'x');
+    const uint64_t w0 = compileStats().written;
+    CHECK(stageCacheWriteFile(path, data));
+    CHECK_EQ(compileStats().written - w0, uint64_t(1));
+    std::string got;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        char c[8192];
+        for (size_t n; (n = fread(c, 1, sizeof(c), f)) > 0;) got.append(c, n);
+        fclose(f);
+    }
+    CHECK(got == data);
+    struct stat st;
+    CHECK(stat(path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
+    CHECK_EQ(countSuffix(cacheFilesIn(base), ".tmp"), size_t(0));
+    removeCacheDir(base);
+}
+
+TEST(stage_cache_two_processes_writing_one_path_leave_one_whole_file) {
+    char base[] = "/tmp/hakios-metal-wfrace-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    chmod(base, 0700);
+    const std::string path = std::string(base) + "/ffeeddccbbaa99887766554433221100.stage";
+    const std::string data(300000, 'y');
+    for (int round = 0; round < 40; round++) {
+        remove(path.c_str());
+        pid_t kids[2];
+        for (int k = 0; k < 2; k++) {
+            kids[k] = fork();
+            if (kids[k] == 0) {
+                for (int i = 0; i < 5; i++) {
+                    if (!stageCacheWriteFile(path, data)) _exit(1);
+                }
+                _exit(0);
+            }
+        }
+        for (pid_t k : kids) {
+            int st = 0;
+            waitpid(k, &st, 0);
+            CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        }
+        const auto files = cacheFilesIn(base);
+        CHECK_EQ(files.size(), size_t(1));
+        struct stat st;
+        CHECK(stat(path.c_str(), &st) == 0 && size_t(st.st_size) == data.size());
+    }
+    removeCacheDir(base);
+}
+
+TEST(stage_cache_a_symlink_at_the_temporary_name_is_not_followed_and_the_directory_is_bounded) {
+    char base[] = "/tmp/hakios-metal-wflink-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    chmod(base, 0700);
+    const std::string victim = std::string(base) + ".victim";
+    if (FILE* v = fopen(victim.c_str(), "w")) {
+        fputs("untouched", v);
+        fclose(v);
+    }
+    const std::string path = std::string(base) + "/aa.stage";
+    const std::string tmp = path + "." + std::to_string(getpid()) + "." +
+                            std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id())) + ".tmp";
+    CHECK(symlink(victim.c_str(), tmp.c_str()) == 0);
+    CHECK(stageCacheWriteFile(path, "stage"));   // (EEXIST: the link is removed and the file made new, never opened through)
+    char got[32] = "";
+    if (FILE* f = fopen(victim.c_str(), "r")) {
+        if (fgets(got, sizeof(got), f) == nullptr) got[0] = 0;
+        fclose(f);
+    }
+    CHECK(strcmp(got, "untouched") == 0);
+    // the bound: 1 MB, a directory holding 1 MB less 8 bytes
+    const std::string full = std::string(base) + "/full";
+    CHECK(mkdir(full.c_str(), 0700) == 0);
+    if (FILE* f = fopen((full + "/filler.stage").c_str(), "wb")) {
+        CHECK(ftruncate(fileno(f), 1024 * 1024 - 8) == 0);
+        fclose(f);
+    }
+    setenv("HAKIOS_METAL_CACHE_MAX_MB", "1", 1);
+    const uint64_t skipped0 = compileStats().skippedFull, w0 = compileStats().written;
+    CHECK(!stageCacheWriteFile(full + "/bb.stage", std::string(100, 'z')));
+    CHECK_EQ(compileStats().skippedFull - skipped0, uint64_t(1));
+    CHECK_EQ(compileStats().written - w0, uint64_t(0));
+    CHECK_EQ(cacheFilesIn(full).size(), size_t(1));
+    // (a file that fits is filed; a path in a directory that is not there is a failure, counted)
+    CHECK(stageCacheWriteFile(full + "/cc.stage", "1234"));
+    const uint64_t failed0 = compileStats().saveFailed;
+    CHECK(!stageCacheWriteFile(std::string(base) + "/nodir/dd.stage", "x"));
+    CHECK_EQ(compileStats().saveFailed - failed0, uint64_t(1));
+    unsetenv("HAKIOS_METAL_CACHE_MAX_MB");
+    removeCacheDir(full);
+    unlink(victim.c_str());
+    removeCacheDir(base);
 }

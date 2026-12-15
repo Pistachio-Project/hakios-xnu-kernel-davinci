@@ -112,6 +112,8 @@ void hakios_metal_handler_report(unsigned long long *n, unsigned long long *tota
 void hakios_metal_pool_counts(unsigned *given, unsigned *shared, unsigned *full, unsigned *big, unsigned *prefilled, unsigned *refills);
 /* the oldest stage-cache miss not yet told, into BUF (1 when there was one, 0 when none) */
 int hakios_metal_cache_note(char *buf, size_t size);
+/* stages written to the cache dir (and their bytes) and saves skipped for a full dir, since the process began */
+void hakios_metal_cache_write_stats(unsigned long long *written, unsigned long long *bytes, unsigned long long *skipped_full);
 void hakios_metal_compile_stats(unsigned long long *hits, unsigned long long *seed_hits, unsigned long long *misses,
 				unsigned long long *compile_ms, unsigned long long *load_ms, unsigned long long *no_cache,
 				unsigned long long *save_failed, unsigned long long *prefetched);

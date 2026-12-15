@@ -551,6 +551,12 @@ int hakios_metal_cache_note(char* buf, size_t size) {
     return 1;
 }
 
+void hakios_metal_cache_write_stats(unsigned long long* written, unsigned long long* bytes, unsigned long long* skippedFull) {
+    *written = compileStats().written.load();
+    *bytes = compileStats().writtenBytes.load();
+    *skippedFull = compileStats().skippedFull.load();
+}
+
 void hakios_metal_compile_stats(unsigned long long* hits, unsigned long long* seedHits, unsigned long long* misses, unsigned long long* compileMs,
                                 unsigned long long* loadMs, unsigned long long* noCache, unsigned long long* saveFailed, unsigned long long* prefetched) {
     *prefetched = compileStats().prefetched.load();

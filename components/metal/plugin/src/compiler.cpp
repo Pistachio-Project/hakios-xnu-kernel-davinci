@@ -15,6 +15,9 @@
 #include <set>
 #include <thread>
 #include <sys/stat.h>
+#include <ctime>
+#include <dirent.h>
+#include <fcntl.h>
 #if defined(__APPLE__)
 #include <pthread/qos.h>
 #endif
@@ -48,6 +51,107 @@ thread_local std::vector<LinkedFunction> tLinked;   // LinkedScope's
 
 LinkedScope::LinkedScope(std::vector<LinkedFunction> functions) : saved_(std::move(tLinked)) { tLinked = std::move(functions); }
 LinkedScope::~LinkedScope() { tLinked = std::move(saved_); }
+
+// Files DATA at PATH for the writable stage cache: through a temporary of this process's and thread's own, made new
+// (O_EXCL, no symlink followed) and renamed whole into place, within a bound on the directory's bytes. False when it
+// was not filed (counted in compileStats: a failure, or a directory full). Built with or without the compiler.
+bool stageCacheWriteFile(const std::string& path, const std::string& data) {
+    CompileStats& stats = compileStats();
+    // (a name of this process's and this thread's own: two threads, and backboardd and SpringBoard of one uid in one
+    // directory, may compile the same stage at once, and each renames whole files)
+    const std::string tmp = path + "." + std::to_string(getpid()) + "." +
+                            std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id())) + ".tmp";
+    // (a write that fails is counted, and the first few said with errno: a cache that is never written looks like
+    // stages compiled again at every boot)
+    auto failed = [&](const char* what) {
+        static std::atomic<unsigned> told{0};
+        stats.saveFailed++;
+        if (told++ < 5) fprintf(stderr, "HakiosMetal: stage cache: %s %s failed: %s\n", what, path.c_str(), strerror(errno));
+    };
+    // the directory's size, once: the files left by earlier boots and processes, and the stale temporaries of killed ones
+    static std::atomic<uint64_t> dirBytes{0};
+    static std::mutex sizedLock;
+    static std::string sizedDir;
+    const size_t slash = path.rfind('/');
+    const std::string dir = slash == std::string::npos ? "." : path.substr(0, slash);
+    {
+        std::lock_guard<std::mutex> lock(sizedLock);
+        if (dir != sizedDir) {
+            sizedDir = dir;
+            uint64_t total = 0;
+            if (DIR* d = opendir(dir.c_str())) {
+                const time_t now = time(nullptr);
+                while (dirent* e = readdir(d)) {
+                    const std::string n = e->d_name;
+                    const bool stage = n.size() > 6 && n.compare(n.size() - 6, 6, ".stage") == 0;
+                    const bool temp = n.size() > 4 && n.compare(n.size() - 4, 4, ".tmp") == 0;
+                    if (!stage && !temp) continue;
+                    struct stat st;
+                    if (lstat((dir + "/" + n).c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+                    if (temp) {
+                        if (st.st_uid == geteuid() && now - st.st_mtime > 60) unlink((dir + "/" + n).c_str());
+                    } else {
+                        total += uint64_t(st.st_size);
+                    }
+                }
+                closedir(d);
+            }
+            dirBytes = total;
+        }
+    }
+    uint64_t limit = 96;
+    if (const char* mb = getenv("HAKIOS_METAL_CACHE_MAX_MB")) {
+        char* end = nullptr;
+        const unsigned long long v = strtoull(mb, &end, 10);
+        if (end != mb) limit = v;
+    }
+    // (a reservation, so that threads saving at once do not each see room for what together does not fit)
+    const uint64_t size = data.size();
+    if (dirBytes.fetch_add(size) + size > limit * 1024 * 1024) {
+        dirBytes.fetch_sub(size);
+        static std::atomic<bool> told{false};
+        stats.skippedFull++;
+        if (!told.exchange(true)) fprintf(stderr, "HakiosMetal: stage cache: %s is full (%llu MB): stages are not saved\n", path.c_str(), (unsigned long long)limit);
+        return false;
+    }
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0 && errno == EEXIST) {
+        unlink(tmp.c_str());
+        fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    }
+    if (fd < 0) {
+        dirBytes.fetch_sub(size);
+        failed("open of");
+        return false;
+    }
+    bool written = true;
+    for (size_t at = 0; at < data.size();) {
+        const ssize_t n = write(fd, data.data() + at, data.size() - at);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            written = false;
+            break;
+        }
+        at += size_t(n);
+    }
+    const bool closed = close(fd) == 0;
+    if (!written || !closed) {
+        dirBytes.fetch_sub(size);
+        failed("write of");
+        unlink(tmp.c_str());
+        return false;
+    } else if (rename(tmp.c_str(), path.c_str()) != 0) {
+        dirBytes.fetch_sub(size);
+        failed("rename to");
+        unlink(tmp.c_str());
+        return false;
+    }
+    {
+        stats.written++;
+        stats.writtenBytes += size;
+    }
+    return true;
+}
 
 #ifndef HAKIOS_METAL_MESA
 
@@ -1625,26 +1729,7 @@ void stageCacheSave(const std::string& path, const CompiledStage& s) {
     w.u32(s.writesMemory ? 1 : 0);
     w.str(s.name);
     w.str(s.listing);
-    // (a name of this thread's own: two threads may compile the same stage at once, and each renames whole files)
-    const std::string tmp = path + "." + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id())) + ".tmp";
-    // (a write that fails is counted, and the first few said with errno: a cache that is never written looks like
-    // stages compiled again at every boot)
-    auto failed = [&](const char* what) {
-        static std::atomic<unsigned> told{0};
-        compileStats().saveFailed++;
-        if (told++ < 5) fprintf(stderr, "HakiosMetal: stage cache: %s %s failed: %s\n", what, path.c_str(), strerror(errno));
-    };
-    FILE* f = fopen(tmp.c_str(), "wb");
-    if (f == nullptr) return failed("open of");
-    const bool written = fwrite(w.out.data(), 1, w.out.size(), f) == w.out.size();
-    const bool closed = fclose(f) == 0;
-    if (!written || !closed) {
-        failed("write of");
-        remove(tmp.c_str());
-    } else if (rename(tmp.c_str(), path.c_str()) != 0) {
-        failed("rename to");
-        remove(tmp.c_str());
-    }
+    stageCacheWriteFile(path, w.out);
 }
 
 // whether a stage read back holds to what compileStage's own fills refuse past (fillKernel, fillStage) and to what
