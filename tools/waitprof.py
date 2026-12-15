@@ -11,10 +11,12 @@ the "wpw" lines grouped by thread and by where the wait was made, the addresses 
   --kernel  the unstripped kernel of the run (kernel addresses; llvm-nm must be on the PATH)
   --min/--max  only waits of this many ms (default 100 .. 3000: longer ones are threads with nothing to do)
 
-A wpw line: wpw END TID 'NAME' MS B|R PROCESS pPRIORITY eEC tTRAP [mMSGID wWORD] hHINT evEVENT [toTIMEOUT] [rRCV utUTMO]
+A wpw line: wpw END TID 'NAME' MS B|R|O PROCESS pPRIORITY eEC tTRAP [mMSGID wWORD] hHINT evEVENT [toTIMEOUT] [rRCV utUTMO]
 u:PC,LR,FRAMES [cCONT] [k:KERNEL FRAMES] [dPID PEER HOW SVC]; an R line has sSTATE bBUCKET rqCPU bdCPU lpCPU
 (run queue's, bound and last processor) iaMASK ioMASK (processors idle throughout / at some time) recMASK pcPC xX16; "wps" lines are a thread's run% and runnable% of
 a period, "wpc" the slides.
+Kind O is a wait still going on when the line was written (waitprof_open s into it, MS so far, END = then): a hang is such a wait;
+use --max 100000 to see it.
 """
 import argparse
 import bisect
@@ -178,7 +180,7 @@ BORING = ("mach_msg", "__psynch", "_pthread_cond", "__ulock", "_dispatch_", "__C
 
 
 def parse(line):
-    m = re.match(r"wpw (\d+)\.(\d+) (\d+) '([^']*)' (\d+) ([BR])(.*)", line)
+    m = re.match(r"wpw (\d+)\.(\d+) (\d+) '([^']*)' (\d+) ([BRO])(.*)", line)
     if not m:
         return None
     w = {"end": int(m.group(1)) + int(m.group(2)) / 1000.0, "tid": int(m.group(3)), "name": m.group(4), "ms": int(m.group(5)),
