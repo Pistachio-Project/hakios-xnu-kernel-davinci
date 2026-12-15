@@ -2292,8 +2292,11 @@ inline constexpr uint32_t REG_A6XX_RB_BLIT_INFO = 0x88e3;                       
 inline constexpr uint32_t A6XX_RB_BLIT_INFO_TYPE__MASK = 0x00000003;                         // a6xx.xml.h:6381
 inline constexpr uint32_t A6XX_RB_BLIT_INFO_TYPE__SHIFT = 0;                                 // a6xx.xml.h:6382
 inline constexpr uint32_t A6XX_RB_BLIT_INFO_SAMPLE_0 = 0x00000004;                           // a6xx.xml.h:6387  integer formats: turnip sets it (no averaging)
-constexpr uint32_t rbBlitDstInfo(a6xx_format fmt, a6xx_tile_mode tile, a3xx_color_swap swap) {
-    return field(tile, A6XX_RB_BLIT_DST_INFO_TILE_MODE__SHIFT, A6XX_RB_BLIT_DST_INFO_TILE_MODE__MASK) |
+inline constexpr uint32_t A6XX_RB_BLIT_DST_INFO_SAMPLES__MASK = 0x00000018;                // a6xx.xml (Mesa's): the destination's sample count, 1 for a resolve's target
+inline constexpr uint32_t A6XX_RB_BLIT_DST_INFO_SAMPLES__SHIFT = 3;
+constexpr uint32_t rbBlitDstInfo(a6xx_format fmt, a6xx_tile_mode tile, a3xx_color_swap swap, a3xx_msaa_samples samples = MSAA_ONE) {
+    return field(samples, A6XX_RB_BLIT_DST_INFO_SAMPLES__SHIFT, A6XX_RB_BLIT_DST_INFO_SAMPLES__MASK) |
+           field(tile, A6XX_RB_BLIT_DST_INFO_TILE_MODE__SHIFT, A6XX_RB_BLIT_DST_INFO_TILE_MODE__MASK) |
            field(swap, A6XX_RB_BLIT_DST_INFO_COLOR_SWAP__SHIFT, A6XX_RB_BLIT_DST_INFO_COLOR_SWAP__MASK) |
            field(fmt, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__SHIFT, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__MASK);
 }

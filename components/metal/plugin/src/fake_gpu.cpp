@@ -1328,8 +1328,10 @@ bool FakeGpu::eventBlit() {
         // four components: a partial mask is not what this driver writes)
         const uint32_t cbpp = bytesPerPixel(fieldOf(reg(REG_A6XX_RB_BLIT_DST_INFO), A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__MASK, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__SHIFT));
         const uint32_t cbase = reg(REG_A6XX_RB_BLIT_BASE_GMEM), stl = reg(REG_A6XX_RB_BLIT_SCISSOR_TL), sbr = reg(REG_A6XX_RB_BLIT_SCISSOR_BR);
-        if (cbpp == 0 || cbpp > 16 || fieldOf(info, A6XX_RB_BLIT_INFO_CLEAR_MASK__MASK, A6XX_RB_BLIT_INFO_CLEAR_MASK__SHIFT) != 0xf ||
-            uint64_t(cbase) + uint64_t(binW) * binH * cbpp > gmem_.size()) {
+        // (a multisample bin: every sample of a pixel takes the colour, the samples side by side in its bytes)
+        const uint32_t cs = 1u << fieldOf(reg(REG_A6XX_RB_BLIT_GMEM_MSAA_CNTL), A6XX_RB_BLIT_GMEM_MSAA_CNTL_SAMPLES__MASK, A6XX_RB_BLIT_GMEM_MSAA_CNTL_SAMPLES__SHIFT);
+        if (cbpp == 0 || cbpp > 16 || cs > 4 || fieldOf(info, A6XX_RB_BLIT_INFO_CLEAR_MASK__MASK, A6XX_RB_BLIT_INFO_CLEAR_MASK__SHIFT) != 0xf ||
+            uint64_t(cbase) + uint64_t(binW) * binH * cbpp * cs > gmem_.size()) {
             fault(text("a GMEM clear of %llu-byte pixels at %#llx: a known format, mask 0xf, inside GMEM", cbpp, cbase));
             return false;
         }
@@ -1338,7 +1340,9 @@ bool FakeGpu::eventBlit() {
         const uint32_t x1 = std::max(win[0], stl & 0x3fff), y1 = std::max(win[1], stl >> 16 & 0x3fff);
         const uint32_t x2 = std::min(win[2], sbr & 0x3fff), y2 = std::min(win[3], sbr >> 16 & 0x3fff);
         for (uint32_t y = y1; x1 <= x2 && y <= y2; y++) {
-            for (uint32_t x = x1; x <= x2; x++) memcpy(gmem_.data() + cbase + (uint64_t(y - win[1]) * binW + (x - win[0])) * cbpp, words, cbpp);
+            for (uint32_t x = x1; x <= x2; x++) {
+                for (uint32_t k = 0; k < cs; k++) memcpy(gmem_.data() + cbase + ((uint64_t(y - win[1]) * binW + (x - win[0])) * cs + k) * cbpp, words, cbpp);
+            }
         }
         stats_.tileClears++;
         return true;
@@ -1354,9 +1358,21 @@ bool FakeGpu::eventBlit() {
     const bool ubwc = dtile == TILE6_3 && (dstInfo & A6XX_RB_BLIT_DST_INFO_FLAGS) != 0 &&
                       fieldOf(dstInfo, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__MASK, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__SHIFT) == FMT6_8_8_8_8_UNORM &&
                       fieldOf(dstInfo, A6XX_RB_BLIT_DST_INFO_COLOR_SWAP__MASK, A6XX_RB_BLIT_DST_INFO_COLOR_SWAP__SHIFT) == WZYX;
-    if (bpp == 0 || (dtile != TILE6_LINEAR && !ubwc) || (dtile == TILE6_LINEAR && (dstInfo & A6XX_RB_BLIT_DST_INFO_FLAGS) != 0) ||
-        reg(REG_A6XX_RB_BLIT_GMEM_MSAA_CNTL) != 0) {
-        fault(text("RB_BLIT_DST_INFO %#llx: a linear, single-sampled destination of a known format, or an RGBA8 UBWC one (TILE6_3, FLAGS, WZYX)", dstInfo));
+    // The bin's samples (RB_BLIT_GMEM_MSAA_CNTL) and the destination's (RB_BLIT_DST_INFO): equal for a load or a store of the samples
+    // themselves, into a destination as wide as its pixels' samples side by side; a store into one sample is a resolve, which the
+    // RB does only for 8-bit unorm channels (averaged) or taking sample 0 (the "integer" bit) -- turnip's blit_can_resolve
+    const uint32_t gs = 1u << fieldOf(reg(REG_A6XX_RB_BLIT_GMEM_MSAA_CNTL), A6XX_RB_BLIT_GMEM_MSAA_CNTL_SAMPLES__MASK, A6XX_RB_BLIT_GMEM_MSAA_CNTL_SAMPLES__SHIFT);
+    const uint32_t ds = 1u << fieldOf(dstInfo, A6XX_RB_BLIT_DST_INFO_SAMPLES__MASK, A6XX_RB_BLIT_DST_INFO_SAMPLES__SHIFT);
+    const bool sample0 = (info & A6XX_RB_BLIT_INFO_SAMPLE_0) != 0;
+    const bool resolve = type == BLIT_EVENT_STORE && gs > 1 && ds == 1;
+    if (bpp == 0 || (dtile != TILE6_LINEAR && !ubwc) || (dtile == TILE6_LINEAR && (dstInfo & A6XX_RB_BLIT_DST_INFO_FLAGS) != 0) || gs > 4 || ds > 4 ||
+        (gs != ds && !resolve) || (gs > 1 && ubwc)) {
+        fault(text("RB_BLIT_DST_INFO %#llx: a linear destination of a known format of as many samples as the bin's, a one-sample one to resolve into, "
+                   "or a one-sample RGBA8 UBWC one (TILE6_3, FLAGS, WZYX)", dstInfo));
+        return false;
+    }
+    if (resolve && !sample0 && fieldOf(dstInfo, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__MASK, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__SHIFT) != FMT6_8_8_8_8_UNORM) {
+        fault("an event blit resolve that averages a format other than 8-bit unorm channels: the RB cannot (blit_can_resolve)");
         return false;
     }
     Ubwc* image = nullptr;
@@ -1371,24 +1387,36 @@ bool FakeGpu::eventBlit() {
     const uint32_t x1 = std::max(win[0], stl & 0x3fff), y1 = std::max(win[1], stl >> 16 & 0x3fff);
     const uint32_t x2 = std::min(win[2], sbr & 0x3fff), y2 = std::min(win[3], sbr >> 16 & 0x3fff);
     if (x1 > x2 || y1 > y2) return true;
-    const uint64_t rowBytes = uint64_t(x2 - x1 + 1) * bpp;
+    const uint32_t mpp = resolve ? bpp : bpp * gs;   // (a pixel's bytes in memory, and in GMEM bpp * gs)
+    const uint64_t rowBytes = uint64_t(x2 - x1 + 1) * mpp;
     const bool swapBR = bpp == 4 && fieldOf(dstInfo, A6XX_RB_BLIT_DST_INFO_COLOR_SWAP__MASK, A6XX_RB_BLIT_DST_INFO_COLOR_SWAP__SHIFT) == WXYZ &&
                         fieldOf(dstInfo, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__MASK, A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__SHIFT) == FMT6_8_8_8_8_UNORM;
-    if (uint64_t(gbase) + uint64_t(binW) * binH * bpp > gmem_.size() || pitch < rowBytes) {
+    if (uint64_t(gbase) + uint64_t(binW) * binH * bpp * gs > gmem_.size() || pitch < rowBytes) {
         fault("an event blit past GMEM's end, or a destination pitch shorter than its rows");
         return false;
     }
     for (uint32_t y = y1; y <= y2; y++) {
-        uint8_t* m = at(dst + uint64_t(y) * pitch + uint64_t(x1) * bpp, rowBytes);
+        uint8_t* m = at(dst + uint64_t(y) * pitch + uint64_t(x1) * mpp, rowBytes);
         if (m == nullptr) {
             fault(text("an event blit's row %llu at %#llx: outside every buffer", y, dst + uint64_t(y) * pitch));
             return false;
         }
-        uint8_t* g = gmem_.data() + gbase + (uint64_t(y - win[1]) * binW + (x1 - win[0])) * bpp;
+        uint8_t* g = gmem_.data() + gbase + (uint64_t(y - win[1]) * binW + (x1 - win[0])) * bpp * gs;
         // (GMEM holds the components in the RB's order, RGBA: a BGRA target's swap is undone by the load and redone by
         // the store -- what a Clear in the tile, packed RGBA, needs to come out as the 2D engine's fill does)
         uint8_t* to = type == BLIT_EVENT_LOAD ? g : m;
-        memcpy(to, type == BLIT_EVENT_LOAD ? m : g, rowBytes);
+        if (resolve) {
+            // (a pixel's samples side by side in the bin: averaged by channel, or the first taken)
+            for (uint32_t px = 0; px <= x2 - x1; px++) {
+                for (uint32_t c = 0; c < bpp; c++) {
+                    uint32_t sum = 0;
+                    for (uint32_t k = 0; k < gs; k++) sum += g[(uint64_t(px) * gs + k) * bpp + c];
+                    m[uint64_t(px) * bpp + c] = uint8_t(sample0 ? g[uint64_t(px) * gs * bpp + c] : sum / gs);
+                }
+            }
+        } else {
+            memcpy(to, type == BLIT_EVENT_LOAD ? m : g, rowBytes);
+        }
         for (uint64_t o = 0; swapBR && o < rowBytes; o += 4) std::swap(to[o], to[o + 2]);
         // (a UBWC image's row decompressed into the bin -- zeros where nothing wrote the image -- or the bin's
         // compressed into it)
@@ -1400,6 +1428,7 @@ bool FakeGpu::eventBlit() {
         if (image != nullptr) stats_.ubwcLoads++;
     } else {
         stats_.tileStores++;
+        if (resolve) stats_.tileResolves++;
         stats_.storedPixels += uint64_t(x2 - x1 + 1) * (y2 - y1 + 1);
         if (image != nullptr) {
             image->written = true;

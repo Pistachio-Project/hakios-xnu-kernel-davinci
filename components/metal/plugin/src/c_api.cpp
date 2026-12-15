@@ -1411,6 +1411,29 @@ int hakios_metal_cb_blit(hakios_metal_cb* cb, hakios_metal_texture* from, unsign
     return 0;
 }
 
+int hakios_metal_cb_resolve(hakios_metal_cb* cb, hakios_metal_texture* from, hakios_metal_texture* to, unsigned toLevel) {
+    syncAll(cb);
+    if (!cb->cb->resolve(*from->texture, *to->texture, toLevel)) {
+        failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
+        return -1;
+    }
+    cb->cb->keepAlive(from->texture);
+    cb->cb->keepAlive(to->texture);
+    return 0;
+}
+
+void hakios_metal_cb_set_msaa(hakios_metal_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemMsaa(on != 0); });
+    cb->cb->setGmemMsaa(on != 0);
+}
+
+void hakios_metal_cb_msaa_counts(hakios_metal_cb* cb, unsigned* passes, unsigned* tile_resolves, unsigned* resolve_blits) {
+    syncOne(cb);
+    if (passes) *passes = cb->cb->counts().msaaPasses;
+    if (tile_resolves) *tile_resolves = cb->cb->counts().tileResolves;
+    if (resolve_blits) *resolve_blits = cb->cb->counts().resolveBlits;
+}
+
 int hakios_metal_cb_blit_rotated(hakios_metal_cb* cb, hakios_metal_texture* from, hakios_metal_texture* to, unsigned rotation) {
     syncAll(cb);
     render::Options o;
