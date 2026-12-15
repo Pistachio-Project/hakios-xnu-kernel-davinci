@@ -1980,7 +1980,8 @@ static mach_port_t ws_main;            /* the process's main thread: its outer f
  * had, the path the samples share (every address in half of them or more, from the outermost in: DEPTH:ADDRESS:COUNT)
  * and the addresses most often below it and the innermost frames -- where the time goes, as a call tree's hot path.
  */
-#define WS_TURN_MS 30
+#define WS_TURN_MS 30                           /* the default of boot-arg waitstack_ms=N */
+static unsigned ws_turn_ms = WS_TURN_MS;
 #define WS_TURN_SLOTS 2048
 static bool ws_turn_on;                         /* waitstack=sb */
 static uintptr_t ws_main_lo, ws_main_hi;        /* the main thread's stack */
@@ -1998,7 +1999,7 @@ static uint64_t ws_turn_from;
 static uint64_t ws_turn_cpu[2], ws_turn_at[2];
 /* waitstack=sbfull: every sample's whole stack of a long turn kept as well, and said after the aggregates
  * ("hakios: sbstack TURN SAMPLE PART: innermost first ..."), for a call tree to be made of it on the host */
-#define WS_FULL_SAMPLES 96
+#define WS_FULL_SAMPLES 256
 #define WS_FULL_DEPTH 160
 static bool ws_full_on;
 static uintptr_t ws_full[WS_FULL_SAMPLES][WS_FULL_DEPTH];
@@ -2323,7 +2324,8 @@ ws_sampler(void *unused)
 				 */
 				running = ws_threads[slot].changed == ticks;
 				if (threads[t] == ws_main && ws_turn_on) {
-					active = ws_threads[slot].changed != 0 && ticks - ws_threads[slot].changed <= 25;
+					/* (and through the whole of a turn the run loop is in: a block longer than 25 ticks inside it is sampled too) */
+					active = ws_threads[slot].changed != 0 && (ticks - ws_threads[slot].changed <= 25 || ws_turn_woke != 0);
 				} else {
 					active = ws_threads[slot].changed != 0 &&
 					    (running || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - ws_threads[slot].changed_ns <= WS_WAIT_NS);
@@ -2367,7 +2369,7 @@ ws_sampler(void *unused)
 						const uint64_t woke = ws_turn_woke, now = mach_absolute_time();
 
 						if (tb.denom == 0) mach_timebase_info(&tb);
-						bool long_turn = woke != 0 && (now - woke) * tb.numer / tb.denom > WS_TURN_MS * 1000000ull;
+						bool long_turn = woke != 0 && (now - woke) * tb.numer / tb.denom > ws_turn_ms * 1000000ull;
 
 						if (long_turn && ws_turn_of != ws_turns + 1 && ws_turn_samples != 0) {
 							/*
@@ -3557,6 +3559,13 @@ hakios_init(void)
 			ws_main_hi = (uintptr_t)pthread_get_stackaddr_np(me);
 			ws_main_lo = ws_main_hi - pthread_get_stacksize_np(me);
 			ws_turn_on = true;
+			{
+				const char *ms = strstr(arguments, "waitstack_ms=");
+
+				if (ms != NULL && (ms == arguments || ms[-1] == ' ') && strtoul(ms + strlen("waitstack_ms="), NULL, 10) != 0) {
+					ws_turn_ms = (unsigned)strtoul(ms + strlen("waitstack_ms="), NULL, 10);
+				}
+			}
 			ws_full_on = strstr(arguments, "waitstack=sbfull") != NULL || strstr(arguments, "waitstack=appfull") != NULL;
 			CFRunLoopAddObserver(CFRunLoopGetMain(), CFRunLoopObserverCreate(NULL, kCFRunLoopAfterWaiting, true, LONG_MIN,
 			    ws_turn_observer, NULL), kCFRunLoopCommonModes);
