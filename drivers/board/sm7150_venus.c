@@ -51,7 +51,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_putc(char c);
 extern kern_return_t thread_terminate(thread_t);
 extern int hakios_rpmh_bcm_votes(const char *const *names, unsigned n, uint32_t vote);       /* sm7150_rpmh.c */
-extern int hakios_rpmh_crypto_vote(uint32_t vote);
+extern int hakios_rpmh_crypto_vote_video(uint32_t vote);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
 extern uint64_t kvtophys(vm_offset_t va);
@@ -246,7 +246,7 @@ vote(bool crypto, uint32_t value)
 		if (tries != 0) {
 			sleep_ms(50);
 		}
-		error = crypto ? hakios_rpmh_crypto_vote(value) : hakios_rpmh_bcm_votes(bcms, 2, value);
+		error = crypto ? hakios_rpmh_crypto_vote_video(value) : hakios_rpmh_bcm_votes(bcms, 2, value);
 	}
 	if (error != 0) {
 		say("venus: %s vote %u: errno %d\n", crypto ? "crypto engine path" : "MM2/MM3", value, error);

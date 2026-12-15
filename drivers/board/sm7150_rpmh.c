@@ -29,6 +29,7 @@ int hakios_rpmh_vreg_off(const char *res);
 int hakios_rpmh_rfclk_enable(const char *res);
 int hakios_rpmh_ddr_vote(uint32_t vote, bool send);
 int hakios_rpmh_crypto_vote(uint32_t vote);
+int hakios_rpmh_crypto_vote_video(uint32_t vote);
 int hakios_rpmh_arc_votes(const char *const *res, const uint32_t *level, unsigned n);
 
 /* Live downstream DT has two positional reg entries, no reg-names. */
@@ -361,6 +362,33 @@ rh_davinci(void)
 }
 
 /*
+ * Boot-arg rpmh_all=1 (default 0): on davinci every vote (adsp, adreno, mpss, LDO/rfclk, the ARC votes' skip) takes the
+ * hm-venus2 path. Without it only the video driver's votes (rh_transmit) do; the others behave as before hm-venus2 (rh_send,
+ * which on davinci answers EBUSY once adsp.c's rails_locked() left TCS0's wait mask set), so an A/B can tell them apart.
+ */
+static bool
+rh_all(void)
+{
+	static int all = -1;
+	uint32_t v = 0;
+
+	if (all < 0) {
+		all = PE_parse_boot_argn("rpmh_all", &v, sizeof(v)) && v == 1;
+		printf("rpmh: rpmh_all=%d\n", all);
+	}
+	return all;
+}
+
+static int rh_transmit(const uint32_t *, const uint32_t *, unsigned, const char *);
+
+/* rh_transmit() for the callers that are not the video driver's: rh_send() unless rpmh_all=1. */
+static int
+rh_legacy(const uint32_t *addresses, const uint32_t *values, unsigned n, const char *what)
+{
+	return rh_all() ? rh_transmit(addresses, values, n, what) : rh_send(addresses, values, n, what);
+}
+
+/*
  * On davinci the BCM votes go through the slot set the memory's own vote (ddr.c) uses: rpmh.h's send under the SoC's lock
  * (hakios_rpmh_lock), which forces the slot set's control, enable and wait registers as it needs them. rh_send() above wants
  * TCS0 and TCS1 pristine and refuses ("no empty idle ACTIVE TCS", EBUSY): adsp.c's rails_locked() leaves TCS0's wait mask
@@ -400,7 +428,7 @@ rh_send_shared(const uint32_t *addresses, const uint32_t *values, unsigned n, co
 {
 	int error;
 
-	if (!rh_davinci()) {
+	if (!rh_davinci() || !rh_all()) {
 		return rh_send(addresses, values, n, what);
 	}
 	hakios_rpmh_lock();
@@ -562,7 +590,7 @@ hakios_rpmh_arc_votes(const char *const *res, const uint32_t *level, unsigned n)
 	 * run to 2026-12-15), and the levels go out raw (384) where rpmhpd sends the level's place in cmd-db's list (adsp.c's
 	 * rail_position()). Now that rh_transmit() leaves TCS0 clean they would go through; an ARC vote is not for a side effect.
 	 */
-	if (rh_davinci()) {
+	if (rh_davinci() && rh_all()) {
 		printf("rpmh: rail votes (%s %u, ...): not sent on davinci\n", res[0], level[0]);
 		return ENOTSUP;
 	}
@@ -640,7 +668,7 @@ hakios_rpmh_ddr_vote(uint32_t vote, bool send)
 	if (!error && send) {
 		const uint32_t addresses[3] = {mc0, sh0, acv};
 		const uint32_t values[3] = {BCM_VOTE(vote, vote), BCM_VOTE(vote, vote), BCM_VOTE(0, BCM_ACV_APPS)};
-		error = rh_transmit(addresses, values, 3, "DDR bandwidth");
+		error = rh_legacy(addresses, values, 3, "DDR bandwidth");
 	}
 out:
 	printf("rpmh: DDR bandwidth %s %u on MC0 %#x, SH0 %#x, ACV %#x: %s (errno %d)\n",
@@ -656,8 +684,8 @@ out:
  * SH0, MC0 and ACV, which hakios_rpmh_ddr_vote() votes. Without it, our PAS_MEM_SETUP came back
  * -3145798 while the same call works for Linux.
  */
-int
-hakios_rpmh_crypto_vote(uint32_t vote)
+static int
+crypto_vote(uint32_t vote, bool video)
 {
 	uint32_t ce0 = 0, sn11 = 0, sn0 = 0;
 	int error;
@@ -686,13 +714,28 @@ hakios_rpmh_crypto_vote(uint32_t vote)
 	if (!error) {
 		const uint32_t addresses[3] = {ce0, sn11, sn0};
 		const uint32_t values[3] = {BCM_VOTE(vote, vote), BCM_VOTE(vote, vote), BCM_VOTE(vote, vote)};
-		error = rh_transmit(addresses, values, 3, "crypto bandwidth");
+		error = video ? rh_transmit(addresses, values, 3, "crypto bandwidth") :
+		    rh_legacy(addresses, values, 3, "crypto bandwidth");
 	}
 out:
 	printf("rpmh: crypto bandwidth vote %u on CE0 %#x, SN11 %#x, SN0 %#x: %s (errno %d)\n", vote, ce0, sn11, sn0,
 	    error ? "FAILED" : "ok", error);
 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
 	return error;
+}
+
+/* adsp, adreno and mpss: as before hm-venus2 unless rpmh_all=1. */
+int
+hakios_rpmh_crypto_vote(uint32_t vote)
+{
+	return crypto_vote(vote, false);
+}
+
+/* The video driver's: the working path on davinci. */
+int
+hakios_rpmh_crypto_vote_video(uint32_t vote)
+{
+	return crypto_vote(vote, true);
 }
 
 /*
@@ -794,7 +837,7 @@ rail_release(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	}
 	if (!error) {
 		values[0] = values[1] = values[2] = BCM_VOTE(0, 0);
-		error = rh_transmit(addresses, values, 3, "crypto path released");
+		error = rh_legacy(addresses, values, 3, "crypto path released");
 	}
 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
 	printf("rpmh: rail_release: the crypto engine's path given back: %d\n", error);
@@ -832,7 +875,7 @@ bcm_zero(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 				error = rh_lookup(name, RH_BCM, &address);
 			}
 			if (!error) {
-				error = rh_transmit(&address, &value, 1, "bcm_zero");
+				error = rh_legacy(&address, &value, 1, "bcm_zero");
 			}
 			__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
 			printf("rpmh: bcm_zero: %s (%#x) to nothing: %d\n", name, address, error);
