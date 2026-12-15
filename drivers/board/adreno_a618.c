@@ -2299,6 +2299,8 @@ static struct block gpu = { "gpu", 0x05000000, 0x40000 };
 #define CP_HW_FAULT             GPU_WORD(0x0821)
 #define CP_INTERRUPT_STATUS     GPU_WORD(0x0823)
 #define CP_PROTECT_STATUS       GPU_WORD(0x0824)
+#define CP_PROTECT_CNTL         GPU_WORD(0x084f)
+#define CP_PROTECT_REG(n)       GPU_WORD(0x0850 + (n))
 #define CP_SQE_INSTR_BASE       GPU_WORD(0x0830)
 #define CP_ROQ_THRESHOLDS_1     GPU_WORD(0x08c1)
 #define CP_ROQ_THRESHOLDS_2     GPU_WORD(0x08c2)
@@ -2713,6 +2715,49 @@ llc_scids(void)
 /* ---- step 20: the 3D core's registers, its command processor started, its first command ------------------- */
 
 /*
+ * Boot-arg adreno_protect=1 (default 0, off: no behaviour change): the command processor's register protection. Without it
+ * a command buffer can write any GPU register through the ring; with it the registers below fault a write (and the ones
+ * marked no access also a read) done by the command stream, CP_PROTECT_STATUS and CP_HW_FAULT say which. Written once by
+ * step_core_start before the ring is started. A wrong span faults a legitimate command buffer, so it needs a device A/B
+ * with several submissions before it can be default.
+ * The list is the A6xx generation 1 one (A618/A630/A640): KGSL's a630_protected_regs (drivers/gpu/msm/adreno_a6xx.c, Code
+ * Aurora, GPL-2.0), the same list as Linux's a630_protect in drivers/gpu/drm/msm/adreno/a6xx_catalog.c (GPL-2.0, Rob
+ * Clark and others), not the A660's 48-slot one. Spans are in words; CNTL is on (bit 0), fault on violation (bit 1) and the
+ * last span to run to the end of the register space (bit 3: the hardware ignores the last slot's length). Entry: start,
+ * last word, 1 = no access (0 = read only).
+ */
+static TUNABLE(uint32_t, adreno_protect, "adreno_protect", 0);
+static const struct { uint32_t start, end, noaccess; } a618_protect[] = {
+	{ 0x00000, 0x004ff, 0 }, { 0x00501, 0x00506, 0 }, { 0x0050b, 0x007ff, 0 }, { 0x0050e, 0x0050e, 1 },
+	{ 0x00510, 0x00510, 1 }, { 0x00534, 0x00534, 1 }, { 0x00800, 0x00882, 1 }, { 0x008a0, 0x008a8, 1 },
+	{ 0x008ab, 0x008cf, 1 }, { 0x008d0, 0x0098c, 0 }, { 0x00900, 0x0094d, 1 }, { 0x0098d, 0x00bff, 1 },
+	{ 0x00e00, 0x00e01, 1 }, { 0x00e03, 0x00e0f, 1 }, { 0x03c00, 0x03cc3, 1 }, { 0x03cc4, 0x05cc3, 0 },
+	{ 0x08630, 0x087ff, 1 }, { 0x08e00, 0x08e00, 1 }, { 0x08e08, 0x08e08, 1 }, { 0x08e50, 0x08e6f, 1 },
+	{ 0x09624, 0x097ff, 1 }, { 0x09e70, 0x09e71, 1 }, { 0x09e78, 0x09fff, 1 }, { 0x0a630, 0x0a7ff, 1 },
+	{ 0x0ae02, 0x0ae02, 1 }, { 0x0ae50, 0x0b17f, 1 }, { 0x0b604, 0x0b604, 1 }, { 0x0be02, 0x0be03, 1 },
+	{ 0x0be20, 0x0d5ff, 1 }, { 0x0f000, 0x0fbff, 1 }, { 0x0fc00, 0x11bff, 0 }, { 0x11c00, 0x11c00, 1 },
+};
+#define A618_PROTECT_SLOTS 32
+_Static_assert(sizeof(a618_protect) / sizeof(a618_protect[0]) == A618_PROTECT_SLOTS, "CP_PROTECT has 32 slots here");
+
+static void
+core_protect(void)
+{
+	if (adreno_protect == 0) {
+		return;
+	}
+	/* (slots 0x0850 + n: the span's first word in bits 0-17, its length less one in 18-30, bit 31 no access) */
+	put(&gpu, "cp_protect_cntl", CP_PROTECT_CNTL, 1u << 0 | 1u << 1 | 1u << 3);
+	for (unsigned int i = 0; i < A618_PROTECT_SLOTS; i++) {
+		uint32_t len = a618_protect[i].end - a618_protect[i].start;
+		put(&gpu, "cp_protect", CP_PROTECT_REG(i), (a618_protect[i].start & 0x3ffff) | (len & 0x1fff) << 18 |
+		    a618_protect[i].noaccess << 31);
+	}
+	hakios_say("adreno: %u: cp protect on (adreno_protect=1): %u spans written, the last runs to the end of the registers\n",
+	    step, A618_PROTECT_SLOTS);
+}
+
+/*
  * HARDWARE CLOCK GATING (boot-arg gpu_hwcg=1; default 0: as before, the blocks' clocks are left as the reset leaves them).
  * linux/kgsl a6xx_hwcg_set(on) for the A615 family (a615_hwcg_regs in adreno_a6xx.c, which the A618 uses: adreno_is_a615_family):
  * the per-block RBBM_CLOCK_* registers (SP, TP, UCHE, RB, CCU, RAC, TSE/RAS, GPC, VFD, HLSQ, GMU_GX) tell each block to gate its
@@ -2879,6 +2924,7 @@ step_core_start(void)
 	put(&gpu, "rbbm_nc_mode_cntl", RBBM_NC_MODE_CNTL, 0);
 	put(&gpu, "rbbm_interface_hang_int_cntl", RBBM_INTERFACE_HANG_INT_CNTL, 1u << 30 | 0x1fffff);
 	put(&gpu, "uche_client_pf", UCHE_CLIENT_PF, 1u << 7 | 1);
+	core_protect();
 	put64(&gpu, "cp_sqe_instr_base", CP_SQE_INSTR_BASE, CORE_SQE_ADDRESS);
 	put64(&gpu, "cp_rb_base", CP_RB_BASE, CORE_RING_ADDRESS);
 	put(&gpu, "cp_rb_cntl", CP_RB_CNTL, CP_RB_CNTL_VALUE);
