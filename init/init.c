@@ -2436,53 +2436,203 @@ static const char launchd_disabled_plist[] =
 	"</plist>\n";
 
 /*
- * icons_cache_fix=0 (default 1) leaves the icon cache directory as the last boot made it. iconservicesagent starts by
- * looking at its cache directory (/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/
- * Library/Caches/com.apple.IconsCache): it empties the cache and draws every icon again unless __cache_info__ is there
- * and holds this build's ProductBuildVersion, the directory belongs to the user _iconservices (uid 276), and the
- * directory has no access control list. The container manager here gives its containers an ACL, and a directory the
- * agent makes inside inherits it; init takes the list off and gives the directory to uid 276 before launchd starts, on
- * the kept volume. One line says what the directory was, whatever the arg (icons_cache_fix=0 only reads).
+ * icons_cache_fix=0 (default 1) leaves the icon cache as the last boot made it. iconservicesagent keeps its cache not
+ * in com.apple.IconsCache itself but in a directory of that, named by a UUID (earlier runs' var_store traces show
+ * com.apple.IconsCache/<UUID>/store.index, a different UUID in each run). At start it looks at that directory: it empties
+ * com.apple.IconsCache and draws every icon again unless <UUID>/__cache_info__ is there and holds this build's
+ * ProductBuildVersion, the directory belongs to the user _iconservices (uid 276), and it has no access control list. The
+ * container manager here gives containers a default ACL, which a directory made inside inherits; the agent takes it off
+ * the directory it makes, and init does the same for each UUID directory the last boot left, before launchd starts, on
+ * the kept volume (the directories above are not touched: the ACL there may be what lets the agent make its own).
+ *
+ * One line per directory and file of the container says what it is, whatever the arg (icons_cache_fix=0 only reads):
+ * "icons_tree: d mode 0x1ed uid 276 gid 276 acl 0 entries (44 bytes) path". The bytes of a kauth_filesec are 44 for the
+ * header and 24 for each entry, so 44 is an empty list or none (entries -1), not a list; the entry count is the word at 36.
  */
-#define ICONS_CACHE "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache"
+#define ICONS_GROUP "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache"
+#define ICONS_CACHE ICONS_GROUP "/Library/Caches/com.apple.IconsCache"
 #define ICONS_UID   276
-#define FILESEC_NONE ((const void *)1)          /* KAUTH_FILESEC_NONE: chmod_extended takes the list off */
+#define FILESEC_NONE ((const void *)1)          /* _FILESEC_REMOVE_ACL: chmod_extended takes the list off */
+#define ICONS_DEPTH 6
+#define ICONS_FILES 12                          /* files named per directory; the rest are counted */
 
-static void
-icons_cache_fix(void)
+/* the entries of the list in a kauth_filesec as lstat_extended gave it: 0 for none or an empty one */
+static int
+acl_entries(const unsigned char *sec, size_t size)
 {
-	static unsigned char sec[4096];
-	struct stat st, info, index, old_layout;
-	size_t size = sizeof(sec);
-	const char *arg = boot_arg("icons_cache_fix");
-	const int fix = !(arg != NULL && *arg == '0');
-	int has_info, has_index;
+	uint32_t count;
 
-	if (!var_kept) {
-		return;
+	if (size < 44) {
+		return 0;
 	}
-	if (lstat(ICONS_CACHE, &st) != 0) {
-		printf("init: icons_cache: %s: %s (the agent makes it)\n", ICONS_CACHE, strerror(errno));
-		return;
-	}
-	/* (into another buffer: the syscall writes the kernel's older struct stat, not the one lstat() filled) */
-	if (lstat_extended(ICONS_CACHE, &old_layout, sec, &size) != 0) {
+	memcpy(&count, sec + 36, sizeof(count));
+	return count == 0xffffffffu ? 0 : (int)count;
+}
+
+/* what a path is: the line of the tree. Returns the entries of its ACL, -1 when it cannot be read */
+static int
+icons_describe(const char *path, struct stat *st)
+{
+	unsigned char sec[512];
+	struct stat old_layout;         /* (the syscall writes the kernel's older struct stat, not the one lstat() fills) */
+	size_t size = sizeof(sec);
+	int entries;
+	const unsigned type = (unsigned)(st->st_mode & S_IFMT);
+
+	if (lstat_extended(path, &old_layout, sec, &size) != 0) {
 		size = 0;
 	}
-	has_info = stat(ICONS_CACHE "/__cache_info__", &info) == 0;
-	has_index = stat(ICONS_CACHE "/store.index", &index) == 0;
-	printf("init: icons_cache: mode 0%x owner %u:%u acl %zu bytes, __cache_info__ %s (%lld bytes), store.index %s (%lld bytes)\n",
-	    (unsigned)st.st_mode, (unsigned)st.st_uid, (unsigned)st.st_gid, size, has_info ? "there" : "missing",
+	entries = acl_entries(sec, size);
+	printf("init: icons_tree: %c mode 0x%x uid %u gid %u acl %d entries (%zu bytes) size %lld %s\n",
+	    type == S_IFDIR ? 'd' : type == S_IFLNK ? 'l' : 'f', (unsigned)(st->st_mode & 07777), (unsigned)st->st_uid,
+	    (unsigned)st->st_gid, entries, size, (long long)st->st_size, path);
+	return entries;
+}
+
+static void
+icons_tree(const char *path, int depth)
+{
+	char buf[2048], child[400];
+	struct stat st;
+	off_t position = 0;
+	ssize_t n;
+	int fd, files = 0, more = 0;
+
+	if (lstat(path, &st) != 0) {
+		printf("init: icons_tree: %s: %s\n", path, strerror(errno));
+		return;
+	}
+	if ((st.st_mode & S_IFMT) != S_IFDIR) {
+		icons_describe(path, &st);
+		return;
+	}
+	icons_describe(path, &st);
+	if (depth >= ICONS_DEPTH || (fd = open(path, O_RDONLY | O_DIRECTORY, 0)) < 0) {
+		return;
+	}
+	while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+		for (ssize_t at = 0; at < n;) {
+			struct dirent *de = (struct dirent *)(buf + at);
+			const char *name = de->d_name;
+
+			if (de->d_reclen == 0) {
+				break;
+			}
+			at += de->d_reclen;
+			if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || strlen(path) + strlen(name) + 2 > sizeof(child)) {
+				continue;
+			}
+			strcpy(child, path);
+			strcpy(child + strlen(child), "/");
+			strcpy(child + strlen(child), name);
+			if (de->d_type == 4) {          /* DT_DIR */
+				icons_tree(child, depth + 1);
+			} else if (files++ < ICONS_FILES) {
+				if (lstat(child, &st) == 0) {
+					icons_describe(child, &st);
+				}
+			} else {
+				more++;
+			}
+		}
+	}
+	close(fd);
+	if (more > 0) {
+		printf("init: icons_tree: %d more files in %s\n", more, path);
+	}
+}
+
+/* one directory of the cache (<UUID>): the agent's three conditions as init reads them, and the fix if asked */
+static void
+icons_uuid_dir(const char *path, int fix)
+{
+	char file[400];
+	struct stat st, info, index;
+	unsigned char sec[512];
+	struct stat old_layout;
+	size_t size = sizeof(sec);
+	int entries, has_info, has_index;
+
+	if (lstat(path, &st) != 0) {
+		return;
+	}
+	if (lstat_extended(path, &old_layout, sec, &size) != 0) {
+		size = 0;
+	}
+	entries = acl_entries(sec, size);
+	strcpy(file, path);
+	strcpy(file + strlen(file), "/__cache_info__");
+	has_info = stat(file, &info) == 0;
+	strcpy(file, path);
+	strcpy(file + strlen(file), "/store.index");
+	has_index = stat(file, &index) == 0;
+	printf("init: icons_cache: %s owner %u:%u acl %d entries, __cache_info__ %s (%lld bytes), store.index %s (%lld bytes)\n",
+	    path, (unsigned)st.st_uid, (unsigned)st.st_gid, entries, has_info ? "there" : "missing",
 	    has_info ? (long long)info.st_size : 0LL, has_index ? "there" : "missing", has_index ? (long long)index.st_size : 0LL);
 	if (!fix) {
 		return;
 	}
-	if (size != 0 && chmod_extended(ICONS_CACHE, KAUTH_UID_NONE, KAUTH_GID_NONE, -1, FILESEC_NONE) == 0) {
-		printf("init: icons_cache: access control list taken off\n");
+	if (entries > 0) {
+		if (chmod_extended(path, KAUTH_UID_NONE, KAUTH_GID_NONE, -1, FILESEC_NONE) == 0) {
+			printf("init: icons_cache: access control list taken off %s\n", path);
+		} else {
+			printf("init: icons_cache: chmod_extended %s: %s\n", path, strerror(errno));
+		}
 	}
-	if (st.st_uid != ICONS_UID && chown(ICONS_CACHE, ICONS_UID, (int)st.st_gid) == 0) {
-		printf("init: icons_cache: owner %u -> %d\n", (unsigned)st.st_uid, ICONS_UID);
+	if (st.st_uid != ICONS_UID) {
+		if (chown(path, ICONS_UID, (int)st.st_gid) == 0) {
+			printf("init: icons_cache: owner %u -> %d for %s\n", (unsigned)st.st_uid, ICONS_UID, path);
+		} else {
+			printf("init: icons_cache: chown %s: %s\n", path, strerror(errno));
+		}
 	}
+}
+
+static void
+icons_cache_fix(void)
+{
+	char buf[2048], path[400];
+	struct stat st;
+	off_t position = 0;
+	ssize_t n;
+	int fd, dirs = 0;
+	const char *arg = boot_arg("icons_cache_fix");
+	const int fix = !(arg != NULL && *arg == '0');
+
+	if (!var_kept) {
+		return;
+	}
+	if (lstat(ICONS_GROUP, &st) != 0) {
+		printf("init: icons_cache: %s: %s (the container manager makes it)\n", ICONS_GROUP, strerror(errno));
+		return;
+	}
+	icons_tree(ICONS_GROUP, 0);
+	if ((fd = open(ICONS_CACHE, O_RDONLY | O_DIRECTORY, 0)) < 0) {
+		printf("init: icons_cache: %s: %s (the agent makes it)\n", ICONS_CACHE, strerror(errno));
+		return;
+	}
+	while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+		for (ssize_t at = 0; at < n;) {
+			struct dirent *de = (struct dirent *)(buf + at);
+			const char *name = de->d_name;
+
+			if (de->d_reclen == 0) {
+				break;
+			}
+			at += de->d_reclen;
+			if (de->d_type != 4 || strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+			    strlen(ICONS_CACHE) + strlen(name) + 2 > sizeof(path)) {
+				continue;
+			}
+			strcpy(path, ICONS_CACHE);
+			strcpy(path + strlen(path), "/");
+			strcpy(path + strlen(path), name);
+			icons_uuid_dir(path, fix);
+			dirs++;
+		}
+	}
+	close(fd);
+	printf("init: icons_cache: %d cache directories under %s\n", dirs, ICONS_CACHE);
 }
 
 /* (the key we add, and where: launchd's own file is XML, a dict of label -> true/false) */
