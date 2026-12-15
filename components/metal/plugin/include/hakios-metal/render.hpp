@@ -607,7 +607,26 @@ struct GmemPlan {
 // (4 bytes a pixel), an RGBA16Float one and the path mask (8 and 4), and draws into the first two: shared among all
 // three, the first screen's bin was a quarter of GMEM and the bins 32 rows tall, 56 of them, where a third and 48 rows
 // do -- 38. False with *why otherwise (the pass then runs in sysmem, as before).
-bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t likely = ~0u);
+// MSAA: false (the default) refuses a pass of more than one sample; true takes 2 and 4 samples (the plug-in's metal_msaa),
+// each pixel's samples taking a bin SAMPLES times its bytes (turnip: cpp * samples, tu_pass.c) -- a linear, uncompressed
+// attachment only
+bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t likely = ~0u, bool msaa = false);
+// whether the RB's event blit can resolve a multisample attachment of FORMAT into a single-sampled texture as it stores
+// the tile (turnip's blit_can_resolve: channels of at most 10 bits, not snorm, not sRGB, not R8G8 or D24S8 -- this
+// driver's colour formats it has modelled: RGBA8 and BGRA8 unorm). A float format like RGBA16F cannot: its samples are
+// stored to memory and resolved by the 2D engine after the pass (CommandBuffer::resolve)
+bool eventResolvable(const FormatInfo& format);
+// whether attachment I of PASS (a multisample one of a pass gmemPlan took) can be resolved by its tiles into TO's LEVEL: its
+// format eventResolvable, TO of one sample, the same format and the window's size, linear, with room for the event blit's
+// granules past the edge as gmemPlan asks of an attachment (the blit writes whole 16 x 4 granules)
+bool tileResolveFits(const RenderPass& pass, uint32_t i, const Texture& to, uint32_t level);
+// the resolves of a GMEM pass done in its tiles: attachment I's samples averaged into TO[I]'s LEVEL as its bin is stored
+// (RB_BLIT_DST_INFO's SAMPLES 1 over RB_BLIT_GMEM_MSAA_CNTL's count), for the attachments in MASK
+struct TileResolve {
+    uint32_t mask = 0;
+    const Texture* to[kMaxColorOutputs] = {};
+    uint32_t level[kMaxColorOutputs] = {};
+};
 // the attachments a draw of PROGRAM writes or reads in PASS (drawnAttachments and its framebuffer fetches), as a mask
 uint32_t gmemNeeds(const Program& program, const RenderPass& pass);
 // PLAN's bins over the render area AREA (X0 Y0 X1 Y1 inclusive, inside the window): turnip's tiling of a render area
@@ -657,7 +676,7 @@ struct BinTiming {
 };
 void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& plan, const std::vector<std::pair<uint64_t, uint32_t>>& bodies,
                 uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear = 0, const uint32_t (*clearWords)[4] = nullptr, uint64_t vsc = 0,
-                const BinTiming* timing = nullptr);
+                const BinTiming* timing = nullptr, const TileResolve* resolve = nullptr);
 // the visibility streams' memory a binned GMEM pass needs: each pipe's draw stream and its size word, each pipe's
 // primitive stream
 constexpr uint32_t kVscDrawPitch = 0x4000, kVscPrimPitch = 0x20000;

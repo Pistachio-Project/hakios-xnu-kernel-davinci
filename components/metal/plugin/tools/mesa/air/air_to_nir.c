@@ -388,7 +388,7 @@ air_val_ptr(struct air_ctx *c, struct air_ptr ptr)
    return v;
 }
 
-static struct air_val *
+struct air_val *
 air_val_ptr_select(struct air_ctx *c, nir_def *cond,
                    struct air_val *a, struct air_val *b)
 {
@@ -656,6 +656,16 @@ air_get(struct air_ctx *c, const struct air_value *v)
       }
       if (val)
          air_set(c, v, val);
+      return val;
+   }
+   if (v->kind == AIR_VALUE_FUNCTION) {
+      /* a function used as a value rather than called: its address, which this translator has no number for,
+       * so the function itself -- what a call through it calls */
+      struct air_val *val = rzalloc(c->mem_ctx, struct air_val);
+      val->kind = AIR_VAL_PTR;
+      val->ptr.class = AIR_PTR_NONE;
+      val->fn = (const struct air_function *)v;
+      air_set(c, v, val);
       return val;
    }
    air_error(c, "instruction: a %s value used before it is defined%s%s",
@@ -2166,6 +2176,25 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
    return air_val_ptr(c, p);
 }
 
+bool
+air_function_table_used(struct air_ctx *c, unsigned binding)
+{
+   for (unsigned i = 0; i < c->num_vfts; i++) {
+      struct air_vft *t = &c->vfts[i];
+      if (t->binding != binding)
+         continue;
+      if (!t->used) {
+         t->used = true;
+         if (!add_resource(c, AIR_RESOURCE_DEVICE_BUFFER, t->binding, 0, true, false, t->param, t->node))
+            return false;
+         c->info->function_tables |= 1u << t->binding;
+      }
+      return true;
+   }
+   return air_error(c, "interface: a read of a visible function table at index %u, which is no argument "
+                       "of the entry point", binding);
+}
+
 static bool
 translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
 {
@@ -2218,6 +2247,22 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       }
       add_resource(c, rk, index, size, read, write, param, node);
       c->params[param] = air_val_ptr(c, p);
+      return true;
+   }
+
+   /* A VISIBLE FUNCTION TABLE (RenderBox's uber_fragment, CoreImage's ubershader): a buffer of the pipeline's
+    * function handles, eight bytes each (nir_air.h, air_shader_info.function_tables). The argument is there whatever
+    * the function constants say -- RenderBox's has_function_table gates it with a predicate this translator cannot
+    * decide before the body is translated -- so it becomes a resource when a read of it is lowered
+    * (air_function_table_used), and a pipeline whose constants fold every read away binds nothing. */
+   if (md_key(node, "air.visible_function_table") >= 0) {
+      uint64_t index = 0;
+      md_key_int(node, "air.location_index", &index);
+      if (index >= 32)
+         return air_error(c, "interface: a visible function table at index %u", (unsigned)index);
+      c->vfts = reralloc(c->mem_ctx, c->vfts, struct air_vft, c->num_vfts + 1);
+      c->vfts[c->num_vfts++] = (struct air_vft){ .binding = (unsigned)index, .param = (unsigned)param, .node = node };
+      c->params[param] = air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_SSBO, .binding = (unsigned)index });
       return true;
    }
 
@@ -3294,6 +3339,8 @@ alloca_gets_pointer(struct air_ctx *c, const struct air_inst *a)
    return false;
 }
 
+static bool call_through_pointer(struct air_ctx *c, const struct air_inst *in, const struct air_value *callee);
+
 static bool
 translate_instruction(struct air_ctx *c, const struct air_inst *in)
 {
@@ -3780,6 +3827,10 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
    }
    case AIR_OP_CALL: {
       const struct air_value *callee = in->operands[0];
+      /* through a function pointer: a function a visible function table names (air.get_function_pointer_visible_
+       * function_table), or one handed down as a value (RenderBox's custom_effect_color) */
+      if (callee->kind == AIR_VALUE_INSTRUCTION || callee->kind == AIR_VALUE_ARGUMENT)
+         return call_through_pointer(c, in, callee);
       if (callee->kind != AIR_VALUE_FUNCTION || !callee->name)
          return air_error(c, "instruction: a call through a pointer");
       return air_translate_call(c, in, callee->name);
@@ -4407,13 +4458,17 @@ static nir_function *
 translate_callee(struct air_ctx *c, const struct air_function *f,
                  struct air_val **argv, bool *is_param)
 {
-   /* a function the module declares and the pipeline links: the linked one */
+   /* a function the module declares and the pipeline links: the linked one -- by the name the module's
+    * air.visible_function_references gives it, or by the place a call through a visible function table
+    * chose (linked_index) */
    if (f->is_declaration && c->num_linked) {
-      const char *name = linked_name_of(c, f);
-      for (unsigned i = 0; name && i < c->num_linked; i++) {
+      const char *name = f->linked_index ? NULL : linked_name_of(c, f);
+      for (unsigned i = 0; (name || f->linked_index) && i < c->num_linked; i++) {
          struct linked_fn *lf = &c->linked[i];
-         if (!lf->name || strcmp(lf->name, name))
+         if (f->linked_index ? i + 1 != f->linked_index : (!lf->name || strcmp(lf->name, name)))
             continue;
+         if (!name)
+            name = lf->name ? lf->name : "a linked function";
          if (lf->f->num_args != f->num_args) {
             air_error(c, "linked: %s takes %u arguments where its caller passes %u", name,
                       lf->f->num_args, f->num_args);
@@ -4836,6 +4891,9 @@ call_in_place(struct air_ctx *c, const struct air_inst *in, const struct air_fun
  * and five of them are compute kernels, which is how the claim went unnoticed
  * -- nothing dispatched a kernel until there was something to dispatch it with.
  */
+static bool air_call_function(struct air_ctx *c, const struct air_inst *in, const struct air_function *f,
+                              const char *name);
+
 bool
 air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *name)
 {
@@ -4851,6 +4909,15 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
       return air_error(c, "intrinsic: a call of %s, which is not a function of this "
                           "module", name);
 
+   return air_call_function(c, in, f, name);
+}
+
+/* A call of the function F -- of this module, or the declaration made for a call through a visible function table
+ * (air_call_linked) -- from the instruction IN, NAME for the messages. */
+static bool
+air_call_function(struct air_ctx *c, const struct air_inst *in, const struct air_function *f,
+                  const char *name)
+{
    if (in->num_operands - 1 != f->num_args)
       return air_error(c, "intrinsic: a call of %s with %u arguments, wanting %u", name,
                        in->num_operands - 1, f->num_args);
@@ -4958,6 +5025,140 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
       air_set(c, &in->base, air_val_ssa(c, nir_load_var(&c->b, tmp)));
    }
    return true;
+}
+
+/* -- calls through a function pointer ------------------------------------
+ *
+ * Adreno has no indirect call, so a function pointer is a RESOLUTION made while translating, as a pointer into a
+ * buffer is. There are three:
+ *
+ *   - a function of the module used as a value (AIR_VALUE_FUNCTION): AIR_VAL_PTR, class NONE, .fn -- RenderBox
+ *     hands its linked custom_fn down to sample_custom so, and a call through it is a call by name;
+ *   - a linked function a visible function table names (air.get_function_pointer_visible_function_table,
+ *     air_intrinsics.c): the same with .linked_fn, 1 + its place among the pipeline's linked functions. A table
+ *     entry is that number in its low word (nir_air.h, function_tables), read at run time, so which function the
+ *     pointer is is not known here: it is a choice among them, an AIR_VAL_PTR_SELECT chain ending in the null
+ *     function;
+ *   - the null function pointer: AIR_PTR_NONE and neither field. A call through it is undefined behaviour, and
+ *     here the result is undef, which is what RenderBox's has_function_table = false paths mean to say (they are
+ *     dead under the constant, and translated all the same).
+ *
+ * A call through a choice is an N-way switch over the linked functions: each arm the call of one of them, inlined
+ * (nir_inline_functions) like any callee, and the result carried out of the arms in one variable. That is what
+ * the hardware can do; the cost is that a call site is as big as every function the pipeline links together.
+ */
+
+/* the declaration a call through a visible function table makes of the linked function K: of the call's own
+ * function type, since the table's entries have none until they are called */
+static bool
+air_call_linked(struct air_ctx *c, const struct air_inst *in, unsigned k)
+{
+   const struct air_type *ft = in->aux_type;
+   if (!ft || ft->kind != AIR_TYPE_FUNCTION)
+      return air_error(c, "instruction: a call through a visible function table of no function type");
+   if (k >= c->num_linked)
+      return air_error(c, "instruction: a call through a visible function table of the linked function %u, "
+                          "and the pipeline links %u", k + 1, c->num_linked);
+   struct air_function *f = rzalloc(c->mem_ctx, struct air_function);
+   f->base.kind = AIR_VALUE_FUNCTION;
+   f->base.name = c->linked[k].name;
+   f->fn_type = ft;
+   f->is_declaration = true;
+   f->linked_index = k + 1;
+   f->num_args = ft->num_members;
+   f->args = rzalloc_array(c->mem_ctx, struct air_value, MAX2(ft->num_members, 1));
+   for (unsigned i = 0; i < ft->num_members; i++)
+      f->args[i] = (struct air_value){ .kind = AIR_VALUE_ARGUMENT, .type = ft->members[i], .id = i };
+   return air_call_function(c, in, f, f->base.name ? f->base.name : "a linked function");
+}
+
+/* a call of one function pointer that is not a choice (a leaf of the chain) */
+static bool
+call_function_value(struct air_ctx *c, const struct air_inst *in, const struct air_val *fp)
+{
+   if (fp->linked_fn)
+      return air_call_linked(c, in, fp->linked_fn - 1);
+   /* a function handed down as a value: a call of it, as if it were called by name */
+   if (fp->fn && fp->fn->base.name)
+      return air_translate_call(c, in, fp->fn->base.name);
+   /* the null function */
+   const struct air_type *rt = in->base.type;
+   if (rt->kind != AIR_TYPE_VOID) {
+      if (!ret_member_is_number(rt))
+         return air_error(c, "instruction: a call through the null function returning an aggregate");
+      air_set(c, &in->base, air_val_ssa(c, nir_undef(&c->b, air_nir_components(rt), air_nir_bit_size(c, rt))));
+   }
+   return true;
+}
+
+static nir_block *
+new_block(struct air_ctx *c)
+{
+   nir_block *b = nir_block_create(c->nir);
+   exec_list_push_tail(&c->b.impl->body, &b->cf_node.node);
+   b->cf_node.parent = &c->b.impl->cf_node;
+   return b;
+}
+
+/* The call IN through the choice FP: where FP's condition holds the call of its first side, else of its second
+ * (nested choices as nested branches), each arm ending in a jump to MERGE with its result stored in RESULT. */
+static bool
+call_choice_arm(struct air_ctx *c, const struct air_inst *in, const struct air_value *callee, struct air_val *fp,
+                nir_variable *result, nir_block *merge)
+{
+   if (fp->kind == AIR_VAL_PTR_SELECT) {
+      nir_block *yes = new_block(c), *no = new_block(c);
+      nir_goto_if(&c->b, yes, fp->def, no);
+      c->b.cursor = nir_after_block(yes);
+      if (!call_choice_arm(c, in, callee, fp->elems[0], result, merge))
+         return false;
+      c->b.cursor = nir_after_block(no);
+      return call_choice_arm(c, in, callee, fp->elems[1], result, merge);
+   }
+   if (fp->kind != AIR_VAL_PTR || fp->ptr.class != AIR_PTR_NONE)
+      return air_error(c, "instruction: a call through a pointer");
+   if (!call_function_value(c, in, fp))
+      return false;
+   if (result) {
+      nir_def *r = air_get_ssa(c, &in->base);
+      if (!r)
+         return false;
+      if (r->bit_size != glsl_get_bit_size(result->type) || r->num_components != glsl_get_vector_elements(result->type))
+         return air_error(c, "instruction: a call through a visible function table returning a value of %u "
+                             "bits and %u components, which the arms cannot carry out in one variable",
+                          r->bit_size, r->num_components);
+      nir_store_var(&c->b, result, r, nir_component_mask(r->num_components));
+   }
+   nir_goto(&c->b, merge);
+   return true;
+}
+
+static bool
+call_through_pointer(struct air_ctx *c, const struct air_inst *in, const struct air_value *callee)
+{
+   struct air_val *fp = air_get(c, callee);
+   if (!fp)
+      return false;
+   if (fp->kind == AIR_VAL_PTR_SELECT) {
+      const struct air_type *rt = in->base.type;
+      nir_variable *result = NULL;
+      if (rt->kind != AIR_TYPE_VOID) {
+         if (!ret_member_is_number(rt))
+            return air_error(c, "instruction: a call through a function chosen at run time returning an "
+                                "aggregate");
+         result = nir_local_variable_create(c->b.impl, param_glsl_type(c, rt), "fnptr_ret");
+      }
+      nir_block *merge = new_block(c);
+      if (!call_choice_arm(c, in, callee, fp, result, merge))
+         return false;
+      c->b.cursor = nir_after_block(merge);
+      if (result)
+         air_set(c, &in->base, air_val_ssa(c, nir_load_var(&c->b, result)));
+      return true;
+   }
+   if (fp->kind != AIR_VAL_PTR || fp->ptr.class != AIR_PTR_NONE)
+      return air_error(c, "instruction: a call through a pointer");
+   return call_function_value(c, in, fp);
 }
 
 /* The air.visible_input node for argument i, or NULL. The nodes carry a

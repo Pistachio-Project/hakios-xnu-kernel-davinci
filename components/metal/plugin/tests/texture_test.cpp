@@ -1599,3 +1599,40 @@ TEST(async_free_never_queues_a_surface_bo) {
     gpu.flushFrees();
     CHECK(gAsyncFreeCloses.load() == 1);
 }
+
+TEST(float32_colour_formats_are_linear_filterable_and_described_plainly) {
+    // R32Float 74, RG32Float 71 (FMT6_32_32_FLOAT), RGBA32Float 130: the TP filters them linearly (fd6_format_table.c VTC;
+    // turnip's tu_formats.cc gives every non-integer sampled format SAMPLED_IMAGE_FILTER_LINEAR)
+    Rig r;
+    const struct { PixelFormat f; a6xx::a6xx_format fmt6; } rows[] = {
+        {PixelFormat::kR32Float, a6xx::FMT6_32_FLOAT},
+        {PixelFormat::kRG32Float, a6xx::FMT6_32_32_FLOAT},
+        {PixelFormat::kRGBA32Float, a6xx::FMT6_32_32_32_32_FLOAT},
+    };
+    for (const auto& row : rows) {
+        CHECK(formatIsFloat32Colour(row.f));
+        CHECK(formatLinearFilterable(row.f));
+        auto t = make(r, row.f, 64, 32);
+        a6xx::TexConst d = t->sampledDescriptor();
+        CHECK_EQ((d.dword[0] & a6xx::A6XX_TEX_CONST_0_FMT__MASK) >> a6xx::A6XX_TEX_CONST_0_FMT__SHIFT, uint32_t(row.fmt6));
+        CHECK_EQ(d.dword[0] & a6xx::A6XX_TEX_CONST_0_SRGB, 0u);
+        CHECK(!t->compressed());   // no UBWC flag buffer behind the descriptor
+        CHECK_EQ(d.dword[9], 0u);
+    }
+    // not the others: integer formats and the stencil view are not filtered, depth32 is not a 32-bit colour format
+    CHECK(!formatLinearFilterable(PixelFormat::kR32Uint));
+    CHECK(!formatLinearFilterable(PixelFormat::kRGBA32Sint));
+    CHECK(!formatLinearFilterable(PixelFormat::kX32Stencil8));
+    CHECK(formatLinearFilterable(PixelFormat::kRGBA8Unorm));
+    CHECK(!formatIsFloat32Colour(PixelFormat::kDepth32Float));
+    CHECK(!formatIsFloat32Colour(PixelFormat::kRGBA16Float));
+    // a linear sampler is the same words whichever texture meets it: nothing lowers it to nearest for these formats
+    Sampler s;
+    std::string why;
+    SamplerDesc sd;
+    sd.minFilter = sd.magFilter = 1;
+    sd.mipFilter = 2;
+    CHECK(makeSampler(sd, &s, &why));
+    CHECK_EQ(s.words[0] & (a6xx::A6XX_TEX_SAMP_0_XY_MAG__MASK | a6xx::A6XX_TEX_SAMP_0_XY_MIN__MASK), 0xau);
+    CHECK_EQ(s.words[0] & a6xx::A6XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR, 1u);
+}

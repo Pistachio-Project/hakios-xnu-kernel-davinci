@@ -200,6 +200,17 @@ unsigned hakios_metal_texture_origin(hakios_metal_texture *texture);
 hakios_metal_texture *hakios_metal_texture_new_levels(hakios_metal_device *device, unsigned type, unsigned pixel_format,
     unsigned width, unsigned height, unsigned levels, unsigned usage);
 unsigned hakios_metal_texture_levels(hakios_metal_texture *texture);
+/* MTLStorageModeMemoryless: a 2D single-level, single-sample colour render target made with no memory. A GMEM pass keeps it in its
+ * tiles and never loads or stores it; a pass that must render it in sysmem (or a split pass's store) binds it a pooled scratch buffer
+ * on first need. NULL with the reason for anything else (hakios_metal_error). hakios_metal_texture_allocated_bytes is 0
+ * until then. */
+hakios_metal_texture *hakios_metal_texture_new_memoryless(hakios_metal_device *device, unsigned pixel_format, unsigned width,
+    unsigned height, unsigned usage);
+int hakios_metal_texture_is_memoryless(hakios_metal_texture *texture);
+int hakios_metal_texture_has_backing(hakios_metal_texture *texture);   /* 1: memory is bound (always for a texture that is not memoryless) */
+/* since the process began: scratch buffers bound to memoryless textures, memoryless attachments a GMEM pass kept in its tiles alone,
+ * and the bytes of pixels (its tiles' loads and stores) and of memory (the texture a memoryless one would have been) that saved */
+void hakios_metal_memoryless_stats(uint64_t *scratches, uint64_t *gmem_only, uint64_t *bytes_not_moved, uint64_t *bytes_not_allocated);
 /* a 2D multisample texture (MTLTextureType2DMultisample) of SAMPLES (2 or 4) samples a pixel, a render target; it is
  * drawn into by a program of the same count (hakios_metal_program_set_samples) and resolved by hakios_metal_cb_blit
  * into a texture of one sample, pixel for pixel */
@@ -257,6 +268,10 @@ unsigned hakios_metal_texture_bytes_per_pixel(hakios_metal_texture *texture);
 /* PIXEL_FORMAT's element as the core lays it out: BLOCK_W x BLOCK_H texels (1 x 1 but for a compressed format) in BYTES
  * bytes. 0 with the reason when the format is not served. */
 int hakios_metal_format_block(unsigned pixel_format, unsigned *block_w, unsigned *block_h, unsigned *bytes);
+/* PIXEL_FORMAT is R32Float, RG32Float or RGBA32Float (the formats supports32BitFloatFiltering is about) */
+int hakios_metal_format_is_float32(unsigned pixel_format);
+/* the TP filters PIXEL_FORMAT linearly (texture.hpp: formatLinearFilterable); 0 for an integer format or one not served */
+int hakios_metal_format_linear_filterable(unsigned pixel_format);
 /* a 3D texture (MTLTextureType3D) of DEPTH slices, one level, sampled alone (usage 1); its slices written and read as
  * -replaceRegion:...slice:withBytes:bytesPerRow:bytesPerImage: has them, Z to Z + D - 1 */
 hakios_metal_texture *hakios_metal_texture_new_3d(hakios_metal_device *device, unsigned pixel_format, unsigned width, unsigned height,
@@ -562,6 +577,15 @@ int hakios_metal_cb_blit(hakios_metal_cb *cb, hakios_metal_texture *from, unsign
 /* FROM's level 0 into TO's level 0 turned by the 2D engine (a6xx_rotation ROTATION: 1 and 3 quarter turns, which take
  * a TO of FROM's sides swapped, 2 a half turn, 4 and 5 the flips): one pixel format, copied pixel for pixel. A
  * framebuffer CoreAnimation renders landscape over the portrait display surface goes into it so. -1 with the reason. */
+/* the end of a pass that resolves multisample attachment FROM into TO's level TO_LEVEL (MTLStoreActionMultisampleResolve): with
+ * hakios_metal_cb_set_msaa(cb, 1) the open pass's tiles resolve it as they store (RB event blit, for formats it can resolve),
+ * otherwise, or where it cannot, the 2D engine does it after the pass; without set_msaa it is hakios_metal_cb_blit of the whole
+ * level 0. -1 with the reason. */
+int hakios_metal_cb_resolve(hakios_metal_cb *cb, hakios_metal_texture *from, hakios_metal_texture *to, unsigned to_level);
+/* metal_msaa=2|4: multisample passes may be drawn in GMEM (default off: sysmem) */
+void hakios_metal_cb_set_msaa(hakios_metal_cb *cb, int on);
+/* multisample GMEM passes, attachments resolved by their tiles, and resolves left to the 2D engine, of the buffer so far */
+void hakios_metal_cb_msaa_counts(hakios_metal_cb *cb, unsigned *passes, unsigned *tile_resolves, unsigned *resolve_blits);
 int hakios_metal_cb_blit_rotated(hakios_metal_cb *cb, hakios_metal_texture *from, hakios_metal_texture *to, unsigned rotation);
 /* What a refused draw, dispatch, copy or clear does to CB (CommandBuffer::setSkipRefused): 0, the default, ends CB in
  * error with the reason; 1 leaves that piece of work out and runs the rest, as Apple's driver runs a frame whatever is

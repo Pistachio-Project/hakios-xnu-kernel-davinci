@@ -168,7 +168,7 @@ public:
     // What the buffer holds, counted as it is recorded: passes opened (each a pass start, its flushes and the wait for
     // idle at its tail, which is a fixed cost whatever is drawn), the draws in them, and dispatches, copies and clears
     // (each a pass of its own). What a frame's GPU time goes to is read off these beside the time (metal_fps).
-    struct Counts { uint64_t gmemLoadBytes = 0, gmemStoreBytes = 0, splitStoreBytes = 0; uint32_t splitPasses = 0; uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0; };   // (gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
+    struct Counts { uint64_t gmemLoadBytes = 0, gmemStoreBytes = 0, splitStoreBytes = 0; uint32_t splitPasses = 0; uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0, msaaPasses = 0, tileResolves = 0, resolveBlits = 0; };   // (msaaPasses: multisample GMEM passes; tileResolves: attachments resolved by their tiles; resolveBlits: by the 2D engine after the pass; gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
     bool queueBinningOk() const;
     const Counts& counts() const { return counts_; }
     // With profiling on, the command processor writes its always-on counter (CP_ALWAYS_ON_COUNTER, 19.2 MHz) at the start
@@ -253,6 +253,16 @@ public:
     // an attachment a pass only clears (no draw of its like writes or reads it) is left out of GMEM and cleared by the 2D engine's fill (metal_gmem_clear2d=1):
     // CoreAnimation's main pass clears two colour attachments it never draws into, which cost it 56 bins and 17 MB of stores where one attachment is 14 bins
     void setGmemClear2d(bool on) { gmemClear2d_ = on; }
+    // metal_msaa=2|4: a pass of 2 or 4 samples may be drawn in GMEM (render::gmemPlan's MSAA) and its resolves (resolve, below) are
+    // done by the tiles where the event blit can (render::eventResolvable); off, a multisample pass is sysmem and resolve is blit
+    void setGmemMsaa(bool on) { gmemMsaa_ = on; }
+    bool gmemMsaa() const { return gmemMsaa_; }
+    // The end of an encoder's pass that resolves a multisample attachment FROM into TO's TOLEVEL (MTLStoreActionMultisampleResolve):
+    // with setGmemMsaa the open pass takes it (sealed against more draws) and its tiles resolve it as they store the bin,
+    // so the samples need never reach memory; a pass in sysmem, one whose format the event blit cannot resolve, or no open pass
+    // on FROM has it done by the 2D engine from the samples in memory (a store is forced for the tiles' sake): CommandBuffer::blit,
+    // after the pass. Without setGmemMsaa this is the blit, as before.
+    bool resolve(const Texture& from, const Texture& to, uint32_t toLevel);
     // metal_gmem_skip_empty (render::Options::gmemSkipEmpty): binned passes skip the load and store blits of bins no primitive reaches
     void setGmemSkipEmpty(bool on) { gmemSkipEmpty_ = on; }
     // metal_pass_sync (render::Options::tailSync): 0 the full flush and wait for idle after each pass, 1 and 2 less
@@ -319,6 +329,7 @@ private:
     uint8_t passSync_ = 0;
     bool gmemTileWfi_ = true;
     bool gmemClear2d_ = false;
+    bool gmemMsaa_ = false;
     bool nullFsTextures_ = false;
     bool fullState_ = envFullState();
     uint32_t dirtyGroups_ = envDirtyGroups();
@@ -457,6 +468,12 @@ private:
         std::vector<std::pair<uint32_t, int32_t>> marks;   // metal_draw_time: the bodies word each timed draw starts at, and its stamp slot
         uint32_t fetches = 0;       // its draws that read their attachments (a framebuffer fetch): gmemWeight
         uint32_t missed = 0;        // attachments a draw needed that the plan had no bin for (GmemPlan::unplanned): it ended here
+        // the resolves the encoder asked for at its end (resolve): attachment I's samples into RESOLVE_TO[I]'s level, by the tiles (RESOLVE_TILE,
+        // a mask) or by the 2D engine after the pass; SEALED: no draw joins the pass any more
+        bool sealed = false;
+        uint32_t resolves = 0, resolveTile = 0;
+        const Texture* resolveTo[kMaxColorOutputs] = {};
+        uint32_t resolveLevel[kMaxColorOutputs] = {};
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
     };
     void closePass();
@@ -473,7 +490,8 @@ private:
     std::unique_ptr<OpenPass> takePass();
     void retirePass();
     std::unique_ptr<OpenPass> sparePass_;
-    void useAttachments(const RenderPass& pass);
+    // GMEM_ONLY: the pass is tiles alone, so a memoryless attachment with no memory bound has none to use
+    void useAttachments(const RenderPass& pass, bool gmemOnly = false);
     std::unique_ptr<OpenPass> open_;
     // A piece of a larger buffer, for a draw's or a dispatch's table and a program's words. A buffer of its own for each
     // was three requests to the kernel for every draw, which on the phone cost about 200 us a draw (probe 9r) while the

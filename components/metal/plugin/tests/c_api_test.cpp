@@ -994,6 +994,39 @@ TEST(c_api_multisample_draw_and_resolve) {
     hakios_metal_close(d);
 }
 
+// hakios_metal_cb_resolve through C, with and without hakios_metal_cb_set_msaa: a Clear of a 4x texture resolved into one of one
+// sample comes out the clear colour either way (no open pass to hand the resolve to: the 2D engine's), the counters say which road
+TEST(c_api_resolve_with_and_without_msaa) {
+    for (int msaa = 0; msaa < 2; msaa++) {
+        hakios_metal_device* d = hakios_metal_open_fake();
+        hakios_metal_texture* ms = hakios_metal_texture_new_multisample(d, 70, 64, 64, 4, HAKIOS_METAL_TEXTURE_USAGE_RENDER_TARGET);
+        hakios_metal_texture* out = hakios_metal_texture_new(d, 2, 70, 64, 64, HAKIOS_METAL_TEXTURE_USAGE_RENDER_TARGET | 1);
+        CHECK(ms != nullptr && out != nullptr);
+        hakios_metal_queue* q = hakios_metal_queue_new(d);
+        struct hakios_metal_render_pass pass = {};
+        pass.color0 = ms;
+        pass.load_action = 2;
+        pass.store_action = 1;
+        pass.clear_color[0] = 0.25, pass.clear_color[1] = 0.5, pass.clear_color[2] = 0.75, pass.clear_color[3] = 1.0;
+        hakios_metal_cb* cb = hakios_metal_cb_new(q);
+        hakios_metal_cb_set_msaa(cb, msaa);
+        CHECK_EQ(hakios_metal_cb_clear(cb, &pass), 0);
+        CHECK_EQ(hakios_metal_cb_resolve(cb, ms, out, 0), 0);
+        hakios_metal_cb_commit(cb, nullptr, nullptr);
+        hakios_metal_cb_wait(cb);
+        CHECK(hakios_metal_cb_status(cb) == HAKIOS_METAL_COMPLETED);
+        unsigned passes = 9, tile = 9, blits = 9;
+        hakios_metal_cb_msaa_counts(cb, &passes, &tile, &blits);
+        CHECK(passes == 0 && tile == 0);
+        CHECK_EQ(blits, 0u);   // (a Clear closes no pass for the resolve to join: the plain blit)
+        hakios_metal_cb_free(cb);
+        hakios_metal_texture_free(out);
+        hakios_metal_texture_free(ms);
+        hakios_metal_queue_free(q);
+        hakios_metal_close(d);
+    }
+}
+
 // A texture over an IOSurface through C: the refusals reach the caller by name (the drawing into a surface is
 // render_test's, over the fake's surfaces)
 TEST(c_api_texture_over_an_iosurface_refuses_by_name) {

@@ -1206,7 +1206,34 @@ int hakios_metal_texture_plan_bytes(unsigned type, unsigned pixelFormat, unsigne
     return 0;
 }
 
-uint64_t hakios_metal_texture_allocated_bytes(hakios_metal_texture* t) { return t->texture->buffer()->length(); }
+uint64_t hakios_metal_texture_allocated_bytes(hakios_metal_texture* t) { return t->texture->hasBacking() ? t->texture->buffer()->length() : 0; }
+
+hakios_metal_texture* hakios_metal_texture_new_memoryless(hakios_metal_device* d, unsigned pixelFormat, unsigned width, unsigned height, unsigned usage) {
+    TextureDesc desc;
+    desc.format = PixelFormat(pixelFormat);
+    desc.width = width;
+    desc.height = height;
+    desc.usage = usage;
+    desc.memoryless = true;
+    std::string why;
+    std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
+    if (t == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    auto* r = new hakios_metal_texture;
+    r->texture = std::move(t);
+    return r;
+}
+int hakios_metal_texture_is_memoryless(hakios_metal_texture* t) { return t->texture->memoryless() ? 1 : 0; }
+int hakios_metal_texture_has_backing(hakios_metal_texture* t) { return t->texture->hasBacking() ? 1 : 0; }
+void hakios_metal_memoryless_stats(uint64_t* scratches, uint64_t* gmem_only, uint64_t* bytes_not_moved, uint64_t* bytes_not_allocated) {
+    const Texture::Stats s = Texture::stats();
+    if (scratches != nullptr) *scratches = s.scratches;
+    if (gmem_only != nullptr) *gmem_only = s.passes;
+    if (bytes_not_moved != nullptr) *bytes_not_moved = s.bytesNotMoved;
+    if (bytes_not_allocated != nullptr) *bytes_not_allocated = s.bytesNotAllocated;
+}
 
 unsigned hakios_metal_texture_iosurface(hakios_metal_texture* t) { return t->texture->surface(); }
 uint64_t hakios_metal_texture_resource_id(hakios_metal_texture* t) { return t->texture->resourceId(); }
@@ -1233,6 +1260,9 @@ int hakios_metal_format_block(unsigned pixelFormat, unsigned* blockW, unsigned* 
     *bytes = f->bytesPerPixel;
     return 1;
 }
+
+int hakios_metal_format_is_float32(unsigned pixelFormat) { return formatIsFloat32Colour(PixelFormat(pixelFormat)) ? 1 : 0; }
+int hakios_metal_format_linear_filterable(unsigned pixelFormat) { return formatLinearFilterable(PixelFormat(pixelFormat)) ? 1 : 0; }
 
 int hakios_metal_texture_replace(hakios_metal_texture* t, unsigned x, unsigned y, unsigned w, unsigned h, const void* bytes, uint64_t bytesPerRow) {
     return hakios_metal_texture_replace_level(t, 0, x, y, w, h, bytes, bytesPerRow);
@@ -1409,6 +1439,29 @@ int hakios_metal_cb_blit(hakios_metal_cb* cb, hakios_metal_texture* from, unsign
     cb->cb->keepAlive(from->texture);
     cb->cb->keepAlive(to->texture);
     return 0;
+}
+
+int hakios_metal_cb_resolve(hakios_metal_cb* cb, hakios_metal_texture* from, hakios_metal_texture* to, unsigned toLevel) {
+    syncAll(cb);
+    if (!cb->cb->resolve(*from->texture, *to->texture, toLevel)) {
+        failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
+        return -1;
+    }
+    cb->cb->keepAlive(from->texture);
+    cb->cb->keepAlive(to->texture);
+    return 0;
+}
+
+void hakios_metal_cb_set_msaa(hakios_metal_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemMsaa(on != 0); });
+    cb->cb->setGmemMsaa(on != 0);
+}
+
+void hakios_metal_cb_msaa_counts(hakios_metal_cb* cb, unsigned* passes, unsigned* tile_resolves, unsigned* resolve_blits) {
+    syncOne(cb);
+    if (passes) *passes = cb->cb->counts().msaaPasses;
+    if (tile_resolves) *tile_resolves = cb->cb->counts().tileResolves;
+    if (resolve_blits) *resolve_blits = cb->cb->counts().resolveBlits;
 }
 
 int hakios_metal_cb_blit_rotated(hakios_metal_cb* cb, hakios_metal_texture* from, hakios_metal_texture* to, unsigned rotation) {

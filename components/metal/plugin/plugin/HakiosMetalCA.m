@@ -1444,6 +1444,12 @@ HM_REFUSES_OUT_LOUD
 	BOOL _pathKeepsOnZero;   /* path_blit: its colour times a coverage of 0 leaves the attachments as they were */
 	BOOL _pathZeroes;        /* path_blit, path_clear: it writes the mask, unblended: 0 wherever it draws */
 	unsigned _colorWrites;   /* the colour attachments it writes (hakios_metal_program_color_writes) */
+	/* function pointers (hm_fnptr.inc), kept only when supportsFunctionPointersFromRender is answered YES: the functions
+	 * it links, in the order of the handles (the k-th is handle k + 1), the additional binary functions among them that
+	 * it was made with, and a copy of the descriptor it was made from, for a pipeline derived from it */
+	NSArray *_hakiosLinked;
+	NSArray *_hakiosAdditional;
+	MTLRenderPipelineDescriptor *_hakiosDescriptor;
 }
 - (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device program:(hakios_metal_program *)program
 			  descriptor:(MTLRenderPipelineDescriptor *)descriptor;
@@ -1456,6 +1462,22 @@ HM_REFUSES_OUT_LOUD
 - (void)hakiosKeepFragment:(NSData *)air constants:(const hakios_metal_constant *)constants count:(unsigned)count;
 - (hakios_metal_program *)hakiosProgramFor:(hakios_metal_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count;
 - (BOOL)hakiosCanSpecialise;
+@end
+
+/* function pointers from render (hm_fnptr.inc): what the pipeline keeps of the functions it links, and the three methods of
+ * Metal 3 (iOS 17) that make visible function tables and handles on a render pipeline state. The descriptor, the
+ * additional-binary-function descriptor and the stage are not in iOS 16.5's headers, so they are typed as what they are
+ * to the ABI: objects, and an unsigned. */
+static BOOL hm_fnptr_render_on(void);
+@interface HakiosMetalRenderPipelineState (HakiosFnPtr)
+- (void)hakiosKeepLinked:(NSArray *)order additional:(NSArray *)additional descriptor:(MTLRenderPipelineDescriptor *)descriptor;
+- (id)functionHandleWithFunction:(id)function stage:(NSUInteger)stage;
+- (id)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor stage:(NSUInteger)stage;
+- (id)newRenderPipelineStateWithAdditionalBinaryFunctions:(id)functions error:(NSError **)error;
+@end
+@interface HakiosMetalDevice (HakiosFnPtr)
+- (id)hakiosRenderPipelineTimed:(MTLRenderPipelineDescriptor *)descriptor additional:(NSArray *)additional error:(NSError **)error;
+- (id)hakiosRefuse:(NSError **)error what:(const char *)what why:(NSString *)why;
 @end
 
 @interface HakiosMetalCommandQueue : _MTLCommandQueue {
@@ -4471,6 +4493,27 @@ hm_boot_arg_uint(const char *name)
 	return (unsigned)strtoul(at + strlen(name), NULL, 0);
 }
 
+/* boot-arg metal_msaa=2|4 (default 1: off): the largest multisample count the device answers YES to (-supportsSampleCount:,
+ * -supportsTextureSampleCount:), and with it multisample passes are drawn in GMEM -- the bins hold the samples -- and a
+ * MTLStoreActionMultisampleResolve is done by the tiles as they store (the RB's event blit averages the samples into the
+ * resolveTexture, so they never reach memory) where the format allows, by the 2D engine after the pass otherwise. Off, a
+ * multisample texture or pipeline is still accepted as before (SiriUICore draws into 4-sample targets without asking), is
+ * drawn in sysmem, and the answer is NO. 3 and anything else but 2 and 4 read as 1. */
+static unsigned
+hm_msaa_max(void)
+{
+	static unsigned max;
+
+	if (max == 0) {
+		unsigned n = hm_boot_arg_uint("metal_msaa=");
+
+		max = n == 2 || n == 4 ? n : 1;
+		hm_print("msaa: metal_msaa=%u (%s)\n", max, max > 1 ? "supportsSampleCount answers YES up to this; multisample passes are drawn in GMEM and "
+			 "resolved by their tiles where the event blit can" : "off: supportsSampleCount answers NO for more than one; multisample passes in sysmem");
+	}
+	return max;
+}
+
 /*
  * Whether DIR may hold this process's compiled stages: made 0700 when missing, and taken only when it is a directory
  * (not a link) of this process's user. The stages in it are machine code the GPU runs in the window server and loaded
@@ -4900,11 +4943,13 @@ hm_own_cache_dir(const char *dir)
 /* profile 0's own maxVertexAmplificationCount is 1 */
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count <= 1; }
 /*
- * One sample, as metal_driver.m answers (nothing here resolves a multisample texture). Unanswered, the forward
- * returned zeros -- no for every count, 1 included -- and MercuryPosterExtension (the iOS 27 hero wallpaper) drew
+ * One sample by default, as metal_driver.m answers. A multisample pass IS drawn (sysmem, the RB writing every covered sample)
+ * and resolved (the 2D engine averaging them, texture.cpp), so the answer is the policy's, not the hardware's: 2 and 4 only
+ * with boot-arg metal_msaa=2|4, which also puts those passes in GMEM and their resolves in the tiles (hm_msaa_max). Unanswered,
+ * the forward returned zeros -- no for every count, 1 included -- and MercuryPosterExtension (the iOS 27 hero wallpaper) drew
  * nothing (davinci 2026-12-14). -supportsTextureSampleCount: is _MTLDevice's tail call into this one.
  */
-- (BOOL)supportsSampleCount:(NSUInteger)count { return count == 1; }
+- (BOOL)supportsSampleCount:(NSUInteger)count { return count == 1 || ((count == 2 || count == 4) && count <= hm_msaa_max()); }
 
 /* Tile shaders are Apple4's (an imageblock read in a fragment function, a kernel run over the tile): the families a
  * higher profile claims make Apple's own -supportsTileShaders answer YES, CoreAnimation then builds its four tile-shader
@@ -5848,6 +5893,10 @@ hm_describe_function(id f)
  * output's class -- its refusals name the construct), then Metal's base initialiser with a descriptor already known to
  * pass its asserts. Nothing is asked of Metal's -compiler, which this device has not got.
  */
+/* the visible functions one pipeline links at most: its stages' own and the additional binary functions of a visible function
+ * table's pipeline (RenderBox's tables are 16 entries) */
+#define HM_MAX_LINKED 48
+
 /*
  * The visible functions a render pipeline links -- its stages' MTLLinkedFunctions, functions and privateFunctions --
  * as names and AIR, into OUT (at most MOST); how many. A stage calls one by name through a function it only declares
@@ -5855,17 +5904,24 @@ hm_describe_function(id f)
  * compiler links it in (hakios_metal_program_new_bitcode_linked). Their AIR is kept alive by KEEP.
  */
 static unsigned
-hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linked *out, unsigned most, NSMutableArray *keep)
+hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linked *out, unsigned most, NSMutableArray *keep,
+	     NSArray *additional, NSMutableArray *order)
 {
 	unsigned n = 0;
 	SEL bitcode = sel_getUid("bitcodeData");
 
-	for (id lf in @[ [d vertexLinkedFunctions] ?: [NSNull null], [d fragmentLinkedFunctions] ?: [NSNull null] ]) {
+	/* the order is the numbering of a visible function table's handles (the k-th taken is handle k + 1, hm_fnptr.inc):
+	 * the vertex stage's linked functions, the fragment stage's, then the additional binary functions of
+	 * -newRenderPipelineStateWithAdditionalBinaryFunctions:error:, each group in the order it was given, so that a
+	 * pipeline made from another keeps that one's numbers */
+	for (id lf in @[ [d vertexLinkedFunctions] ?: [NSNull null], [d fragmentLinkedFunctions] ?: [NSNull null],
+			 additional ?: [NSNull null] ]) {
 		if (lf == [NSNull null]) {
 			continue;
 		}
-		NSMutableArray *all = [NSMutableArray arrayWithArray:[lf functions] ?: @[]];
-		if ([lf respondsToSelector:@selector(privateFunctions)]) {
+		NSMutableArray *all = [lf isKindOfClass:[NSArray class]] ? [NSMutableArray arrayWithArray:lf]
+									 : [NSMutableArray arrayWithArray:[lf functions] ?: @[]];
+		if (![lf isKindOfClass:[NSArray class]] && [lf respondsToSelector:@selector(privateFunctions)]) {
 			[all addObjectsFromArray:[lf privateFunctions] ?: @[]];
 		}
 		for (id f in all) {
@@ -5879,6 +5935,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
 			}
 			[keep addObject:air];
 			[keep addObject:[f name]];
+			[order addObject:f];
 			out[n].name = name;
 			out[n].bitcode = [air bytes];
 			out[n].size = [air length];
@@ -6275,7 +6332,15 @@ hm_pipeline_note(double ms)
 
 - (id)hakiosRenderPipelineTimed:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error
 {
+	return [self hakiosRenderPipelineTimed:descriptor additional:nil error:error];
+}
+
+/* ADDITIONAL: the additional binary functions of -[MTLRenderPipelineState newRenderPipelineStateWithAdditionalBinaryFunctions:
+ * error:] (every one the pipeline derived from has, then the new ones), linked after the descriptor's own (hm_linked_of) */
+- (id)hakiosRenderPipelineTimed:(MTLRenderPipelineDescriptor *)descriptor additional:(NSArray *)additional error:(NSError **)error
+{
 	SEL bitcode = sel_getUid("bitcodeData");
+	NSMutableArray *linkedOrder = [NSMutableArray array];
 	NSString *why = [self hakiosRenderPipelineWhy:descriptor];
 	id vs, fs;
 	NSData *vsAir, *fsAir;
@@ -6306,9 +6371,9 @@ hm_pipeline_note(double ms)
 		hakios_metal_constant vsConstants[64], fsConstants[64];
 		unsigned vsCount = hm_function_constants(vs, vsConstants, 64), fsCount = hm_function_constants(fs, fsConstants, 64);
 
-		hakios_metal_linked linked[16];
+		hakios_metal_linked linked[HM_MAX_LINKED];
 		NSMutableArray *keep = [NSMutableArray array];
-		const unsigned linkedCount = hm_linked_of(descriptor, [descriptor label], linked, 16, keep);
+		const unsigned linkedCount = hm_linked_of(descriptor, [descriptor label], linked, HM_MAX_LINKED, keep, additional, linkedOrder);
 
 		if (linkedCount != 0) {
 			static unsigned told;
@@ -6454,6 +6519,13 @@ hm_pipeline_note(double ms)
 		hakios_metal_constant fc[64];
 		unsigned count = fs != nil ? hm_function_constants(fs, fc, 64) : 0;
 
+		if (state != nil && hm_fnptr_render_on()) {
+			[state hakiosKeepLinked:linkedOrder additional:additional descriptor:descriptor];
+			if ([additional count] != 0) {
+				hm_print("fnptr: %s made with %lu additional binary functions: %u functions linked in all, handles 1 to %u\n",
+					 hakios_metal_program_name(program), (unsigned long)[additional count], (unsigned)[linkedOrder count], (unsigned)[linkedOrder count]);
+			}
+		}
 		if (state != nil && fsAir != nil) [state hakiosKeepFragment:fsAir constants:fc count:count];
 		return state;
 	}
@@ -6836,6 +6908,21 @@ hm_memoryless_load_dropped(void)
 	if (on < 0) on = !hm_boot_arg_set("metal_memoryless_gmem=0");
 	return on;
 }
+/* boot-arg metal_memoryless=1: a MTLStorageModeMemoryless colour texture is made with no memory at all (hakios_metal_texture_new_memoryless). A
+ * GMEM pass keeps it in its tiles and loads and stores nothing of it; a pass that must draw it in sysmem (tiled rendering off, fewer draws
+ * than metal_gmem_draws, a draw the tiles cannot replay) binds it a pooled scratch buffer from the texture cache on first need. Off by default:
+ * the texture is then real shared memory as before (the kept pool below). A texture the core refuses as memoryless (layered, 3D, mipped, multisample,
+ * depth, compressed, written by a kernel) takes that old path too. The fps report's "memoryless" line says how many were made, how many
+ * passes kept one in tiles alone, the bytes of tile loads and stores and of memory that saved, and the scratches made for fallbacks. */
+static BOOL
+hm_memoryless_real(void)
+{
+	static int on = -1;
+
+	if (on < 0) on = hm_boot_arg_set("metal_memoryless=1");
+	return on;
+}
+static unsigned hm_memoryless_made_real, hm_memoryless_reported;
 static unsigned hm_layouts_made[6], hm_layouts_reported[6];
 /* the linear textures by why-not: storage, usage, format, size class (big/small), view bit, CPU-visible; the commonest printed with the layout line */
 static struct hm_linear_kind { uint32_t key; unsigned count; unsigned w, h; } hm_linear_kinds[24];
@@ -7180,6 +7267,23 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 							    "alpha 5) is served: the descriptor's own swizzle field carries the format's channel "
 							    "order", swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha]);
 	}
+	/* supports32BitFloatFiltering=1 (metal_caps_set): a 32-bit float texture a shader reads is filtered linearly by the TP
+	 * whenever its sampler says Linear; nothing here lowers the filter. Said once per format so a phone log shows the path. */
+	(void)hm_caps_active();
+	if (hm_caps_value.value[hm_caps_sel_supports32BitFloatFiltering] == 1 && (usage & MTLTextureUsageShaderRead) &&
+	    hakios_metal_format_is_float32((unsigned)[descriptor pixelFormat])) {
+		static unsigned hm_fp32_said;
+		unsigned bit = 1u << ((unsigned)[descriptor pixelFormat] == MTLPixelFormatR32Float ? 0 :
+				      (unsigned)[descriptor pixelFormat] == MTLPixelFormatRG32Float ? 1 : 2);
+
+		if (!(hm_fp32_said & bit)) {
+			hm_fp32_said |= bit;
+			hm_print("fp32filter: %s texture %lux%lu levels %lu read by shaders: linear filtering is the TP's (filterable %d)\n",
+				 (bit == 1 ? "R32Float" : bit == 2 ? "RG32Float" : "RGBA32Float"), (unsigned long)[descriptor width],
+				 (unsigned long)[descriptor height], (unsigned long)[descriptor mipmapLevelCount],
+				 hakios_metal_format_linear_filterable((unsigned)[descriptor pixelFormat]));
+		}
+	}
 	/* (a memoryless texture of one 1D or 2D slice: its memory from hm_memoryless_take, and back there at its dealloc) */
 	const BOOL memoryless = [descriptor storageMode] == MTLStorageModeMemoryless && !hm_compress(descriptor, usage) &&
 				([descriptor textureType] == MTLTextureType2D || [descriptor textureType] == MTLTextureType1D);
@@ -7233,7 +7337,19 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 		}
 	} else {
 		texture = NULL;
-		if (memoryless) {
+		if (memoryless && hm_memoryless_real() && [descriptor textureType] == MTLTextureType2D && [descriptor mipmapLevelCount] == 1 &&
+		    [descriptor sampleCount] == 1 && (usage & MTLTextureUsageRenderTarget) != 0 && (usage & MTLTextureUsageShaderWrite) == 0) {
+			texture = hakios_metal_texture_new_memoryless(_gpu, coreFormat, (unsigned)[descriptor width], (unsigned)[descriptor height],
+								      (unsigned)usage);
+			if (texture != NULL) {
+				__atomic_add_fetch(&hm_memoryless_made_real, 1, __ATOMIC_RELAXED);
+				HM_ONCE("metal_memoryless=1: a %lux%lu memoryless texture (format %lu) made with no memory: kept in GMEM, a scratch bound only if a pass draws it in sysmem\n",
+					(unsigned long)[descriptor width], (unsigned long)[descriptor height], (unsigned long)[descriptor pixelFormat]);
+			} else {
+				HM_ONCE("metal_memoryless=1: a memoryless texture was refused as one without memory (%s): made with memory as before\n", hakios_metal_error());
+			}
+		}
+		if (texture == NULL && memoryless) {
 			texture = hm_memoryless_take(shape[0], shape[1], shape[2], shape[3], shape[4], usage);
 		}
 		if (texture == NULL) {
@@ -7260,7 +7376,7 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 							    (unsigned long)usage, hakios_metal_error()]);
 	}
 	HakiosMetalTexture *made = [[HakiosMetalTexture alloc] initWithHakiosDevice:self texture:texture descriptor:descriptor usage:usage];
-	if (memoryless && made != nil) [made hakiosKeepMemoryAs:shape];
+	if (memoryless && made != nil && !hakios_metal_texture_is_memoryless(texture)) [made hakiosKeepMemoryAs:shape];
 	if (made != nil && rt8 != 0) {
 		[made hakiosSetReportedFormat:[descriptor pixelFormat]];
 		__atomic_add_fetch(&hm_rt8_stored[rt8 == MTLPixelFormatRGBA8Unorm ? 0 : 1], 1, __ATOMIC_RELAXED);
@@ -7568,6 +7684,11 @@ hm_refuse_sampler(NSString *why)
 	if ([descriptor supportArgumentBuffers]) {
 		HM_ONCE("a sampler was asked for with supportArgumentBuffers; this plug-in has no argument buffers, and the sampler is "
 			"made for the encoder's -setSamplerState: alone\n");
+	}
+	(void)hm_caps_active();
+	if (hm_caps_value.value[hm_caps_sel_supports32BitFloatFiltering] == 1 && (desc.min_filter == 1 || desc.mag_filter == 1 || desc.mip_filter == 2)) {
+		HM_ONCE("fp32filter: a linear sampler (min %u mag %u mip %u, anisotropy %u) is encoded as asked, whatever texture it meets "
+			"(supports32BitFloatFiltering answers YES)\n", desc.min_filter, desc.mag_filter, desc.mip_filter, desc.max_anisotropy);
 	}
 	sampler = hakios_metal_sampler_new(_gpu, &desc);
 	if (sampler == NULL) {
@@ -8995,6 +9116,8 @@ HM_REFUSES_OUT_LOUD
 			}
 			hakios_metal_cb_set_gmem_clear2d(_cb, clear2d);
 		}
+		/* boot-arg metal_msaa=2|4: multisample passes in GMEM, their resolves done by the tiles (hm_msaa_max) */
+		hakios_metal_cb_set_msaa(_cb, hm_msaa_max() > 1);
 		hakios_metal_cb_set_full_state(_cb, hm_full_state());
 		hakios_metal_cb_set_dirty_groups(_cb, hm_dirty_groups());
 		hakios_metal_cb_set_null_fs_textures(_cb, (hm_gmem_off() & 32) != 0);   /* 32: no texture reads, to time the shaders alone */
@@ -10107,6 +10230,23 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 					if (!ok) hm_fps.binningOff = YES;
 				}
 				hm_fps.tiles += tl;
+				if (hm_msaa_max() > 1) {
+					/* metal_msaa: proof on the phone that the path runs -- the first buffer with a multisample GMEM pass or a resolve says so,
+					 * then every 512th; msaa_gmem is the passes drawn in tiles, tile_resolves the attachments the tiles resolved (the samples
+					 * never stored), blit_resolves those left to the 2D engine (a format the event blit cannot, or a sysmem pass) */
+					static unsigned long msaa_gmem, msaa_tile, msaa_blit, msaa_seen;
+					unsigned mp = 0, tr = 0, rb = 0;
+
+					hakios_metal_cb_msaa_counts(cb, &mp, &tr, &rb);
+					msaa_gmem += mp;
+					msaa_tile += tr;
+					msaa_blit += rb;
+					if ((mp | tr | rb) != 0 && (msaa_seen++ & 511) == 0) {
+						hm_print("msaa: %lu multisample GMEM passes, %lu attachments resolved in the tiles, %lu resolved by the 2D engine so far (this buffer: %u, %u, %u)%s%s\n",
+							 msaa_gmem, msaa_tile, msaa_blit, mp, tr, rb, mp == 0 && hakios_metal_cb_gmem_refusal(cb)[0] != 0 ? "; not in GMEM: " : "",
+							 mp == 0 ? hakios_metal_cb_gmem_refusal(cb) : "");
+					}
+				}
 				if (hakios_metal_cb_gmem_refusal(cb)[0] != 0) {
 					strlcpy(hm_fps.gmemWhy, hakios_metal_cb_gmem_refusal(cb), sizeof(hm_fps.gmemWhy));
 				}
@@ -10444,6 +10584,20 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				if (c != 0) snprintf(reasons + strlen(reasons), sizeof(reasons) - strlen(reasons), "%s%s %u", reasons[0] ? ", " : "", hm_rt8_why[i], c);
 			}
 			hm_print("fps: ... rt8: %u textures stored as 8-bit (fmt115 %u, fmt65 %u), %u excluded (%s)\n", a + b, a, b, k, k ? reasons : "none");
+		}
+		static uint64_t hm_memoryless_gmem_reported, hm_memoryless_scratch_reported;
+		uint64_t scratches = 0, gmem_only = 0, not_moved = 0, not_allocated = 0;
+
+		/* (every window in which a texture was made, a pass kept one in its tiles, or a scratch was bound: the totals since the process began) */
+		if (hm_memoryless_real()) hakios_metal_memoryless_stats(&scratches, &gmem_only, &not_moved, &not_allocated);
+		if (hm_memoryless_real() && (__atomic_load_n(&hm_memoryless_made_real, __ATOMIC_RELAXED) != hm_memoryless_reported ||
+					     gmem_only != hm_memoryless_gmem_reported || scratches != hm_memoryless_scratch_reported)) {
+			hm_memoryless_gmem_reported = gmem_only;
+			hm_memoryless_scratch_reported = scratches;
+			hm_memoryless_reported = __atomic_load_n(&hm_memoryless_made_real, __ATOMIC_RELAXED);
+			hm_print("fps: ... memoryless (metal_memoryless=1): %u textures made with no memory, %llu attachments kept in tiles alone (%.1f MB of tile "
+				 "loads and stores not moved, %.1f MB not allocated), %llu scratch buffers bound for sysmem passes\n", hm_memoryless_reported,
+				 (unsigned long long)gmem_only, not_moved / 1e6, not_allocated / 1e6, (unsigned long long)scratches);
 		}
 		if (memcmp(hm_layouts_made, hm_layouts_reported, sizeof(hm_layouts_made)) != 0) {
 			hm_print("fps: ... textures made by layout: %u UBWC 8-bit, %u UBWC fp16 | linear: %u small, %u mipped, %u not 2D, %u large 2D unmipped "
@@ -12842,6 +12996,9 @@ HM_REFUSES_OUT_LOUD
 	}
 	[_specialised release];
 	[_fsAir release];
+	[_hakiosLinked release];
+	[_hakiosAdditional release];
+	[_hakiosDescriptor release];
 	if (_program != NULL) {
 		hakios_metal_program_free(_program);   /* a draw in flight keeps its own reference */
 	}
@@ -12973,6 +13130,9 @@ hm_spec_now(void)
 	/* (CoreAnimation's uber shaders, in the window server: RenderBox's uber_fragment in iconservicesagent reads its
 	 * buffer 6 the same way, and specialised on it drew icons with pieces missing that its own program draws) */
 	if (hm_spec_off() || hakios_metal_program_stage_words(_program, 1) < 4096 || !hm_window_server()) return;
+	/* a pipeline that links functions (a visible function table's) is specialised by hakios_metal_program_specialize_part from the
+	 * fragment function alone, which would find its calls through the table unlinked and refuse every content */
+	if ([_hakiosLinked count] != 0) return;
 	for (unsigned i = 0; i < hakios_metal_program_resource_count(_program, 1); i++) {
 		unsigned kind, index, size;
 
@@ -13227,6 +13387,10 @@ hm_spec_queue(void)
 }
 
 @end
+
+/* function pointers from render: visible function tables and their handles, on the render pipeline state and the render
+ * encoder (supportsFunctionPointersFromRender, off unless metal_caps_set names it) */
+#include "hm_fnptr.inc"
 
 /* ============================================================================================================
  * The render encoder: one colour attachment, state by value, each draw one pass of hakios-metal's
@@ -14609,10 +14773,18 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		hakios_metal_cb_refuse([self hakiosCb], hakios_metal_error());
 	}
 	hm_spend_clears(&_pass);
-	/* the resolves, after the pass: each multisample attachment's samples into its resolveTexture, pixel for pixel (the
-	 * blit closes the pass first, so it reads what the draws wrote) */
+	/* the resolves: each multisample attachment's samples into its resolveTexture, pixel for pixel. With metal_msaa the open pass
+	 * takes them (hakios_metal_cb_resolve) and its tiles resolve as they store where the event blit can, the 2D engine after the
+	 * pass where not; otherwise the 2D engine's blit, which closes the pass first so that it reads what the draws wrote */
 	for (unsigned i = 0; i < 8; i++) {
 		if (!_resolving[i] || hakios_metal_cb_error([self hakiosCb])[0] != '\0') {
+			continue;
+		}
+		if (hm_msaa_max() > 1 && _resolveLevel[i] == 0) {
+			if (hakios_metal_cb_resolve([self hakiosCb], [_resolveFrom[i] hakiosTexture], [_resolveTo[i] hakiosTexture], _resolveLevel[i]) != 0) {
+				hm_print("refused: the resolve of colour attachment %u: %s\n", i, hakios_metal_error());
+				hakios_metal_cb_refuse([self hakiosCb], hakios_metal_error());
+			}
 			continue;
 		}
 		if (hakios_metal_cb_blit([self hakiosCb], [_resolveFrom[i] hakiosTexture], 0, 0, 0, (unsigned)[_resolveFrom[i] width],

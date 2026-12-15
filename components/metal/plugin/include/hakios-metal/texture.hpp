@@ -208,6 +208,14 @@ inline uint32_t blocksAcross(const FormatInfo& f, uint32_t width) { return (widt
 inline uint32_t blocksDown(const FormatInfo& f, uint32_t height) { return (height + f.blockH - 1) / f.blockH; }
 // nullptr when the format is not served
 const FormatInfo* formatInfo(PixelFormat format);
+// Whether the TP filters FORMAT linearly (Linear min/mag/mip in a sampler): every sampled format but the integer ones and
+// the stencil view, which is an integer one. As Mesa has it for a6xx: fd6_format_table.c lists R32_FLOAT, R32G32_FLOAT
+// and R32G32B32A32_FLOAT as VTC (sampled and rendered) with no 32-bit exclusion, and turnip's tu_formats.cc:171-176 sets
+// SAMPLED_IMAGE_FILTER_LINEAR for every sampled format that is not an integer one. The TEX_CONST needs nothing extra for
+// it (the filter is in the sampler's words alone), so no filter is ever lowered to nearest for a format.
+bool formatLinearFilterable(PixelFormat format);
+// R32Float, RG32Float or RGBA32Float: the colour formats Metal's supports32BitFloatFiltering is about
+bool formatIsFloat32Colour(PixelFormat format);
 // boot-arg xr10=1 (process-wide, set once at device creation, default off): 554 stored as RGB10A2Unorm and 550 as RGBA8Unorm,
 // 4 bytes a pixel, in place of RGBA16Float's 8 (texture.cpp, kXr10Rows, says what that costs). Set it before any texture of
 // those formats exists: a texture keeps the row it was made with. The first call latches the mode for the process; a later
@@ -252,6 +260,11 @@ struct TextureDesc {
     // drawn, cleared, loaded and stored by the tiles, copied and resolved into and out of, sampled and fetched -- all
     // through its flag buffer -- and has no rows at all (replace and read refuse it)
     bool compressed = false;
+    // MTLStorageModeMemoryless: made without memory (no surface buffer), for a colour attachment that lives in GMEM alone. One level of a
+    // 2D, single-sample, uncompressed colour texture used as a render target and nothing else (Texture::make refuses the rest). Memory
+    // is bound to it only when a pass has to put its pixels there (sysmem rendering, a split pass's store): a pooled scratch buffer,
+    // lazily, uncleared (Texture::buffer(), gpuAddress()). A GMEM pass loads and stores nothing of it.
+    bool memoryless = false;
 };
 
 class Texture {
@@ -327,11 +340,45 @@ public:
     uint32_t usage() const { return desc_.usage; }
     const FormatInfo& info() const { return *info_; }
     uint64_t bytesPerRow() const { return pitch_; }                  // the GPU's pitch
-    const std::shared_ptr<Buffer>& buffer() const { return buffer_; }
-    uint64_t gpuAddress() const { return buffer_->gpuAddress() + offset_; }
-    void* contents() const {                                          // the rows, write-combined (nullptr for a surface the driver maps nowhere, or a compressed texture)
-        return buffer_->contents() != nullptr && !ubwc_ ? static_cast<uint8_t*>(buffer_->contents()) + offset_ : nullptr;
+    // (a memoryless texture's memory is bound by the first of these that asks for it: see TextureDesc::memoryless, Unbacked)
+    const std::shared_ptr<Buffer>& buffer() const { return buffer_ != nullptr ? buffer_ : bindScratch(); }
+    uint64_t gpuAddress() const { return buffer_ != nullptr ? buffer_->gpuAddress() + offset_ : unbackedAddress(); }
+    void* contents() const {                                          // the rows, write-combined (nullptr for a surface the driver maps nowhere, a compressed texture or a memoryless one)
+        return buffer_ != nullptr && buffer_->contents() != nullptr && !ubwc_ ? static_cast<uint8_t*>(buffer_->contents()) + offset_ : nullptr;
     }
+    // ---- memoryless textures (TextureDesc::memoryless)
+    bool memoryless() const { return desc_.memoryless; }
+    uint64_t memoryOffset() const { return offset_; }   // where its pixels start in its buffer
+    // whether memory is bound to it now (always for a texture that is not memoryless): a memoryless one that is not has cost no allocation
+    bool hasBacking() const { return buffer_ != nullptr || scratchRaw_.load(std::memory_order_acquire) != nullptr; }
+    // the bytes its memory is or would be, without binding any (what buffer()->length() is for the others)
+    uint64_t backingBytes() const { return buffer_ != nullptr ? buffer_->length() : bytes_; }
+    // an identity for "the same memory" that binds nothing: the buffer's for a texture that has one, the texture itself otherwise
+    const void* memoryKey() const { return buffer_ != nullptr ? static_cast<const void*>(buffer_.get()) : static_cast<const void*>(this); }
+    // Whether its scratch holds pixels a pass wrote (a sysmem pass, a split pass's store, a clear): only then does a Load read it
+    bool memoryValid() const { return valid_.load(std::memory_order_acquire); }
+    void setMemoryValid() const { valid_.store(true, std::memory_order_release); }
+    // Binds a memoryless texture's scratch now if it has none (a no-op for any other texture): false with the reason when no memory is
+    // left, for a caller that can still refuse its work. buffer() and gpuAddress() bind it too, but cannot fail (they abort)
+    bool tryBindScratch(std::string* why) const;
+    // Inside one of these (this thread, nested ones count) gpuAddress() of a memoryless texture with no memory bound answers an address in the
+    // Gpu's sink buffer (one for all of its memoryless textures, as large as the largest) instead of binding scratch: for the encoding of a
+    // GMEM pass, whose registers name the target's memory but which no tile loads from or stores to (RB_MRT_BASE is the sysmem pass's; a tile
+    // draws into GMEM at BASE_GMEM). Nothing is made per texture or per frame; the sink is a valid mapping should the hardware look. The buffers
+    // handed out are collected (takeSinks) for the command buffer to use and keep, as any it records an address in.
+    struct Unbacked {
+        Unbacked();
+        ~Unbacked();
+        Unbacked(const Unbacked&) = delete;
+        Unbacked& operator=(const Unbacked&) = delete;
+    };
+    // a GMEM pass kept a memoryless attachment in its tiles alone: BYTES of pixels it did not load or store, and the memory a texture of its
+    // own would have taken, BACKING. The plug-in's line says how many (stats)
+    static std::vector<std::shared_ptr<Buffer>> takeSinks();   // this thread's, since the last call
+    static void noteGmemOnly(uint64_t bytes, uint64_t backing);
+    struct Stats { uint64_t scratches, passes, bytesNotMoved, bytesNotAllocated, sinks, sinkBytes; };
+    static Stats stats();
+    static uint64_t scratchesMade();   // (tests, the fps report) scratch buffers bound since the process began
     // TextureDesc::compressed: its flag buffer (the compression's metadata) in the GPU's memory, that buffer's pitch and
     // layer size in bytes, and its blocks across and down as log2 (fdl_layout's)
     bool compressed() const { return ubwc_; }
@@ -393,6 +440,15 @@ private:
             uint32_t pitchAlign = ~0u, uint32_t surface = 0)
         : buffer_(std::move(buffer)), desc_(desc), info_(info), pitch_(pitch), offset_(offset), pitchAlign_(pitchAlign), surface_(surface) {}
     std::shared_ptr<Buffer> buffer_;
+    // a memoryless texture's: the Gpu to ask for scratch, its size, the scratch once bound (never changed or released before the texture is), the flag
+    Gpu* gpu_ = nullptr;
+    uint64_t bytes_ = 0;
+    mutable std::shared_ptr<Buffer> scratch_;
+    mutable std::atomic<Buffer*> scratchRaw_{nullptr};
+    mutable std::atomic<bool> valid_{false};
+    const std::shared_ptr<Buffer>& bindScratch() const;
+    uint64_t unbackedAddress() const;
+    std::shared_ptr<Buffer> sink() const;
     TextureDesc desc_;
     const FormatInfo* info_;
     uint64_t pitch_;
