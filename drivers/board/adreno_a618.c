@@ -2715,18 +2715,18 @@ llc_scids(void)
 /* ---- step 20: the 3D core's registers, its command processor started, its first command ------------------- */
 
 /*
- * Boot-arg adreno_protect=1 (default 0, off: no behaviour change): the command processor's register protection. Without it
+ * Boot-arg adreno_protect=1 (default 1 since 2026-12-15, run 174546: no fault, fps alike; 0: off): the command processor's register protection. Without it
  * a command buffer can write any GPU register through the ring; with it the registers below fault a write (and the ones
  * marked no access also a read) done by the command stream, CP_PROTECT_STATUS and CP_HW_FAULT say which. Written once by
- * step_core_start before the ring is started. A wrong span faults a legitimate command buffer, so it needs a device A/B
- * with several submissions before it can be default.
+ * step_core_start before the ring is started. A wrong span faults a legitimate command buffer: a full ui_bench run
+ * (174546) and the runs after it faulted none.
  * The list is the A6xx generation 1 one (A618/A630/A640): KGSL's a630_protected_regs (drivers/gpu/msm/adreno_a6xx.c, Code
  * Aurora, GPL-2.0), the same list as Linux's a630_protect in drivers/gpu/drm/msm/adreno/a6xx_catalog.c (GPL-2.0, Rob
  * Clark and others), not the A660's 48-slot one. Spans are in words; CNTL is on (bit 0), fault on violation (bit 1) and the
  * last span to run to the end of the register space (bit 3: the hardware ignores the last slot's length). Entry: start,
  * last word, 1 = no access (0 = read only).
  */
-static TUNABLE(uint32_t, adreno_protect, "adreno_protect", 0);
+static TUNABLE(uint32_t, adreno_protect, "adreno_protect", 1);
 static const struct { uint32_t start, end, noaccess; } a618_protect[] = {
 	{ 0x00000, 0x004ff, 0 }, { 0x00501, 0x00506, 0 }, { 0x0050b, 0x007ff, 0 }, { 0x0050e, 0x0050e, 1 },
 	{ 0x00510, 0x00510, 1 }, { 0x00534, 0x00534, 1 }, { 0x00800, 0x00882, 1 }, { 0x008a0, 0x008a8, 1 },
