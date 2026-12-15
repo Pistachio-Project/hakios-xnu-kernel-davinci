@@ -559,7 +559,17 @@ static bool park_wanted;
  * the groups to the floor then, instead of at its next look up to PARK_MS (8 ms) later. The hint caller (the touch post, the frame present;
  * never an interrupt) only sets a flag and wakes the thread; it never blocks. Every 5 s, while non-zero, a line "tl: gov_kick" tells the
  * kicks, how many changed a row, and the mean and the longest time from the hint to the row written.
+ *
+ * gov_calm_ms=N (boot-arg, 8 to 250; default 8 = the look every PARK_MS as before; needs gov_hint_kick=1, else forced to 8): once nothing
+ * happens -- GOV_CALM_LOOKS looks in a row with every core under GOV_CALM_BUSY % and no hint for GOV_HINT_MS -- the park thread looks every
+ * N ms instead of PARK_MS (an idle home screen woke it 125 times a second), and a hint wakes it at once: the kick runs gov_kick(), and
+ * the look follows as soon as PARK_MS have passed since the last one. The counts that wait for looks (GOV_DOWN_LOOKS, PARK_CALM_TIMES)
+ * count a long look as the PARK_MS units it covers, so the times they stand for do not change. The idea is lopro104's (the Pixel 4a
+ * fork, 5dc079fa), which gated it on "no parking"; here parking is on by default, so it is not gated on that. Every 5 s, while there
+ * were slow looks: "tl: gov_calm".
  */
+#define GOV_CALM_LOOKS          8
+#define GOV_CALM_BUSY           25
 #define GOV_HEADROOM_PCT        125
 #define GOV_UP_BUSY             90
 #define GOV_DOWN_LOOKS          4
@@ -602,6 +612,9 @@ static uint32_t gov_looks_moving, gov_looks_all;        /* ... and the looks und
 #define GOV_KICK_QUIET_MS       100
 static uint32_t gov_hint_kick;                  /* boot-arg gov_hint_kick (with gov_thermal=1; default 0) */
 static uint64_t gov_kick_quiet;                 /* GOV_KICK_QUIET_MS in absolute time */
+static uint32_t gov_calm_ms = PARK_MS;          /* boot-arg gov_calm_ms: see above */
+static uint32_t gov_look_units = 1;             /* the PARK_MS units the look just made covers (more than 1 after a calm wait) */
+static uint32_t gov_calm_slow, gov_calm_early;  /* slow waits begun / ended by a hint, since the last "tl: gov_calm" */
 static int gov_kick_event;                      /* the park thread waits on its address */
 static volatile uint32_t gov_kick_pending;      /* a kick is asked for (set by the hint, cleared by the park thread) */
 static volatile uint64_t gov_kick_at;           /* the hint's time of the kick pending */
@@ -836,6 +849,7 @@ gov_start(void)
 	PE_parse_boot_argn("gov_thermal", &gov_thermal, sizeof(gov_thermal));
 	PE_parse_boot_argn("gov_hint_pct", &gov_hint_pct, sizeof(gov_hint_pct));
 	PE_parse_boot_argn("gov_hint_kick", &gov_hint_kick, sizeof(gov_hint_kick));
+	PE_parse_boot_argn("gov_calm_ms", &gov_calm_ms, sizeof(gov_calm_ms));
 	PE_parse_boot_argn("gov_loader_group", &gov_loader_group, sizeof(gov_loader_group));
 	PE_parse_boot_argn("pm_gov", &pm_gov, sizeof(pm_gov));
 	PE_parse_boot_argn("pm_floor_pct", &pm_floor_pct, sizeof(pm_floor_pct));
@@ -865,6 +879,14 @@ gov_start(void)
 	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
 	nanoseconds_to_absolutetime(GOV_KICK_QUIET_MS * NSEC_PER_MSEC, &gov_kick_quiet);
 	gov_hint_kick = gov_hint_kick != 0 && gov_thermal_active;
+	gov_calm_ms = MIN(MAX(gov_calm_ms, (uint32_t)PARK_MS), 250u);
+	if (gov_calm_ms != PARK_MS && !gov_hint_kick) {
+		printf("cpufreq: gov_calm_ms=%u needs gov_hint_kick=1 (and gov_thermal=1): looks stay every %u ms\n", gov_calm_ms, PARK_MS);
+		gov_calm_ms = PARK_MS;
+	} else if (gov_calm_ms != PARK_MS) {
+		printf("cpufreq: calm looks every %u ms after %u still looks (every core under %u%%), a hint wakes at once\n",
+		    gov_calm_ms, GOV_CALM_LOOKS, GOV_CALM_BUSY);
+	}
 	for (unsigned int i = 0; i < topology->num_cpus && i < 32; i++) {
 		int d = domain_of(topology->cpus[i].phys_id);
 
@@ -970,7 +992,8 @@ gov_look(const uint32_t *busy)
 			g->down_most = 0;
 		} else {
 			g->down_most = MAX(g->down_most, want);
-			if (++g->down_looks >= GOV_DOWN_LOOKS) {
+			g->down_looks += gov_look_units;
+			if (g->down_looks >= GOV_DOWN_LOOKS) {
 				gov_set(g, g->down_most);
 				g->down_looks = 0;
 				g->down_most = 0;
@@ -1043,6 +1066,16 @@ gov_kick(void)
 		gov_kick_sum += ns;
 		gov_kick_max = MAX(gov_kick_max, ns);
 	}
+}
+
+/* gov_calm_ms: the 5 s line while there were slow waits */
+static void
+gov_report_calm(void)
+{
+	if (gov_calm_slow != 0) {
+		hakios_tl("tl: gov_calm: %u slow waits of %u ms, %u ended by a hint\n", gov_calm_slow, gov_calm_ms, gov_calm_early);
+	}
+	gov_calm_slow = gov_calm_early = 0;
 }
 
 /* gov_hint_kick=1: the 5 s line while there were kicks (the times in microseconds: hint to the row written, or to the look's end if no row changed) */
@@ -1283,7 +1316,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	uint64_t idle_before[MAX_CPUS] = { 0 }, then = mach_absolute_time(), said = then, said_pm = then, said_gt = then, ten;
-	uint32_t big = 0, all = 0, calm = 0;
+	uint32_t big = 0, all = 0, calm = 0, still = 0;
 	bool parked;
 
 	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
@@ -1312,17 +1345,30 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 	}
 	for (;;) {
 		uint64_t now, least = 100;
-		uint32_t busy_of[32] = { 0 };
+		uint32_t busy_of[32] = { 0 }, most = 0;
+		bool slow = false;
 
 		if (gov_hint_kick && gov_on) {
 			/* the same wait, but a kick (hakios_cpufreq_hint) ends it early for gov_kick(), and the wait goes on to the look's time */
-			uint64_t until;
+			uint64_t until, soonest = 0;
 
-			clock_interval_to_deadline(pm_screen_off ? (pm_dark_look_eff > pm_dark_look_ms ? pm_dark_look_eff : pm_dark_look_ms) : PARK_MS,
-			    NSEC_PER_MSEC, &until);
+			slow = gov_calm_ms != PARK_MS && still >= GOV_CALM_LOOKS && !pm_screen_off;
+			clock_interval_to_deadline(pm_screen_off ? (pm_dark_look_eff > pm_dark_look_ms ? pm_dark_look_eff : pm_dark_look_ms) :
+			    slow ? gov_calm_ms : PARK_MS, NSEC_PER_MSEC, &until);
+			if (slow) {
+				/* (a hint ends the wait once PARK_MS have passed since the last look: a look never covers a sliver) */
+				nanoseconds_to_absolutetime(PARK_MS * NSEC_PER_MSEC, &soonest);
+				soonest += then;
+				gov_calm_slow++;
+			}
 			for (;;) {
 				if (os_atomic_load(&gov_kick_pending, acquire)) {
 					gov_kick();
+					if (slow && until > soonest) {
+						/* (the look follows at once, or when PARK_MS have passed since the last one) */
+						until = soonest;
+						gov_calm_early++;
+					}
 				}
 				if (mach_absolute_time() >= until) {
 					break;
@@ -1347,9 +1393,16 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			busy = (now - then) > (idle - idle_before[i]) ? (now - then) - (idle - idle_before[i]) : 0;
 			idle_before[i] = idle;
 			busy_of[i] = (uint32_t)MIN(100, 100 * busy / (now - then));
+			most = MAX(most, busy_of[i]);
 			if ((big >> i) & 1) {
 				least = MIN(least, 100 * busy / (now - then));
 			}
+		}
+		{
+			uint64_t ns;
+
+			absolutetime_to_nanoseconds(now - then, &ns);
+			gov_look_units = slow ? (uint32_t)MIN(MAX(ns / (PARK_MS * NSEC_PER_MSEC), 1u), 32u) : 1;
 		}
 		then = now;
 		park_stat.looks++;
@@ -1383,6 +1436,11 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		} else if (gov_on) {
 			gov_look(busy_of);
 		}
+		if (gov_calm_ms != PARK_MS) {
+			const uint64_t hint = gov_hint_at;
+
+			still = most < GOV_CALM_BUSY && !pm_screen_off && !(hint != 0 && now - hint < gov_hint_span) ? still + 1 : 0;
+		}
 		if (!parking || screen_seen) {
 			/* (no parking: the governor alone; the screen dark: the small cores, as set above) */
 		} else if (parked && least >= park_busy) {
@@ -1391,7 +1449,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			calm = 0;
 			park_stat.unparked++;
 		} else if (!parked) {
-			calm = least < PARK_CALM ? calm + 1 : 0;
+			calm = least < PARK_CALM ? calm + gov_look_units : 0;
 			if (calm >= PARK_CALM_TIMES) {
 				sched_perfcontrol_update_recommended_cores(big);
 				parked = true;
@@ -1406,6 +1464,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			gov_report_thermal();
 			if (gov_hint_kick) {
 				gov_report_kick();
+				gov_report_calm();
 			}
 			said_gt = now;
 		}
