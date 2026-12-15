@@ -485,33 +485,90 @@ plain_vibrancy(void)
  * for two minutes it walks the windows and, under each view whose class name holds "Prominent" (CSProminentDisplayView,
  * CSProminentTimeView ...), says for the view and its subviews up to 8 deep: class, hidden, alpha, frame, the layer's
  * class, opacity, compositing filter, filters, background filters and mask, and where the class answers them the
- * text, the font, usesGlassMaterial and the style the poster gave. That tells which view draws the digits and
- * whether it is there, visible and through which filter. Nothing is changed.
+ * text, the font, usesGlassMaterial and the style the poster gave; under each view, the layers that back no view
+ * (SwiftUI's and RenderBox's, "[layer]": class, hidden, opacity, place, contents or not, filters, mask). That tells which
+ * view draws the digits and whether it is there, visible and through which filter. Nothing is changed. Getters are
+ * called only where the class has them with an object (or BOOL) return type, so an NSInteger "style" is not read as one.
  */
+/* the answer of NAME when OBJECT's class implements it with the return type TYPE ('@' an object, 'B' a BOOL), else 0:
+ * a getter of another type (an NSInteger "style", say) is never called as one returning an object */
+static bool
+ct_has(id object, const char *name, char type)
+{
+	Method method = object != nil ? class_getInstanceMethod(object_getClass(object), sel_registerName(name)) : NULL;
+	const char *types = method != NULL ? method_getTypeEncoding(method) : NULL;
+
+	if (types == NULL) {
+		return false;
+	}
+	while (*types == 'r' || *types == 'n' || *types == 'N' || *types == 'o' || *types == 'O' || *types == 'R' || *types == 'V') {
+		types++;
+	}
+	return *types == type || (type == 'B' && *types == 'c');
+}
+
 static id
 ct_get(id object, const char *name)
 {
-	SEL sel = sel_registerName(name);
-
-	if (object == nil || !((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, sel_registerName("respondsToSelector:"), sel)) {
-		return nil;
-	}
-	return ((id (*)(id, SEL))objc_msgSend)(object, sel);
+	return ct_has(object, name, '@') ? ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName(name)) : nil;
 }
 
 static void
 ct_text(id object, char *out, size_t size)
 {
-	id description = object != nil ? ct_get(object, "description") : nil;
+	id description = ct_get(object, "description");
 	const char *utf8 = description != nil ? ((const char *(*)(id, SEL))objc_msgSend)(description, sel_registerName("UTF8String")) : NULL;
 
 	snprintf(out, size, "%s", utf8 != NULL ? utf8 : "-");
+	for (char *at = out; *at != '\0'; at++) {
+		if (*at == '\n' || *at == '\r') {
+			*at = ' ';   /* one console line each */
+		}
+	}
+}
+
+/* the layers under LAYER that back no view (SwiftUI's and RenderBox's, where the digits are drawn), up to 6 deep */
+static void
+ct_layers(id layer, int depth, int indent, int *budget)
+{
+	Class view_class = objc_getClass("UIView");
+	id sublayers = ct_get(layer, "sublayers");
+	unsigned long count = sublayers != nil ? ((unsigned long (*)(id, SEL))objc_msgSend)(sublayers, sel_registerName("count")) : 0;
+
+	for (unsigned long i = 0; depth < 6 && i < count && *budget > 0; i++) {
+		id sub = ((id (*)(id, SEL, unsigned long))objc_msgSend)(sublayers, sel_registerName("objectAtIndex:"), i);
+		id delegate = ct_get(sub, "delegate");
+		char a[200], b[200], c[200], d[200];
+
+		if (delegate != nil && view_class != Nil &&
+		    ((BOOL (*)(id, SEL, Class))objc_msgSend)(delegate, sel_registerName("isKindOfClass:"), view_class)) {
+			continue;   /* a view's layer: said with its view */
+		}
+		(*budget)--;
+		CGRect bounds = ((CGRect (*)(id, SEL))objc_msgSend)(sub, sel_registerName("bounds"));
+		CGPoint position = ((CGPoint (*)(id, SEL))objc_msgSend)(sub, sel_registerName("position"));
+		ct_text(ct_get(sub, "compositingFilter"), a, sizeof(a));
+		ct_text(ct_get(sub, "filters"), b, sizeof(b));
+		ct_text(ct_get(sub, "backgroundFilters"), c, sizeof(c));
+		ct_text(ct_get(sub, "mask"), d, sizeof(d));
+		say("hakios: clock_trace: %*s[layer] %s hidden=%d opacity=%.2f at=%.0f,%.0f %.0fx%.0f contents=%s comp=%s filters=%s bgfilters=%s mask=%s\n",
+		    indent * 2, "", object_getClassName(sub), ((BOOL (*)(id, SEL))objc_msgSend)(sub, sel_registerName("isHidden")),
+		    (double)((float (*)(id, SEL))objc_msgSend)(sub, sel_registerName("opacity")), position.x, position.y, bounds.size.width,
+		    bounds.size.height, ct_get(sub, "contents") != nil ? "yes" : "no", a, b, c, d);
+		ct_layers(sub, depth + 1, indent + 1, budget);
+	}
 }
 
 static void
 ct_view(id view, int depth, int *budget)
 {
 	char a[200], b[200], c[200], d[200];
+
+	if (*budget <= 0) {
+		return;
+	}
+	(*budget)--;
+
 	id layer = ct_get(view, "layer");
 	CGRect frame = ((CGRect (*)(id, SEL))objc_msgSend)(view, sel_registerName("frame"));
 	BOOL hidden = ((BOOL (*)(id, SEL))objc_msgSend)(view, sel_registerName("isHidden"));
@@ -519,9 +576,6 @@ ct_view(id view, int depth, int *budget)
 	id subviews = ct_get(view, "subviews");
 	unsigned long count = subviews != nil ? ((unsigned long (*)(id, SEL))objc_msgSend)(subviews, sel_registerName("count")) : 0;
 
-	if ((*budget)-- <= 0) {
-		return;
-	}
 	ct_text(ct_get(layer, "compositingFilter"), a, sizeof(a));
 	ct_text(ct_get(layer, "filters"), b, sizeof(b));
 	ct_text(ct_get(layer, "backgroundFilters"), c, sizeof(c));
@@ -535,18 +589,19 @@ ct_view(id view, int depth, int *budget)
 		ct_text(ct_get(view, "font"), b, sizeof(b));
 		say("hakios: clock_trace: %*s  text=%s font=%s\n", depth * 2, "", a, b);
 	}
-	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(view, sel_registerName("respondsToSelector:"), sel_registerName("usesGlassMaterial"))) {
+	if (ct_has(view, "usesGlassMaterial", 'B')) {
 		say("hakios: clock_trace: %*s  usesGlassMaterial=%d\n", depth * 2, "",
 		    ((BOOL (*)(id, SEL))objc_msgSend)(view, sel_registerName("usesGlassMaterial")));
 	}
 	static const char *const styles[] = { "titleStyleConfiguration", "titleContentStyle", "contentStyle", "style", "timeStyle", "titleStyle" };
-	for (unsigned i = 0; i < sizeof(styles) / sizeof(styles[0]); i++) {
-		id style = depth <= 1 ? ct_get(view, styles[i]) : nil;
+	for (unsigned i = 0; depth <= 1 && i < sizeof(styles) / sizeof(styles[0]); i++) {
+		id style = ct_get(view, styles[i]);
 		if (style != nil) {
 			ct_text(style, a, sizeof(a));
 			say("hakios: clock_trace: %*s  %s=%s\n", depth * 2, "", styles[i], a);
 		}
 	}
+	ct_layers(layer, 0, depth + 1, budget);
 	if (depth < 8) {
 		for (unsigned long i = 0; i < count; i++) {
 			ct_view(((id (*)(id, SEL, unsigned long))objc_msgSend)(subviews, sel_registerName("objectAtIndex:"), i), depth + 1, budget);
@@ -558,7 +613,7 @@ static void
 ct_find(id view, int depth, int *found)
 {
 	if (strstr(object_getClassName(view), "Prominent") != NULL) {
-		int budget = 80;
+		int budget = 200;
 
 		(*found)++;
 		ct_view(view, 0, &budget);
@@ -576,8 +631,9 @@ static void
 clock_trace(int round)
 {
 	Class window_class = objc_getClass("UIWindow");
-	id windows = window_class != Nil ? ((id (*)(Class, SEL, BOOL, BOOL))objc_msgSend)(window_class,
-	    sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:"), YES, NO) : nil;
+	SEL all = sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:");
+	id windows = window_class != Nil && class_getClassMethod(window_class, all) != NULL ?
+	    ((id (*)(Class, SEL, BOOL, BOOL))objc_msgSend)(window_class, all, YES, NO) : nil;
 	unsigned long count = windows != nil ? ((unsigned long (*)(id, SEL))objc_msgSend)(windows, sel_registerName("count")) : 0;
 	int found = 0;
 
