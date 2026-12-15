@@ -685,8 +685,9 @@ cat > $T/etc/rc.jobs <<'EOF'
 /bin/ps -A
 EOF
 fi
-# (first: /private/var saved as the run ends, unless boot-arg var_store=0; with it var_store ends at once)
-{ echo "/hakios/bin/var_store watch &"; echo "/hakios/bin/mem_test &"; [ "${AVPLAYTEST:-0}" = 1 ] && echo "/hakios/bin/avplaytest ${AVPLAYTEST_DELAY:-90} &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+# (first: /private/var saved as the run ends, unless boot-arg var_store=0; with it var_store ends at once. hakios-vttest
+# ends at once too unless boot-arg vttest=1: components/video/vttest.c)
+{ echo "/hakios/bin/var_store watch &"; echo "/hakios/bin/mem_test &"; echo "/hakios/bin/hakios-vttest --boot &"; [ "${AVPLAYTEST:-0}" = 1 ] && echo "/hakios/bin/avplaytest ${AVPLAYTEST_DELAY:-90} &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.

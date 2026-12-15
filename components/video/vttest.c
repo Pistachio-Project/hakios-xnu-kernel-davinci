@@ -2,10 +2,12 @@
  * hakios-vttest [CLIP]: decode an H.264 Annex B clip (one slice a frame) through VideoToolbox, as an application
  * would, and say which decoder did it (hardware or not) and every frame's luma CRC32 -- the same numbers
  * drivers/board/sm7150_venus.c's step 6 says for the clip decoded by the kernel, and ffmpeg for it on the computer.
- * CLIP: /hakios/share/venus-test.h264 when not given.
+ * CLIP: /hakios/share/venus-test.h264 when not given, else /hakios/fw/venus-test.h264 (the image's fw/, where the
+ * kernel's step 6 reads it).
  *
- * hakios-vttest --boot: the same for every /hakios/share/venus-test*.h264 once the phone has started (120 s: the first minutes are slow with the services settling, which timed every decoder far too slow), when
- * boot-arg vttest=1 asks for it; nothing otherwise (rc.jobs.ssh starts it). A clip of more than 12 frames gets its
+ * hakios-vttest --boot: the same for every venus-test*.h264 in /hakios/share and /hakios/fw once the phone has started
+ * (120 s: the first minutes are slow with the services settling, which timed every decoder far too slow), when
+ * boot-arg vttest=1 asks for it; nothing otherwise (every image's job list starts it: root26-darwin.sh). A clip of more than 12 frames gets its
  * CRCs eight to a line rather than a line a frame, and every clip the time its decode took.
  */
 #include <CoreFoundation/CoreFoundation.h>
@@ -254,14 +256,15 @@ main(int argc, char **argv)
 		}
 		sleep(120);
 		setvbuf(stdout, NULL, _IOLBF, 0);
-		{
-			DIR *dir = opendir("/hakios/share");
+		for (int k = 0; k < 2; k++) {
+			const char *where = k == 0 ? "/hakios/share" : "/hakios/fw";
+			DIR *dir = opendir(where);
 			struct dirent *e;
 			char path[300];
 
 			while (dir != NULL && (e = readdir(dir)) != NULL) {
-				if (strncmp(e->d_name, "venus-test", 10) == 0) {
-					snprintf(path, sizeof(path), "/hakios/share/%s", e->d_name);
+				if (strncmp(e->d_name, "venus-test", 10) == 0 && strstr(e->d_name, ".h264") != NULL) {
+					snprintf(path, sizeof(path), "%s/%s", where, e->d_name);
 					run(path);
 				}
 			}
@@ -271,5 +274,9 @@ main(int argc, char **argv)
 		}
 		return 0;
 	}
-	return run(argc > 1 ? argv[1] : "/hakios/share/venus-test.h264");
+	if (argc > 1) {
+		return run(argv[1]);
+	}
+	return run(access("/hakios/share/venus-test.h264", R_OK) == 0 ? "/hakios/share/venus-test.h264" :
+	           "/hakios/fw/venus-test.h264");
 }
