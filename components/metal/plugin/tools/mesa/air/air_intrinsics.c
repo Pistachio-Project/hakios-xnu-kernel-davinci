@@ -196,6 +196,35 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       return true;
    }
 
+   /* air.fast_sincos.<t>(x, ptr): returns sin(x) and stores cos(x) through the pointer (Metal's
+    * `sincos`, as MSL's `T sincos(T x, thread T &cosval)`). Named before the arguments are
+    * touched, as fc_defined_op is: the second one is a POINTER, and the generic argument loop
+    * below refused celosia::vertexShader with "a pointer where a number belongs" (the call was
+    * opcode 17, a CALL, whose operand was an alloca).
+    */
+   if (!strcmp(op, "fast_sincos") || !strcmp(op, "sincos")) {
+      if (argc != 2)
+         return air_error(c, "intrinsic: air.%s of %u arguments", op, argc);
+      nir_def *x = air_get_ssa(c, in->operands[1]);
+      struct air_val *pv = air_get(c, in->operands[2]);
+      if (!x || !pv)
+         return false;
+      if (pv->kind != AIR_VAL_PTR)
+         return air_error(c, "intrinsic: air.%s storing its cosine through %s", op,
+                          pv->kind == AIR_VAL_PTR_SELECT ? "a chosen pointer" :
+                                                           "something that is not a pointer");
+      bool was_exact_sc = c->b.exact;
+      c->b.exact = false;
+      nir_def *sn = nir_fsin(&c->b, x);
+      nir_def *cs = nir_fcos(&c->b, x);
+      c->b.exact = was_exact_sc;
+      *handled = true;
+      if (!air_store_ptr(c, pv->ptr, cs, 0))
+         return false;
+      air_set(c, &in->base, air_val_ssa(c, sn));
+      return true;
+   }
+
    nir_def *a[4] = { 0 };
    for (unsigned i = 0; i < argc && i < 4; i++)
       if (!(a[i] = air_get_ssa(c, in->operands[1 + i])))
@@ -2016,6 +2045,12 @@ tex_handle(struct air_ctx *c, const struct air_inst *in, unsigned operand,
 static bool
 tex_flag(struct air_ctx *c, const struct air_inst *in, unsigned operand, uint64_t *out)
 {
+   /* past the last operand there is nothing to read: SceneKit's quad_display_depth2D calls
+    * air.get_num_mip_levels_depth_2d(texture) alone, and the depth branch of texture_op
+    * asked for its aspect at operand 2 -- a read past the array, a crash on the host */
+   if (operand >= in->num_operands)
+      return air_error(c, "intrinsic: argument %u is missing (%u given)", operand - 1,
+                       in->num_operands - 1);
    if (!air_const_uint(in->operands[operand], out))
       return air_error(c, "intrinsic: argument %u is not a constant", operand - 1);
    return true;
