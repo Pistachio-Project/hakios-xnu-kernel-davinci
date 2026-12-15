@@ -97,6 +97,8 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-btpair.dylib -lobjc -Wl,-un
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-haptic.dylib -lobjc -o "$O/libhakios-haptic.dylib" "$RN/../components/haptic/inject_haptic.c"
 # chronod held until backboardd's window server answers other processes' display queries (components/display/inject_chronod.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-chronod.dylib -o "$O/libhakios-chronod.dylib" "$RN/../components/display/inject_chronod.c"
+# the software HEVC encoder of VCPHEVC.videocodec, registered for HEIC writes in chronod and videocodecd (components/media/inject_heic.c; boot-arg heic_sw=1)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-heic.dylib -framework CoreFoundation -o "$O/libhakios-heic.dylib" "$RN/../components/media/inject_heic.c"
 # BlueTool: bluetoothd's "boot" and "init" answered by what the kernel did with the WCN3990's Bluetooth (bt_wcn=4)
 # (darwin/userland/inject_bluetool.c)
 $DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib -o "$O/libhakios-bluetool.dylib" "$RN/userland/inject_bluetool.c"

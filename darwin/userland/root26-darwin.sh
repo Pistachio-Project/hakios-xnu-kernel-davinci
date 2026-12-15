@@ -535,6 +535,10 @@ echo "/hakios/lib/liblocationd-silo.dylib locationd" >> $T/etc/inject.conf
 # chronod: held in its constructor until backboardd says its window server answers other processes' display
 # queries (else QuartzCore's query_displays() gives up after 5 s and abort()s; src: components/display/inject_chronod.c)
 echo "/hakios/lib/libhakios-chronod.dylib chronod" >> $T/etc/inject.conf
+# chronod writes its icons as HEIC and no HEVC encoder is registered for it (VideoToolbox has only the iPhone's hardware ones):
+# the software one of VCPHEVC.videocodec, in chronod and in videocodecd, which hosts the tile compression session
+# (src: components/media/inject_heic.c). It does nothing without boot-arg heic_sw=1.
+echo "/hakios/lib/libhakios-heic.dylib chronod videocodecd" >> $T/etc/inject.conf
 # BlueTool: the job bluetoothd asks to boot its controller, which with bt_wcn=4 the kernel boots (drivers/board/bluetooth.c):
 # its "boot" and "init" answered by kern.hakios.bt_state, no hang on the missing AppleOLYHAL (src: darwin/userland/inject_bluetool.c;
 # it acts only in the process named BlueTool, and answers 1 at once when the kernel has no controller)
