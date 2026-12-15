@@ -2176,13 +2176,21 @@ hm_caps_active(void)
 	static dispatch_once_t once;
 
 	dispatch_once(&once, ^{
-		char log[256], deny[256], spec[300], set[256];
+		char log[256], deny[256], spec[300], set[256], fnptr[8];
 
 		hm_boot_arg("metal_caps_log=", log, sizeof(log));
 		hm_boot_arg("metal_caps_deny=", deny, sizeof(deny));
 		hm_caps_log_on = log[0] != '\0' && strtoul(log, NULL, 0) != 0;
 		hm_boot_arg("metal_caps_set=", set, sizeof(set));
 		hm_caps_set_parse(&hm_caps_value, set);
+		/* boot-arg metal_fnptr=0: supportsFunctionPointersFromRender answered NO, as metal_caps_set=supportsFunctionPointersFromRender=0
+		 * does, in 14 characters instead of 51 (the boot line holds 607; run 213100's was 587): CoreAnimation's uber pipelines
+		 * are the pa4 kind again, not the function-table fa16*pba3 (an A/B of the lock clock missing over the hero poster).
+		 * metal_caps_set= naming the selector wins. */
+		hm_boot_arg("metal_fnptr=", fnptr, sizeof(fnptr));
+		if (strcmp(fnptr, "0") == 0 && !hm_caps_value.set[hm_caps_sel_supportsFunctionPointersFromRender]) {
+			hm_caps_value.value[hm_caps_sel_supportsFunctionPointersFromRender] = 0;
+		}
 		hm_caps_deny_spec(deny, spec, sizeof(spec));
 		hm_caps_deny_parse(&hm_caps_deny_list, spec);
 		hm_caps_any = hm_caps_log_on || hm_caps_deny_list.images != 0;
