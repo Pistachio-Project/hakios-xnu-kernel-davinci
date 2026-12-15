@@ -251,6 +251,35 @@ hm_caps_denied(const struct hm_caps_deny *deny, const char *image, unsigned long
 	return 0;
 }
 
+/* MPSDevice::GetMPSDevice (MPSCore, iOS 27 0x24e2b446c..0x24e2b448c): its Apple6 branch is taken only for [device name]
+ * equal to "Apple A13 GPU"; any other name returns NULL there (0x24e2b4620) without trying 1005 -> MPSKernel.mm:60.
+ * 1007, 1005, 1004, 1002 have default variants: 1006 is the only family with a NULL path. */
+#define HM_CAPS_MPS_IMAGE "MPSCore"
+#define HM_CAPS_MPS_APPLE6_NAME "Apple A13 GPU"
+
+/* what a caller in IMAGE is told for FAMILY: the base answer unless denied */
+static inline int
+hm_caps_family_for(const struct hm_caps_deny *deny, const char *image, unsigned long family, int base)
+{
+	return base && !hm_caps_denied(deny, image, family);
+}
+
+/* the device name MPSCore must see, or NULL for the device's own */
+static inline const char *
+hm_caps_device_name_for(const char *image, int apple6, int apple7)
+{
+	if (image == NULL || strcmp(image, HM_CAPS_MPS_IMAGE) != 0) return NULL;	/* exact basename, not substring */
+	return apple6 && !apple7 ? HM_CAPS_MPS_APPLE6_NAME : NULL;
+}
+
+/* whether -name has to look up its caller at all, from the profile's own 1006/1007: not below Apple6, and not at Apple7
+ * unless a deny can take 1007 away from a caller (MPSCore:1007 at an Apple7 profile leaves it 1006 YES, 1007 NO) */
+static inline int
+hm_caps_name_needs_image(const struct hm_caps_deny *deny, int base6, int base7)
+{
+	return base6 && (!base7 || hm_caps_family_listed(deny, 1007));
+}
+
 static inline uint64_t
 hm_caps_hash(const char *text)
 {

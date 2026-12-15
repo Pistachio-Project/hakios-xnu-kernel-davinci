@@ -145,3 +145,56 @@ TEST(caps_values_line_names_every_selector) {
     hm_caps_values_line(&v, tiny, sizeof(tiny));   // bounded
     CHECK(strlen(tiny) < sizeof(tiny));
 }
+
+TEST(caps_mps_name_only_for_apple6) {
+    const char *n = hm_caps_device_name_for("MPSCore", 1, 0);
+    CHECK(n != nullptr && strcmp(n, "Apple A13 GPU") == 0);
+    CHECK_EQ(strlen(n), (size_t)13);
+    CHECK(hm_caps_device_name_for("MPSCore", 0, 0) == nullptr);
+    CHECK(hm_caps_device_name_for("MPSCore", 1, 1) == nullptr);
+}
+
+TEST(caps_mps_name_exact_image) {
+    const char *others[] = {"QuartzCore", "MetalPerformanceShaders", "MPSImage", "MPSCoreX", "libMPSCore", ""};
+    for (const char *o : others) CHECK(hm_caps_device_name_for(o, 1, 0) == nullptr);
+    CHECK(hm_caps_device_name_for(nullptr, 1, 0) == nullptr);
+}
+
+TEST(caps_mps_name_respects_deny) {
+    hm_caps_deny d;
+    hm_caps_deny_parse(&d, "MPSCore:1006");
+    CHECK_EQ(hm_caps_family_for(&d, "MPSCore", 1006, 1), 0);
+    CHECK(hm_caps_device_name_for("MPSCore", hm_caps_family_for(&d, "MPSCore", 1006, 1),
+                                  hm_caps_family_for(&d, "MPSCore", 1007, 0)) == nullptr);
+    char spec[300];
+    hm_caps_deny_spec("", spec, sizeof(spec));
+    hm_caps_deny_parse(&d, spec);
+    CHECK_EQ(hm_caps_family_for(&d, "MPSCore", 1006, 1), 1);
+    const char *n = hm_caps_device_name_for("MPSCore", hm_caps_family_for(&d, "MPSCore", 1006, 1),
+                                            hm_caps_family_for(&d, "MPSCore", 1007, 0));
+    CHECK(n != nullptr && strcmp(n, "Apple A13 GPU") == 0);
+    CHECK_EQ(hm_caps_family_for(&d, "MPSCore", 1006, 0), 0);
+}
+
+TEST(caps_mpscore_deny_reaches_getmpsdevice_image) {
+    hm_caps_deny d;
+    hm_caps_deny_parse(&d, "MetalPerformanceShaders:1006");
+    CHECK(!hm_caps_denied(&d, "MPSCore", 1006));   // why the old example never matched
+    hm_caps_deny_parse(&d, "MPSCore:1006");
+    CHECK(hm_caps_denied(&d, "MPSCore", 1006));
+}
+
+TEST(caps_mps_name_lookup_gate) {
+    hm_caps_deny d;
+    char spec[300];
+    hm_caps_deny_spec("", spec, sizeof(spec));
+    hm_caps_deny_parse(&d, spec);
+    CHECK(!hm_caps_name_needs_image(&d, 0, 0));   // profiles 1 and 5: no dladdr
+    CHECK(hm_caps_name_needs_image(&d, 1, 0));    // profile 7
+    CHECK(!hm_caps_name_needs_image(&d, 1, 1));   // Apple7 profiles: MPS has a default for 1007
+    hm_caps_deny_parse(&d, "MPSCore:1007");
+    CHECK(hm_caps_name_needs_image(&d, 1, 1));    // the deny leaves MPSCore 1006 YES, 1007 NO: the name is needed
+    const char *n = hm_caps_device_name_for("MPSCore", hm_caps_family_for(&d, "MPSCore", 1006, 1),
+                                            hm_caps_family_for(&d, "MPSCore", 1007, 1));
+    CHECK(n != nullptr && strcmp(n, "Apple A13 GPU") == 0);
+}

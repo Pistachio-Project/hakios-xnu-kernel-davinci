@@ -2107,7 +2107,8 @@ hm_dump_refused(const char *label, id function)
  *
  * metal_caps_deny=IMAGE:family,family;IMAGE:family (default QuartzCore:1004): a caller whose image's basename contains
  * IMAGE is answered NO by supportsFamily: for the numeric MTLGPUFamily values listed, whatever the profile claims; for MPS,
- * say metal_caps_deny=MetalPerformanceShaders:1005,1006,3002. The value adds to the default (CoreAnimation's compute blur
+ * say metal_caps_deny=MPSCore:1006 (GetMPSDevice's caller image is MPSCore, so MetalPerformanceShaders never matches it;
+ * this deny makes MPS take the 1005 A12 default variant). The value adds to the default (CoreAnimation's compute blur
  * off: hm_caps.h HM_CAPS_DENY_DEFAULT); a value starting with '-' replaces it, and metal_caps_deny=- denies nothing.
  *
  * metal_caps_set=SELECTOR=VALUE,SELECTOR=VALUE (default unset): the answer of a selector of that list, decimal, matched by
@@ -4575,10 +4576,10 @@ hm_own_cache_dir(const char *dir)
 		if (dir != NULL) {
 			struct statfs fsb;
 
-			/* (var_store saves a memory filesystem's files only through a writable flash: without ufs_write=1 every stage compiled
+			/* (var_store saves a memory filesystem's files only through a writable flash: with ufs_write=0 every stage compiled
 			 * this boot is lost at shutdown, and the next boot compiles them again -- told once, as nothing else says so) */
-			if (statfs(dir, &fsb) == 0 && strcmp(fsb.f_fstypename, "ramfs") == 0 && !hm_boot_arg_set("ufs_write=1")) {
-				hm_print("shader cache: %s is in memory and var_store cannot save it (no ufs_write=1): stages compiled this boot are lost at shutdown\n", dir);
+			if (statfs(dir, &fsb) == 0 && strcmp(fsb.f_fstypename, "ramfs") == 0 && hm_boot_arg_set(" ufs_write=0")) {
+				hm_print("shader cache: %s is in memory and var_store cannot save it (ufs_write=0): stages compiled this boot are lost at shutdown\n", dir);
 			}
 			setenv("HAKIOS_METAL_CACHE", dir, 0);
 		}
@@ -4717,11 +4718,11 @@ hm_own_cache_dir(const char *dir)
 	_target.target = 0;
 	_target.version = 0;
 	_target.name = _targetName;
-	hm_print("device: %s on IOAcceleratorES service %#x; the compiler is %s; feature profile 1 (Apple1, Apple2 and "
-		 "Common1); pipelines.%s is the precompiled pipeline library Metal will look for and not find\n",
+	hm_print("device: %s on IOAcceleratorES service %#x; the compiler is %s; feature profile %lu; "
+		 "pipelines.%s is the precompiled pipeline library Metal will look for and not find\n",
 		 [_name UTF8String], (unsigned)port,
 		 hakios_metal_has_compiler() ? "in this build" : "NOT in this build (make ios MESA=1): every pipeline will be refused",
-		 _targetName);
+		 (unsigned long)[self featureProfile], _targetName);
 	return self;
 }
 
@@ -4842,7 +4843,32 @@ HM_CAPS_PLAIN(BOOL, supportsTileShaders)
 	return _architecture;
 }
 
-- (NSString *)name { return _name != nil ? _name : @"Adreno (hakios-metal; no GPU)"; }
+/* MPSCore's GetMPSDevice takes its Apple6 branch only for the name "Apple A13 GPU" (hm_caps.h): told to MPSCore alone, and
+ * only while it sees 1006 YES and 1007 NO; everyone else, and _name, _targetName and the pipelines name, stay Adreno */
+- (NSString *)name
+{
+	NSString *own = _name != nil ? _name : @"Adreno (hakios-metal; no GPU)";
+	static BOOL b6, b7, need;
+	static dispatch_once_t once;
+
+	/* (latched at the first -name: MTLAddDevice fills the families -- initLimits, then initFeatureQueries'
+	 * initGPUFamilySupport -- right after -initWithAcceleratorPort:, and nothing on that way asks the name) */
+	dispatch_once(&once, ^{
+		b6 = [super supportsFamily:(MTLGPUFamily)1006];
+		b7 = [super supportsFamily:(MTLGPUFamily)1007];
+		(void)hm_caps_active();
+		need = hm_caps_name_needs_image(&hm_caps_deny_list, b6, b7);
+	});
+	if (!need) return own;   /* profiles below Apple6 (1, Mercury's 5) and Apple7 ones: no dladdr */
+	char image[64];
+	hm_caps_image(__builtin_return_address(0), image, sizeof(image));
+	const char *n = hm_caps_device_name_for(image, hm_caps_family_for(&hm_caps_deny_list, image, 1006, b6),
+						hm_caps_family_for(&hm_caps_deny_list, image, 1007, b7));
+	if (n == NULL) return own;
+	HM_ONCE("name: \"%s\" told to MPSCore (GetMPSDevice keys its Apple6 variant on that exact name, NULL otherwise); "
+		"everyone else gets %s\n", n, [own UTF8String]);
+	return @HM_CAPS_MPS_APPLE6_NAME;   /* (the only name hm_caps_device_name_for gives: a constant, nothing made per call) */
+}
 
 /* what, then the images and offsets of the calls that led here: for finding whose object a refusal or a free is */
 static void
