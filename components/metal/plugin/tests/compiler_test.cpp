@@ -635,6 +635,15 @@ TEST(compiler_matches_the_stage_fixtures) {
             CHECK_EQ(s->stage.k.samplerMask, 3u);
         }
     }
+    // sincos with an out parameter (celosia::vertexShader of the iOS 27 hero wallpaper): air.fast_sincos.f32(x, ptr to an
+    // alloca) returns the sine and stores the cosine; the pointer argument was read as a number and the stage refused
+    {
+        std::vector<uint8_t> bc = bitcodeOf("tri_sincos_vs");
+        std::string why;
+        auto s = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why);
+        CHECK(s != nullptr);
+        if (s == nullptr) std::printf("       tri_sincos_vs: %s\n", why.c_str());
+    }
     // vertex pulling from a device buffer: an ldib through IBO 0 of the 3D table
     auto dposVs = compareStageWithFixture("tri_dpos_vs", kernels::tri_dpos_vs_air, "tri_dpos_vs", "ldib");
     if (dposVs) {

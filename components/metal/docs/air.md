@@ -1628,8 +1628,11 @@ rule, which MSL inherits — the lowering had it right and this check's own refe
 
 Still unimplemented, and now known by name rather than by surprise: the inverse and hyperbolic
 trigonometry (`acos`, `asin`, `atan`, `acosh`, `asinh`, `atanh`, `cosh`, `sinh`, `tanh`),
-`sincos` (two results from one call), `hadd`, `rhadd`, `mad_hi`, `mad_sat`, `any_msb`/`all_msb`,
-the `gamma_*` conversions, the `pack` family, and `assert`. Of `unpack` only `unorm4x8` is
+`hadd`, `rhadd`, `mad_hi`, `mad_sat`, `any_msb`/`all_msb`,
+the `gamma_*` conversions, the `pack` family, and `assert`. `sincos` is implemented
+(`air.fast_sincos.<t>(x, ptr)`: returns the sine, stores the cosine through the pointer; its second argument is a
+pointer, so the intrinsic takes it before the arguments are read as numbers; celosia::vertexShader of the iOS 27 hero
+wallpaper needed it). Of `unpack` only `unorm4x8` is
 implemented, because only that one occurs; of the seventeen `air.simd_*` reductions and shuffles
 in Apple's list only `simd_sum` is, for the same reason.
 
