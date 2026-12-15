@@ -1068,7 +1068,7 @@ gov_kick(void)
 	}
 }
 
-/* gov_hint_kick=1: the 5 s line while there were kicks (the times in microseconds: hint to the row written, or to the look's end if no row changed) */
+/* gov_calm_ms: the 5 s line while there were slow waits */
 static void
 gov_report_calm(void)
 {
@@ -1078,6 +1078,7 @@ gov_report_calm(void)
 	gov_calm_slow = gov_calm_early = 0;
 }
 
+/* gov_hint_kick=1: the 5 s line while there were kicks (the times in microseconds: hint to the row written, or to the look's end if no row changed) */
 static void
 gov_report_kick(void)
 {
