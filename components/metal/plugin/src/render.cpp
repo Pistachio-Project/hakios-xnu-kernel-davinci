@@ -3163,7 +3163,9 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             // PRED_TEST over the blits' words. A bin without one is drawn into by nothing (every draw is USE_VISIBILITY), so what the load and
             // the store would carry is memory's own; a cleared attachment is stored in every bin, and an unbinned pass or one on a corner's
             // grid (gmemBinning=2) keeps all its blits
-            const bool skipEmpty = o.gmemSkipEmpty && streams && o.gmemBinningStage == 0 && plan.x0 == 0 && plan.y0 == 0;
+            // (nor a pass whose tiles resolve an attachment they do not clear: a bin no primitive reaches still holds what it loaded, which
+            // the resolve texture has never had -- skipped, its pixels there would stay as they were)
+            const bool skipEmpty = o.gmemSkipEmpty && streams && o.gmemBinningStage == 0 && plan.x0 == 0 && plan.y0 == 0 && (resolveMask & ~clear) == 0;
             // (the predicate, then its group's words behind a count)
             auto conditional = [&](const pm4::Stream& group) {
                 if (group.size() == 0) return;
@@ -4374,7 +4376,8 @@ void CommandBuffer::closePass() {
         // the RGBA16Float screen and the path mask attached and draw into the first screen alone, in 56 bins where 14 do)
         const uint32_t touched = (gmemOff_ & kGmemEveryAttachment) ? ~0u : (open_->written | open_->read | open_->clears);
         const bool shared = !(gmemOff_ & kGmemNoShare) && render::gmemShare(&plan, touched);
-        if (open_->area[0] <= open_->area[2] && open_->area[1] <= open_->area[3] && !(gmemOff_ & kGmemWholeArea) && open_->clears == 0) {
+        // (nor over the draws' area alone for a pass that resolves: Metal resolves the whole attachment, and a tile not run resolves nothing)
+        if (open_->area[0] <= open_->area[2] && open_->area[1] <= open_->area[3] && !(gmemOff_ & kGmemWholeArea) && open_->clears == 0 && open_->resolves == 0) {
             render::gmemTiles(&plan, open_->area);
         } else if (shared) {
             const uint32_t whole[4] = {0, 0, W - 1, H - 1};

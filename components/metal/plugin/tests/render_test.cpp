@@ -7712,3 +7712,82 @@ TEST(a_dual_pass_turned_sysmem_leaves_no_deferred_clear_behind) {
     }
     CHECK(fills[0] <= fills[1]);
 }
+
+TEST(a_tile_resolve_of_a_loaded_multisample_pass_covers_the_whole_window_not_the_draws_area) {
+    // Metal resolves the whole attachment: a pass that Loads its samples and draws into a corner still resolves every pixel. Tiled over
+    // the draws' area alone (gmemTiles), the tiles past it never ran and the resolve texture kept its old pixels there
+    Rig r;
+    const uint32_t w = 256, h = 256;
+    auto ms = msTargetOf(r, PixelFormat::kRGBA8Unorm, 4, w, h);
+    auto out = target(r, w, h, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA8Unorm);
+    auto* raw = static_cast<uint32_t*>(ms->buffer()->contents());
+    for (uint64_t i = 0; i < ms->buffer()->length() / 4; i++) raw[i] = 0x5a5a5a5au;
+    std::memset(out->buffer()->contents(), 0, out->buffer()->length());
+    RenderPass pass;
+    pass.color0 = ms.get();
+    pass.load = LoadAction::kLoad;
+    pass.store = StoreAction::kDontCare;
+    Program p = flatProgram();
+    p.samples = 4;
+    Draw d = wholeDraw(3, w, h);
+    d.scissor = Scissor{0, 0, 16, 16};
+    render::Options o;
+    o.gmem = true;
+    auto cb = r.queue->commandBuffer();
+    cb->setGmemMsaa(true);
+    CHECK(cb->draw(p, pass, d, Bindings{}, Bindings{}, o));
+    CHECK(cb->resolve(*ms, *out, 0));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(cb->counts().tileResolves, 1u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    // far from the scissor: the mean of four equal samples, the sentinel itself
+    const auto* px = static_cast<const uint8_t*>(out->buffer()->contents());
+    uint32_t far = 0;
+    for (uint32_t y = 128; y < h; y++)
+        for (uint32_t x = 128; x < w; x++) far += std::memcmp(px + y * out->bytesPerRow() + x * 4, "\x5a\x5a\x5a\x5a", 4) == 0;
+    CHECK_EQ(far, 128u * 128u);
+}
+
+TEST(a_binned_pass_that_skips_empty_bins_still_resolves_every_tile) {
+    // gmemSkipEmpty runs a bin's loads and stores only where a primitive reached it; a tile resolve of a loaded attachment must run in every
+    // bin all the same (the resolve texture has none of what the bin loaded), so such a pass keeps all its blits
+    Rig r;
+    const uint32_t w = 1125, h = 300;
+    auto ms = msTargetOf(r, PixelFormat::kBGRA8Unorm, 4, w, h);
+    auto out = target(r, w, h, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    auto* raw = static_cast<uint32_t*>(ms->buffer()->contents());
+    for (uint64_t i = 0; i < ms->buffer()->length() / 4; i++) raw[i] = 0x5a5a5a5au;
+    std::memset(out->buffer()->contents(), 0, out->buffer()->length());
+    RenderPass pass;
+    pass.color0 = ms.get();
+    pass.load = LoadAction::kLoad;
+    pass.store = StoreAction::kDontCare;
+    Program p = flatProgram();
+    p.samples = 4;
+    render::Options o;
+    o.gmem = true;
+    o.gmemBinning = true;
+    o.gmemSkipEmpty = true;
+    auto cb = r.queue->commandBuffer();
+    cb->setGmemMsaa(true);
+    Draw d0 = wholeDraw(3, 50, 50);
+    Draw d1 = wholeDraw(3, 50, 50);
+    d1.viewport = Viewport{1075, 250, 50, 50, 0, 1};
+    for (const Draw* d : {&d0, &d1}) CHECK(cb->draw(p, pass, *d, Bindings{}, Bindings{}, o));
+    CHECK(cb->resolve(*ms, *out, 0));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    const FakeGpu::Stats s = r.fake->stats();
+    CHECK_EQ(s.faults, 0u);
+    CHECK_EQ(cb->counts().tileResolves, 1u);
+    CHECK_EQ(s.tileResolves, s.tiles);
+    // the middle, which no primitive reached: the sentinel resolved
+    const auto* px = static_cast<const uint8_t*>(out->buffer()->contents());
+    uint32_t mid = 0;
+    for (uint32_t y = 100; y < 200; y++)
+        for (uint32_t x = 400; x < 700; x++) mid += std::memcmp(px + y * out->bytesPerRow() + x * 4, "\x5a\x5a\x5a\x5a", 4) == 0;
+    CHECK_EQ(mid, 100u * 300u);
+}
