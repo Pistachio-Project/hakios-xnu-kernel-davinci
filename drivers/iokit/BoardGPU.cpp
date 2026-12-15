@@ -147,7 +147,8 @@ scanoutEvWoken(void)
 	}
 	gScanoutEvOnSlow += hakios_cpu_is_slow(cpu_number()) != 0;
 }
-/* Boot-arg gpu_pool2=1 (default 0, off: davinci A/B/A/B 56.7 vs 57.15 fps, 1% low 14.9 vs 18.6): gpuWait()/scanout waits look every 50 us for 8 tries, every 100 us for 8 more,
+/* Boot-arg gpu_pool2=1 (default 0, off: davinci A/B/A/B 2026-12-11, pool2 on 56.7 fps / 1% low 14.9 against pool2 off 57.15 fps / 18.6, so on was
+ * the slower side; logs/154514, 160241 on, 155356, 161034 off, headline window with idle tails out): gpuWait()/scanout waits look every 50 us for 8 tries, every 100 us for 8 more,
  * then at the long interval; the kept-buffer pool is 96 buffers / 192 MB, from 16 KB up (earlier: flat wait; 48 / 160 MB / 256 KB). */
 static TUNABLE(uint32_t, gGPUPool2, "gpu_pool2", 0);
 struct scanout_hit {
