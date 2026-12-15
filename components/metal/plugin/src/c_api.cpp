@@ -1234,6 +1234,9 @@ int hakios_metal_format_block(unsigned pixelFormat, unsigned* blockW, unsigned* 
     return 1;
 }
 
+int hakios_metal_format_is_float32(unsigned pixelFormat) { return formatIsFloat32Colour(PixelFormat(pixelFormat)) ? 1 : 0; }
+int hakios_metal_format_linear_filterable(unsigned pixelFormat) { return formatLinearFilterable(PixelFormat(pixelFormat)) ? 1 : 0; }
+
 int hakios_metal_texture_replace(hakios_metal_texture* t, unsigned x, unsigned y, unsigned w, unsigned h, const void* bytes, uint64_t bytesPerRow) {
     return hakios_metal_texture_replace_level(t, 0, x, y, w, h, bytes, bytesPerRow);
 }

@@ -257,6 +257,10 @@ unsigned hakios_metal_texture_bytes_per_pixel(hakios_metal_texture *texture);
 /* PIXEL_FORMAT's element as the core lays it out: BLOCK_W x BLOCK_H texels (1 x 1 but for a compressed format) in BYTES
  * bytes. 0 with the reason when the format is not served. */
 int hakios_metal_format_block(unsigned pixel_format, unsigned *block_w, unsigned *block_h, unsigned *bytes);
+/* PIXEL_FORMAT is R32Float, RG32Float or RGBA32Float (the formats supports32BitFloatFiltering is about) */
+int hakios_metal_format_is_float32(unsigned pixel_format);
+/* the TP filters PIXEL_FORMAT linearly (texture.hpp: formatLinearFilterable); 0 for an integer format or one not served */
+int hakios_metal_format_linear_filterable(unsigned pixel_format);
 /* a 3D texture (MTLTextureType3D) of DEPTH slices, one level, sampled alone (usage 1); its slices written and read as
  * -replaceRegion:...slice:withBytes:bytesPerRow:bytesPerImage: has them, Z to Z + D - 1 */
 hakios_metal_texture *hakios_metal_texture_new_3d(hakios_metal_device *device, unsigned pixel_format, unsigned width, unsigned height,

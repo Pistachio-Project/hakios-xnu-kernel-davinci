@@ -208,6 +208,14 @@ inline uint32_t blocksAcross(const FormatInfo& f, uint32_t width) { return (widt
 inline uint32_t blocksDown(const FormatInfo& f, uint32_t height) { return (height + f.blockH - 1) / f.blockH; }
 // nullptr when the format is not served
 const FormatInfo* formatInfo(PixelFormat format);
+// Whether the TP filters FORMAT linearly (Linear min/mag/mip in a sampler): every sampled format but the integer ones and
+// the stencil view, which is an integer one. As Mesa has it for a6xx: fd6_format_table.c lists R32_FLOAT, R32G32_FLOAT
+// and R32G32B32A32_FLOAT as VTC (sampled and rendered) with no 32-bit exclusion, and turnip's tu_formats.cc:171-176 sets
+// SAMPLED_IMAGE_FILTER_LINEAR for every sampled format that is not an integer one. The TEX_CONST needs nothing extra for
+// it (the filter is in the sampler's words alone), so no filter is ever lowered to nearest for a format.
+bool formatLinearFilterable(PixelFormat format);
+// R32Float, RG32Float or RGBA32Float: the colour formats Metal's supports32BitFloatFiltering is about
+bool formatIsFloat32Colour(PixelFormat format);
 // boot-arg xr10=1 (process-wide, set once at device creation, default off): 554 stored as RGB10A2Unorm and 550 as RGBA8Unorm,
 // 4 bytes a pixel, in place of RGBA16Float's 8 (texture.cpp, kXr10Rows, says what that costs). Set it before any texture of
 // those formats exists: a texture keeps the row it was made with. The first call latches the mode for the process; a later

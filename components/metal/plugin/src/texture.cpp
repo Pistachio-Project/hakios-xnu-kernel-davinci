@@ -1457,6 +1457,15 @@ void writeBorderColors(uint8_t* table) {
     }
 }
 
+bool formatLinearFilterable(PixelFormat format) {
+    const FormatInfo* f = formatInfo(format);
+    return f != nullptr && f->element == kElemFloat && f->blockW * f->blockH >= 1;
+}
+
+bool formatIsFloat32Colour(PixelFormat format) {
+    return format == PixelFormat::kR32Float || format == PixelFormat::kRG32Float || format == PixelFormat::kRGBA32Float;
+}
+
 bool makeSampler(const SamplerDesc& d, Sampler* out, std::string* why) {
     SamplerFields f;
     // MTLSamplerMinMagFilter: Nearest 0, Linear 1 (MTLSampler.h)
