@@ -2437,8 +2437,11 @@ static const char launchd_disabled_plist[] =
 
 /*
  * icons_cache_fix=0 (default 1) leaves the icon cache as the last boot made it. iconservicesagent keeps its cache not
- * in com.apple.IconsCache itself but in a directory of that, named by a UUID (earlier runs' var_store traces show
- * com.apple.IconsCache/<UUID>/store.index, a different UUID in each run). At start it looks at that directory: it empties
+ * in com.apple.IconsCache itself but in a directory of that, named by a UUID: -[ISDefaults cacheURL] (IconServices) is
+ * <container>/Library/Caches/com.apple.IconsCache/<cacheSaltString>, and -[ISDefaults init] makes that salt a name-based
+ * UUID of "17:20:44" + MGCopyAnswer(BuildVersion) + MGCopyAnswer(UniqueDeviceID). The UDID comes from the ECID and the
+ * serial numbers, so without identity= (the loader then takes a random identity: "identity: ... a random one" at the top
+ * of the log) the UUID is another at every boot. At start the agent looks at that directory: it empties
  * com.apple.IconsCache and draws every icon again unless <UUID>/__cache_info__ is there and holds this build's
  * ProductBuildVersion, the directory belongs to the user _iconservices (uid 276), and it has no access control list. The
  * container manager here gives containers a default ACL, which a directory made inside inherits; the agent takes it off
@@ -2447,7 +2450,7 @@ static const char launchd_disabled_plist[] =
  *
  * One line per directory and file of the container says what it is, whatever the arg (icons_cache_fix=0 only reads):
  * "icons_tree: d mode 0x1ed uid 276 gid 276 acl 0 entries (44 bytes) path". The bytes of a kauth_filesec are 44 for the
- * header and 24 for each entry, so 44 is an empty list or none (entries -1), not a list; the entry count is the word at 36.
+ * header and 24 for each entry, so 44 is an empty list or none, not a list.
  */
 #define ICONS_GROUP "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache"
 #define ICONS_CACHE ICONS_GROUP "/Library/Caches/com.apple.IconsCache"
@@ -2455,38 +2458,38 @@ static const char launchd_disabled_plist[] =
 #define FILESEC_NONE ((const void *)1)          /* _FILESEC_REMOVE_ACL: chmod_extended takes the list off */
 #define ICONS_DEPTH 6
 #define ICONS_FILES 12                          /* files named per directory; the rest are counted */
+#define ICONS_DIRS  16                          /* directories walked per directory; the rest are counted */
 
-/* the entries of the list in a kauth_filesec as lstat_extended gave it: 0 for none or an empty one */
+/*
+ * The entries of PATH's access control list (0: none, or an empty list), and in *BYTES the size of its kauth_filesec.
+ * Counted from the size the kernel gives (44 + 24 per entry, KAUTH_FILESEC_COPYSIZE), not read from the buffer: the
+ * kernel copies the list out only when it fits, and says its size either way.
+ */
 static int
-acl_entries(const unsigned char *sec, size_t size)
-{
-	uint32_t count;
-
-	if (size < 44) {
-		return 0;
-	}
-	memcpy(&count, sec + 36, sizeof(count));
-	return count == 0xffffffffu ? 0 : (int)count;
-}
-
-/* what a path is: the line of the tree. Returns the entries of its ACL, -1 when it cannot be read */
-static int
-icons_describe(const char *path, struct stat *st)
+acl_entries(const char *path, size_t *bytes)
 {
 	unsigned char sec[512];
 	struct stat old_layout;         /* (the syscall writes the kernel's older struct stat, not the one lstat() fills) */
 	size_t size = sizeof(sec);
-	int entries;
-	const unsigned type = (unsigned)(st->st_mode & S_IFMT);
 
 	if (lstat_extended(path, &old_layout, sec, &size) != 0) {
 		size = 0;
 	}
-	entries = acl_entries(sec, size);
+	*bytes = size;
+	return size < 44 ? 0 : (int)((size - 44) / 24);
+}
+
+/* what a path is: the line of the tree */
+static void
+icons_describe(const char *path, const struct stat *st)
+{
+	size_t size;
+	const int entries = acl_entries(path, &size);
+	const unsigned type = (unsigned)(st->st_mode & S_IFMT);
+
 	printf("init: icons_tree: %c mode 0x%x uid %u gid %u acl %d entries (%zu bytes) size %lld %s\n",
 	    type == S_IFDIR ? 'd' : type == S_IFLNK ? 'l' : 'f', (unsigned)(st->st_mode & 07777), (unsigned)st->st_uid,
 	    (unsigned)st->st_gid, entries, size, (long long)st->st_size, path);
-	return entries;
 }
 
 static void
@@ -2496,18 +2499,15 @@ icons_tree(const char *path, int depth)
 	struct stat st;
 	off_t position = 0;
 	ssize_t n;
-	int fd, files = 0, more = 0;
+	int fd, files = 0, dirs = 0, more = 0;
 
 	if (lstat(path, &st) != 0) {
 		printf("init: icons_tree: %s: %s\n", path, strerror(errno));
 		return;
 	}
-	if ((st.st_mode & S_IFMT) != S_IFDIR) {
-		icons_describe(path, &st);
-		return;
-	}
 	icons_describe(path, &st);
-	if (depth >= ICONS_DEPTH || (fd = open(path, O_RDONLY | O_DIRECTORY, 0)) < 0) {
+	if ((st.st_mode & S_IFMT) != S_IFDIR || depth >= ICONS_DEPTH ||
+	    (fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0)) < 0) {
 		return;
 	}
 	while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
@@ -2525,10 +2525,10 @@ icons_tree(const char *path, int depth)
 			strcpy(child, path);
 			strcpy(child + strlen(child), "/");
 			strcpy(child + strlen(child), name);
-			if (de->d_type == 4) {          /* DT_DIR */
-				icons_tree(child, depth + 1);
-			} else if (files++ < ICONS_FILES) {
-				if (lstat(child, &st) == 0) {
+			if (de->d_type == 4 ? dirs++ < ICONS_DIRS : files++ < ICONS_FILES) {
+				if (de->d_type == 4) {          /* DT_DIR */
+					icons_tree(child, depth + 1);
+				} else if (lstat(child, &st) == 0) {
 					icons_describe(child, &st);
 				}
 			} else {
@@ -2538,7 +2538,7 @@ icons_tree(const char *path, int depth)
 	}
 	close(fd);
 	if (more > 0) {
-		printf("init: icons_tree: %d more files in %s\n", more, path);
+		printf("init: icons_tree: %d more entries in %s\n", more, path);
 	}
 }
 
@@ -2546,20 +2546,16 @@ icons_tree(const char *path, int depth)
 static void
 icons_uuid_dir(const char *path, int fix)
 {
-	char file[400];
+	char file[448];
 	struct stat st, info, index;
-	unsigned char sec[512];
-	struct stat old_layout;
-	size_t size = sizeof(sec);
+	size_t size;
 	int entries, has_info, has_index;
 
-	if (lstat(path, &st) != 0) {
+	/* (a directory, not a link to one: chown and chmod_extended below follow a link) */
+	if (lstat(path, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR || strlen(path) + 16 > sizeof(file)) {
 		return;
 	}
-	if (lstat_extended(path, &old_layout, sec, &size) != 0) {
-		size = 0;
-	}
-	entries = acl_entries(sec, size);
+	entries = acl_entries(path, &size);
 	strcpy(file, path);
 	strcpy(file + strlen(file), "/__cache_info__");
 	has_info = stat(file, &info) == 0;
@@ -2607,8 +2603,23 @@ icons_cache_fix(void)
 		return;
 	}
 	icons_tree(ICONS_GROUP, 0);
-	if ((fd = open(ICONS_CACHE, O_RDONLY | O_DIRECTORY, 0)) < 0) {
-		printf("init: icons_cache: %s: %s (the agent makes it)\n", ICONS_CACHE, strerror(errno));
+	/* each directory on the way down a real one: through a link the fix would chown what is not the icon cache */
+	{
+		static const char *const down[] = { ICONS_GROUP "/Library", ICONS_GROUP "/Library/Caches", ICONS_CACHE };
+
+		for (size_t i = 0; i < sizeof(down) / sizeof(down[0]); i++) {
+			if (lstat(down[i], &st) != 0) {
+				printf("init: icons_cache: %s: %s (the agent makes it)\n", down[i], strerror(errno));
+				return;
+			}
+			if ((st.st_mode & S_IFMT) != S_IFDIR) {
+				printf("init: icons_cache: %s is not a directory: left alone\n", down[i]);
+				return;
+			}
+		}
+	}
+	if ((fd = open(ICONS_CACHE, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0)) < 0) {
+		printf("init: icons_cache: %s: %s\n", ICONS_CACHE, strerror(errno));
 		return;
 	}
 	while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
@@ -2620,7 +2631,7 @@ icons_cache_fix(void)
 				break;
 			}
 			at += de->d_reclen;
-			if (de->d_type != 4 || strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+			if (dirs >= 64 || de->d_type != 4 || strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
 			    strlen(ICONS_CACHE) + strlen(name) + 2 > sizeof(path)) {
 				continue;
 			}
@@ -2717,7 +2728,8 @@ launchd_jobs_off(void)
 	close(fd);
 	have[got] = 0;
 	if (got < 6 || memcmp(have, "<?xml", 5) != 0) {
-		printf("init: launchd_off: %s is not an XML plist (%ld bytes, '%.8s'): left alone\n", LAUNCHD_DISABLED,
+		have[got < 8 ? got : 8] = 0;      /* (its first 8 bytes: libmini's printf has no %.8s) */
+		printf("init: launchd_off: %s is not an XML plist (%ld bytes, '%s'): left alone\n", LAUNCHD_DISABLED,
 		    (long)got, have);
 		return;
 	}
