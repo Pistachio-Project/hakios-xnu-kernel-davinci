@@ -365,6 +365,9 @@ rh_davinci(void)
  * Boot-arg rpmh_all=1 (default 0): on davinci every vote (adsp, adreno, mpss, LDO/rfclk, the ARC votes' skip) takes the
  * hm-venus2 path. Without it only the video driver's votes (rh_transmit) do; the others behave as before hm-venus2 (rh_send,
  * which on davinci answers EBUSY once adsp.c's rails_locked() left TCS0's wait mask set), so an A/B can tell them apart.
+ * Only while the video driver has not voted: its rh_transmit() leaves TCS0's wait at 0 (rpmh.h), so with venus=N the
+ * others' later votes go through. rh_send() on davinci always runs under hakios_rpmh_lock() (rh_send_shared): a lock only,
+ * the same requests, so TCS0 and the IRQ enable register are not written by two senders at once.
  */
 static bool
 rh_all(void)
@@ -380,12 +383,13 @@ rh_all(void)
 }
 
 static int rh_transmit(const uint32_t *, const uint32_t *, unsigned, const char *);
+static int rh_send_shared(const uint32_t *, const uint32_t *, unsigned, const char *);
 
-/* rh_transmit() for the callers that are not the video driver's: rh_send() unless rpmh_all=1. */
+/* rh_transmit() for the callers that are not the video driver's: rh_send() (locked on davinci) unless rpmh_all=1. */
 static int
 rh_legacy(const uint32_t *addresses, const uint32_t *values, unsigned n, const char *what)
 {
-	return rh_all() ? rh_transmit(addresses, values, n, what) : rh_send(addresses, values, n, what);
+	return rh_all() ? rh_transmit(addresses, values, n, what) : rh_send_shared(addresses, values, n, what);
 }
 
 /*
@@ -420,15 +424,16 @@ rh_transmit(const uint32_t *addresses, const uint32_t *values, unsigned n, const
 }
 
 /*
- * rh_send() for the regulator and clock votes: on davinci under hakios_rpmh_lock(), since the TCS0 rh_send() may pick is the
- * one the drivers above (and rh_transmit) write under that lock; rh_lock alone does not keep them out. Elsewhere as before.
+ * rh_send() for every caller on davinci (regulator, clock, rail votes, and rh_legacy's BCM votes): under hakios_rpmh_lock(),
+ * since the TCS0 rh_send() may pick is the one the drivers above (and rh_transmit) write under that lock; rh_lock alone does
+ * not keep them out. Whatever rpmh_all says: the lock changes no request. Elsewhere as before.
  */
 static int
 rh_send_shared(const uint32_t *addresses, const uint32_t *values, unsigned n, const char *what)
 {
 	int error;
 
-	if (!rh_davinci() || !rh_all()) {
+	if (!rh_davinci()) {
 		return rh_send(addresses, values, n, what);
 	}
 	hakios_rpmh_lock();
@@ -607,7 +612,7 @@ hakios_rpmh_arc_votes(const char *const *res, const uint32_t *level, unsigned n)
 		error = rh_lookup(res[i], RH_ARC, &addresses[i]);
 	}
 	if (!error) {
-		error = rh_send(addresses, level, n, "rail levels");
+		error = rh_send_shared(addresses, level, n, "rail levels");
 	}
 out:
 	printf("rpmh: rail votes (%s %u, ...): %s (errno %d)\n", res[0], level[0], error ? "FAILED" : "ok", error);
