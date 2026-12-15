@@ -65,6 +65,9 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-statusbar.dylib -framework 
 # the audio server's output device (AudioServerPlugIn, arm64e: the audio server is): the speaker route and its
 # volume, Control Center's slider included; the samples go to /dev/hakios-audio when the kernel has it
 $DYN -DHAKIOS_IOS27 -bundle -framework CoreFoundation -o "$O/HakiosAudio" "$RN/../components/audio/audio_plugin.c"
+# VideoToolbox's decoder for the phone's video hardware (components/video/video_decoder.c; arm64e: every process that
+# decodes video loads it, as /System/Library/VideoDecoders/ExampleIPB.videodecoder: mkimage26.py links it from /hakios/lib)
+$DYN -bundle -framework CoreFoundation -framework VideoToolbox -o "$O/HakiosVideo" "$RN/../components/video/video_decoder.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-app.dylib -lobjc -o "$O/libhakios-app.dylib" "$O/src/inject_app.c"
 # the tweak loader of the package manager's prefix (components/tweaks/inject_tweaks.c, as on 16.5): SpringBoard's library
 # opens it when there is a /var/jb (inject_sb.c, load_tweaks), and etc/inject.conf names it for Settings
@@ -102,7 +105,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-heic.dylib -framework CoreF
 # BlueTool: bluetoothd's "boot" and "init" answered by what the kernel did with the WCN3990's Bluetooth (bt_wcn=4)
 # (darwin/userland/inject_bluetool.c)
 $DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib -o "$O/libhakios-bluetool.dylib" "$RN/userland/inject_bluetool.c"
-for f in "$O"/*.dylib "$O/HakiosAudio"; do
+for f in "$O"/*.dylib "$O/HakiosAudio" "$O/HakiosVideo"; do
 	pac_strip "$f"
 	"$LDID" -S "$f"
 	echo "  $(basename "$f"): $(file -b "$f" | cut -c1-60)"

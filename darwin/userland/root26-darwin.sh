@@ -83,6 +83,10 @@ pac_strip "$OBJ/sound_test"
 $DYN -framework CoreFoundation -framework Foundation -framework AVFAudio -lobjc -o "$OBJ/record_test" "$RN/../components/audio/record_test.c"
 pac_strip "$OBJ/record_test"
 "$LDID" -S"$RN/../components/audio/record_test.entitlements" "$OBJ/record_test"
+# an H.264 clip decoded through VideoToolbox: which decoder, every frame's CRC (components/video/vttest.c; boot-arg vttest=1)
+$DYN -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -o "$OBJ/hakios-vttest" \
+	"$RN/../components/video/vttest.c"
+pac_strip "$OBJ/hakios-vttest"
 
 # --- the tree ----------------------------------------------------------------------------------------
 rm -rf "$T"
@@ -116,6 +120,7 @@ cp "$OBJ/mem_test" "$T/bin/mem_test"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
 cp "$OBJ/sound_test" "$T/bin/sound_test"
 cp "$OBJ/record_test" "$T/bin/record_test"
+cp "$OBJ/hakios-vttest" "$T/bin/hakios-vttest"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
 # this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
 # refuses keys whose file or directory anyone but their owner may write: 600 and 700
@@ -280,6 +285,11 @@ else
 	mkdir -p "$T/lib/HakiosAudio.driver"
 	cp "$OBJ/HakiosAudio" "$T/lib/HakiosAudio.driver/HakiosAudio"
 	cp "$RN/../components/audio/audio_plugin.plist" "$T/lib/HakiosAudio.driver/Info.plist"
+fi
+# VideoToolbox's decoder for the video hardware (inj26.sh; mkimage26.py links it as VideoDecoders/ExampleIPB.videodecoder)
+if [ -f "$OBJ/HakiosVideo" ]; then
+	mkdir -p "$T/lib"
+	cp "$OBJ/HakiosVideo" "$T/lib/ExampleIPB.videodecoder"
 fi
 # the Metal plug-in (darwin/userland/metal.sh), when it has been built: Metal opens it with boot-arg metal=1 through the
 # system image's /System/Library/Extensions/HakiosMetal.bundle (mkimage26.py)

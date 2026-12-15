@@ -524,6 +524,12 @@ def main():
     if not os.path.lexists(hal):
         os.makedirs(os.path.dirname(hal), exist_ok=True)
         os.symlink('/hakios/lib/HakiosAudio.driver', hal)
+    # VideoToolbox's decoder for the video hardware (components/video/video_decoder.c, root26-darwin.sh): a name on its
+    # fixed list of decoders that no iOS build fills. It only acts with boot-arg hakios_vdec; without it, it declines
+    vdec = os.path.join(WORK, 'System/Library/VideoDecoders/ExampleIPB.videodecoder')
+    if not os.path.lexists(vdec):
+        os.makedirs(os.path.dirname(vdec), exist_ok=True)
+        os.symlink('/hakios/lib/ExampleIPB.videodecoder', vdec)
     # the Metal plug-in: Metal opens /System/Library/Extensions/<the accelerator's MetalPluginName>.bundle
     plugin = os.path.join(WORK, 'System/Library/Extensions/HakiosMetal.bundle')
     if not os.path.lexists(plugin):
