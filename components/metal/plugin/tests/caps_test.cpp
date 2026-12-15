@@ -89,7 +89,7 @@ TEST(caps_selector_defaults_are_adreno_answers) {
     CHECK_EQ(v.value[hm_caps_sel_supportsRaytracing], 0L);
     CHECK_EQ(v.value[hm_caps_sel_supportsRaytracingFromRender], 0L);
     CHECK_EQ(v.value[hm_caps_sel_supportsFunctionPointers], 0L);
-    CHECK_EQ(v.value[hm_caps_sel_supportsFunctionPointersFromRender], 0L);
+    CHECK_EQ(v.value[hm_caps_sel_supportsFunctionPointersFromRender], 1L);
     CHECK_EQ(v.value[hm_caps_sel_supportsDynamicLibraries], 0L);
     CHECK_EQ(v.value[hm_caps_sel_supports32BitFloatFiltering], 0L);   // NO until measured on the phone
     CHECK_EQ(hm_caps_pick(&v, hm_caps_sel_supports32BitFloatFiltering, 1), 0L);

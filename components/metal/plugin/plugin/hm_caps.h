@@ -118,7 +118,8 @@ hm_caps_family_listed(const struct hm_caps_deny *deny, unsigned long family)
  *   traffic for the attachment; QuartzCore new_metal_context drops the memoryless request when this is NO).
  *   iosurfaceReadOnlyTextureAlignmentBytes: QuartzCore raises its IOSurface row alignment to it (_CADeviceSetMinimumAlignment);
  *   Apple's answer by default, 64 to A/B (the driver copies an IOSurface whose rows are not 64-byte multiples). Extended XR10 moves CoreAnimation from format 550 to 552 (8 B/px).
- *   Argument buffers: tier 1 at most (0; tier 2 is not served, gpuResourceID is 0). Ray tracing, function pointers and
+ *   Argument buffers: tier 1 at most (0; tier 2 is not served, gpuResourceID is 0). Function pointers from render: YES since
+ *   2026-12-15 (runs 191117, 195024: RenderBox builds and binds its visible function tables, fps alike). Ray tracing, function pointers and
  *   dynamic libraries: NO. supports32BitFloatFiltering: NO until measured on the phone; the TP filters R32Float, RG32Float
  *   and RGBA32Float linearly (texture.hpp: formatLinearFilterable) and the samplers already say so, so YES is a switch. supportsCorrectTextureUsageBits: no Apple method exists; the device
  *   gains it only when metal_caps_set names it (default 0 = not added). Most NOs here were already NO through Apple's nil
@@ -131,7 +132,7 @@ hm_caps_family_listed(const struct hm_caps_deny *deny, unsigned long family)
 	X(supportsRaytracing, 0)					\
 	X(supportsRaytracingFromRender, 0)				\
 	X(supportsFunctionPointers, 0)					\
-	X(supportsFunctionPointersFromRender, 0)			\
+	X(supportsFunctionPointersFromRender, 1)			\
 	X(supportsDynamicLibraries, 0)					\
 	X(supports32BitFloatFiltering, 0)				\
 	X(supportsBCTextureCompression, HM_CAPS_BASE)			\

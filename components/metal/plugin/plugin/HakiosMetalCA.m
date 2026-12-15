@@ -13392,7 +13392,7 @@ hm_spec_queue(void)
 @end
 
 /* function pointers from render: visible function tables and their handles, on the render pipeline state and the render
- * encoder (supportsFunctionPointersFromRender, off unless metal_caps_set names it) */
+ * encoder (supportsFunctionPointersFromRender, on by default; metal_caps_set=supportsFunctionPointersFromRender=0 turns it off) */
 #include "hm_fnptr.inc"
 
 /* ============================================================================================================
