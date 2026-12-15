@@ -2442,6 +2442,103 @@ home_screen_keep_visible(void)
 
 
 /*
+ * The occlusion update at the end of a layout transition run later (boot-arg sb_occl_defer=MS; 0 or unset = off).
+ * -[SBHomeScreenController layoutStateTransitionCoordinator:transitionDidEndWithTransitionContext:] calls
+ * -[SBHomeScreenController _updateVisibleIconsAfterOcclusionChange] synchronously: the main-thread turn after the app launch
+ * transition (201 ms in run 193450, L26786) that overlaps the 112 and 62 ms frames. Inside that handler the call is
+ * coalesced and run once from the main queue MS milliseconds later; a call from anywhere else while one is pending runs
+ * at once and cancels the pending one, so the state is never older than the last request.
+ */
+static void (*original_transition_did_end)(id, SEL, id, id);
+static void (*original_update_visible)(id, SEL);
+static int occl_depth;
+static unsigned occl_ms;
+static unsigned occl_deferred, occl_run, occl_merged;
+static unsigned occl_generation;
+static id occl_pending;
+
+static void
+occl_say(void)
+{
+	if ((occl_run + occl_merged) % 10 == 1) {
+		say("hakios: sb_occl_defer: deferred %u, run %u (%u merged into a direct call)\n", occl_deferred, occl_run, occl_merged);
+	}
+}
+
+static void
+occl_update_visible(id self, SEL selector)
+{
+	if (occl_depth > 0 && occl_ms > 0) {
+		occl_deferred++;
+		if (occl_pending == NULL) {
+			unsigned generation = ++occl_generation;
+
+			occl_pending = (id)CFRetain((CFTypeRef)self);
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)occl_ms * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+				id target = occl_pending;
+
+				if (target == NULL || generation != occl_generation) {
+					return;
+				}
+				occl_pending = NULL;
+				occl_run++;
+				original_update_visible(target, selector);
+				CFRelease((CFTypeRef)target);
+				occl_say();
+			});
+		}
+		return;
+	}
+	if (occl_pending != NULL) {
+		id target = occl_pending;
+
+		occl_pending = NULL;
+		occl_generation++;
+		CFRelease((CFTypeRef)target);
+		occl_merged++;
+	}
+	original_update_visible(self, selector);
+}
+
+static void
+occl_transition_did_end(id self, SEL selector, id coordinator, id context)
+{
+	occl_depth++;
+	original_transition_did_end(self, selector, coordinator, context);
+	occl_depth--;
+}
+
+static void
+occlusion_update_defer(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	const char *at;
+	Class cls = objc_getClass("SBHomeScreenController");
+	Method end, update;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || (at = strstr(arguments, "sb_occl_defer=")) == NULL ||
+	    (at != arguments && at[-1] != ' ')) {
+		return;
+	}
+	occl_ms = (unsigned)strtoul(at + strlen("sb_occl_defer="), NULL, 10);
+	if (occl_ms == 0) {
+		return;
+	}
+	end = cls ? class_getInstanceMethod(cls, sel_registerName("layoutStateTransitionCoordinator:transitionDidEndWithTransitionContext:")) : NULL;
+	update = cls ? class_getInstanceMethod(cls, sel_registerName("_updateVisibleIconsAfterOcclusionChange")) : NULL;
+	if (end == NULL || update == NULL) {
+		say("hakios: sb_occl_defer: %s not found; left alone\n", cls == NULL ? "SBHomeScreenController" :
+		    end == NULL ? "layoutStateTransitionCoordinator:transitionDidEndWithTransitionContext:" : "_updateVisibleIconsAfterOcclusionChange");
+		return;
+	}
+	original_update_visible = (void (*)(id, SEL))method_setImplementation(update, (IMP)occl_update_visible);
+	original_transition_did_end = (void (*)(id, SEL, id, id))method_setImplementation(end, (IMP)occl_transition_did_end);
+	say("hakios: sb_occl_defer: the icon visibility update at a transition's end runs %u ms later\n", occl_ms);
+}
+
+
+/*
  * Widget pages' icon views and widget stacks kept alive across swipes (boot-arg sb_keep_widgets=1; default off:
  * a workaround ported from telegdyd's fork, 293dc600 with the order of fa2e6ec6; not yet measured here). 27.2 only.
  * When Today View or a Home Screen page with widgets swipes off screen SpringBoardHome recycles its icon views
@@ -3030,6 +3127,7 @@ hakios_springboard_init(void)
 	library_pods_gate();
 	widget_host_idempotent();
 	home_screen_keep_visible();
+	occlusion_update_defer();
 	cc_status_bar_reuse();
 	keyboard_reload_skip();
 	sb_clip_hold_install();
