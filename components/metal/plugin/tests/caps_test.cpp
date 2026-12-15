@@ -91,6 +91,8 @@ TEST(caps_selector_defaults_are_adreno_answers) {
     CHECK_EQ(v.value[hm_caps_sel_supportsFunctionPointers], 0L);
     CHECK_EQ(v.value[hm_caps_sel_supportsFunctionPointersFromRender], 0L);
     CHECK_EQ(v.value[hm_caps_sel_supportsDynamicLibraries], 0L);
+    CHECK_EQ(v.value[hm_caps_sel_supports32BitFloatFiltering], 0L);   // NO until measured on the phone
+    CHECK_EQ(hm_caps_pick(&v, hm_caps_sel_supports32BitFloatFiltering, 1), 0L);
     CHECK_EQ(v.value[hm_caps_sel_argumentBuffersSupport], 0L);   // tier 1
     // Apple's own answer
     CHECK_EQ(v.value[hm_caps_sel_supportsCorrectTextureUsageBits], 0L);
@@ -112,6 +114,14 @@ TEST(caps_set_overrides_by_exact_name) {
     hm_caps_set_parse(&v, "supportsTileShader=1,supportsTileShadersX=1,SUPPORTSTILESHADERS=1");   // not exact: nothing
     CHECK_EQ(v.value[hm_caps_sel_supportsTileShaders], 0L);
     CHECK(!v.set[hm_caps_sel_supportsTileShaders]);
+}
+
+TEST(caps_set_turns_32bit_float_filtering_on) {
+    hm_caps_values v;
+    hm_caps_set_parse(&v, "supports32BitFloatFiltering=1");
+    CHECK_EQ(hm_caps_pick(&v, hm_caps_sel_supports32BitFloatFiltering, 0), 1L);
+    CHECK(v.set[hm_caps_sel_supports32BitFloatFiltering]);
+    CHECK(!v.set[hm_caps_sel_supportsFunctionPointers]);
 }
 
 TEST(caps_set_skips_malformed_pieces) {

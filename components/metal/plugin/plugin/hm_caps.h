@@ -119,7 +119,8 @@ hm_caps_family_listed(const struct hm_caps_deny *deny, unsigned long family)
  *   iosurfaceReadOnlyTextureAlignmentBytes: QuartzCore raises its IOSurface row alignment to it (_CADeviceSetMinimumAlignment);
  *   Apple's answer by default, 64 to A/B (the driver copies an IOSurface whose rows are not 64-byte multiples). Extended XR10 moves CoreAnimation from format 550 to 552 (8 B/px).
  *   Argument buffers: tier 1 at most (0; tier 2 is not served, gpuResourceID is 0). Ray tracing, function pointers and
- *   dynamic libraries: NO. supportsCorrectTextureUsageBits: no Apple method exists; the device
+ *   dynamic libraries: NO. supports32BitFloatFiltering: NO until measured on the phone; the TP filters R32Float, RG32Float
+ *   and RGBA32Float linearly (texture.hpp: formatLinearFilterable) and the samplers already say so, so YES is a switch. supportsCorrectTextureUsageBits: no Apple method exists; the device
  *   gains it only when metal_caps_set names it (default 0 = not added). Most NOs here were already NO through Apple's nil
  *   _featureQueries; only tile shaders, ROG, lossy and XR10 change behaviour.
  */
@@ -132,7 +133,7 @@ hm_caps_family_listed(const struct hm_caps_deny *deny, unsigned long family)
 	X(supportsFunctionPointers, 0)					\
 	X(supportsFunctionPointersFromRender, 0)			\
 	X(supportsDynamicLibraries, 0)					\
-	X(supports32BitFloatFiltering, HM_CAPS_BASE)			\
+	X(supports32BitFloatFiltering, 0)				\
 	X(supportsBCTextureCompression, HM_CAPS_BASE)			\
 	X(supportsPullModelInterpolation, HM_CAPS_BASE)			\
 	X(supportsShaderBarycentricCoordinates, HM_CAPS_BASE)		\

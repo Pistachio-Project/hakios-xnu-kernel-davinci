@@ -7054,6 +7054,23 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 							    "alpha 5) is served: the descriptor's own swizzle field carries the format's channel "
 							    "order", swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha]);
 	}
+	/* supports32BitFloatFiltering=1 (metal_caps_set): a 32-bit float texture a shader reads is filtered linearly by the TP
+	 * whenever its sampler says Linear; nothing here lowers the filter. Said once per format so a phone log shows the path. */
+	(void)hm_caps_active();
+	if (hm_caps_value.value[hm_caps_sel_supports32BitFloatFiltering] == 1 && (usage & MTLTextureUsageShaderRead) &&
+	    hakios_metal_format_is_float32((unsigned)[descriptor pixelFormat])) {
+		static unsigned hm_fp32_said;
+		unsigned bit = 1u << ((unsigned)[descriptor pixelFormat] == MTLPixelFormatR32Float ? 0 :
+				      (unsigned)[descriptor pixelFormat] == MTLPixelFormatRG32Float ? 1 : 2);
+
+		if (!(hm_fp32_said & bit)) {
+			hm_fp32_said |= bit;
+			hm_print("fp32filter: %s texture %lux%lu levels %lu read by shaders: linear filtering is the TP's (filterable %d)\n",
+				 (bit == 1 ? "R32Float" : bit == 2 ? "RG32Float" : "RGBA32Float"), (unsigned long)[descriptor width],
+				 (unsigned long)[descriptor height], (unsigned long)[descriptor mipmapLevelCount],
+				 hakios_metal_format_linear_filterable((unsigned)[descriptor pixelFormat]));
+		}
+	}
 	/* (a memoryless texture of one 1D or 2D slice: its memory from hm_memoryless_take, and back there at its dealloc) */
 	const BOOL memoryless = [descriptor storageMode] == MTLStorageModeMemoryless && !hm_compress(descriptor, usage) &&
 				([descriptor textureType] == MTLTextureType2D || [descriptor textureType] == MTLTextureType1D);
@@ -7442,6 +7459,11 @@ hm_refuse_sampler(NSString *why)
 	if ([descriptor supportArgumentBuffers]) {
 		HM_ONCE("a sampler was asked for with supportArgumentBuffers; this plug-in has no argument buffers, and the sampler is "
 			"made for the encoder's -setSamplerState: alone\n");
+	}
+	(void)hm_caps_active();
+	if (hm_caps_value.value[hm_caps_sel_supports32BitFloatFiltering] == 1 && (desc.min_filter == 1 || desc.mag_filter == 1 || desc.mip_filter == 2)) {
+		HM_ONCE("fp32filter: a linear sampler (min %u mag %u mip %u, anisotropy %u) is encoded as asked, whatever texture it meets "
+			"(supports32BitFloatFiltering answers YES)\n", desc.min_filter, desc.mag_filter, desc.mip_filter, desc.max_anisotropy);
 	}
 	sampler = hakios_metal_sampler_new(_gpu, &desc);
 	if (sampler == NULL) {
