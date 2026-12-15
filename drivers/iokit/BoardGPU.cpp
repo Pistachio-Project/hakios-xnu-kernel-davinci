@@ -706,6 +706,78 @@ packetAt(const uint8_t * stream, uint32_t words, uint32_t position, char * out, 
 	}
 }
 
+/*
+ * Boot-arg gpu_blame=0 turns off the line that says which program a stopped GPU was working for (default 1: log only, it never
+ * signals or stops anything). When the core has stopped answering ("no answer", "the ring is full") the oldest unfinished
+ * submission in gSubLog is the one the core was reading, and its program is named before the reset (which gives that submission
+ * up): "gpu blame". The same program again within GPU_BLAME_S s says "repeats". Costs nothing outside a stop: the lookup walks
+ * gSubLog once, there and only there. After oosexgang's e0a081ab (gpuOwnerNote/gpuStuckOwner/gpuBlame), without its 512-entry
+ * table (gSubLog has the owner of the last 64 fences already) and without its SIGKILL of a repeat offender.
+ */
+#define GPU_BLAME_S 60
+static TUNABLE(uint32_t, gGPUBlame, "gpu_blame", 1);
+static int gGPUGuiltyPid;
+static uint64_t gGPUGuiltyAt;
+struct gpu_owner {
+	uint32_t fence, pid;
+	bool window_server;
+	char name[17];
+};
+
+static bool
+gpuStuckOwner(struct gpu_owner * owner)
+{
+	uint32_t last = hakios_gpu_last(), head;
+
+	if (last == 0 || hakios_gpu_done(last)) {
+		return false;
+	}
+	for (head = last; head > 1 && head > last - (GPU_SUBLOG - 1) && !hakios_gpu_done(head - 1); head--) {
+	}
+	const struct gpu_sublog * s = &gSubLog[head % GPU_SUBLOG];
+
+	if (s->fence != head || s->pid == 0) {
+		return false;
+	}
+	owner->fence = head;
+	owner->pid = s->pid;
+	owner->window_server = s->window_server;
+	strlcpy(owner->name, s->name, sizeof(owner->name));
+	return true;
+}
+
+static void
+gpuBlame(const struct gpu_owner * owner, const char * why, bool recovered)
+{
+	uint64_t now, ns = 0;
+	bool again;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+	again = (int)owner->pid == gGPUGuiltyPid && gGPUGuiltyAt != 0 && now - gGPUGuiltyAt < (uint64_t)GPU_BLAME_S * NSEC_PER_SEC;
+	ns = gGPUGuiltyAt != 0 ? now - gGPUGuiltyAt : 0;
+	gGPUGuiltyPid = (int)owner->pid;
+	gGPUGuiltyAt = now;
+	IOLog("HakiosGPU: gpu blame: the GPU stopped (%s) with %s[%u] the oldest unfinished submission, fence %u%s; the core was %s (log only: nothing is signalled)\n",
+	    why, owner->name, owner->pid, owner->fence, owner->window_server ? ", the window server's" : "", recovered ? "reset" : "not reset");
+	if (again) {
+		IOLog("HakiosGPU: gpu blame: repeats: %s[%u] stopped it again, %llu s after the last time (within %d s)\n", owner->name, owner->pid, ns / NSEC_PER_SEC, GPU_BLAME_S);
+	}
+}
+
+/* the core has stopped answering: the owner is taken first (a reset gives its submission up), the state put down, the reset tried, and then the blame */
+static void
+gpuStopped(const char * why)
+{
+	struct gpu_owner owner;
+	bool have = gGPUBlame != 0 && gpuStuckOwner(&owner);
+
+	hakios_gpu_report(why);
+	gGPUReported = !hakios_gpu_recover();
+	if (have) {
+		gpuBlame(&owner, why, !gGPUReported);
+	}
+}
+
 static void
 busyWaitLook(void)
 {
@@ -844,8 +916,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	 * wait has failed, and says so: the submission did not finish.
 	 */
 	if (milliseconds >= 1000 && !gGPUReported) {
-		hakios_gpu_report("no answer");
-		gGPUReported = !hakios_gpu_recover();
+		gpuStopped("no answer");
 	}
 	return false;
 }
@@ -2471,8 +2542,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	 * for a program that submits without waiting.)
 	 */
 	if (request->fence == 0 && !gGPUReported) {
-		hakios_gpu_report("the ring is full");
-		gGPUReported = !hakios_gpu_recover();
+		gpuStopped("the ring is full");
 		if (!gGPUReported) {
 			request->fence = hakios_gpu_submit(addresses, words, count);
 		}
