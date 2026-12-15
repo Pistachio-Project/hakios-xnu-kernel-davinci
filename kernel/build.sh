@@ -230,11 +230,11 @@ xnumake() {
 
 # objects of arm64 and arm64e builds share BUILD/obj (the old workspace did both): start over on a change
 # (and of the processor flags: kernel/env.sh XNU_CPU_FLAGS)
-if [ -f "$XNU_SRC/BUILD/obj/hakios-arch" ] && [ "$(cat "$XNU_SRC/BUILD/obj/hakios-arch")" != "$XNU_ARCH ${XNU_CPU_FLAGS:-}" ]; then
+if [ -f "$XNU_SRC/BUILD/obj/hakios-arch" ] && [ "$(cat "$XNU_SRC/BUILD/obj/hakios-arch")" != "$XNU_ARCH${XNU_CPU_FLAGS:+ $XNU_CPU_FLAGS}" ]; then
 	log "architecture or processor flags changed: discarding BUILD/obj"
 	rm -rf "$XNU_SRC/BUILD/obj"
 fi
-mkdir -p "$XNU_SRC/BUILD/obj" && echo "$XNU_ARCH ${XNU_CPU_FLAGS:-}" > "$XNU_SRC/BUILD/obj/hakios-arch"
+mkdir -p "$XNU_SRC/BUILD/obj" && echo "$XNU_ARCH${XNU_CPU_FLAGS:+ $XNU_CPU_FLAGS}" > "$XNU_SRC/BUILD/obj/hakios-arch"
 # HAKIOS_DEV_LEAN=1: the lean DEVELOPMENT kernel (kernel/lib.sh lean_edits: no IOKit tracking and statistics, lock
 # statistics, IOTrace, memory microstackshot, importance trace, UBSan minimal; precise user/system time off), and the
 # compiler without UBSan's signed-integer-overflow checks (UBSAN_MINIMAL_RUNTIME=DEBUG: only DEBUG has them). Unset or 0:
@@ -245,13 +245,13 @@ LEAN_MAKE_ARGS=(); [ $LEAN = 0 ] || LEAN_MAKE_ARGS=(UBSAN_MINIMAL_RUNTIME=DEBUG)
 if [ "$(cat "$XNU_SRC/BUILD/obj/hakios-dev-lean" 2>/dev/null || echo 0)" != "$LEAN" ]; then
 	log "HAKIOS_DEV_LEAN changed: discarding BUILD/obj"
 	rm -rf "$XNU_SRC/BUILD/obj"
-	mkdir -p "$XNU_SRC/BUILD/obj" && echo "$XNU_ARCH ${XNU_CPU_FLAGS:-}" > "$XNU_SRC/BUILD/obj/hakios-arch"
+	mkdir -p "$XNU_SRC/BUILD/obj" && echo "$XNU_ARCH${XNU_CPU_FLAGS:+ $XNU_CPU_FLAGS}" > "$XNU_SRC/BUILD/obj/hakios-arch"
 fi
 echo "$LEAN" > "$XNU_SRC/BUILD/obj/hakios-dev-lean"
 
 # --- 3. the kernel's own static libraries, against this tree's headers -------------------------
 LIB=$SL/lib/kernel
-want="$XNU_SRC $XNU_ARCH ${XNU_CPU_FLAGS:-}"
+want="$XNU_SRC $XNU_ARCH${XNU_CPU_FLAGS:+ $XNU_CPU_FLAGS}"
 if [ ! -f $LIB/libfirehose_kernel.a ] || [ ! -f $LIB/libpthread_kext.a ] || [ "$(cat $LIB/.for 2>/dev/null)" != "$want" ]; then
 	rm -f $LIB/libfirehose_kernel.a $LIB/libpthread_kext.a $LIB/.for
 	log "exporting the kernel's headers"

@@ -732,7 +732,7 @@ gpuStuckOwner(struct gpu_owner * owner)
 	if (last == 0 || hakios_gpu_done(last)) {
 		return false;
 	}
-	for (head = last; head > 1 && head > last - (GPU_SUBLOG - 1) && !hakios_gpu_done(head - 1); head--) {
+	for (head = last; head > 1 && head + (GPU_SUBLOG - 1) > last && !hakios_gpu_done(head - 1); head--) {
 	}
 	const struct gpu_sublog * s = &gSubLog[head % GPU_SUBLOG];
 
