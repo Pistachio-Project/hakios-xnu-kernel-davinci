@@ -1443,6 +1443,12 @@ HM_REFUSES_OUT_LOUD
 	BOOL _pathKeepsOnZero;   /* path_blit: its colour times a coverage of 0 leaves the attachments as they were */
 	BOOL _pathZeroes;        /* path_blit, path_clear: it writes the mask, unblended: 0 wherever it draws */
 	unsigned _colorWrites;   /* the colour attachments it writes (hakios_metal_program_color_writes) */
+	/* function pointers (hm_fnptr.inc), kept only when supportsFunctionPointersFromRender is answered YES: the functions
+	 * it links, in the order of the handles (the k-th is handle k + 1), the additional binary functions among them that
+	 * it was made with, and a copy of the descriptor it was made from, for a pipeline derived from it */
+	NSArray *_hakiosLinked;
+	NSArray *_hakiosAdditional;
+	MTLRenderPipelineDescriptor *_hakiosDescriptor;
 }
 - (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device program:(hakios_metal_program *)program
 			  descriptor:(MTLRenderPipelineDescriptor *)descriptor;
@@ -1455,6 +1461,22 @@ HM_REFUSES_OUT_LOUD
 - (void)hakiosKeepFragment:(NSData *)air constants:(const hakios_metal_constant *)constants count:(unsigned)count;
 - (hakios_metal_program *)hakiosProgramFor:(hakios_metal_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count;
 - (BOOL)hakiosCanSpecialise;
+@end
+
+/* function pointers from render (hm_fnptr.inc): what the pipeline keeps of the functions it links, and the three methods of
+ * Metal 3 (iOS 17) that make visible function tables and handles on a render pipeline state. The descriptor, the
+ * additional-binary-function descriptor and the stage are not in iOS 16.5's headers, so they are typed as what they are
+ * to the ABI: objects, and an unsigned. */
+static BOOL hm_fnptr_render_on(void);
+@interface HakiosMetalRenderPipelineState (HakiosFnPtr)
+- (void)hakiosKeepLinked:(NSArray *)order additional:(NSArray *)additional descriptor:(MTLRenderPipelineDescriptor *)descriptor;
+- (id)functionHandleWithFunction:(id)function stage:(NSUInteger)stage;
+- (id)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor stage:(NSUInteger)stage;
+- (id)newRenderPipelineStateWithAdditionalBinaryFunctions:(id)functions error:(NSError **)error;
+@end
+@interface HakiosMetalDevice (HakiosFnPtr)
+- (id)hakiosRenderPipelineTimed:(MTLRenderPipelineDescriptor *)descriptor additional:(NSArray *)additional error:(NSError **)error;
+- (id)hakiosRefuse:(NSError **)error what:(const char *)what why:(NSString *)why;
 @end
 
 @interface HakiosMetalCommandQueue : _MTLCommandQueue {
@@ -5722,6 +5744,10 @@ hm_describe_function(id f)
  * output's class -- its refusals name the construct), then Metal's base initialiser with a descriptor already known to
  * pass its asserts. Nothing is asked of Metal's -compiler, which this device has not got.
  */
+/* the visible functions one pipeline links at most: its stages' own and the additional binary functions of a visible function
+ * table's pipeline (RenderBox's tables are 16 entries) */
+#define HM_MAX_LINKED 48
+
 /*
  * The visible functions a render pipeline links -- its stages' MTLLinkedFunctions, functions and privateFunctions --
  * as names and AIR, into OUT (at most MOST); how many. A stage calls one by name through a function it only declares
@@ -5729,17 +5755,24 @@ hm_describe_function(id f)
  * compiler links it in (hakios_metal_program_new_bitcode_linked). Their AIR is kept alive by KEEP.
  */
 static unsigned
-hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linked *out, unsigned most, NSMutableArray *keep)
+hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linked *out, unsigned most, NSMutableArray *keep,
+	     NSArray *additional, NSMutableArray *order)
 {
 	unsigned n = 0;
 	SEL bitcode = sel_getUid("bitcodeData");
 
-	for (id lf in @[ [d vertexLinkedFunctions] ?: [NSNull null], [d fragmentLinkedFunctions] ?: [NSNull null] ]) {
+	/* the order is the numbering of a visible function table's handles (the k-th taken is handle k + 1, hm_fnptr.inc):
+	 * the vertex stage's linked functions, the fragment stage's, then the additional binary functions of
+	 * -newRenderPipelineStateWithAdditionalBinaryFunctions:error:, each group in the order it was given, so that a
+	 * pipeline made from another keeps that one's numbers */
+	for (id lf in @[ [d vertexLinkedFunctions] ?: [NSNull null], [d fragmentLinkedFunctions] ?: [NSNull null],
+			 additional ?: [NSNull null] ]) {
 		if (lf == [NSNull null]) {
 			continue;
 		}
-		NSMutableArray *all = [NSMutableArray arrayWithArray:[lf functions] ?: @[]];
-		if ([lf respondsToSelector:@selector(privateFunctions)]) {
+		NSMutableArray *all = [lf isKindOfClass:[NSArray class]] ? [NSMutableArray arrayWithArray:lf]
+									 : [NSMutableArray arrayWithArray:[lf functions] ?: @[]];
+		if (![lf isKindOfClass:[NSArray class]] && [lf respondsToSelector:@selector(privateFunctions)]) {
 			[all addObjectsFromArray:[lf privateFunctions] ?: @[]];
 		}
 		for (id f in all) {
@@ -5753,6 +5786,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
 			}
 			[keep addObject:air];
 			[keep addObject:[f name]];
+			[order addObject:f];
 			out[n].name = name;
 			out[n].bitcode = [air bytes];
 			out[n].size = [air length];
@@ -6149,7 +6183,15 @@ hm_pipeline_note(double ms)
 
 - (id)hakiosRenderPipelineTimed:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error
 {
+	return [self hakiosRenderPipelineTimed:descriptor additional:nil error:error];
+}
+
+/* ADDITIONAL: the additional binary functions of -[MTLRenderPipelineState newRenderPipelineStateWithAdditionalBinaryFunctions:
+ * error:] (every one the pipeline derived from has, then the new ones), linked after the descriptor's own (hm_linked_of) */
+- (id)hakiosRenderPipelineTimed:(MTLRenderPipelineDescriptor *)descriptor additional:(NSArray *)additional error:(NSError **)error
+{
 	SEL bitcode = sel_getUid("bitcodeData");
+	NSMutableArray *linkedOrder = [NSMutableArray array];
 	NSString *why = [self hakiosRenderPipelineWhy:descriptor];
 	id vs, fs;
 	NSData *vsAir, *fsAir;
@@ -6180,9 +6222,9 @@ hm_pipeline_note(double ms)
 		hakios_metal_constant vsConstants[64], fsConstants[64];
 		unsigned vsCount = hm_function_constants(vs, vsConstants, 64), fsCount = hm_function_constants(fs, fsConstants, 64);
 
-		hakios_metal_linked linked[16];
+		hakios_metal_linked linked[HM_MAX_LINKED];
 		NSMutableArray *keep = [NSMutableArray array];
-		const unsigned linkedCount = hm_linked_of(descriptor, [descriptor label], linked, 16, keep);
+		const unsigned linkedCount = hm_linked_of(descriptor, [descriptor label], linked, HM_MAX_LINKED, keep, additional, linkedOrder);
 
 		if (linkedCount != 0) {
 			static unsigned told;
@@ -6328,6 +6370,13 @@ hm_pipeline_note(double ms)
 		hakios_metal_constant fc[64];
 		unsigned count = fs != nil ? hm_function_constants(fs, fc, 64) : 0;
 
+		if (state != nil && hm_fnptr_render_on()) {
+			[state hakiosKeepLinked:linkedOrder additional:additional descriptor:descriptor];
+			if ([additional count] != 0) {
+				hm_print("fnptr: %s made with %lu additional binary functions: %u functions linked in all, handles 1 to %u\n",
+					 hakios_metal_program_name(program), (unsigned long)[additional count], (unsigned)[linkedOrder count], (unsigned)[linkedOrder count]);
+			}
+		}
 		if (state != nil && fsAir != nil) [state hakiosKeepFragment:fsAir constants:fc count:count];
 		return state;
 	}
@@ -12712,6 +12761,9 @@ HM_REFUSES_OUT_LOUD
 	}
 	[_specialised release];
 	[_fsAir release];
+	[_hakiosLinked release];
+	[_hakiosAdditional release];
+	[_hakiosDescriptor release];
 	if (_program != NULL) {
 		hakios_metal_program_free(_program);   /* a draw in flight keeps its own reference */
 	}
@@ -12843,6 +12895,9 @@ hm_spec_now(void)
 	/* (CoreAnimation's uber shaders, in the window server: RenderBox's uber_fragment in iconservicesagent reads its
 	 * buffer 6 the same way, and specialised on it drew icons with pieces missing that its own program draws) */
 	if (hm_spec_off() || hakios_metal_program_stage_words(_program, 1) < 4096 || !hm_window_server()) return;
+	/* a pipeline that links functions (a visible function table's) is specialised by hakios_metal_program_specialize_part from the
+	 * fragment function alone, which would find its calls through the table unlinked and refuse every content */
+	if ([_hakiosLinked count] != 0) return;
 	for (unsigned i = 0; i < hakios_metal_program_resource_count(_program, 1); i++) {
 		unsigned kind, index, size;
 
@@ -13097,6 +13152,10 @@ hm_spec_queue(void)
 }
 
 @end
+
+/* function pointers from render: visible function tables and their handles, on the render pipeline state and the render
+ * encoder (supportsFunctionPointersFromRender, off unless metal_caps_set names it) */
+#include "hm_fnptr.inc"
 
 /* ============================================================================================================
  * The render encoder: one colour attachment, state by value, each draw one pass of hakios-metal's
