@@ -16,7 +16,12 @@
 #include <sys/errno.h>
 #include <kern/clock.h>
 #include <machine/machine_routines.h>
+#include "board.h"
+#include "mmio.h"
+#include "rpmh.h"
 
+extern void hakios_rpmh_lock(void);     /* bsd/dev/board/input.c: the SoC's one lock for the slot set */
+extern void hakios_rpmh_unlock(void);
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 int hakios_rpmh_vreg_enable(const char *res, unsigned mv);
 int hakios_rpmh_vreg_set(const char *res, unsigned mv);
@@ -345,6 +350,36 @@ rh_send(const uint32_t *addresses, const uint32_t *values, unsigned n, const cha
 	return 0;
 }
 
+/*
+ * On davinci the BCM votes go through the slot set the memory's own vote (ddr.c) uses: rpmh.h's send under the SoC's lock
+ * (hakios_rpmh_lock), which forces the slot set's control, enable and wait registers as it needs them. rh_send() above wants
+ * TCS0 and TCS1 pristine and refuses ("no empty idle ACTIVE TCS", EBUSY) when the loader left a wait mask or the
+ * AMC enable bit behind (TCS0 wait=0x3, TCS1 control=0x10000 on davinci, 2026-12-15). sunfish keeps rh_send().
+ */
+static int
+rh_transmit(const uint32_t *addresses, const uint32_t *values, unsigned n, const char *what)
+{
+	static vm_offset_t rsc;
+	const char *problem;
+
+	if (strcmp(hakios_board()->name, "davinci") != 0) {
+		return rh_send(addresses, values, n, what);
+	}
+	if (!rsc) {
+		rsc = ml_io_map(hakios_board()->rpmh.rsc, 0x10000);
+	}
+	if (!rsc) {
+		return ENOMEM;
+	}
+	hakios_rpmh_lock();
+	problem = hakios_rpmh_send_rsc(rsc, hakios_board()->rpmh.tcs_offset, addresses, values, n);
+	hakios_rpmh_unlock();
+	if (problem) {
+		printf("rpmh: %s: %s\n", what, problem);
+	}
+	return problem == NULL ? 0 : strcmp(problem, RPMH_SAYS_BUSY) == 0 ? EBUSY : strcmp(problem, RPMH_SAYS_NO_ANSWER) == 0 ? ETIMEDOUT : EINVAL;
+}
+
 int
 hakios_rpmh_vreg_enable(const char *res, unsigned mv)
 {
@@ -567,7 +602,7 @@ hakios_rpmh_ddr_vote(uint32_t vote, bool send)
 	if (!error && send) {
 		const uint32_t addresses[3] = {mc0, sh0, acv};
 		const uint32_t values[3] = {BCM_VOTE(vote, vote), BCM_VOTE(vote, vote), BCM_VOTE(0, BCM_ACV_APPS)};
-		error = rh_send(addresses, values, 3, "DDR bandwidth");
+		error = rh_transmit(addresses, values, 3, "DDR bandwidth");
 	}
 out:
 	printf("rpmh: DDR bandwidth %s %u on MC0 %#x, SH0 %#x, ACV %#x: %s (errno %d)\n",
@@ -613,7 +648,7 @@ hakios_rpmh_crypto_vote(uint32_t vote)
 	if (!error) {
 		const uint32_t addresses[3] = {ce0, sn11, sn0};
 		const uint32_t values[3] = {BCM_VOTE(vote, vote), BCM_VOTE(vote, vote), BCM_VOTE(vote, vote)};
-		error = rh_send(addresses, values, 3, "crypto bandwidth");
+		error = rh_transmit(addresses, values, 3, "crypto bandwidth");
 	}
 out:
 	printf("rpmh: crypto bandwidth vote %u on CE0 %#x, SN11 %#x, SN0 %#x: %s (errno %d)\n", vote, ce0, sn11, sn0,
@@ -650,7 +685,7 @@ hakios_rpmh_bcm_votes(const char *const *names, unsigned n, uint32_t vote)
 		values[i] = vote ? BCM_VOTE(vote, vote) : BCM_COMMIT;
 	}
 	if (!error) {
-		error = rh_send(addresses, values, n, "BCM bandwidth");
+		error = rh_transmit(addresses, values, n, "BCM bandwidth");
 	}
 out:
 	printf("rpmh: bandwidth vote %u on %s%s%s: %s (errno %d)\n", vote, names[0], n > 1 ? " and " : "", n > 1 ? names[1] : "",
