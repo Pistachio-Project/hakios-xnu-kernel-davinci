@@ -654,7 +654,8 @@ namespace {
 thread_local unsigned gUnbacked = 0;
 std::atomic<uint64_t> gScratchesMade{0};
 std::mutex gScratchLock;
-std::atomic<uint64_t> gGmemOnlyPasses{0}, gBytesNotMoved{0}, gBytesNotAllocated{0};
+std::atomic<uint64_t> gGmemOnlyPasses{0}, gBytesNotMoved{0}, gBytesNotAllocated{0}, gSinksMade{0}, gSinkBytes{0};
+thread_local std::vector<std::shared_ptr<Buffer>> gSinksHanded;
 }  // namespace
 
 void Texture::noteGmemOnly(uint64_t bytes, uint64_t backing) {
@@ -662,7 +663,7 @@ void Texture::noteGmemOnly(uint64_t bytes, uint64_t backing) {
     gBytesNotMoved += bytes;
     gBytesNotAllocated += backing;
 }
-Texture::Stats Texture::stats() { return {gScratchesMade.load(), gGmemOnlyPasses.load(), gBytesNotMoved.load(), gBytesNotAllocated.load()}; }
+Texture::Stats Texture::stats() { return {gScratchesMade.load(), gGmemOnlyPasses.load(), gBytesNotMoved.load(), gBytesNotAllocated.load(), gSinksMade.load(), gSinkBytes.load()}; }
 Texture::Unbacked::Unbacked() { gUnbacked++; }
 Texture::Unbacked::~Unbacked() { gUnbacked--; }
 uint64_t Texture::scratchesMade() { return gScratchesMade.load(); }
@@ -687,10 +688,42 @@ const std::shared_ptr<Buffer>& Texture::bindScratch() const {
     return scratch_;
 }
 
+std::vector<std::shared_ptr<Buffer>> Texture::takeSinks() {
+    std::vector<std::shared_ptr<Buffer>> out;
+    out.swap(gSinksHanded);
+    return out;
+}
+
+// the Gpu's sink: made at the size of the first memoryless texture a GMEM pass names, and again larger when a bigger one comes (the old one
+// stays with the command buffers that recorded its address)
+std::shared_ptr<Buffer> Texture::sink() const {
+    std::lock_guard<std::mutex> g(gpu_->memorylessSinkLock);
+    std::shared_ptr<Buffer> cur = std::static_pointer_cast<Buffer>(gpu_->memorylessSink);
+    if (cur == nullptr || cur->length() < bytes_) {
+        std::string why;
+        std::shared_ptr<Buffer> b = newBuffer(*gpu_, bytes_, &why, false);
+        if (b == nullptr) {
+            std::fprintf(stderr, "hakios-metal: no sink for a memoryless texture of %llu bytes: %s\n", (unsigned long long)bytes_, why.c_str());
+            std::abort();
+        }
+        gSinksMade++;
+        gSinkBytes += b->length();
+        gpu_->memorylessSink = b;
+        cur = std::move(b);
+    }
+    return cur;
+}
+
 uint64_t Texture::unbackedAddress() const {
     if (Buffer* b = scratchRaw_.load(std::memory_order_acquire)) return b->gpuAddress() + offset_;
-    if (gUnbacked != 0) return 0;
-    return bindScratch()->gpuAddress() + offset_;
+    if (gUnbacked == 0) return bindScratch()->gpuAddress() + offset_;
+    std::shared_ptr<Buffer> s = sink();
+    const uint64_t at = s->gpuAddress() + offset_;
+    for (const std::shared_ptr<Buffer>& h : gSinksHanded) {
+        if (h == s) return at;
+    }
+    gSinksHanded.push_back(std::move(s));
+    return at;
 }
 
 namespace {

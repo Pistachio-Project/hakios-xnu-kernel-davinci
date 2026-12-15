@@ -863,6 +863,7 @@ Gpu::~Gpu() {
         queuesGone_.wait(g, [this] { return queues_ == 0; });
     }
     forgetSurfaceBuffers(this);
+    memorylessSink.reset();
 }
 
 Gpu::QueueHold::QueueHold(Gpu& gpu) : gpu_(gpu) {

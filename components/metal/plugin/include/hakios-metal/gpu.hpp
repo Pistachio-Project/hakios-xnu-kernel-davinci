@@ -328,6 +328,11 @@ public:
 
     Transport& transport() { return *t_; }
 
+    // the buffer a GMEM pass's registers name for a memoryless attachment that has no memory (Texture::sink): one a Gpu, as large as the
+    // largest asked for, held by whatever recorded an address in it (a Buffer, kept as void here: gpu.hpp does not know the type)
+    std::shared_ptr<void> memorylessSink;
+    std::mutex memorylessSinkLock;
+
 private:
     friend class Bo;
     std::mutex queuesLock_;

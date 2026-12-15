@@ -3798,6 +3798,16 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
     }
     std::optional<Texture::Unbacked> unbacked;
     if (memoryless_ != 0 && gmem && !dual) unbacked.emplace();
+    // the sink buffers an address was recorded in, used and kept as any buffer the commands name, whichever way this call returns
+    struct SinkHold {
+        CommandBuffer* cb;
+        ~SinkHold() {
+            for (const std::shared_ptr<Buffer>& s : Texture::takeSinks()) {
+                cb->use(*s, true);
+                cb->keep(s);
+            }
+        }
+    } sinkHold{this};
     Piece passTable;
     pm4::Stream& head = drawHead_;
     pm4::Stream& headSys = drawHeadSys_;
@@ -4425,7 +4435,16 @@ void CommandBuffer::closePass() {
         gmemOptions.gmemSkipEmpty = gmemOptions.gmemSkipEmpty || gmemSkipEmpty_;
         if (!condDrawsOn() || (gmemOff_ & kGmemUncondDraws)) gmemOptions.gmemCondDraws = false;
         {
-            Texture::Unbacked noMemory;   // (the address of a memoryless attachment the tiles neither load nor store: none, not a scratch made for it)
+            Texture::Unbacked noMemory;
+            struct SinkHold {
+                CommandBuffer* cb;
+                ~SinkHold() {
+                    for (const std::shared_ptr<Buffer>& s : Texture::takeSinks()) {
+                        cb->use(*s, true);
+                        cb->keep(s);
+                    }
+                }
+            } sinkHold{this};   // (the address of a memoryless attachment the tiles neither load nor store: none, not a scratch made for it)
             render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, gmemOptions, load, store, open_->read != 0,
                                open_->clears, open_->clearWords, vsc, timing.tile != ~0u ? &timing : nullptr);
         }
@@ -4462,6 +4481,10 @@ void CommandBuffer::closePass() {
     {
         Texture::Unbacked noMemory;
         render::encodeEnd(tail, open_->pass, open_->table, open_->options);
+        for (const std::shared_ptr<Buffer>& s : Texture::takeSinks()) {
+            use(*s, true);
+            keep(s);
+        }
     }
     if (!open_->gmem) {
         // (drawn in sysmem, or recorded both ways and taken as sysmem: the pixels are in memory now, which a pass that loads them reads)

@@ -350,9 +350,11 @@ public:
     // Whether its scratch holds pixels a pass wrote (a sysmem pass, a split pass's store, a clear): only then does a Load read it
     bool memoryValid() const { return valid_.load(std::memory_order_acquire); }
     void setMemoryValid() const { valid_.store(true, std::memory_order_release); }
-    // Inside one of these (this thread, nested ones count) gpuAddress() of a memoryless texture with no memory bound answers 0 instead of
-    // binding scratch: for the encoding of a GMEM pass, whose registers name the target's memory but which no tile loads from or stores to.
-    // The GPU never reads that address; a stray store to it faults rather than hiding in a buffer.
+    // Inside one of these (this thread, nested ones count) gpuAddress() of a memoryless texture with no memory bound answers an address in the
+    // Gpu's sink buffer (one for all of its memoryless textures, as large as the largest) instead of binding scratch: for the encoding of a
+    // GMEM pass, whose registers name the target's memory but which no tile loads from or stores to (RB_MRT_BASE is the sysmem pass's; a tile
+    // draws into GMEM at BASE_GMEM). Nothing is made per texture or per frame; the sink is a valid mapping should the hardware look. The buffers
+    // handed out are collected (takeSinks) for the command buffer to use and keep, as any it records an address in.
     struct Unbacked {
         Unbacked();
         ~Unbacked();
@@ -361,8 +363,9 @@ public:
     };
     // a GMEM pass kept a memoryless attachment in its tiles alone: BYTES of pixels it did not load or store, and the memory a texture of its
     // own would have taken, BACKING. The plug-in's line says how many (stats)
+    static std::vector<std::shared_ptr<Buffer>> takeSinks();   // this thread's, since the last call
     static void noteGmemOnly(uint64_t bytes, uint64_t backing);
-    struct Stats { uint64_t scratches, passes, bytesNotMoved, bytesNotAllocated; };
+    struct Stats { uint64_t scratches, passes, bytesNotMoved, bytesNotAllocated, sinks, sinkBytes; };
     static Stats stats();
     static uint64_t scratchesMade();   // (tests, the fps report) scratch buffers bound since the process began
     // TextureDesc::compressed: its flag buffer (the compression's metadata) in the GPU's memory, that buffer's pitch and
@@ -434,6 +437,7 @@ private:
     mutable std::atomic<bool> valid_{false};
     const std::shared_ptr<Buffer>& bindScratch() const;
     uint64_t unbackedAddress() const;
+    std::shared_ptr<Buffer> sink() const;
     TextureDesc desc_;
     const FormatInfo* info_;
     uint64_t pitch_;
