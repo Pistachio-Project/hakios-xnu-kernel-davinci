@@ -170,7 +170,7 @@ MrtWords mrtWords(const Texture& t, uint32_t level, uint32_t slice = 0) {
         m.flagPitch = A6XX_RB_MRT_FLAG_BUFFER_PITCH_PITCH(t.flagPitch()) | A6XX_RB_MRT_FLAG_BUFFER_PITCH_ARRAY_PITCH(t.flagLayerSize() >> 2);
     }
     m.pitch = rbMrtPitch(uint32_t(L.pitch));
-    m.arrayPitch = rbMrtArrayPitch(uint32_t(t.buffer()->length()));
+    m.arrayPitch = rbMrtArrayPitch(uint32_t(t.backingBytes()));
     m.baseLo = uint32_t(base);
     m.baseHi = uint32_t(base >> 32);
     m.baseGmem = 0;
@@ -931,7 +931,7 @@ bool imageAliases(const Program& program, const RenderPass& pass, const Bindings
             if (img == nullptr || s->k.textures[i].kind != kTexImage) continue;
             for (uint32_t a = 0; a < kMaxColorOutputs; a++) {
                 const Texture* t = attachmentOf(pass, a).texture;
-                if (t != nullptr && t->buffer() == img->buffer()) {
+                if (t != nullptr && t->memoryKey() == img->memoryKey()) {
                     return refuse(why, std::string(stageName(*s)) + " stores through texture " + n(i) + " as an image over colour attachment " + n(a) +
                                            "'s memory: the CCU and the UCHE are not coherent, an image over a render target is not served");
                 }
@@ -943,7 +943,7 @@ bool imageAliases(const Program& program, const RenderPass& pass, const Bindings
                 for (uint32_t j = 0; j < kMaxTextureSlots && j < b2->textures.size(); j++) {
                     if (s2 == s && j == i) continue;
                     const Texture* t = b2->textures[j];
-                    if (t != nullptr && t->buffer() == img->buffer() && s2->k.textures[j].kind == kTexSampled) {
+                    if (t != nullptr && t->memoryKey() == img->memoryKey() && s2->k.textures[j].kind == kTexSampled) {
                         return refuse(why, std::string(stageName(*s)) + " stores through texture " + n(i) + " as an image over the memory of texture " + n(j) + " of " +
                                                stageName(*s2) + " in the same draw: the UCHE and the image path are not coherent, not served");
                     }
@@ -1207,8 +1207,8 @@ bool checkTarget(const RenderPass& pass, std::string* why) {
         if (a.slice >= slices) {
             return refuse(why, at() + "slice " + n(a.slice) + " of a texture of " + n(slices));
         }
-        if (!rbMrtPitchValid(uint32_t(t.bytesPerRow())) || t.buffer()->length() >= (1ull << 32)) {
-            return refuse(why, at() + "the target's pitch of " + n(t.bytesPerRow()) + " bytes or its " + n(t.buffer()->length()) +
+        if (!rbMrtPitchValid(uint32_t(t.bytesPerRow())) || t.backingBytes() >= (1ull << 32)) {
+            return refuse(why, at() + "the target's pitch of " + n(t.bytesPerRow()) + " bytes or its " + n(t.backingBytes()) +
                                    " bytes do not fit RB_MRT_PITCH / RB_MRT_ARRAY_PITCH");
         }
         if (a.load != LoadAction::kLoad && a.load != LoadAction::kDontCare && a.load != LoadAction::kClear) {
@@ -2744,10 +2744,9 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
         // the bottom the rows after the last (turnip: tu_attachment_store_unaligned, "x2/y2 can be unaligned if equal
         // to the size of the image, since it will write into padding space"). What it stores there is what it
         // loaded, but both must lie inside the texture's buffer.
-        const uint64_t base = t.levelAddress(a.level) + (a.slice != 0 ? uint64_t(a.slice) * t.sliceBytes() : 0);
-        const uint64_t start = base - t.buffer()->gpuAddress();
+        const uint64_t start = t.memoryOffset() + L.offset + (a.slice != 0 ? uint64_t(a.slice) * t.sliceBytes() : 0);   // (in the buffer: no address asked, a memoryless texture has none yet)
         if (L.pitch < uint64_t(alignUp(W, kGmemAlignW)) * f.bytesPerPixel || L.pitch % 64 != 0 ||
-            start + uint64_t(alignUp(H, kGmemAlignH)) * L.pitch > t.buffer()->length()) {
+            start + uint64_t(alignUp(H, kGmemAlignH)) * L.pitch > t.backingBytes()) {
             return refuse(why, which() + ": rows without room for the event blit's granules past the edge");
         }
         if ((likely >> i) & 1) bytes += f.bytesPerPixel;
@@ -2928,7 +2927,7 @@ bool gmemDrawOk(const Program& program, const RenderPass& pass, const Draw& draw
         for (const Texture* t : b->textures) {
             // (a draw sampling what the pass draws into reads memory, which in GMEM holds the target as it was before the pass)
             for (uint32_t i = 0; t != nullptr && i < kMaxColorOutputs; i++) {
-                if (attachmentOf(pass, i).texture != nullptr && t->buffer() == attachmentOf(pass, i).texture->buffer()) {
+                if (attachmentOf(pass, i).texture != nullptr && t->memoryKey() == attachmentOf(pass, i).texture->memoryKey()) {
                     return refuse(why, "a texture over colour attachment " + n(i) + "'s memory");
                 }
             }
@@ -3775,7 +3774,7 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
             const uint32_t read = queue_.everRead(kind, ordinal);
             for (uint32_t i = 1; i < kMaxColorOutputs && deadMrtOn() && !(gmemOff_ & kGmemKeepDead) && read != ~0u; i++) {
                 const ColorAttachment& a = pass.more[i - 1];
-                if (a.texture != nullptr && a.load != LoadAction::kLoad && (a.load != LoadAction::kClear || gmemClear2d_) && a.store == StoreAction::kDontCare &&
+                if (a.texture != nullptr && a.load != LoadAction::kLoad && (a.load != LoadAction::kClear || gmemClear2d_) && (a.store == StoreAction::kDontCare || a.texture->memoryless()) &&
                     ((read >> i) & 1) == 0 && ((fetched >> i) & 1) == 0) {
                     dead |= 1u << i;
                 }
@@ -3790,6 +3789,15 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         }
     }
     clk.mark(render::phase::kPlan);
+    // A GMEM pass that no sysmem recording stands beside encodes a memoryless attachment's address as 0 and binds it no memory (Texture::Unbacked):
+    // its tiles neither load nor store it. Any other pass -- sysmem, or recorded both ways -- binds the scratch as it asks for the address
+    uint32_t memoryless_ = 0;
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+        const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
+        if (t != nullptr && t->memoryless()) memoryless_ |= 1u << i;
+    }
+    std::optional<Texture::Unbacked> unbacked;
+    if (memoryless_ != 0 && gmem && !dual) unbacked.emplace();
     Piece passTable;
     pm4::Stream& head = drawHead_;
     pm4::Stream& headSys = drawHeadSys_;
@@ -3815,10 +3823,24 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
                 // 12 bytes a pixel, 18 MB of fill a pass that nothing reads: left undone. A draw that wants it ends the pass (unplanned:
                 // no bin), and the pass that goes on loads it, so fills it first: FILL above. metal_gmem_off 1048576: filled as before)
                 if (gmemClear2d_ && ((plan.unplanned >> i) & 1) != 0) {
-                    if (t != nullptr && la == LoadAction::kClear && sa == StoreAction::kDontCare && !(gmemOff_ & kGmemFillUnkept)) deferred |= 1u << i;
+                    // (a memoryless attachment is kept by nothing whatever its store action says: Metal stores none)
+                    if (t != nullptr && la == LoadAction::kClear && (sa == StoreAction::kDontCare || t->memoryless()) && !(gmemOff_ & kGmemFillUnkept)) deferred |= 1u << i;
                     continue;
                 }
                 if (t != nullptr && la == LoadAction::kClear && render::gmemClearWords(t->info(), cc, gmemClearWords_[i])) gmemClears_ |= 1u << i;
+            }
+        }
+        if (gmem && !dual && memoryless_ != 0) {
+            // A memoryless attachment of a GMEM pass has no memory, unless the pass's head writes into it: the 2D fill of a Clear no tile
+            // does (the format has no clear words) and the fill of what the pass before it left uncleared. Those bind the scratch now
+            for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+                const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
+                if (t == nullptr || !t->memoryless() || t->hasBacking()) continue;
+                const LoadAction la = i == 0 ? pass.load : pass.more[i - 1].load;
+                if (((fill >> i) & 1) != 0 || (la == LoadAction::kClear && (((gmemClears_ | deferred) >> i) & 1) == 0)) {
+                    (void)t->buffer();
+                    t->setMemoryValid();
+                }
             }
         }
         if (!render::encodeBegin(head, pass, passTable.gpuAddress(), passTable.contents(), &why, options, gmemClears_ | deferred, &pendingFillPass_, fill) ||
@@ -3980,7 +4002,7 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         gmemClears_ = 0;
         open_->kind = kind;
         open_->ordinal = ordinal;
-        useAttachments(pass);
+        useAttachments(pass, gmem && !dual);
         counts_.passes++;
     }
     if (open_->gmem) {
@@ -4214,14 +4236,16 @@ bool CommandBuffer::generateMipmaps(const Texture& t, const render::Options& opt
 }
 
 // every attachment of a pass, used for writing and kept until completion
-void CommandBuffer::useAttachments(const RenderPass& pass) {
+void CommandBuffer::useAttachments(const RenderPass& pass, bool gmemOnly) {
+    // (a memoryless attachment of a pass the tiles alone draw has no memory to use or keep)
+    auto unbound = [&](const Texture* t) { return gmemOnly && t->memoryless() && !t->hasBacking(); };
     for (const Texture* t : {pass.color0, pass.depth}) {
-        if (t == nullptr) continue;
+        if (t == nullptr || unbound(t)) continue;
         use(*t->buffer(), true);
         keep(t->buffer());
     }
     for (const ColorAttachment& a : pass.more) {
-        if (a.texture == nullptr) continue;
+        if (a.texture == nullptr || unbound(a.texture)) continue;
         use(*a.texture->buffer(), true);
         keep(a.texture->buffer());
     }
@@ -4327,7 +4351,24 @@ void CommandBuffer::closePass() {
             const LoadAction la = i == 0 ? open_->pass.load : open_->pass.more[i - 1].load;
             const StoreAction sa = i == 0 ? open_->pass.store : open_->pass.more[i - 1].store;
             if (!cleared && (every || !(la == LoadAction::kDontCare && inside))) load |= 1u << i;
-            if ((every || cleared || ((open_->written >> i) & 1)) && (sa != StoreAction::kDontCare || open_->goesOn)) store |= 1u << i;
+            if ((every || cleared || ((open_->written >> i) & 1)) && ((sa != StoreAction::kDontCare && !t->memoryless()) || open_->goesOn)) store |= 1u << i;
+        }
+        // A memoryless attachment is neither stored nor loaded by tiles that have no pixels of it in memory: it is stored only for the
+        // draws that go on after a split (they read memory) -- the scratch bound for that now -- and loaded only when something wrote its
+        // scratch before (Texture::memoryValid). A pass that keeps one in its tiles alone makes no scratch and moves no bytes for it.
+        {
+            for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+                const Texture* t = i == 0 ? open_->pass.color0 : open_->pass.more[i - 1].texture;
+                if (t == nullptr || !t->memoryless()) continue;
+                if (((load >> i) & 1) != 0 && !t->memoryValid()) load &= ~(1u << i);
+                if ((((load | store) >> i) & 1) != 0) {
+                    use(*t->buffer(), true);
+                    keep(t->buffer());
+                    if ((store >> i) & 1) t->setMemoryValid();
+                } else if (!t->hasBacking()) {
+                    Texture::noteGmemOnly(uint64_t(plan.area[2] - plan.area[0] + 1) * (plan.area[3] - plan.area[1] + 1) * t->info().bytesPerPixel, t->backingBytes());
+                }
+            }
         }
         // Binned only with the grid's corner at the window's: the hardware bins the binning pass's primitives on a grid from
         // the window's corner, and a pass tiled over its render area alone (gmemTiles: the corner at the area's, aligned
@@ -4383,8 +4424,11 @@ void CommandBuffer::closePass() {
         render::Options gmemOptions = open_->options;
         gmemOptions.gmemSkipEmpty = gmemOptions.gmemSkipEmpty || gmemSkipEmpty_;
         if (!condDrawsOn() || (gmemOff_ & kGmemUncondDraws)) gmemOptions.gmemCondDraws = false;
-        render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, gmemOptions, load, store, open_->read != 0,
-                           open_->clears, open_->clearWords, vsc, timing.tile != ~0u ? &timing : nullptr);
+        {
+            Texture::Unbacked noMemory;   // (the address of a memoryless attachment the tiles neither load nor store: none, not a scratch made for it)
+            render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, gmemOptions, load, store, open_->read != 0,
+                               open_->clears, open_->clearWords, vsc, timing.tile != ~0u ? &timing : nullptr);
+        }
         {
             // what the tiles load and store, in bytes (a whole tile grid's area: the bins' granules), and what a split pass stores
             // for the draws that follow it
@@ -4415,7 +4459,17 @@ void CommandBuffer::closePass() {
     }
     pm4::Stream& tail = closeTail_;   // (the buffer's own, kept)
     tail.clear();
-    render::encodeEnd(tail, open_->pass, open_->table, open_->options);
+    {
+        Texture::Unbacked noMemory;
+        render::encodeEnd(tail, open_->pass, open_->table, open_->options);
+    }
+    if (!open_->gmem) {
+        // (drawn in sysmem, or recorded both ways and taken as sysmem: the pixels are in memory now, which a pass that loads them reads)
+        for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+            const Texture* t = i == 0 ? open_->pass.color0 : open_->pass.more[i - 1].texture;
+            if (t != nullptr && t->memoryless()) t->setMemoryValid();
+        }
+    }
     appendStream(stream_, tail);
     stampEnd();
     passEnds_.push_back(PassEnd{uint32_t(stream_.words().size()), counts_.draws});
@@ -4478,6 +4532,10 @@ bool CommandBuffer::clear(const RenderPass& pass, const render::Options& options
     appendStream(stream_, added);
     stampEnd();
     useAttachments(pass);
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {   // (a cleared memoryless attachment holds its clear in the scratch it was bound)
+        const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
+        if (t != nullptr && t->memoryless()) t->setMemoryValid();
+    }
     return true;
 }
 

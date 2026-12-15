@@ -1206,7 +1206,34 @@ int hakios_metal_texture_plan_bytes(unsigned type, unsigned pixelFormat, unsigne
     return 0;
 }
 
-uint64_t hakios_metal_texture_allocated_bytes(hakios_metal_texture* t) { return t->texture->buffer()->length(); }
+uint64_t hakios_metal_texture_allocated_bytes(hakios_metal_texture* t) { return t->texture->hasBacking() ? t->texture->buffer()->length() : 0; }
+
+hakios_metal_texture* hakios_metal_texture_new_memoryless(hakios_metal_device* d, unsigned pixelFormat, unsigned width, unsigned height, unsigned usage) {
+    TextureDesc desc;
+    desc.format = PixelFormat(pixelFormat);
+    desc.width = width;
+    desc.height = height;
+    desc.usage = usage;
+    desc.memoryless = true;
+    std::string why;
+    std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
+    if (t == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    auto* r = new hakios_metal_texture;
+    r->texture = std::move(t);
+    return r;
+}
+int hakios_metal_texture_is_memoryless(hakios_metal_texture* t) { return t->texture->memoryless() ? 1 : 0; }
+int hakios_metal_texture_has_backing(hakios_metal_texture* t) { return t->texture->hasBacking() ? 1 : 0; }
+void hakios_metal_memoryless_stats(uint64_t* scratches, uint64_t* gmem_only, uint64_t* bytes_not_moved, uint64_t* bytes_not_allocated) {
+    const Texture::Stats s = Texture::stats();
+    if (scratches != nullptr) *scratches = s.scratches;
+    if (gmem_only != nullptr) *gmem_only = s.passes;
+    if (bytes_not_moved != nullptr) *bytes_not_moved = s.bytesNotMoved;
+    if (bytes_not_allocated != nullptr) *bytes_not_allocated = s.bytesNotAllocated;
+}
 
 unsigned hakios_metal_texture_iosurface(hakios_metal_texture* t) { return t->texture->surface(); }
 uint64_t hakios_metal_texture_resource_id(hakios_metal_texture* t) { return t->texture->resourceId(); }
