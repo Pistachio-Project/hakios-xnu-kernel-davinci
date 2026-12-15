@@ -822,6 +822,11 @@ spin_update(pset_id_t e_pset, thread_t *bind, unsigned int nbind)
  * (thread_soft_bind_pset_id, as amp_spin does): they run on the A55s only, never on an A76 the UI could use. Let go when the
  * UI has been idle for ICON_IDLE_LOOKS looks in a row (1 s), so icon rendering at rest keeps all cores. Only timeshare threads
  * that are not bound to a processor or pset, and not of a UI task, are touched; placement only, nothing else changes.
+ * amp_icons_e=2: the same, but without the wait for the UI to be seen busy: the lesser tasks are bound to E from the first
+ * look and never let go. A look is 500 ms and the release is 1 s, so at the first frame of a gesture after a quiet second
+ * (the bench's home swipe, steps 4 and 5) the agent has been on an A76 again: logs/135327-run.log:44908 and 45049 (P ms 2849
+ * and 2233 in the windows of the 200 ms and 143 ms frames of steps 4 and 5), 121924 likewise (P ms 2161). Off by default: icon
+ * rendering at rest then runs on the A55s only.
  * Every 5 s a line says how much of the lesser tasks' time ran on E and on P (the sampler's counts, ms):
  *
  *   amp: icons: iconservicesagent P ms x E ms y (sampled) | UI busy looks b/n bound now/total
@@ -863,7 +868,7 @@ icon_update(pset_id_t e_pset, uint64_t ui_run, thread_t *cand, unsigned int ncan
 	icon_looks++;
 	icon_busy_looks += busy;
 	icon_idle = busy ? 0 : icon_idle + 1;
-	icon_ui_busy = busy || icon_idle < ICON_IDLE_LOOKS;
+	icon_ui_busy = icons_e >= 2 || busy || icon_idle < ICON_IDLE_LOOKS;
 
 	for (unsigned int i = 0; i < ICON_MAX; i++) {
 		thread_t th = icon_bound[i];
