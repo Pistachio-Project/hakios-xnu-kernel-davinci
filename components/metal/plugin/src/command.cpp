@@ -369,8 +369,29 @@ struct SurfaceEntry {
     SurfaceInfo info;
 };
 std::map<std::pair<const Gpu*, uint32_t>, SurfaceEntry> gSurfaceIds;
-constexpr size_t kRecentSurfaces = 4;
+// the number kept: HAKIOS_METAL_RECENT_SURFACES (boot-arg metal_recent_surfaces), 4 when not given, 1 to 64. Upstream's HakiOS
+// (oosexgang, 71710d62) made it 16; here it is to be measured with the hit rate line before it is raised.
+static size_t recentSurfaceLimit() {
+    static const size_t n = [] {
+        const char* e = getenv("HAKIOS_METAL_RECENT_SURFACES");
+        const long v = e != nullptr && e[0] != 0 ? strtol(e, nullptr, 0) : 4;
+        return size_t(v < 1 ? 1 : v > 64 ? 64 : v);
+    }();
+    return n;
+}
 std::vector<std::pair<const Gpu*, std::shared_ptr<Buffer>>> gRecentSurfaces;   // (the last one wrapped at the back)
+// the hit rate of surfaceBuffer(), with the lock held; a line every 256 calls when the number was asked for
+struct SurfaceStats { uint64_t fast = 0, live = 0, fresh = 0, calls = 0; };
+SurfaceStats gSurfStats;
+void noteSurface(uint64_t SurfaceStats::*which) {
+    static const bool asked = getenv("HAKIOS_METAL_RECENT_SURFACES") != nullptr;   // (looked up once: not on every wrap)
+    gSurfStats.*which += 1;
+    if (++gSurfStats.calls % 256 != 0 || !asked) return;
+    const SurfaceStats& s = gSurfStats;
+    fprintf(stderr, "HakiosMetal: recent surfaces: keep %zu, %llu wraps: %llu hit (%.1f %%), %llu live buffer, %llu fresh from the kernel (kept now %zu)\n",
+            recentSurfaceLimit(), (unsigned long long)s.calls, (unsigned long long)s.fast, 100.0 * double(s.fast) / double(s.calls),
+            (unsigned long long)s.live, (unsigned long long)s.fresh, gRecentSurfaces.size());
+}
 
 // with the lock held: B wrapped just now; what falls out of the recent ones goes to *DROPPED, let go by the caller after
 // the lock (its deleter takes the lock)
@@ -382,7 +403,7 @@ void keepRecent(const Gpu* gpu, const std::shared_ptr<Buffer>& b, std::vector<st
         }
     }
     gRecentSurfaces.emplace_back(gpu, b);
-    while (gRecentSurfaces.size() > kRecentSurfaces) {
+    while (gRecentSurfaces.size() > recentSurfaceLimit()) {
         dropped->push_back(std::move(gRecentSurfaces.front().second));
         gRecentSurfaces.erase(gRecentSurfaces.begin());
     }
@@ -428,6 +449,7 @@ std::shared_ptr<Buffer> surfaceBuffer(Gpu& gpu, uint32_t surfaceId, SurfaceInfo*
         if (std::shared_ptr<Buffer> b = known->second.buffer.lock()) {
             *info = known->second.info;
             keepRecent(&gpu, b, &dropped);
+            noteSurface(&SurfaceStats::fast);
             return b;
         }
         gSurfaceIds.erase(known);
@@ -446,6 +468,7 @@ std::shared_ptr<Buffer> surfaceBuffer(Gpu& gpu, uint32_t surfaceId, SurfaceInfo*
             gpu.disown(std::move(bo));   // the same handle as the live Buffer's Bo: closed once, by that Bo
             gSurfaceIds[id] = SurfaceEntry{b, *info};
             keepRecent(&gpu, b, &dropped);
+            noteSurface(&SurfaceStats::live);
             return b;
         }
         // the entry is here but its Buffer is being destroyed (its deleter waits on this lock, its Bo still owns the
@@ -467,6 +490,7 @@ std::shared_ptr<Buffer> surfaceBuffer(Gpu& gpu, uint32_t surfaceId, SurfaceInfo*
     gSurfaceBuffers[key] = SurfaceWeak{b, b.get()};
     gSurfaceIds[id] = SurfaceEntry{b, *info};
     keepRecent(&gpu, b, &dropped);
+    noteSurface(&SurfaceStats::fresh);
     return b;
 }
 

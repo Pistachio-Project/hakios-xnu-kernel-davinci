@@ -429,10 +429,23 @@ struct VertexFetch {
     uint32_t decode[kMaxVertexAttributes] = {};
     uint32_t stepRate[kMaxVertexAttributes] = {};
     uint32_t dest[kMaxVertexAttributes] = {};
-    bool used[kMaxVertexBuffers] = {};
-    uint64_t base[kMaxVertexBuffers] = {};
-    uint32_t size[kMaxVertexBuffers] = {};
-    uint32_t stride[kMaxVertexBuffers] = {};
+    uint32_t usedMask = 0;         // bit b: Metal buffer index b is fetched from (base, size and stride are read only there)
+    uint64_t base[kMaxVertexBuffers];
+    uint32_t size[kMaxVertexBuffers];
+    uint32_t stride[kMaxVertexBuffers];
+    uint32_t touched = 0;          // the entries of decode, stepRate and dest written since the last reset (a refusal leaves some)
+    // for the next draw: only what the last one wrote is cleared, not the whole 0.9 KB (hakios-xnu-kernel's upstream, 583f1df3,
+    // does the same: usedMask and a memset of the count entries). Entries past `touched` are zero from the first draw's
+    // reset, and the buffers' base, size and stride are never read where usedMask is clear.
+    void reset() {
+        static_assert(kMaxVertexBuffers <= 32, "usedMask is 32 bits");
+        memset(decode, 0, touched * sizeof(decode[0]));
+        memset(stepRate, 0, touched * sizeof(stepRate[0]));
+        memset(dest, 0, touched * sizeof(dest[0]));
+        count = 0;
+        usedMask = 0;
+        touched = 0;
+    }
 };
 
 // The VS's attributes against the descriptor and the VS's own [[buffer(n)]] table. Refused by name: an attribute the
@@ -491,6 +504,7 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
         if ((!perInstance && draw.indexBuffer != nullptr) || draw.indirect != nullptr) {
             f->decode[loc] = vfdDecodeInstr(a.bufferIndex, a.offset, perInstance, fi->fmt6, fi->swap, fi->isFloat);
             f->stepRate[loc] = perInstance ? l.stepRate : 0;
+            f->touched = std::max(f->touched, loc + 1);
         } else {
             const uint64_t last = perInstance ? uint64_t(draw.baseInstance) + uint64_t(draw.instanceCount == 0 ? 0 : draw.instanceCount - 1) / l.stepRate
                                               : uint64_t(draw.vertexStart) + (draw.vertexCount == 0 ? 0 : draw.vertexCount - 1);
@@ -503,10 +517,11 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
             // per vertex: turnip's divisor 0, unread when not INSTANCED (fd6 writes 1, fd6_context.cc:97-98)
             f->decode[loc] = vfdDecodeInstr(a.bufferIndex, a.offset, perInstance, fi->fmt6, fi->swap, fi->isFloat);
             f->stepRate[loc] = perInstance ? l.stepRate : 0;
+            f->touched = std::max(f->touched, loc + 1);
         }
         f->dest[loc] = vfdDestCntlInstr(in.compmask, in.regid);
         f->count = std::max(f->count, loc + 1);
-        f->used[a.bufferIndex] = true;
+        f->usedMask |= 1u << a.bufferIndex;
         f->base[a.bufferIndex] = x.buffer->gpuAddress() + x.offset;
         f->size[a.bufferIndex] = uint32_t(std::min<uint64_t>(bytes, 0xffffffffu));
         f->stride[a.bufferIndex] = l.stride;
@@ -1519,7 +1534,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
                                n(fs.k.constlen) + "): the pipeline has " + n(kMaxConstPipeline) + " (ir3_compiler.c max_const_pipeline)");
     }
     // the VS's [[stage_in]] attributes through the pipeline's vertex descriptor and the VS's own [[buffer(n)]] table
-    VertexFetch fetch;
+    static thread_local VertexFetch fetchStorage;   // (one a thread: reset, not rebuilt, each draw)
+    VertexFetch& fetch = fetchStorage;
+    fetch.reset();
     if (!vertexFetch(vs, program.vertexDescriptor, draw, vsBindings, &fetch, why)) {
         return false;
     }
@@ -2168,7 +2185,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         done(kGroupVfd);
         if (fetch.count != 0) {
             for (uint32_t bi = 0; bi < kMaxVertexBuffers; bi++) {
-                if (!fetch.used[bi]) continue;
+                if ((fetch.usedMask & (1u << bi)) == 0) continue;
                 regs(stream, regVfdFetchBase(bi), {uint32_t(fetch.base[bi]), uint32_t(fetch.base[bi] >> 32), fetch.size[bi], fetch.stride[bi]});
             }
         }

@@ -106,6 +106,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2645,6 +2646,127 @@ hm_boot_arg_set(const char *what)
 	return sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, what) != NULL;
 }
 
+/*
+ * boot-arg metal_unstick=1 (default 0: nothing is installed): CAMetalLayer drawable stall recovery. An app with a 3-drawable pool can
+ * block inside -nextDrawable when CoreAnimation holds superseded images until the layer is flushed, and then ends on a watchdog abort
+ * (0x8badf00d) or black frames. -nextDrawable is wrapped to note the layer and when the call began; a 250 ms timer finds a call that has
+ * waited 400 ms or more and toggles the layer's textureUsage (public selectors: the PixelFormatView bit flipped and put back), which makes
+ * the layer flush its queue. At most one unstick a second. Design from oosexgang's HakiOS, commit 2d101f8c (hmd_unstick, ArcturusEngineCA.m);
+ * hand-ported: only -nextDrawable is wrapped here (the present counters there are statistics only). Installed from the device's init of a
+ * client process, never the window server. Log: "HakiosMetal: drawables: unstick #N after M ms" (the first 8, then every 32nd).
+ */
+static _Atomic uint64_t hmu_since;     /* mach_absolute_time of the oldest -nextDrawable still waiting, 0: none */
+static _Atomic int hmu_main;
+static _Atomic uint64_t hmu_calls, hmu_unstuck;
+static os_unfair_lock hmu_lock = OS_UNFAIR_LOCK_INIT;
+static void *hmu_layer;                /* (retained) the last layer asked */
+static IMP hmu_orig_next;
+
+static uint64_t
+hmu_ms(uint64_t ticks)
+{
+	static mach_timebase_info_data_t tb;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return ticks * tb.numer / tb.denom / 1000000;
+}
+
+static id
+hmu_next(id self, SEL cmd)
+{
+	uint64_t began = mach_absolute_time(), none = 0;
+	bool mine = atomic_compare_exchange_strong(&hmu_since, &none, began);
+	id drawable;
+
+	if (mine) {
+		atomic_store(&hmu_main, pthread_main_np());
+	}
+	os_unfair_lock_lock(&hmu_lock);
+	if (hmu_layer != (void *)self) {
+		void *old = hmu_layer;
+
+		hmu_layer = (void *)CFRetain((CFTypeRef)self);
+		if (old != NULL) {
+			CFRelease((CFTypeRef)old);
+		}
+	}
+	os_unfair_lock_unlock(&hmu_lock);
+	drawable = ((id (*)(id, SEL))hmu_orig_next)(self, cmd);
+	if (mine) {
+		atomic_store(&hmu_since, 0);
+	}
+	atomic_fetch_add(&hmu_calls, 1);
+	return drawable;
+}
+
+static void
+hmu_tick(void)
+{
+	static uint64_t last;
+	uint64_t since = atomic_load(&hmu_since), now = mach_absolute_time(), blocked = 0, n;
+	void *layer;
+	SEL get = @selector(textureUsage), set = @selector(setTextureUsage:);
+
+	if (since == 0 || now <= since) {
+		return;
+	}
+	blocked = hmu_ms(now - since);
+	if (blocked < 400 || (last != 0 && hmu_ms(now - last) < 1000)) {
+		return;
+	}
+	os_unfair_lock_lock(&hmu_lock);
+	layer = hmu_layer != NULL ? (void *)CFRetain((CFTypeRef)hmu_layer) : NULL;
+	os_unfair_lock_unlock(&hmu_lock);
+	if (layer == NULL) {
+		return;
+	}
+	last = now;
+	{
+		id l = (id)layer;
+
+		if ([l respondsToSelector:get] && [l respondsToSelector:set]) {
+			NSUInteger usage = ((NSUInteger (*)(id, SEL))objc_msgSend)(l, get);
+
+			((void (*)(id, SEL, NSUInteger))objc_msgSend)(l, set, usage ^ MTLTextureUsagePixelFormatView);
+			((void (*)(id, SEL, NSUInteger))objc_msgSend)(l, set, usage);
+			n = atomic_fetch_add(&hmu_unstuck, 1) + 1;
+			if (n <= 8 || n % 32 == 0) {
+				hm_print("drawables: unstick #%llu after %llu ms%s\n", (unsigned long long)n, (unsigned long long)blocked,
+				    atomic_load(&hmu_main) ? " (main thread)" : "");
+			}
+		}
+	}
+	CFRelease((CFTypeRef)layer);
+}
+
+/* from -initWithAcceleratorPort after hm_shown: nothing at all unless metal_unstick=1, and never in the window server */
+static void
+hmu_install(void)
+{
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		Class layer;
+		Method m;
+
+		if (!hm_boot_arg_set("metal_unstick=1") || hm_window_server() || (layer = objc_getClass("CAMetalLayer")) == Nil) {
+			return;
+		}
+		if ((m = class_getInstanceMethod(layer, @selector(nextDrawable))) == NULL) {
+			return;
+		}
+		hmu_orig_next = method_setImplementation(m, (IMP)hmu_next);
+		dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+
+		dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), 250 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
+		dispatch_source_set_event_handler(timer, ^{ hmu_tick(); });
+		dispatch_resume(timer);
+		hm_print("drawables: unstick installed (-nextDrawable wrapped, 400 ms, 1/s)\n");
+	});
+}
+
 /* boot-arg metal_wsqos (default 1; metal_wsqos=0: not): the window server's threads that make command buffers are raised once to
  * QOS_CLASS_USER_INTERACTIVE (they ran below the compositor's own threads, so a frame's encoding waited behind lesser work) */
 static bool
@@ -4387,6 +4509,7 @@ hm_own_cache_dir(const char *dir)
 			    "metal_procs=NAME,NAME: those too)\n", name ? name : "?", HM_SHOWN[0] ? ", and " : "", HM_SHOWN);
 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
 		}
+		hmu_install();
 	}
 	/* (hakios) metal_m2v=1: the device is UniXNU's Metal on Vulkan instead (AdrenoMetal's frontend over metal2vulkan
 	 * over Turnip, tools/mk-m2v.sh; linked in by userland/userland/build.sh M2V=1): its own objects, from the device down */
@@ -4607,6 +4730,9 @@ hm_own_cache_dir(const char *dir)
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_inflight=")) != NULL) {
 			setenv("HAKIOS_METAL_INFLIGHT", at + strlen("metal_inflight=") , 1);   /* (to the next space, atoi-style: strtoul stops there) */
 		}
+		/* boot-arg metal_recent_surfaces=N: the surface buffers kept past their last user, 1 to 64 (default 4); with it a line of the hit rate
+		 * ("HakiosMetal: recent surfaces: keep N, ...") every 256 wraps. Upstream HakiOS (71710d62) went to 16. */
+		if ((at = strstr(args, "metal_recent_surfaces=")) != NULL) setenv("HAKIOS_METAL_RECENT_SURFACES", at + strlen("metal_recent_surfaces="), 1);
 		if (hm_boot_arg_set("metal_waiter_qos=0")) setenv("HAKIOS_METAL_WAITER_QOS", "0", 1);
 		/* boot-arg metal_async_submit=1: the submit ioctl is made by a submitter thread of the core's queue (default 0: on the committing thread) */
 		if (hm_boot_arg_set("metal_async_submit=1")) setenv("HAKIOS_METAL_ASYNC_SUBMIT", "1", 1);
@@ -7891,7 +8017,7 @@ HM_REFUSES_OUT_LOUD
 	 * whole copy back then put its stale rows over what the other pass drew: black bands that moved from frame to
 	 * frame. Against the base, each copy carries only its own drawing, and passes into different parts merge. */
 	const size_t bytes = IOSurfaceGetBytesPerRow(_iosurface) * IOSurfaceGetHeight(_iosurface);
-	const double began = hm_now();
+	const double began = hm_fps_on() ? hm_now() : 0.0;   /* (read only for metal_fps, which alone uses it) */
 	uint8_t *now = malloc(bytes);
 
 	if (now == NULL || IOSurfaceLock(_iosurface, 0, NULL) != kIOReturnSuccess) {
@@ -7916,7 +8042,9 @@ HM_REFUSES_OUT_LOUD
 	free(_shadowBase);
 	_shadowBase = now;
 	_shadowSeed = IOSurfaceGetSeed(_iosurface);
-	hm_fps_shadow(NO, hm_now() - began);
+	if (began != 0.0) {
+		hm_fps_shadow(NO, hm_now() - began);
+	}
 }
 
 /* A kernel is about to store into this copy (its dispatch says so; the copy's usage need not): from now on its rows go
@@ -8039,7 +8167,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	if (IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
 		return;
 	}
-	const double began = hm_now();
+	const double began = hm_fps_on() ? hm_now() : 0.0;   /* (read only for metal_fps, which alone uses it) */
 	if (_ycbcr != 0) {
 		[self hakiosConvertYCbCr];
 	} else {
@@ -8059,7 +8187,9 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	}
 	IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, NULL);
 	_shadowSeed = seed;
-	hm_fps_shadow(YES, hm_now() - began);
+	if (began != 0.0) {
+		hm_fps_shadow(YES, hm_now() - began);
+	}
 }
 
 - (void)hakiosSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane
@@ -9925,13 +10055,13 @@ hm_thread_cpu_report(double span)
 static void
 hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 {
-	const double now = hm_now();
 	const bool hold = hm_print_defer_on();
 	double windowSpan = 0;   /* (set when this call made a window's report: the thread line follows it, after the lock) */
 
 	if (!hm_fps_on()) {
 		return;
 	}
+	const double now = hm_now();
 	pthread_mutex_lock(&hm_fps.lock);
 	if (hold) hm_print_hold();
 	if (hm_fps.since == 0) {
