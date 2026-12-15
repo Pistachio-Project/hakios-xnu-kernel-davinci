@@ -46,6 +46,7 @@
 #include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <sys/stat.h>
@@ -2468,7 +2469,13 @@ occl_say(void)
 static void
 occl_update_visible(id self, SEL selector)
 {
-	if (occl_depth > 0 && occl_ms > 0) {
+	/* (the state is the main thread's: a call from another thread, or for another controller than the one pending, is
+	 * made as it came) */
+	if (!pthread_main_np() || (occl_pending != NULL && occl_pending != self)) {
+		original_update_visible(self, selector);
+		return;
+	}
+	if (occl_depth > 0) {
 		occl_deferred++;
 		if (occl_pending == NULL) {
 			unsigned generation = ++occl_generation;
@@ -2503,9 +2510,11 @@ occl_update_visible(id self, SEL selector)
 static void
 occl_transition_did_end(id self, SEL selector, id coordinator, id context)
 {
-	occl_depth++;
+	bool main = pthread_main_np() != 0;
+
+	occl_depth += main;
 	original_transition_did_end(self, selector, coordinator, context);
-	occl_depth--;
+	occl_depth -= main;
 }
 
 static void
