@@ -343,6 +343,17 @@ STDERR_LOG = {'OS_ACTIVITY_DT_MODE': 'YES', 'ACTIVITY_LOG_STDERR': '1', 'CFLOG_F
 if os.environ.get('OSLOG_LEVEL'):
     STDERR_LOG['OS_ACTIVITY_MODE'] = os.environ['OSLOG_LEVEL']
 
+
+def oslog_env(label):
+    """STDERR_LOG for one job; OSLOG_LEVEL_<label with every non-word character an underscore>=debug lets the
+    info and debug messages of that job alone through (OSLOG_LEVEL does it for all of them), and the line says so."""
+    env = dict(STDERR_LOG)
+    level = os.environ.get('OSLOG_LEVEL_' + ''.join(c if c.isalnum() else '_' for c in label))
+    if level:
+        env['OS_ACTIVITY_MODE'] = level
+    print(f'  os_log to the console: {label}' + (f' (level {env["OS_ACTIVITY_MODE"]})' if 'OS_ACTIVITY_MODE' in env else ''))
+    return env
+
 # fairplayd (com.apple.fairplayd.H2) exits the moment it starts here, and launchd starts it again as soon as its
 # throttle lets it: at once for KeepAlive, which Apple's job has, and on demand too, because a message to one of its
 # Mach services is still waiting when it goes -- so every ten seconds, launchd's default ThrottleInterval, for the
@@ -401,7 +412,7 @@ for label in labels:
     if label in ('com.apple.backboardd', 'com.apple.SpringBoard'):
         job.setdefault('EnvironmentVariables', {})['CA_DISABLE_SECURE_INDICATOR'] = '1'
     if 'all' in oslog or label in oslog:
-        job.setdefault('EnvironmentVariables', {}).update(STDERR_LOG)
+        job.setdefault('EnvironmentVariables', {}).update(oslog_env(label))
     quiet_fairplayd(label, job)
     quiet_background(label, job)
     with open(f'{dest}/{label}.plist', 'wb') as f:
@@ -441,7 +452,7 @@ if rest:
             if os.environ.get(var):
                 job.setdefault('EnvironmentVariables', {})[var] = os.environ[var]
         if label in oslog:
-            job.setdefault('EnvironmentVariables', {}).update(STDERR_LOG)
+            job.setdefault('EnvironmentVariables', {}).update(oslog_env(label))
         quiet_fairplayd(label, job)
         quiet_background(label, job)
         with open(f'{dest}/{name}', 'wb') as f:
