@@ -56,7 +56,7 @@ as when it was one file.
 | `src/exception.c` | A fault of the loader into the log instead of onto the screen. |
 | `src/payload.c` | The payload: kernel, images and boot arguments, found and taken apart. |
 | `src/nvram.c` | The NVRAM image the kernel is given. |
-| `src/unit.c` | This unit's identity: serial number, MLB serial, ECID, the Wi-Fi and Bluetooth addresses, the boot manifest's hash, all from one seed (`identity=` among the boot arguments, which `tools/identity.py` keeps per phone; a random one without it). |
+| `src/unit.c` | This unit's identity: serial number, MLB serial, ECID, the Wi-Fi and Bluetooth addresses, the boot manifest's hash, all from one seed (`identity=` among the boot arguments, which `tools/identity.py` keeps per phone; `identity=random` for a random one; without either, a stable one from the SoC's serial number in SMEM's socinfo, salted). |
 | `src/window.c` | The kernel's memory: the firmware's map and the block chosen from it. |
 | `src/pac.c` | Pointer authentication of the kernel image: keys, and the image's pointers signed. |
 | `src/run.c` | The kernel loaded, given its device tree and boot arguments, and run. |

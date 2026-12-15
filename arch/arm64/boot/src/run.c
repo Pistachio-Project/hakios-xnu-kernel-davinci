@@ -26,6 +26,67 @@ entropy(uint8_t *out, unsigned length)
 }
 
 /*
+ * SM7150's SMEM (reserved-memory smem@86000000; drivers/board/sleep_stats.c; the davinci's UEFI maps it, uefiplat.cfg "SMEM",
+ * memory map type 0): where the SoC's processors share items. A board on another SoC has it elsewhere, and something else
+ * -- memory a hypervisor or TrustZone keeps for itself -- may be here: only boards the loader knows read it.
+ */
+#define UNIT_SMEM_BASE  0x86000000ULL
+#define UNIT_SMEM_SIZE  0x00200000ULL
+
+/* This phone's seed from its SoC serial number (unit.c), read only: 1 with the seed, 0 with the reason in WHY. */
+static int
+unit_hardware_seed(uint64_t *seed, const char **why)
+{
+	static uint8_t map_buf[65536];
+	uint64_t map_size = sizeof(map_buf), map_key, desc_size, covered = 0;
+	uint32_t desc_ver, serial = 0, fmt = 0;
+
+	if (PLAT == &platform_qemu_virt) {
+		*why = "not a phone this loader knows";        /* (QEMU, or a phone no board file names: no SMEM to read) */
+		return 0;
+	}
+	/*
+	 * Only where the firmware's own memory map has all of SMEM: a read of memory it did not map is a fault, and a phone
+	 * this loader does not know has nothing there to read.
+	 */
+	if (EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
+		*why = "no memory map";
+		return 0;
+	}
+	if (desc_size < sizeof(efi_memory_descriptor) || map_size > sizeof(map_buf)) {
+		*why = "no memory map";         /* (a descriptor size of 0 would never get past the first) */
+		return 0;
+	}
+	for (uint64_t off = 0; off + sizeof(efi_memory_descriptor) <= map_size; off += desc_size) {
+		efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
+		uint64_t end = d->phys_start + (d->pages << 12);
+
+		/* memory, reserved or not: never registers (11, 12: a read may change them), unusable memory (8) or the like */
+		if (d->type == 8 || d->type >= 11 || d->pages > (1ULL << 40) || end <= d->phys_start) {
+			continue;
+		}
+		if (d->phys_start <= UNIT_SMEM_BASE + covered && end > UNIT_SMEM_BASE + covered) {
+			covered = end - UNIT_SMEM_BASE;
+			off = (uint64_t)0 - desc_size;          /* (the next one may continue it: look again from the first) */
+			if (covered >= UNIT_SMEM_SIZE) {
+				break;
+			}
+		}
+	}
+	if (covered < UNIT_SMEM_SIZE) {
+		*why = "SMEM is not in the firmware's memory map";
+		return 0;
+	}
+	if (!unit_smem_socinfo_serial((const volatile uint8_t *)(uintptr_t)UNIT_SMEM_BASE, (uint32_t)UNIT_SMEM_SIZE, &serial, &fmt)) {
+		*why = "no usable socinfo serial in SMEM";
+		return 0;
+	}
+	print("identity: socinfo version %x has a serial number (not shown)\n", (uint64_t)fmt);
+	*seed = unit_seed_from_serial(serial);
+	return 1;
+}
+
+/*
  * Load and run the kernel from the payload. Returns when the kernel comes
  * back (panic, checkpoint, early exception); the combined log is staged and
  * written to the log partition. Returns 0 if the kernel could not be started.
@@ -348,9 +409,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	{
 		const char *c = pi.cmdline;
 
-		for (; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-			ba->commandLine[n++] = *c;
-		}
+		/* (identity= is the loader's: the kernel never reads it, and 26 characters of the line are the kernel's) */
+		n = unit_line_without_identity(pi.cmdline, ba->commandLine, n, BOOT_LINE_LENGTH - 1, &c);
 		if (*c != 0) {
 			/*
 			 * (what the loader decided from the whole line -- rd=, cpus=, ufs=, battery= -- the kernel would not be told past
@@ -373,15 +433,31 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	uint8_t seed[256];
 	struct unit_identity unit;
 	uint64_t unit_seed = 0;
-	int unit_given = unit_seed_from_args(pi.cmdline, &unit_seed);
+	const char *unit_source;
+	const char *unit_why = "";
+	int unit_given_badly = unit_argument_given(pi.cmdline);        /* (cleared below when it is taken) */
 
 	entropy(seed, sizeof(seed));
-	if (!unit_given) {
+	if (unit_seed_from_args(pi.cmdline, &unit_seed)) {
+		unit_given_badly = 0;
+		unit_source = "identity= on the boot line";
+	} else if (unit_random_requested(pi.cmdline)) {
+		unit_given_badly = 0;
 		entropy((uint8_t *)&unit_seed, sizeof(unit_seed));
+		unit_source = "identity=random: a random one, another device at every boot";
+	} else if (unit_hardware_seed(&unit_seed, &unit_why)) {
+		unit_source = "the SoC's serial number (SMEM socinfo), salted: the same at every boot";
+	} else {
+		entropy((uint8_t *)&unit_seed, sizeof(unit_seed));
+		print("identity: no hardware seed (%s)\n", unit_why);
+		unit_source = "a random one, another device at every boot; identity=HEX keeps one, tools/identity.py";
 	}
 	unit_from_seed(unit_seed, &unit);
-	print("identity: serial number %s, ECID %x%s\n", unit.serial, unit.ecid,
-	    unit_given ? "" : " (a random one: another device at every boot; identity= keeps one, tools/identity.py)");
+	if (unit_given_badly) {
+		print("identity: identity= on the boot line is neither 16 hex digits nor random: not taken\n");
+	}
+	print("identity: seed from %s\n", unit_source);
+	print("identity: serial number %s, ECID %x\n", unit.serial, unit.ecid);
 	struct identity_view id;
 
 	identity_choose(pi.identity, pi.identity_size, &id);
@@ -442,7 +518,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * More of what iBoot reports about the phone. MobileGestalt builds the device identifier
 	 * (UDID) from the serial number, the chip ID and the two addresses; when one is missing it
 	 * asks its helper for the factory data, is refused and waits forever (and lsd with it).
-	 * This unit's own (unit.c): from the seed of identity=, or a random one.
+	 * This unit's own (unit.c): from the seed of identity=, the SoC's serial number, or a random one.
 	 */
 	static const uint8_t no_behavior[16];
 	dt_prop_u64(&w, "unique-chip-id", unit.ecid);

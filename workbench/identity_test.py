@@ -32,6 +32,11 @@ class Identity(unittest.TestCase):
             self.assertNotEqual(u['wifi'], u['bluetooth'])
             self.assertEqual(len(u['manifest_hash']), 48)
 
+    def test_the_seed_of_a_soc_serial_is_the_loaders(self):
+        # (the same as the loader's, workbench/loader_test.c "unit_hardware")
+        self.assertEqual(identity.salted_seed(0xdeadbeef), 0x00344e90bca7fa2e)
+        self.assertNotEqual(identity.salted_seed(0xdeadbeef), identity.salted_seed(0xdeadbeee))
+
     def test_a_phone_keeps_its_seed_and_another_gets_its_own(self):
         with tempfile.TemporaryDirectory() as home:
             old = os.environ.get('XDG_CONFIG_HOME')
