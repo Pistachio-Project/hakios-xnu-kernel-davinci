@@ -180,6 +180,13 @@ HM_REFUSES_OUT_LOUD
 {
 	NSUInteger at = NSNotFound;
 
+	if (!hm_fnptr_render_on()) {
+		/* (off: as before these methods existed -- the device says NO to supportsFunctionPointersFromRender, and a caller that asks anyway
+		 * gets no handle) */
+		HM_ONCE("refused: fnptr: -functionHandleWithFunction:stage: with supportsFunctionPointersFromRender off (metal_caps_set)\n");
+		return nil;
+	}
+
 	for (NSUInteger i = 0; function != nil && i < [_hakiosLinked count] && at == NSNotFound; i++) {
 		if ([_hakiosLinked objectAtIndex:i] == function) at = i;
 	}
@@ -209,6 +216,10 @@ HM_REFUSES_OUT_LOUD
 	const NSUInteger count = descriptor != nil ? [descriptor functionCount] : 0;
 	HakiosMetalVisibleFunctionTable *table;
 
+	if (!hm_fnptr_render_on()) {
+		HM_ONCE("refused: fnptr: -newVisibleFunctionTableWithDescriptor:stage: with supportsFunctionPointersFromRender off (metal_caps_set)\n");
+		return nil;
+	}
 	if (count == 0 || count > 65536) {
 		hm_print("refused: fnptr: a visible function table of %lu entries (stage %lu)\n", (unsigned long)count, (unsigned long)stage);
 		return nil;
