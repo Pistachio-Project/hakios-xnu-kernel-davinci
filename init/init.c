@@ -2452,7 +2452,7 @@ static void
 icons_cache_fix(void)
 {
 	static unsigned char sec[4096];
-	struct stat st, info, index;
+	struct stat st, info, index, old_layout;
 	size_t size = sizeof(sec);
 	const char *arg = boot_arg("icons_cache_fix");
 	const int fix = !(arg != NULL && *arg == '0');
@@ -2465,7 +2465,8 @@ icons_cache_fix(void)
 		printf("init: icons_cache: %s: %s (the agent makes it)\n", ICONS_CACHE, strerror(errno));
 		return;
 	}
-	if (lstat_extended(ICONS_CACHE, &st, sec, &size) != 0) {
+	/* (into another buffer: the syscall writes the kernel's older struct stat, not the one lstat() filled) */
+	if (lstat_extended(ICONS_CACHE, &old_layout, sec, &size) != 0) {
 		size = 0;
 	}
 	has_info = stat(ICONS_CACHE "/__cache_info__", &info) == 0;
