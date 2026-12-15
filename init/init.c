@@ -235,7 +235,8 @@ flash_root(const char *dev)
 				check(bind_dir("/hakios/jobs", "/System/Library/LaunchDaemons"), "image_jobs=1: this image's launchd jobs");
 			}
 			/*
-			 * image_job_cache=1 (default 0): the job cache that goes with that list (/hakios/xpc, whole: Apple's other files in it
+			 * image_job_cache=1 (default 0: with /private/var the HFS volume kept between boots, SpringBoard never put up its
+			 * UI with this cache bound, run 112604 2026-12-15; fine on the memory filesystem): the job cache that goes with that list (/hakios/xpc, whole: Apple's other files in it
 			 * as they are, launchd.plist made by mkimage26.py write_job_cache from /hakios/jobs) over the system volume's
 			 * /System/Library/xpc. launchd takes its jobs from that cache (launchd_unsecure_cache=1: launchd_cache_loader), not from
 			 * LaunchDaemons, so a job only in /hakios/jobs (ALLOW=duetexpertd) is not loaded without it. Without /hakios/xpc/launchd.plist
@@ -1999,7 +2000,7 @@ enable_swap(void)
 }
 
 /*
- * What the last boot left in /private/var, back out of the phone's flash (var_store=1): the
+ * What the last boot left in /private/var, back out of the phone's flash (var_store=1, the default since 2026-12-15; var_store=0 turns it off): the
  * memory filesystem is empty at every boot, so everything Darwin writes -- the home screen's layout,
  * the applications' own data, the snapshots and the baked wallpaper -- would otherwise be new
  * again every time. init/var_store.c keeps a copy in the partition darwin, past the Darwin
@@ -2012,6 +2013,10 @@ static void
 restore_var(void)
 {
 	const char *wanted = boot_arg("var_store");
+
+	if (wanted == NULL) {
+		wanted = "1";           /* default since 2026-12-15; var_store=0 turns it off */
+	}
 	char *argv[3];
 	int status = 0, migrating = 0;
 	pid_t pid;
@@ -3175,7 +3180,8 @@ main(int argc, char **argv, char **envp)
 	{
 		const char *dev = boot_arg("root_apfs");
 
-		if (dev != NULL) {
+		/* root_apfs=0|none: no flash root (davinci's board list sets ufs_darwin) */
+		if (dev != NULL && strcmp(dev, "0") != 0 && strcmp(dev, "none") != 0) {
 			flash_root(dev);
 		}
 	}

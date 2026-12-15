@@ -1065,7 +1065,7 @@ main(void)
 		    !is_skipped("mobile/Library/Preferences") && !is_skipped("db/hakios-metal-cache"),
 		    "the diagnostic list leaves out logs and keeps the caches and the preferences");
 		CHECK(!is_skipped("db/hakios-metal-caches/501"), "the plug-in's stage cache of uid 501 is kept");
-		/* watch on a store that cannot be written names the boot-arg that makes it writable, and only when it is missing */
+		/* watch on a store that cannot be written names what makes it unwritable (ufs_write is on by default: =0, or no partition offered) */
 		for (int with = 0; with < 2; with++) {
 			static char said[512];
 			int fds[2], saved_out = dup(1);
@@ -1087,7 +1087,7 @@ main(void)
 			}
 			close(fds[0]);
 			CHECK(has(said, "nothing would be saved"), "watch says nothing would be saved (%s)", said);
-			CHECK(has(said, "ufs_write=1 missing") == !with, "and names ufs_write=1 only when the boot line lacks it (%s)", said);
+			CHECK(has(said, "ufs_write=0, or the loader offers no partition"), "and names what makes it unwritable (%s)", said);
 		}
 		boot_line = "var_store=1";
 		new_hash = old_hash = NULL;

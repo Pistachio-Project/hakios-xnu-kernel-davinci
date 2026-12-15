@@ -156,12 +156,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	int camera_requested = 0;
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
-	/* a run that does not ask for writes does not get them, whatever an earlier run of this
-	 * loader asked for (the loader stays resident across runs) */
-	block_write_requested = 0;
+	/* ufs_write= and ufs_native= are decided from this run's line alone, whatever an earlier run of this
+	 * loader asked for (the loader stays resident across runs): both default to 1, =0 turns them off */
+	block_write_requested = 1;      /* ufs_write default 1 (ufs_write=0 turns it off); still decided per run */
 	block_write_part = -1;
-	block_probe_requested = 0;      /* (ufs_probe=, ufs_native=: as asked for this run, not the one before) */
-	hc_requested = 0;
+	block_probe_requested = 0;      /* (ufs_probe=: as asked for this run, not the one before) */
+	hc_requested = 1;               /* ufs_native default 1, as the kernel's (drivers/board/ufs.c); ufs_native=0 turns it off */
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
 			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
@@ -177,10 +177,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			ufs_requested = c[4] - '0';
 		}
 		block_probe_requested |= starts_with(c, "ufs_probe=1") && (c == pi.cmdline || c[-1] == ' ');
-		block_write_requested |= starts_with(c, "ufs_write=1") && (c == pi.cmdline || c[-1] == ' ') &&
-		    (c[11] == 0 || c[11] == ' ');
-		hc_requested |= starts_with(c, "ufs_native=") && (c == pi.cmdline || c[-1] == ' ') && c[11] >= '1' &&
-		    c[11] <= '9';
+		if (starts_with(c, "ufs_write=") && (c == pi.cmdline || c[-1] == ' ')) {
+			block_write_requested = c[10] == '1' && (c[11] == 0 || c[11] == ' ');
+		}
+		if (starts_with(c, "ufs_native=") && (c == pi.cmdline || c[-1] == ' ')) {
+			hc_requested = c[11] >= '1' && c[11] <= '9';
+		}
 	}
 	if (battery_requested) {
 		charger_start();

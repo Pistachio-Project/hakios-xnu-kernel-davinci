@@ -11,7 +11,7 @@
  * with that driver's ReadBlocks into a buffer both can see. The kernel's side is
  * bsd/dev/board/ufs.c; it gets the page's address as ufs_shared_pa= on its command line.
  *
- * Reads, and -- with ufs_write=1 on the command line -- writes into one partition and nowhere
+ * Reads, and -- unless ufs_write=0 is on the command line -- writes into one partition and nowhere
  * else: the port's own darwin, proved by its GPT entry (name, both GUIDs, first and last LBA, its
  * logical unit), and in it only past everything the build writes from the computer, so that no
  * answer to the kernel can reach Android's partitions, the Darwin volume or the cryptexes. The

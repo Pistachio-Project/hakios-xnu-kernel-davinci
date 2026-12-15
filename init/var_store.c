@@ -9,11 +9,11 @@
  * here -- what is needed is that the bytes come back. So the tree is packed into a plain archive
  * and the archive is written into the one place on the phone's flash this port owns and nothing of
  * it uses: the partition darwin, past the Darwin volume and both cryptexes. The kernel takes those
- * writes on /dev/rufs_darwin alone and refuses anything else (bsd/dev/board/ufs.c, ufs_write=1).
+ * writes on /dev/rufs_darwin alone and refuses anything else (bsd/dev/board/ufs.c, ufs_write, default 1).
  *
  *   var_store save          pack /private/var into the store
  *   var_store load          unpack the newest good store into /private/var (init, at boot)
- *   var_store watch [SECS]  stay and save by itself (var_store=1, or var_store=new: a new data volume
+ *   var_store watch [SECS]  stay and save by itself (var_store=1, the default since 2026-12-15, or var_store=new: a new data volume
  *                           this boot, not unpacked from the store): when the kernel says the run is ending, and
  *                           every SECS seconds besides (a launchd job of ours does this)
  *   var_store show          what the store holds, both slots
@@ -2442,8 +2442,8 @@ watch(int seconds)
 
 	fd = open(DEVICE, O_RDWR, 0);
 	if (fd < 0) {
-		printf("var_store: %s cannot be written (%s): nothing would be saved%s\n", DEVICE,
-		    strerror(errno), boot_arg_is("ufs_write", "1") ? "" : " (boot-arg ufs_write=1 missing)");
+		printf("var_store: %s cannot be written (%s): nothing would be saved (ufs_write=0, or the loader offers no partition)\n", DEVICE,
+		    strerror(errno));
 		return 0;
 	}
 	{
@@ -2633,8 +2633,8 @@ main(int argc, char **argv, char **envp)
 	}
 	if (strcmp(what, "watch") == 0) {
 		/* (var_store=new as well: a data volume begun anew this boot, kept from now on -- init did not unpack the store) */
-		if (!boot_arg_is("var_store", "1") && !boot_arg_is("var_store", "new")) {
-			printf("var_store: not asked to keep the data volume (var_store=1): nothing to watch\n");
+		if (boot_arg_is("var_store", "0")) {
+			printf("var_store: asked not to keep the data volume (var_store=0): nothing to watch\n");
 			return 0;
 		}
 		/*
@@ -2674,7 +2674,7 @@ main(int argc, char **argv, char **envp)
 	}
 	fd = open(DEVICE, strcmp(what, "load") == 0 || strcmp(what, "show") == 0 ? O_RDONLY : O_RDWR, 0);
 	if (fd < 0) {
-		printf("var_store: %s: %s (the kernel takes writes with ufs_write=1)\n", DEVICE,
+		printf("var_store: %s: %s (the kernel takes writes unless ufs_write=0)\n", DEVICE,
 		    strerror(errno));
 		return 1;
 	}

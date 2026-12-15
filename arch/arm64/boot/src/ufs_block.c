@@ -30,7 +30,7 @@ block_keep_last(void)
 	block_parts_kept = block_shared.parts;
 }
 static int block_enabled;
-static int block_write_requested;       /* ufs_write=1 on the command line */
+static int block_write_requested;       /* ufs_write on the command line (default 1; ufs_write=0 clears it) */
 static int block_write_part = -1;       /* the only partition a write may reach; -1: none, writes refused */
 static int block_dsu_part = -1;         /* the DSU image's entry (BLOCK_PART_DSU); -1: none */
 static uint64_t block_writes, block_writes_refused, block_write_bytes;
@@ -114,7 +114,7 @@ device_path_print(uint64_t unit, const efi_device_path *dp)
 #define HC_AREA_SIZE       (HC_UCD_OFFSET + HC_SLOTS * HC_UCD_SIZE)
 
 static uint8_t hc_area[HC_AREA_SIZE] __attribute__((aligned(0x2000)));
-static int hc_requested;                /* ufs_native= on the command line */
+static int hc_requested;                /* ufs_native on the command line (default 1; ufs_native=0 clears it) */
 static int hc_known;                    /* UEFI's list address is kept here: check it, put it back */
 static uint32_t hc_uefi_lo, hc_uefi_hi;
 static int hc_refused_reads;

@@ -89,8 +89,8 @@ rm -rf "$T"
 mkdir -p "$T/sbin" "$T/bin" "$T/etc" "$T/lib" "$T/share" "$T/LaunchDaemons"
 cp "$OBJ/init" "$T/sbin/init"
 cp "$OBJ/child" "$T/bin/child"           # (init execs it and collects its exit status: one of its checks)
-# /private/var between boots (init/var_store.c): init unpacks the last one with boot-arg var_store=1, and the
-# job list's first line saves it when the run ends (ufs_write=1 lets it write darwin past the system's volumes)
+# /private/var between boots (init/var_store.c): init unpacks the last one (var_store, default 1), and the
+# job list's first line saves it when the run ends (ufs_write, default 1, lets it write darwin past the system's volumes)
 cp "$OBJ/var_store" "$T/bin/var_store"
 # the writer of the first data volume (boot-args var_hfs=ufs_darwin_data var_hfs_format=1, init/datavol_seed.c) and its seed
 # (tools/mkseed.py makes one from tools/mkdatavol.py --raw): the file named by DATAVOL_SEED, else datavol.seed at the
@@ -400,13 +400,13 @@ done
 rm -rf "$T/jobs" && cp -r "$J" "$T/jobs"
 # And the job cache made from that list (launchd takes its jobs from System/Library/xpc/launchd.plist, not from
 # LaunchDaemons: a job only in $T/jobs is never loaded): the whole xpc directory, as mkimage26.py's write_job_cache makes it
-# for the system image, for boot-arg image_job_cache=1 (init/init.c binds it over /System/Library/xpc). Needs Apple's
+# for the system image, for boot-arg image_job_cache=1 (default 0; init/init.c binds it over /System/Library/xpc). Needs Apple's
 # cache in $IOS/rootfs; without it no /hakios/xpc, and init keeps the system volume's cache.
 rm -rf "$T/xpc"
 if [ -f "$IOS/rootfs/System/Library/xpc/launchd.plist" ]; then
 	IOS="$IOS" python3 -I "$RN/tools/mkimage26.py" --job-cache "$T/jobs" "$T/xpc"
 else
-	echo "  no $IOS/rootfs/System/Library/xpc/launchd.plist: no job cache in the image (image_job_cache=1 does nothing)"
+	echo "  no $IOS/rootfs/System/Library/xpc/launchd.plist: no job cache in the image (image_job_cache does nothing)"
 fi
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
 # and ran DataMigrator, a progress bar on the screen in place of the lock screen. It is this build's own.
@@ -671,7 +671,7 @@ cat > $T/etc/rc.jobs <<'EOF'
 /bin/ps -A
 EOF
 fi
-# (first: /private/var saved as the run ends, with boot-arg var_store=1; without it var_store ends at once)
+# (first: /private/var saved as the run ends, unless boot-arg var_store=0; with it var_store ends at once)
 { echo "/hakios/bin/var_store watch &"; echo "/hakios/bin/mem_test &"; [ "${AVPLAYTEST:-0}" = 1 ] && echo "/hakios/bin/avplaytest ${AVPLAYTEST_DELAY:-90} &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in

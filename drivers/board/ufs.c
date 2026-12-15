@@ -1,7 +1,7 @@
 /*
  * The phone's storage: one block device and one character device for every GPT partition of its
  * UFS (/dev/ufs_NAME and /dev/rufs_NAME, NAME as the partition table has it). Read only, but for
- * the one place the data of Darwin lives (ufs_write=1, below).
+ * the one place the data of Darwin lives (ufs_write, below).
  *
  * There is no UFS driver here, and none is needed. UEFI never exits on this port: Qualcomm's own
  * UFS driver (UFSDxe) has brought up the controller, its PHY, its clocks and power, and stays
@@ -14,13 +14,13 @@
  *
  * Read only wherever a write could do harm, by construction. The block devices never write: the
  * strategy routine refuses, so no filesystem mounted from one can write, and opening one for
- * writing is refused. With ufs_write=1 one character device alone takes writes -- /dev/rufs_darwin,
+ * writing is refused. With ufs_write=1 (the default since 2026-12-15; ufs_write=0 turns it off) one character device alone takes writes -- /dev/rufs_darwin,
  * the port's own partition -- and in it only whole blocks from UFS_WRITE_FIRST on, past the Darwin
  * volume and both cryptexes that the build writes from the computer (tools/darwin-write.py); that
  * is where the data volume of Darwin is kept between runs (userland/src/var_store.c). The partition
  * has to be the one the port was set up with (its name, size, place and logical unit here; its
  * GUIDs as well on the loader's side), and the loader refuses the same things over again and reads
- * every write back before it answers. Without ufs_write=1 nothing writes at all.
+ * every write back before it answers. With ufs_write=0 nothing writes at all.
  *
  * One request at a time (the page has one), so requests are serialized by a mutex and split into
  * pieces of the buffer's size. The kernel writes only the request's cache lines and core 0 only
@@ -2682,20 +2682,21 @@ hakios_ufs_init(void)
 	ufs_workers_start();
 
 	/*
-	 * ufs_write=1: /dev/rufs_darwin takes writes, past the Darwin volume and the cryptexes. darwin
+	 * ufs_write (default 1; ufs_write=0 turns it off): /dev/rufs_darwin takes writes, past the Darwin volume and the cryptexes. darwin
 	 * has to be the partition the port was set up with, in everything the loader's table says of
 	 * it; the loader looks at its GUIDs besides, and refuses the same bounds of its own accord.
 	 */
-	check = 0;
-	if (PE_parse_boot_argn("ufs_write", &check, sizeof(check)) && check == 1) {
+	check = 1;
+	(void)PE_parse_boot_argn("ufs_write", &check, sizeof(check));
+	if (check == 1) {
 		uint32_t offered = ufs_page->write_part_plus_one;
 
 		if (!UFS_OWN) {
 			printf("ufs: nothing takes writes: this board's file does not say which partition is the port's own (storage { })\n");
 			offered = 0;
 		} else if (offered == 0 || offered > ufs_parts || ufs_page->write_first != UFS_WRITE_FIRST) {
-			printf("ufs: the loader offers no partition to write into (ufs_write=1 on its command "
-			    "line too, and a loader that knows about writes, built with the same board file)\n");
+			printf("ufs: the loader offers no partition to write into (a loader that offers writes -- ufs_write is on by "
+			    "default, =0 there turns it off -- built with the same board file)\n");
 			offered = 0;
 		}
 		for (uint32_t i = 0; offered != 0 && i < ufs_parts; i++) {
@@ -2742,7 +2743,7 @@ hakios_ufs_init(void)
 	 */
 	/*
 	 * Default 1 (on): ufs_native=0 returns the storage wholly to the loader. If the loader did not keep UEFI's transfer
-	 * list (it does so only when ufs_native= is on the command line, arch/arm64/boot/src/run.c) or the controller is not as
+	 * list (it does so unless ufs_native=0 is on its command line, arch/arm64/boot/src/run.c) or the controller is not as
 	 * expected, ufshc_probe() fails and the loader's path is used, as before: the default cannot take a boot down.
 	 */
 	check = 1;

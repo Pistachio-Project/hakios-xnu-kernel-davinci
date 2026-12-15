@@ -149,15 +149,16 @@ ufs-defaults job; if it is still 0 there, the node does not open for writing, th
 the memory filesystem with var_store, as before), `var_hfs` defaults to `ufs_darwin_data` when that node exists and its
 block 0 holds an HFS Plus or HFSX header (`H+`/`HX` at byte 1024; init/init.c `mount_data_volume`), otherwise the memory
 filesystem and var_store as before; `var_hfs=0` or `var_hfs=none` forces the memory filesystem. `var_store_backup`
-defaults to 0 with HFS (`var_store_backup=1` keeps the old backup save into the slots). `ufs_write=1` is not needed.
-The loader (arch/arm64/boot/src/run.c) still keeps UEFI's transfer list only if `ufs_native=` is on the command line;
-without it the kernel's probe fails and the storage is read through the loader (a safe fallback, but no HFS writes).
+defaults to 0 with HFS (`var_store_backup=1` keeps the old backup save into the slots). `ufs_write` defaults to 1 too (since 2026-12-15; `ufs_write=0` turns it off), so it is not needed on the line.
+The loader (arch/arm64/boot/src/run.c) keeps UEFI's transfer list unless `ufs_native=0` is on the command line (default 1
+since 2026-12-15; before, `ufs_native=` had to be there or the kernel's probe failed and the storage was read through the
+loader, with no HFS writes). It needs a rebuilt loader-davinci.efi and resident.img.
 
 ## Rollback and what stays available
 
 - `ufs_native_write=0`: the driver is exactly the read-only driver of before 2026-12-12 (writes are on by default now).
 - `ufs_native_irq=0`: every wait polls, as before the interrupt became the default.
-- The mailbox write path (`/dev/rufs_darwin`, `ufs_write=1`, the loader's own driver) is not touched by any phase and remains
+- The mailbox write path (`/dev/rufs_darwin`, `ufs_write` default 1, the loader's own driver) is not touched by any phase and remains
   the way to write; `ufs_native=0` returns the storage to the loader wholly.
 - Fastboot and Android stay bootable: nothing here writes the boot chain, so a bad run is recovered by rebooting into
   fastboot and flashing the Darwin partition as before. If scratch data is wrong, it is only ever in SCRATCH, which no

@@ -446,14 +446,14 @@ upl_pages_scattered(void)
 	CHECK(fake_disk_read_upl("ufs_darwin", 3, &upl, at, size, &resid) != 0, "a request past the UPL's pages is refused");
 }
 
-/* without ufs_write=1 nothing of the storage takes a write, whoever asks and wherever */
+/* with ufs_write=0 (on by default since 2026-12-15) nothing of the storage takes a write, whoever asks and wherever */
 static void
 read_only_by_default(void)
 {
 	static uint8_t data[4096];
 	size_t done = 9, resid = 0;
 
-	loader("");
+	loader("ufs_write=0");
 	hakios_ufs_init();
 	CHECK(try_as_root("var_busy", 1) == 0, "(the writer has said it is the one)");
 	CHECK(fake_dev_pwrite("rufs_darwin", data, 4096, AT(WRITE_FIRST), &done) == EROFS && done == 0, "darwin, where a write would go: refused");
@@ -901,7 +901,7 @@ the_report(void)
 static void
 the_report_read_only(void)
 {
-	loader("");
+	loader("ufs_write=0");
 	hakios_ufs_init();
 	hakios_ufs_report("now");
 	CHECK(logged("ufs: now: 0 requests") && !logged("writes into darwin"), "said: %s", log_text);

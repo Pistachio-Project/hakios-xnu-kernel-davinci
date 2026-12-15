@@ -4,8 +4,8 @@
 <dict>
 	<key>Label</key>
 	<string>com.hakios.varstore</string>
-	<!-- with var_store=1 among the kernel's arguments: stays for the run and writes /private/var into
-	     the flash when the kernel says the run is ending (../../init/var_store.c, watch); without, it ends at
+	<!-- unless var_store=0 is among the kernel's arguments (var_store=1 is the default since 2026-12-15): stays for the run and writes /private/var into
+	     the flash when the kernel says the run is ending (../../init/var_store.c, watch); with var_store=0 it ends at
 	     once. An argument after "watch" is seconds between saves of its own accord as well; there is
 	     none by default, because each one costs seconds of the run and a hundred-odd megabytes. -->
 	<key>ProgramArguments</key>
