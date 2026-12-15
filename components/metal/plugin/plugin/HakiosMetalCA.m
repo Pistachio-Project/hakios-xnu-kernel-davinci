@@ -2052,11 +2052,12 @@ hm_dump_function(const char *label, id function, const char *key, const hakios_m
 
 /* boot-arg metal_air_dump=1: BYTES (a module of LENGTH) as "airdump: FNV LENGTH OFFSET HEX" lines of 400 bytes, which
  * tools/airdump.py puts together again on the host -- for a module no metallib holds (a linked stitched function) */
+static void hm_air_dump_raw(const uint8_t *bytes, size_t length);
+
 static void
 hm_air_dump_bytes(const uint8_t *bytes, size_t length)
 {
 	static int dump = -1;
-	uint64_t fnv = 0xcbf29ce484222325ull;
 
 	if (dump < 0) {
 		char args[1024] = "";
@@ -2065,6 +2066,18 @@ hm_air_dump_bytes(const uint8_t *bytes, size_t length)
 		dump = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_air_dump=1") != NULL;
 	}
 	if (!dump || bytes == NULL) {
+		return;
+	}
+	hm_air_dump_raw(bytes, length);
+}
+
+/* the airdump lines themselves, whoever asked (metal_air_dump=1, metal_rbtrace=1) */
+static void
+hm_air_dump_raw(const uint8_t *bytes, size_t length)
+{
+	uint64_t fnv = 0xcbf29ce484222325ull;
+
+	if (bytes == NULL) {
 		return;
 	}
 	for (size_t i = 0; i < length; i++) {
@@ -5568,6 +5581,87 @@ hm_function_constants_declared(id function, hakios_metal_constant *out, unsigned
 	return n;
 }
 
+/* boot-arg metal_rbtrace=1 (a diagnostic, nothing drawn differently): RenderBox's glyph chain (the lock-screen clock's
+ * digits: path_distance/path_interior into an RG32Float coverage target, accumulator_color, filter_blur, filter_distance,
+ * primitive_image) draws streaked from the first frame it links, and no log says with what. Each of its pipelines says its
+ * blend per attachment, sample count and depth/stencil formats, its fragment function's specialisation script in hex (the
+ * 16-byte _shader_state hm_data_type_bytes leaves out) and its AIR as airdump lines (tools/airdump.py), each module once;
+ * each distinct draw says its primitive, counts, cull, winding, stencil, attachments and fragment textures (hm_rbtrace_draw) */
+static BOOL
+hm_rbtrace_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) on = hm_boot_arg_set("metal_rbtrace=1") ? 1 : 0;
+	return on == 1;
+}
+
+static BOOL
+hm_rbtrace_chain(const char *program)
+{
+	static const char *const names[] = {"path_distance_fragment", "path_interior_fragment", "plane_color_fragment", "accumulator_color_fragment",
+					    "filter_distance_fragment", "filter_blur_fragment", "primitive_image_fragment"};
+
+	for (unsigned i = 0; program != NULL && i < sizeof(names) / sizeof(names[0]); i++) {
+		if (strstr(program, names[i]) != NULL) return YES;
+	}
+	return NO;
+}
+
+static void
+hm_rbtrace_pipeline(const char *program, MTLRenderPipelineDescriptor *descriptor, id fs)
+{
+	static uint64_t dumped[16];
+	static unsigned ndumped;
+	NSMutableString *line;
+
+	if (!hm_rbtrace_on() || !hm_rbtrace_chain(program)) return;
+	line = [NSMutableString stringWithFormat:@"rbtrace: pipe %s samples %lu a2c %d depth %lu stencil %lu;", program,
+		(unsigned long)[descriptor rasterSampleCount], [descriptor isAlphaToCoverageEnabled] ? 1 : 0,
+		(unsigned long)[descriptor depthAttachmentPixelFormat], (unsigned long)[descriptor stencilAttachmentPixelFormat]];
+	for (unsigned i = 0; i < 8; i++) {
+		MTLRenderPipelineColorAttachmentDescriptor *c = [[descriptor colorAttachments] objectAtIndexedSubscript:i];
+
+		if (c == nil || [c pixelFormat] == MTLPixelFormatInvalid) continue;
+		/* (ops MTLBlendOperation, factors MTLBlendFactor: rgb src, rgb dst, alpha src, alpha dst) */
+		[line appendFormat:@" [c%u f%lu blend %d op %lu/%lu fac %lu,%lu,%lu,%lu mask %#lx]", i, (unsigned long)[c pixelFormat],
+			[c isBlendingEnabled] ? 1 : 0, (unsigned long)[c rgbBlendOperation], (unsigned long)[c alphaBlendOperation],
+			(unsigned long)[c sourceRGBBlendFactor], (unsigned long)[c destinationRGBBlendFactor], (unsigned long)[c sourceAlphaBlendFactor],
+			(unsigned long)[c destinationAlphaBlendFactor], (unsigned long)[c writeMask]];
+	}
+	hm_print("%s\n", [line UTF8String]);
+	SEL scriptSel = sel_getUid("specializationAirScript");
+	if (fs != nil && [fs respondsToSelector:scriptSel]) {
+		dispatch_data_t script = ((dispatch_data_t(*)(id, SEL))objc_msgSend)(fs, scriptSel);
+		const void *bytes = NULL;
+		size_t size = 0;
+		dispatch_data_t map = script != nil ? dispatch_data_create_map(script, &bytes, &size) : nil;
+
+		hm_print("rbtrace: script %s %zu bytes\n", [[fs name] UTF8String], size);
+		for (size_t off = 0; off < size && off < 4096; off += 256) {
+			char hex[2 * 256 + 1] = "";
+
+			for (size_t i = off; i < size && i < off + 256; i++) snprintf(hex + 2 * (i - off), 3, "%02x", ((const uint8_t *)bytes)[i]);
+			hm_print("rbtrace: script %s at %zu %s\n", [[fs name] UTF8String], off, hex);
+		}
+		if (map != nil) dispatch_release(map);
+	}
+	NSData *air = fs != nil && [fs respondsToSelector:sel_getUid("bitcodeData")] ? ((NSData *(*)(id, SEL))objc_msgSend)(fs, sel_getUid("bitcodeData")) : nil;
+	uint64_t fnv = 0xcbf29ce484222325ull;
+	const uint8_t *b = (const uint8_t *)[air bytes];
+
+	for (NSUInteger i = 0; i < [air length]; i++) fnv = (fnv ^ b[i]) * 0x100000001b3ull;
+	@synchronized ([NSMutableString class]) {
+		for (unsigned i = 0; i < ndumped; i++) {
+			if (dumped[i] == fnv) return;
+		}
+		if (air == nil || ndumped >= sizeof(dumped) / sizeof(dumped[0])) return;
+		dumped[ndumped++] = fnv;
+	}
+	hm_print("rbtrace: air %s %016llx %lu bytes (airdump lines follow)\n", [[fs name] UTF8String], (unsigned long long)fnv, (unsigned long)[air length]);
+	hm_air_dump_raw(b, [air length]);
+}
+
 static void hm_name_format(unsigned format);
 
 - (id)hakiosRefuse:(NSError **)error what:(const char *)what why:(NSString *)why
@@ -6521,6 +6615,7 @@ hm_pipeline_note(double ms)
 		hm_print("linked %s (%p) for pixel format %u: the vertex stage binds %u resources, the fragment stage %u; fragment constants not 0:%s\n",
 			 hakios_metal_program_name(program), (void *)program, format, hakios_metal_program_resource_count(program, 0),
 			 hakios_metal_program_resource_count(program, 1), [set UTF8String]);
+		hm_rbtrace_pipeline(hakios_metal_program_name(program), descriptor, fs);
 	}
 	{
 		HakiosMetalRenderPipelineState *state = [[HakiosMetalRenderPipelineState alloc] initWithHakiosDevice:self program:program descriptor:descriptor];
@@ -14318,6 +14413,49 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	return skipped;
 }
 
+/* metal_rbtrace=1 (hm_rbtrace_on): a draw of RenderBox's glyph chain, each distinct one once (the first 96) -- primitive
+ * (MTLPrimitiveType), vertex start+count, instances+base, indexed (index type +1, 0 none), cull and winding, the stencil
+ * state (set; front and back: compare, stencil fail, depth fail, pass, read and write masks; references), the depth
+ * attachment and test, each colour attachment (size, format, samples, levels, the level drawn, load, store, memoryless)
+ * and each fragment texture (size, format, levels, samples, type) */
+static void
+hm_rbtrace_draw(const char *program, const struct hakios_metal_render_pass *pass, hakios_metal_texture *const *textures, unsigned count,
+		unsigned primitive, unsigned start, unsigned vertices, unsigned instances, unsigned base, int indexed)
+{
+	static NSMutableSet *seen;
+	const struct hakios_metal_stencil_face *f = &pass->stencil_front, *k = &pass->stencil_back;
+
+	if (!hm_rbtrace_on() || !hm_rbtrace_chain(program)) return;
+	NSMutableString *line = [NSMutableString stringWithFormat:@"rbtrace: draw %s prim %u v %u+%u i %u+%u idx %d cull %u wind %u st %d f %u,%u,%u,%u,%#x,%#x "
+		"b %u,%u,%u,%u,%#x,%#x ref %u/%u; depth %s %ux%u f%u test %d cmp %u wr %d;", program, primitive, start, vertices, instances, base, indexed,
+		pass->cull_mode, pass->winding, pass->stencil_state_set, f->compare, f->stencil_fail, f->depth_fail, f->pass, f->read_mask, f->write_mask,
+		k->compare, k->stencil_fail, k->depth_fail, k->pass, k->read_mask, k->write_mask, pass->stencil_front_reference,
+		pass->stencil_back_reference, pass->depth != NULL ? "yes" : "no", pass->depth != NULL ? hakios_metal_texture_width(pass->depth) : 0,
+		pass->depth != NULL ? hakios_metal_texture_height(pass->depth) : 0, pass->depth != NULL ? hakios_metal_texture_format(pass->depth) : 0,
+		pass->depth_state_set, pass->depth_compare, pass->depth_write];
+	for (unsigned i = 0; i < 8; i++) {
+		hakios_metal_texture *t = i == 0 ? pass->color0 : pass->more[i - 1].texture;
+
+		if (t == NULL) continue;
+		[line appendFormat:@" [c%u %ux%u f%u s%u lv%u at%u ld%u st%u%s]", i, hakios_metal_texture_width(t), hakios_metal_texture_height(t),
+			hakios_metal_texture_format(t), hakios_metal_texture_samples(t), hakios_metal_texture_levels(t),
+			i == 0 ? pass->color0_level : pass->more[i - 1].level, i == 0 ? pass->load_action : pass->more[i - 1].load_action,
+			i == 0 ? pass->store_action : pass->more[i - 1].store_action, hakios_metal_texture_is_memoryless(t) ? " ML" : ""];
+	}
+	for (unsigned i = 0; i < count; i++) {
+		if (textures[i] == NULL) continue;
+		[line appendFormat:@" t%u=%ux%u f%u lv%u s%u ty%u", i, hakios_metal_texture_width(textures[i]), hakios_metal_texture_height(textures[i]),
+			hakios_metal_texture_format(textures[i]), hakios_metal_texture_levels(textures[i]), hakios_metal_texture_samples(textures[i]),
+			hakios_metal_texture_type(textures[i])];
+	}
+	@synchronized ([NSMutableSet class]) {
+		if (seen == nil) seen = [[NSMutableSet alloc] init];
+		if ([seen count] >= 96 || [seen containsObject:line]) return;
+		[seen addObject:line];
+	}
+	hm_print("%s\n", [line UTF8String]);
+}
+
 /* the draws in one: INDEX_BUFFER non-nil is an indexed draw (COUNT its indices, START unread); timed for metal_fps */
 - (void)hakiosDraw:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances
        indexBuffer:(id)indexBuffer indexType:(MTLIndexType)indexType indexOffset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex
@@ -14531,6 +14669,8 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 
 	hm_dump_config(hakios_metal_program_name(program), fs, _fsOffsets, _fsHighest);
 	hm_geom(hakios_metal_program_name(program), vs, _vsOffsets, _vsHighest, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, &_pass);
+	hm_rbtrace_draw(hakios_metal_program_name([_pipeline hakiosProgram]), &_pass, fsTex, _fsHighestTexture, (unsigned)primitive, (unsigned)start,
+			(unsigned)count, (unsigned)instances, (unsigned)baseInstance, indexBuffer != nil ? (int)indexType + 1 : 0);
 	if (hm_trace_draw([_pipeline hakiosProgram], hakios_metal_program_name([_pipeline hakiosProgram]), &_pass, fsTex, _fsHighestTexture, (unsigned)primitive, 0)) {
 		return;
 	}
