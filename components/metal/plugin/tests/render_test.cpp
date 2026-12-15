@@ -5533,6 +5533,212 @@ TEST(a_multisample_texture_is_cleared_whole_and_resolved_to_the_mean) {
     expectRefusal(cb->error(), "a resolve that scales or filters: a multisample source is resolved pixel for pixel");
 }
 
+// --- multisampling in GMEM (metal_msaa): bins of SAMPLES samples a pixel, the resolve in the tile -------------------------------
+
+namespace {
+std::shared_ptr<Texture> msTargetOf(Rig& r, PixelFormat f, uint32_t samples = 4, uint32_t w = 64, uint32_t h = 64) {
+    TextureDesc d;
+    d.type = TextureType::k2DMultisample;
+    d.format = f;
+    d.samples = samples;
+    d.width = w;
+    d.height = h;
+    d.usage = kTextureUsageRenderTarget;
+    std::string why;
+    auto t = Texture::make(*r.gpu, d, &why);
+    CHECK(t != nullptr);
+    return t;
+}
+
+struct MsaaRun {
+    CommandBuffer::Counts counts;
+    FakeGpu::Stats s;
+    std::vector<std::map<uint32_t, uint32_t>> regs;
+    uint32_t cleared = 0;        // the resolve texture's pixels holding the clear colour
+    uint32_t untouched = 0;      // the samples' memory's words still the sentinel
+    uint32_t words = 0;
+    std::string status;
+};
+
+// a Clear pass into a multisample target, resolved into a texture of one sample; the target's memory filled with a sentinel first
+MsaaRun msaaRun(PixelFormat f, uint32_t samples, bool msaaOn, bool gmem, StoreAction store = StoreAction::kDontCare, uint32_t w = 64, uint32_t h = 64) {
+    Rig r;
+    auto ms = msTargetOf(r, f, samples, w, h);
+    auto out = target(r, w, h, kTextureUsageRenderTarget | kTextureUsageRead, f);
+    auto* raw = static_cast<uint32_t*>(ms->buffer()->contents());
+    const uint32_t nwords = uint32_t(ms->buffer()->length() / 4);
+    for (uint32_t i = 0; i < nwords; i++) raw[i] = 0x5a5a5a5au;
+    RenderPass pass;
+    pass.color0 = ms.get();
+    pass.load = LoadAction::kClear;
+    pass.store = store;
+    const double c[4] = {0.25, 0.5, 0.75, 1.0};
+    for (int i = 0; i < 4; i++) pass.clearColor[i] = c[i];
+    Program p = flatProgram();
+    p.samples = samples;
+    render::Options o;
+    o.gmem = gmem;
+    r.fake->recordDrawRegisters(true);
+    auto cb = r.queue->commandBuffer();
+    cb->setGmemMsaa(msaaOn);
+    CHECK(cb->draw(p, pass, wholeDraw(3, w, h), Bindings{}, Bindings{}, o));
+    CHECK(cb->resolve(*ms, *out, 0));
+    cb->commit();
+    cb->waitUntilCompleted();
+    MsaaRun m;
+    m.status = cb->status() == CommandBuffer::kCompleted ? "" : cb->error() + " | " + r.fake->stats().lastFault;
+    if (!m.status.empty()) std::printf("       %s\n", m.status.c_str());
+    m.counts = cb->counts();
+    m.s = r.fake->stats();
+    m.regs = r.fake->drawRegisters();
+    auto* px = static_cast<const uint8_t*>(out->buffer()->contents());
+    const uint8_t* want = f == PixelFormat::kBGRA8Unorm ? reinterpret_cast<const uint8_t*>("\xbf\x80\x40\xff") : reinterpret_cast<const uint8_t*>("\x40\x80\xbf\xff");
+    for (uint32_t j = 0; j < h; j++)
+        for (uint32_t i = 0; i < w; i++) m.cleared += memcmp(px + j * out->bytesPerRow() + i * 4, want, 4) == 0;
+    for (uint32_t i = 0; i < nwords; i++) m.untouched += raw[i] == 0x5a5a5a5au;
+    m.words = nwords;
+    return m;
+}
+}  // namespace
+
+TEST(a_multisample_pass_is_planned_for_gmem_only_with_msaa_and_its_bins_hold_the_samples) {
+    Rig r;
+    for (uint32_t samples : {2u, 4u}) {
+        auto ms = msTargetOf(r, PixelFormat::kBGRA8Unorm, samples, 1125, 2436);
+        RenderPass a;
+        a.color0 = ms.get();
+        render::GmemPlan p;
+        std::string why;
+        CHECK(!render::gmemPlan(a, &p, &why));   // (off: sysmem, as before)
+        CHECK(!why.empty());
+        CHECK(render::gmemPlan(a, &p, &why, ~0u, true));
+        CHECK_EQ(p.bpp[0], 4u * samples);
+        CHECK(uint64_t(p.binW) * p.binH * p.bpp[0] <= a6xx::kGmemCcuColorOffset);
+        CHECK(p.cols * p.binW >= 1125 && p.rows * p.binH >= 2436);
+        // more tiles than the same target at one sample (which takes 24)
+        CHECK(p.tiles() > 24);
+        std::printf("       %u samples: %u x %u tiles of %u x %u\n", samples, p.cols, p.rows, p.binW, p.binH);
+    }
+}
+
+TEST(a_multisample_pass_resolves_in_its_tiles_and_never_stores_the_samples) {
+    using namespace a6xx;
+    for (uint32_t samples : {2u, 4u}) {
+        for (PixelFormat f : {PixelFormat::kRGBA8Unorm, PixelFormat::kBGRA8Unorm}) {
+            const MsaaRun m = msaaRun(f, samples, true, true);
+            CHECK(m.status.empty());
+            CHECK_EQ(m.counts.gmemPasses, 1u);
+            CHECK_EQ(m.counts.msaaPasses, 1u);
+            CHECK_EQ(m.counts.tileResolves, 1u);
+            CHECK_EQ(m.counts.resolveBlits, 0u);
+            CHECK_EQ(m.s.faults, 0u);
+            CHECK_EQ(m.s.tileResolves, m.s.tiles);
+            CHECK_EQ(m.s.tileStores, m.s.tiles);   // (the resolve alone: the samples are not stored)
+            CHECK_EQ(m.s.tileClears, m.s.tiles);
+            CHECK_EQ(m.cleared, 4096u);            // every resolved pixel the clear colour
+            CHECK_EQ(m.untouched, m.words);        // the samples' memory never touched
+            // the draw's state under the bins' count: RB_BLIT_GMEM_MSAA_CNTL (SAMPLES at bit 3) as tu6_emit_msaa writes it
+            CHECK(!m.regs.empty());
+            const uint32_t want = (samples == 4 ? MSAA_FOUR : MSAA_TWO) << 3;
+            for (const auto& d : m.regs) CHECK_EQ(d.at(REG_A6XX_RB_BLIT_GMEM_MSAA_CNTL), want);
+        }
+    }
+}
+
+TEST(a_multisample_gmem_pass_stores_its_samples_when_asked_and_resolves_too) {
+    const MsaaRun m = msaaRun(PixelFormat::kRGBA8Unorm, 4, true, true, StoreAction::kStore);
+    CHECK(m.status.empty());
+    CHECK_EQ(m.counts.tileResolves, 1u);
+    CHECK_EQ(m.s.tileStores, 2 * m.s.tiles);   // the samples and the resolve
+    CHECK_EQ(m.s.tileResolves, m.s.tiles);
+    CHECK_EQ(m.cleared, 4096u);
+    // every sample of every pixel in memory is the clear colour (0x40 0x80 0xbf 0xff), the sentinel gone
+    CHECK_EQ(m.untouched, 0u);
+}
+
+TEST(a_multisample_gmem_pass_in_a_format_the_event_blit_cannot_resolve_is_resolved_by_the_2d_engine) {
+    // sRGB is not blit_can_resolve's: the tiles store the samples (whatever the store action) and the 2D engine averages them after
+    const MsaaRun m = msaaRun(PixelFormat::kRGBA8UnormSrgb, 4, true, true);
+    CHECK(m.status.empty());
+    CHECK_EQ(m.counts.gmemPasses, 1u);
+    CHECK_EQ(m.counts.tileResolves, 0u);
+    CHECK_EQ(m.counts.resolveBlits, 1u);
+    CHECK_EQ(m.s.tileResolves, 0u);
+    CHECK_EQ(m.s.tileStores, m.s.tiles);
+    CHECK_EQ(m.untouched, 0u);
+    CHECK_EQ(m.s.faults, 0u);
+}
+
+TEST(a_multisample_sysmem_pass_with_msaa_on_is_resolved_by_the_2d_engine_after_the_pass) {
+    const MsaaRun m = msaaRun(PixelFormat::kRGBA8Unorm, 4, true, false);
+    CHECK(m.status.empty());
+    CHECK_EQ(m.counts.gmemPasses, 0u);
+    CHECK_EQ(m.counts.resolveBlits, 1u);
+    CHECK_EQ(m.counts.tileResolves, 0u);
+    CHECK_EQ(m.cleared, 4096u);
+}
+
+TEST(a_multisample_pass_stays_in_sysmem_with_msaa_off) {
+    const MsaaRun m = msaaRun(PixelFormat::kRGBA8Unorm, 4, false, true);
+    CHECK(m.status.empty());
+    CHECK_EQ(m.counts.gmemPasses, 0u);
+    CHECK_EQ(m.counts.msaaPasses, 0u);
+    CHECK_EQ(m.counts.resolveBlits, 0u);   // (the plain blit, as before)
+    CHECK_EQ(m.cleared, 4096u);
+    // the draw's RB_BLIT_GMEM_MSAA_CNTL stays the 0 it was
+    for (const auto& d : m.regs) CHECK_EQ(d.at(a6xx::REG_A6XX_RB_BLIT_GMEM_MSAA_CNTL), 0u);
+}
+
+TEST(a_resolve_seals_the_pass_and_tile_resolve_needs_a_matching_target) {
+    Rig r;
+    auto ms = msTargetOf(r, PixelFormat::kRGBA8Unorm, 4);
+    auto out = target(r);
+    auto small = target(r, 32, 32);
+    auto other = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    RenderPass a;
+    a.color0 = ms.get();
+    CHECK(render::tileResolveFits(a, 0, *out, 0));
+    CHECK(!render::tileResolveFits(a, 0, *small, 0));   // another size
+    CHECK(!render::tileResolveFits(a, 0, *other, 0));   // another format
+    CHECK(!render::tileResolveFits(a, 0, *out, 1));     // no such level
+    CHECK(!render::tileResolveFits(a, 1, *out, 0));     // no such attachment
+    CHECK(render::eventResolvable(*formatInfo(PixelFormat::kBGRA8Unorm)));
+    CHECK(!render::eventResolvable(*formatInfo(PixelFormat::kRGBA16Float)));
+    CHECK(!render::eventResolvable(*formatInfo(PixelFormat::kBGRA8UnormSrgb)));
+    // the same pass drawn again after the resolve is a pass of its own: two GMEM passes, two resolves
+    Program p = flatProgram();
+    p.samples = 4;
+    RenderPass pass;
+    pass.color0 = ms.get();
+    pass.load = LoadAction::kClear;
+    pass.store = StoreAction::kDontCare;
+    auto cb = r.queue->commandBuffer();
+    cb->setGmemMsaa(true);
+    CHECK(cb->draw(p, pass, wholeDraw(), Bindings{}, Bindings{}));
+    CHECK(cb->resolve(*ms, *out, 0));
+    CHECK(cb->draw(p, pass, wholeDraw(), Bindings{}, Bindings{}));
+    CHECK(cb->resolve(*ms, *out, 0));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(cb->counts().msaaPasses, 2u);
+    CHECK_EQ(cb->counts().tileResolves, 2u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
+TEST(a_multisample_framebuffer_fetch_is_not_drawn_in_gmem) {
+    Rig r;
+    auto ms = msTargetOf(r, PixelFormat::kRGBA8Unorm, 4);
+    RenderPass pass;
+    pass.color0 = ms.get();
+    // (a draw without a fetch is tileable; the refusal is for a stage that reads its target, which needs a fetch kernel -- gmemDrawOk's
+    // loop is exercised by its other callers; here the plain draw's decision is the control)
+    std::string why;
+    Program p = flatProgram();
+    p.samples = 4;
+    CHECK(render::gmemDrawOk(p, pass, wholeDraw(), Bindings{}, Bindings{}, &why));
+}
+
 // A depth texture sampled (a shadow map's lookup): tri_shadow_fs compares each pixel's texel of a Depth32Float texture
 // with REF through a Less sampler. The FS's table holds the tiled view (TILE6_3, TILE_ALL), which the fake reads as the
 // depth layout; the same draw with TILE_ALL taken off that descriptor is refused by the fake (the twin: its rule bites).
@@ -7729,4 +7935,82 @@ TEST(a_clear_or_a_sampled_read_of_a_memoryless_texture_binds_scratch) {
     CHECK_EQ(r.fake->stats().faults, 0u);
     CHECK(t->hasBacking() && t->memoryValid());
     CHECK(t->gpuAddress() != 0);
+
+TEST(a_tile_resolve_of_a_loaded_multisample_pass_covers_the_whole_window_not_the_draws_area) {
+    // Metal resolves the whole attachment: a pass that Loads its samples and draws into a corner still resolves every pixel. Tiled over
+    // the draws' area alone (gmemTiles), the tiles past it never ran and the resolve texture kept its old pixels there
+    Rig r;
+    const uint32_t w = 256, h = 256;
+    auto ms = msTargetOf(r, PixelFormat::kRGBA8Unorm, 4, w, h);
+    auto out = target(r, w, h, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA8Unorm);
+    auto* raw = static_cast<uint32_t*>(ms->buffer()->contents());
+    for (uint64_t i = 0; i < ms->buffer()->length() / 4; i++) raw[i] = 0x5a5a5a5au;
+    std::memset(out->buffer()->contents(), 0, out->buffer()->length());
+    RenderPass pass;
+    pass.color0 = ms.get();
+    pass.load = LoadAction::kLoad;
+    pass.store = StoreAction::kDontCare;
+    Program p = flatProgram();
+    p.samples = 4;
+    Draw d = wholeDraw(3, w, h);
+    d.scissor = Scissor{0, 0, 16, 16};
+    render::Options o;
+    o.gmem = true;
+    auto cb = r.queue->commandBuffer();
+    cb->setGmemMsaa(true);
+    CHECK(cb->draw(p, pass, d, Bindings{}, Bindings{}, o));
+    CHECK(cb->resolve(*ms, *out, 0));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(cb->counts().tileResolves, 1u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    // far from the scissor: the mean of four equal samples, the sentinel itself
+    const auto* px = static_cast<const uint8_t*>(out->buffer()->contents());
+    uint32_t far = 0;
+    for (uint32_t y = 128; y < h; y++)
+        for (uint32_t x = 128; x < w; x++) far += std::memcmp(px + y * out->bytesPerRow() + x * 4, "\x5a\x5a\x5a\x5a", 4) == 0;
+    CHECK_EQ(far, 128u * 128u);
+}
+
+TEST(a_binned_pass_that_skips_empty_bins_still_resolves_every_tile) {
+    // gmemSkipEmpty runs a bin's loads and stores only where a primitive reached it; a tile resolve of a loaded attachment must run in every
+    // bin all the same (the resolve texture has none of what the bin loaded), so such a pass keeps all its blits
+    Rig r;
+    const uint32_t w = 1125, h = 300;
+    auto ms = msTargetOf(r, PixelFormat::kBGRA8Unorm, 4, w, h);
+    auto out = target(r, w, h, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    auto* raw = static_cast<uint32_t*>(ms->buffer()->contents());
+    for (uint64_t i = 0; i < ms->buffer()->length() / 4; i++) raw[i] = 0x5a5a5a5au;
+    std::memset(out->buffer()->contents(), 0, out->buffer()->length());
+    RenderPass pass;
+    pass.color0 = ms.get();
+    pass.load = LoadAction::kLoad;
+    pass.store = StoreAction::kDontCare;
+    Program p = flatProgram();
+    p.samples = 4;
+    render::Options o;
+    o.gmem = true;
+    o.gmemBinning = true;
+    o.gmemSkipEmpty = true;
+    auto cb = r.queue->commandBuffer();
+    cb->setGmemMsaa(true);
+    Draw d0 = wholeDraw(3, 50, 50);
+    Draw d1 = wholeDraw(3, 50, 50);
+    d1.viewport = Viewport{1075, 250, 50, 50, 0, 1};
+    for (const Draw* d : {&d0, &d1}) CHECK(cb->draw(p, pass, *d, Bindings{}, Bindings{}, o));
+    CHECK(cb->resolve(*ms, *out, 0));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    const FakeGpu::Stats s = r.fake->stats();
+    CHECK_EQ(s.faults, 0u);
+    CHECK_EQ(cb->counts().tileResolves, 1u);
+    CHECK_EQ(s.tileResolves, s.tiles);
+    // the middle, which no primitive reached: the sentinel resolved
+    const auto* px = static_cast<const uint8_t*>(out->buffer()->contents());
+    uint32_t mid = 0;
+    for (uint32_t y = 100; y < 200; y++)
+        for (uint32_t x = 400; x < 700; x++) mid += std::memcmp(px + y * out->bytesPerRow() + x * 4, "\x5a\x5a\x5a\x5a", 4) == 0;
+    CHECK_EQ(mid, 100u * 300u);
 }

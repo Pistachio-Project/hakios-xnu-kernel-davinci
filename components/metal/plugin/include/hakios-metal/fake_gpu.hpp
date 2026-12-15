@@ -170,7 +170,7 @@ public:
         uint32_t ubwcLoads = 0, ubwcStores = 0;   // event blits between a UBWC image and GMEM
         uint32_t ubwcDraws = 0;    // draws whose colour targets include a UBWC one (RB_MRT TILE6_3 with its flag buffer)
         uint32_t ubwcSamples = 0;  // UBWC texture descriptors a draw or a dispatch read through
-        uint32_t tileLoads = 0, tileStores = 0;   // event blits, carried out between memory and the model's GMEM
+        uint32_t tileLoads = 0, tileStores = 0, tileResolves = 0;   // event blits (tileResolves: the stores that resolved samples into one), carried out between memory and the model's GMEM
         uint32_t tileClears = 0;    // ...and clears in GMEM
         uint32_t binningPasses = 0, binnedDraws = 0, binData = 0;   // binning passes, the draws in them, tiles told their streams
         uint32_t regTests = 0, condSkipped = 0;   // CP_REG_TEST packets, and CP_COND_REG_EXECs that skipped their words (the predicate clear)

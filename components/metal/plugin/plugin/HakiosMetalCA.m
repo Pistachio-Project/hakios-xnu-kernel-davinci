@@ -4349,6 +4349,27 @@ hm_boot_arg_uint(const char *name)
 	return (unsigned)strtoul(at + strlen(name), NULL, 0);
 }
 
+/* boot-arg metal_msaa=2|4 (default 1: off): the largest multisample count the device answers YES to (-supportsSampleCount:,
+ * -supportsTextureSampleCount:), and with it multisample passes are drawn in GMEM -- the bins hold the samples -- and a
+ * MTLStoreActionMultisampleResolve is done by the tiles as they store (the RB's event blit averages the samples into the
+ * resolveTexture, so they never reach memory) where the format allows, by the 2D engine after the pass otherwise. Off, a
+ * multisample texture or pipeline is still accepted as before (SiriUICore draws into 4-sample targets without asking), is
+ * drawn in sysmem, and the answer is NO. 3 and anything else but 2 and 4 read as 1. */
+static unsigned
+hm_msaa_max(void)
+{
+	static unsigned max;
+
+	if (max == 0) {
+		unsigned n = hm_boot_arg_uint("metal_msaa=");
+
+		max = n == 2 || n == 4 ? n : 1;
+		hm_print("msaa: metal_msaa=%u (%s)\n", max, max > 1 ? "supportsSampleCount answers YES up to this; multisample passes are drawn in GMEM and "
+			 "resolved by their tiles where the event blit can" : "off: supportsSampleCount answers NO for more than one; multisample passes in sysmem");
+	}
+	return max;
+}
+
 /*
  * Whether DIR may hold this process's compiled stages: made 0700 when missing, and taken only when it is a directory
  * (not a link) of this process's user. The stages in it are machine code the GPU runs in the window server and loaded
@@ -4774,11 +4795,13 @@ hm_own_cache_dir(const char *dir)
 /* profile 0's own maxVertexAmplificationCount is 1 */
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count <= 1; }
 /*
- * One sample, as metal_driver.m answers (nothing here resolves a multisample texture). Unanswered, the forward
- * returned zeros -- no for every count, 1 included -- and MercuryPosterExtension (the iOS 27 hero wallpaper) drew
+ * One sample by default, as metal_driver.m answers. A multisample pass IS drawn (sysmem, the RB writing every covered sample)
+ * and resolved (the 2D engine averaging them, texture.cpp), so the answer is the policy's, not the hardware's: 2 and 4 only
+ * with boot-arg metal_msaa=2|4, which also puts those passes in GMEM and their resolves in the tiles (hm_msaa_max). Unanswered,
+ * the forward returned zeros -- no for every count, 1 included -- and MercuryPosterExtension (the iOS 27 hero wallpaper) drew
  * nothing (davinci 2026-12-14). -supportsTextureSampleCount: is _MTLDevice's tail call into this one.
  */
-- (BOOL)supportsSampleCount:(NSUInteger)count { return count == 1; }
+- (BOOL)supportsSampleCount:(NSUInteger)count { return count == 1 || ((count == 2 || count == 4) && count <= hm_msaa_max()); }
 
 /* Tile shaders are Apple4's (an imageblock read in a fragment function, a kernel run over the tile): the families a
  * higher profile claims make Apple's own -supportsTileShaders answer YES, CoreAnimation then builds its four tile-shader
@@ -8914,6 +8937,8 @@ HM_REFUSES_OUT_LOUD
 			}
 			hakios_metal_cb_set_gmem_clear2d(_cb, clear2d);
 		}
+		/* boot-arg metal_msaa=2|4: multisample passes in GMEM, their resolves done by the tiles (hm_msaa_max) */
+		hakios_metal_cb_set_msaa(_cb, hm_msaa_max() > 1);
 		hakios_metal_cb_set_full_state(_cb, hm_full_state());
 		hakios_metal_cb_set_dirty_groups(_cb, hm_dirty_groups());
 		hakios_metal_cb_set_null_fs_textures(_cb, (hm_gmem_off() & 32) != 0);   /* 32: no texture reads, to time the shaders alone */
@@ -10026,6 +10051,23 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 					if (!ok) hm_fps.binningOff = YES;
 				}
 				hm_fps.tiles += tl;
+				if (hm_msaa_max() > 1) {
+					/* metal_msaa: proof on the phone that the path runs -- the first buffer with a multisample GMEM pass or a resolve says so,
+					 * then every 512th; msaa_gmem is the passes drawn in tiles, tile_resolves the attachments the tiles resolved (the samples
+					 * never stored), blit_resolves those left to the 2D engine (a format the event blit cannot, or a sysmem pass) */
+					static unsigned long msaa_gmem, msaa_tile, msaa_blit, msaa_seen;
+					unsigned mp = 0, tr = 0, rb = 0;
+
+					hakios_metal_cb_msaa_counts(cb, &mp, &tr, &rb);
+					msaa_gmem += mp;
+					msaa_tile += tr;
+					msaa_blit += rb;
+					if ((mp | tr | rb) != 0 && (msaa_seen++ & 511) == 0) {
+						hm_print("msaa: %lu multisample GMEM passes, %lu attachments resolved in the tiles, %lu resolved by the 2D engine so far (this buffer: %u, %u, %u)%s%s\n",
+							 msaa_gmem, msaa_tile, msaa_blit, mp, tr, rb, mp == 0 && hakios_metal_cb_gmem_refusal(cb)[0] != 0 ? "; not in GMEM: " : "",
+							 mp == 0 ? hakios_metal_cb_gmem_refusal(cb) : "");
+					}
+				}
 				if (hakios_metal_cb_gmem_refusal(cb)[0] != 0) {
 					strlcpy(hm_fps.gmemWhy, hakios_metal_cb_gmem_refusal(cb), sizeof(hm_fps.gmemWhy));
 				}
@@ -14542,10 +14584,18 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		hakios_metal_cb_refuse([self hakiosCb], hakios_metal_error());
 	}
 	hm_spend_clears(&_pass);
-	/* the resolves, after the pass: each multisample attachment's samples into its resolveTexture, pixel for pixel (the
-	 * blit closes the pass first, so it reads what the draws wrote) */
+	/* the resolves: each multisample attachment's samples into its resolveTexture, pixel for pixel. With metal_msaa the open pass
+	 * takes them (hakios_metal_cb_resolve) and its tiles resolve as they store where the event blit can, the 2D engine after the
+	 * pass where not; otherwise the 2D engine's blit, which closes the pass first so that it reads what the draws wrote */
 	for (unsigned i = 0; i < 8; i++) {
 		if (!_resolving[i] || hakios_metal_cb_error([self hakiosCb])[0] != '\0') {
+			continue;
+		}
+		if (hm_msaa_max() > 1 && _resolveLevel[i] == 0) {
+			if (hakios_metal_cb_resolve([self hakiosCb], [_resolveFrom[i] hakiosTexture], [_resolveTo[i] hakiosTexture], _resolveLevel[i]) != 0) {
+				hm_print("refused: the resolve of colour attachment %u: %s\n", i, hakios_metal_error());
+				hakios_metal_cb_refuse([self hakiosCb], hakios_metal_error());
+			}
 			continue;
 		}
 		if (hakios_metal_cb_blit([self hakiosCb], [_resolveFrom[i] hakiosTexture], 0, 0, 0, (unsigned)[_resolveFrom[i] width],

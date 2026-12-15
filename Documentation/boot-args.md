@@ -900,6 +900,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `metal_memoryless` | metal_memoryless=1: a MTLStorageModeMemoryless colour texture is made with no memory at all (hakios_metal_texture_new_memoryless). |
 | `metal_memoryless_gmem` | keeps the tiles from fetching it from DRAM (metal_memoryless_gmem=0: as before) |
 | `metal_mercury_profile` | — |
+| `metal_msaa` | metal_msaa=2\|4 (default 1: off): the largest multisample count the device answers YES to (-supportsSampleCount:, -supportsTextureSampleCount:), and with it multisample passes are drawn in GMEM -- the bins hold the samples -- and a MTLStoreActionMultisampleResolve is done by the tiles as they store (… |
 | `metal_nospec` | metal_nospec: every draw with the pipeline's own program, no uber shader specialised |
 | `metal_noubwc` | metal_noubwc makes every texture linear as before. |
 | `metal_overlap` | metal_overlap=N: passes given to the GPU while the buffer is still encoded |

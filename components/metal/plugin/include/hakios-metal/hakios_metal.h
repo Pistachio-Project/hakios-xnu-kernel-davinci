@@ -577,6 +577,15 @@ int hakios_metal_cb_blit(hakios_metal_cb *cb, hakios_metal_texture *from, unsign
 /* FROM's level 0 into TO's level 0 turned by the 2D engine (a6xx_rotation ROTATION: 1 and 3 quarter turns, which take
  * a TO of FROM's sides swapped, 2 a half turn, 4 and 5 the flips): one pixel format, copied pixel for pixel. A
  * framebuffer CoreAnimation renders landscape over the portrait display surface goes into it so. -1 with the reason. */
+/* the end of a pass that resolves multisample attachment FROM into TO's level TO_LEVEL (MTLStoreActionMultisampleResolve): with
+ * hakios_metal_cb_set_msaa(cb, 1) the open pass's tiles resolve it as they store (RB event blit, for formats it can resolve),
+ * otherwise, or where it cannot, the 2D engine does it after the pass; without set_msaa it is hakios_metal_cb_blit of the whole
+ * level 0. -1 with the reason. */
+int hakios_metal_cb_resolve(hakios_metal_cb *cb, hakios_metal_texture *from, hakios_metal_texture *to, unsigned to_level);
+/* metal_msaa=2|4: multisample passes may be drawn in GMEM (default off: sysmem) */
+void hakios_metal_cb_set_msaa(hakios_metal_cb *cb, int on);
+/* multisample GMEM passes, attachments resolved by their tiles, and resolves left to the 2D engine, of the buffer so far */
+void hakios_metal_cb_msaa_counts(hakios_metal_cb *cb, unsigned *passes, unsigned *tile_resolves, unsigned *resolve_blits);
 int hakios_metal_cb_blit_rotated(hakios_metal_cb *cb, hakios_metal_texture *from, hakios_metal_texture *to, unsigned rotation);
 /* What a refused draw, dispatch, copy or clear does to CB (CommandBuffer::setSkipRefused): 0, the default, ends CB in
  * error with the reason; 1 leaves that piece of work out and runs the rest, as Apple's driver runs a frame whatever is
