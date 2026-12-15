@@ -7,6 +7,8 @@
 #include <mutex>
 #include <unordered_map>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 
 #ifdef HAKIOS_METAL_MESA
 // (Mesa's headers carry their own C++ guards)
@@ -551,6 +553,23 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
     if (!plan(desc, &info, &pitch, &bytes, why)) {
         return nullptr;
     }
+    if (desc.memoryless) {
+        // no memory at all: laid out as plan did, bound to scratch only when a pass asks for it (bindScratch). What a GMEM pass keeps in
+        // its tiles is all it is: one level of an uncompressed single-sample colour texture that is drawn into and nothing else
+        if (desc.type != TextureType::k2D || desc.mipLevels != 1 || desc.samples != 1 || desc.depth != 1 || desc.compressed || info->depth ||
+            info->twoPlane || info->blockW != 1 || info->blockH != 1 || info->pvrtcBpp != 0) {
+            refuse(why, std::string("a memoryless ") + info->name + " texture: one level of a single-sample, uncompressed colour 2D texture is what is served");
+            return nullptr;
+        }
+        if ((desc.usage & kTextureUsageRenderTarget) == 0 || (desc.usage & kTextureUsageWrite) != 0) {
+            refuse(why, std::string("a memoryless ") + info->name + " texture that is not a render target, or that a kernel stores into: Metal gives a memoryless texture no memory to keep");
+            return nullptr;
+        }
+        Texture* t = new Texture(nullptr, desc, info, pitch);
+        t->gpu_ = &gpu;
+        t->bytes_ = bytes;
+        return adopt(t);
+    }
     if (desc.compressed) {
         // UBWC as Mesa lays it out for this chip (fdl6_layout with the tile mode and UBWC asked for, as turnip asks when
         // an image is optimal): the flag buffer first, then the tiled data, at offsets fdl gives
@@ -629,6 +648,92 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
         return nullptr;
     }
     return adopt(new Texture(std::move(buffer), desc, info, pitch));
+}
+
+namespace {
+thread_local unsigned gUnbacked = 0;
+std::atomic<uint64_t> gScratchesMade{0};
+std::mutex gScratchLock;
+std::atomic<uint64_t> gGmemOnlyPasses{0}, gBytesNotMoved{0}, gBytesNotAllocated{0}, gSinksMade{0}, gSinkBytes{0};
+thread_local std::vector<std::shared_ptr<Buffer>> gSinksHanded;
+}  // namespace
+
+void Texture::noteGmemOnly(uint64_t bytes, uint64_t backing) {
+    gGmemOnlyPasses++;
+    gBytesNotMoved += bytes;
+    gBytesNotAllocated += backing;
+}
+Texture::Stats Texture::stats() { return {gScratchesMade.load(), gGmemOnlyPasses.load(), gBytesNotMoved.load(), gBytesNotAllocated.load(), gSinksMade.load(), gSinkBytes.load()}; }
+Texture::Unbacked::Unbacked() { gUnbacked++; }
+Texture::Unbacked::~Unbacked() { gUnbacked--; }
+uint64_t Texture::scratchesMade() { return gScratchesMade.load(); }
+
+// the memory a memoryless texture has none of until a pass must put pixels there: a buffer of the Gpu's texture cache (given back to it
+// when the buffer goes, newBuffer's RECYCLE), not zeroed. Made once per texture and kept until it is gone: a command buffer that uses it
+// holds it too (CommandBuffer::keep), so a texture freed under a running pass leaves its scratch to the buffer
+bool Texture::tryBindScratch(std::string* why) const {
+    if (buffer_ != nullptr || scratchRaw_.load(std::memory_order_acquire) != nullptr) return true;
+    std::lock_guard<std::mutex> g(gScratchLock);
+    if (scratch_ == nullptr) {
+        std::shared_ptr<Buffer> b = gpu_ != nullptr ? newBuffer(*gpu_, bytes_, why, true) : nullptr;
+        if (b == nullptr) {
+            if (gpu_ == nullptr) refuse(why, "a memoryless texture with no device to bind it memory");
+            return false;
+        }
+        scratch_ = std::move(b);
+        scratchRaw_.store(scratch_.get(), std::memory_order_release);
+        gScratchesMade++;
+    }
+    return true;
+}
+
+const std::shared_ptr<Buffer>& Texture::bindScratch() const {
+    std::string why;
+    if (!tryBindScratch(&why)) {
+        // (no memory for a texture that has none of its own, asked for where the work cannot be refused any more: the command buffer's
+        // own paths bind it first with tryBindScratch and fail the work instead, so this is a caller outside them)
+        std::fprintf(stderr, "hakios-metal: no scratch for a memoryless texture of %llu bytes: %s\n", (unsigned long long)bytes_, why.c_str());
+        std::abort();
+    }
+    return scratch_;
+}
+
+std::vector<std::shared_ptr<Buffer>> Texture::takeSinks() {
+    std::vector<std::shared_ptr<Buffer>> out;
+    out.swap(gSinksHanded);
+    return out;
+}
+
+// the Gpu's sink: made at the size of the first memoryless texture a GMEM pass names, and again larger when a bigger one comes (the old one
+// stays with the command buffers that recorded its address)
+std::shared_ptr<Buffer> Texture::sink() const {
+    std::lock_guard<std::mutex> g(gpu_->memorylessSinkLock);
+    std::shared_ptr<Buffer> cur = std::static_pointer_cast<Buffer>(gpu_->memorylessSink);
+    if (cur == nullptr || cur->length() < bytes_) {
+        std::string why;
+        std::shared_ptr<Buffer> b = newBuffer(*gpu_, bytes_, &why, false);
+        if (b == nullptr) {
+            std::fprintf(stderr, "hakios-metal: no sink for a memoryless texture of %llu bytes: %s\n", (unsigned long long)bytes_, why.c_str());
+            std::abort();
+        }
+        gSinksMade++;
+        gSinkBytes += b->length();
+        gpu_->memorylessSink = b;
+        cur = std::move(b);
+    }
+    return cur;
+}
+
+uint64_t Texture::unbackedAddress() const {
+    if (Buffer* b = scratchRaw_.load(std::memory_order_acquire)) return b->gpuAddress() + offset_;
+    if (gUnbacked == 0) return bindScratch()->gpuAddress() + offset_;
+    std::shared_ptr<Buffer> s = sink();
+    const uint64_t at = s->gpuAddress() + offset_;
+    for (const std::shared_ptr<Buffer>& h : gSinksHanded) {
+        if (h == s) return at;
+    }
+    gSinksHanded.push_back(std::move(s));
+    return at;
 }
 
 namespace {
@@ -1031,6 +1136,10 @@ uint32_t Texture::swizzleWord(uint32_t dword0) const {
 std::shared_ptr<Texture> Texture::swizzled(const std::shared_ptr<Texture>& texture, const uint8_t swizzle[4], std::string* why) {
     if (texture->staging_ != nullptr) return swizzled(texture->staging_, swizzle, why);
     const Texture& p = *texture;
+    if (p.desc_.memoryless) {
+        refuse(why, "a swizzled view of a memoryless texture: it has no memory to read");
+        return nullptr;
+    }
     for (int c = 0; c < 4; c++) {
         if (swizzle[c] > 5) {
             refuse(why, "a swizzle component of " + n(swizzle[c]) + ": MTLTextureSwizzle runs from zero (0) to alpha (5)");
@@ -1266,6 +1375,10 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
     // (a view of a compressed texture is a view of its rows: their layout is the one a view reinterprets)
     if (parent->staging_ != nullptr) return view(parent->staging_, format, type, baseLevel, levels, baseSlice, slices, why);
     const Texture& p = *parent;
+    if (p.desc_.memoryless) {
+        refuse(why, "a view of a memoryless texture: it has no memory to share");
+        return nullptr;
+    }
     // ...and of a compressed render target, which has no rows: the whole of it as it is, UBWC and all, in its own format
     // or its sRGB pair's (the same components, which Metal lets a texture without PixelFormatView usage be viewed as).
     // A view in another format of the same size would not read the bytes reinterpreted, as Metal promises: the tiled

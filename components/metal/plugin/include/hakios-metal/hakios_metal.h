@@ -200,6 +200,17 @@ unsigned hakios_metal_texture_origin(hakios_metal_texture *texture);
 hakios_metal_texture *hakios_metal_texture_new_levels(hakios_metal_device *device, unsigned type, unsigned pixel_format,
     unsigned width, unsigned height, unsigned levels, unsigned usage);
 unsigned hakios_metal_texture_levels(hakios_metal_texture *texture);
+/* MTLStorageModeMemoryless: a 2D single-level, single-sample colour render target made with no memory. A GMEM pass keeps it in its
+ * tiles and never loads or stores it; a pass that must render it in sysmem (or a split pass's store) binds it a pooled scratch buffer
+ * on first need. NULL with the reason for anything else (hakios_metal_error). hakios_metal_texture_allocated_bytes is 0
+ * until then. */
+hakios_metal_texture *hakios_metal_texture_new_memoryless(hakios_metal_device *device, unsigned pixel_format, unsigned width,
+    unsigned height, unsigned usage);
+int hakios_metal_texture_is_memoryless(hakios_metal_texture *texture);
+int hakios_metal_texture_has_backing(hakios_metal_texture *texture);   /* 1: memory is bound (always for a texture that is not memoryless) */
+/* since the process began: scratch buffers bound to memoryless textures, memoryless attachments a GMEM pass kept in its tiles alone,
+ * and the bytes of pixels (its tiles' loads and stores) and of memory (the texture a memoryless one would have been) that saved */
+void hakios_metal_memoryless_stats(uint64_t *scratches, uint64_t *gmem_only, uint64_t *bytes_not_moved, uint64_t *bytes_not_allocated);
 /* a 2D multisample texture (MTLTextureType2DMultisample) of SAMPLES (2 or 4) samples a pixel, a render target; it is
  * drawn into by a program of the same count (hakios_metal_program_set_samples) and resolved by hakios_metal_cb_blit
  * into a texture of one sample, pixel for pixel */

@@ -473,7 +473,8 @@ private:
     std::unique_ptr<OpenPass> takePass();
     void retirePass();
     std::unique_ptr<OpenPass> sparePass_;
-    void useAttachments(const RenderPass& pass);
+    // GMEM_ONLY: the pass is tiles alone, so a memoryless attachment with no memory bound has none to use
+    void useAttachments(const RenderPass& pass, bool gmemOnly = false);
     std::unique_ptr<OpenPass> open_;
     // A piece of a larger buffer, for a draw's or a dispatch's table and a program's words. A buffer of its own for each
     // was three requests to the kernel for every draw, which on the phone cost about 200 us a draw (probe 9r) while the

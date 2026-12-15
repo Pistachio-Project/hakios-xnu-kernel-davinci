@@ -7506,3 +7506,227 @@ TEST(a_dual_pass_turned_sysmem_leaves_no_deferred_clear_behind) {
     }
     CHECK(fills[0] <= fills[1]);
 }
+
+// ---- memoryless attachments (TextureDesc::memoryless)
+namespace {
+std::shared_ptr<Texture> memorylessTarget(Rig& r, uint32_t w = 64, uint32_t h = 64, PixelFormat format = PixelFormat::kRGBA8Unorm) {
+    TextureDesc d;
+    d.format = format;
+    d.width = w;
+    d.height = h;
+    d.usage = kTextureUsageRenderTarget;
+    d.memoryless = true;
+    std::string why;
+    auto t = Texture::make(*r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (t == nullptr) std::printf("       %s\n", why.c_str());
+    return t;
+}
+}  // namespace
+
+// What a memoryless texture is: no allocation made for it, and the layouts of what cannot be one refused by name
+TEST(a_memoryless_texture_is_made_without_memory_and_only_what_gmem_keeps_is_served) {
+    Rig r;
+    const uint64_t madeBefore = Texture::scratchesMade();
+    auto t = memorylessTarget(r, 828, 1792, PixelFormat::kRGBA16Float);
+    CHECK(t != nullptr && t->memoryless() && !t->hasBacking());
+    CHECK(t->backingBytes() >= 828ull * 1792 * 8);
+    CHECK_EQ(Texture::scratchesMade(), madeBefore);
+    CHECK(t->contents() == nullptr);
+    std::string why;
+    uint8_t px[8] = {};
+    CHECK(!t->replace(0, 0, 1, 1, px, 8, &why));   // (no rows to write, and no scratch made to take them)
+    CHECK(!t->hasBacking());
+    for (int bad = 0; bad < 5; bad++) {
+        TextureDesc d;
+        d.width = d.height = 64;
+        d.memoryless = true;
+        d.usage = kTextureUsageRenderTarget;
+        if (bad == 0) d.usage = kTextureUsageRead;                                    // not a render target
+        if (bad == 1) d.mipLevels = 2;
+        if (bad == 2) { d.type = TextureType::k2DMultisample; d.samples = 4; }
+        if (bad == 3) d.format = PixelFormat::kDepth32Float;
+        if (bad == 4) d.usage = kTextureUsageRenderTarget | kTextureUsageWrite;      // a kernel's store
+        why.clear();
+        CHECK(Texture::make(*r.gpu, d, &why) == nullptr);
+        CHECK(why.find("memoryless") != std::string::npos);
+    }
+    CHECK(Texture::view(t, PixelFormat::kRGBA16Float, TextureType::k2D, 0, 1, 0, 1, &why) == nullptr);
+    CHECK(!t->hasBacking());
+}
+
+// A GMEM pass that draws into memoryless attachments, one cleared and one not, and stores both (as CoreAnimation's does): no scratch is made,
+// the tiles load and store nothing of them, and the texture's own memory was never there
+TEST(a_gmem_pass_keeps_memoryless_attachments_in_its_tiles_and_makes_no_memory) {
+    const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "tri_mrt"};
+    for (int stored = 0; stored < 2; stored++) {
+        Rig r;
+        auto t = memorylessTarget(r, 1125, 2436, PixelFormat::kBGRA8Unorm);
+        auto u = memorylessTarget(r, 1125, 2436, PixelFormat::kBGRA8Unorm);
+        RenderPass a;
+        a.color0 = t.get();
+        a.load = LoadAction::kClear;
+        a.store = stored ? StoreAction::kStore : StoreAction::kDontCare;   // (Metal stores none of a memoryless one: nor is one here)
+        a.more[0].texture = u.get();
+        a.more[0].load = LoadAction::kDontCare;
+        a.more[0].store = stored ? StoreAction::kStore : StoreAction::kDontCare;
+        const auto before = Texture::stats();
+        auto cb = r.queue->commandBuffer();
+        RenderPass later = a;   // (what the encoder's next draws carry once the first has cleared)
+        later.load = LoadAction::kLoad;
+        later.more[0].load = LoadAction::kLoad;
+        CHECK(cb->draw(mrt, a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}));
+        CHECK(cb->draw(mrt, later, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto s = r.fake->stats();
+        CHECK_EQ(s.faults, 0u);
+        if (s.faults) std::printf("       %s\n", s.lastFault.c_str());
+        CHECK_EQ(cb->counts().gmemPasses, 1u);
+        CHECK_EQ(s.tileStores, 0u);
+        CHECK_EQ(s.tileLoads, 0u);
+        CHECK_EQ(cb->counts().gmemStoreBytes, 0u);
+        CHECK_EQ(cb->counts().gmemLoadBytes, 0u);
+        CHECK(!t->hasBacking() && !u->hasBacking());
+        const auto after = Texture::stats();
+        CHECK_EQ(after.scratches, before.scratches);
+        CHECK_EQ(after.passes - before.passes, 2u);   // (the two attachments of the one pass)
+        CHECK(after.bytesNotMoved - before.bytesNotMoved >= 2ull * 1125 * 2436 * 4);
+    }
+}
+
+// The twin with a first attachment that is not memoryless: it is stored as any, and only the memoryless one goes without
+TEST(a_memoryless_attachment_beside_a_real_one_is_the_only_one_left_out) {
+    const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "tri_mrt"};
+    Rig r;
+    auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    auto u = memorylessTarget(r, 1125, 2436, PixelFormat::kBGRA8Unorm);
+    RenderPass a;
+    a.color0 = t.get();
+    a.load = LoadAction::kClear;
+    a.more[0].texture = u.get();
+    a.more[0].load = LoadAction::kClear;
+    a.more[0].store = StoreAction::kStore;
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->draw(mrt, a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    const auto s = r.fake->stats();
+    CHECK_EQ(s.faults, 0u);
+    CHECK_EQ(cb->counts().gmemPasses, 1u);
+    CHECK_EQ(s.tileStores, s.tiles);   // (one attachment a tile)
+    CHECK(!u->hasBacking());
+}
+
+// A draw the tiles cannot replay ends the pass: the pass goes on in sysmem over what the tiles drew, so the memoryless attachment is given a
+// scratch then, stored into it by the tiles and loaded by the pass that follows -- and not before
+TEST(a_split_gmem_pass_binds_a_scratch_for_a_memoryless_attachment_and_stores_into_it) {
+    Rig r;
+    auto t = memorylessTarget(r);
+    std::string why;
+    auto vis = newBuffer(*r.gpu, 64, &why);
+    RenderPass a;
+    a.color0 = t.get();
+    a.load = LoadAction::kClear;
+    a.store = StoreAction::kDontCare;
+    const auto before = Texture::stats();
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}));
+    CHECK(!t->hasBacking());   // (the first draw alone: tiles, nothing bound)
+    RenderPass b = a;
+    b.load = LoadAction::kLoad;   // (what the encoder's later draws carry)
+    Draw d = wholeDraw();
+    d.visibilityMode = 1;
+    d.visibility = vis.get();
+    CHECK(cb->draw(flatProgram(), b, d, Bindings{}, Bindings{}));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    const auto s = r.fake->stats();
+    CHECK_EQ(s.faults, 0u);
+    if (s.faults) std::printf("       %s\n", s.lastFault.c_str());
+    CHECK_EQ(cb->counts().passes, 2u);
+    CHECK_EQ(s.tileStores, 1u);
+    CHECK(t->hasBacking() && t->memoryValid());
+    CHECK_EQ(Texture::stats().scratches - before.scratches, 1u);
+}
+
+// Not in tiles at all: GMEM off (metal_gmem=0), or a pass of fewer draws than metal_gmem_draws (recorded both ways, the sysmem words taken):
+// the pass renders into memory, so the scratch is bound, once, and is what a second such pass uses
+TEST(a_memoryless_attachment_of_a_sysmem_pass_is_drawn_into_a_scratch_made_once) {
+    for (int mode = 0; mode < 2; mode++) {
+        Rig r;
+        auto t = memorylessTarget(r);
+        RenderPass a;
+        a.color0 = t.get();
+        a.load = LoadAction::kClear;
+        a.store = StoreAction::kDontCare;
+        const auto before = Texture::stats();
+        for (int frame = 0; frame < 2; frame++) {
+            auto cb = r.queue->commandBuffer();
+            if (mode == 0) cb->setGmem(false);
+            else cb->setGmemMinDraws(56);
+            CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}));
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(cb->counts().gmemPasses, 0u);
+            CHECK_EQ(r.fake->stats().faults, 0u);
+        }
+        CHECK(t->hasBacking() && t->memoryValid());
+        CHECK_EQ(Texture::stats().scratches - before.scratches, 1u);
+        CHECK_EQ(Texture::stats().passes, before.passes);
+    }
+}
+
+// recorded both ways, and enough draws for the tiles: the scratch was bound at the pass's begin (its sysmem words name it) but nothing is stored
+// to it, and it is not valid: a later Load of the texture reads no tile of it
+TEST(a_dual_pass_that_tiles_binds_a_scratch_but_stores_and_loads_nothing) {
+    Rig r;
+    auto t = memorylessTarget(r);
+    RenderPass a;
+    a.color0 = t.get();
+    a.load = LoadAction::kClear;
+    a.store = StoreAction::kDontCare;
+    auto cb = r.queue->commandBuffer();
+    cb->setGmemMinDraws(2);
+    CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}));
+    RenderPass more = a;
+    more.load = LoadAction::kLoad;
+    for (int i = 0; i < 2; i++) CHECK(cb->draw(flatProgram(), more, wholeDraw(), Bindings{}, Bindings{}));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(cb->counts().gmemPasses, 1u);
+    CHECK_EQ(r.fake->stats().tileStores, 0u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK(t->hasBacking() && !t->memoryValid());
+    RenderPass b = a;
+    b.load = LoadAction::kLoad;
+    auto cb2 = r.queue->commandBuffer();
+    CHECK(cb2->draw(flatProgram(), b, wholeDraw(), Bindings{}, Bindings{}));
+    cb2->commit();
+    cb2->waitUntilCompleted();
+    CHECK(cb2->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(cb2->counts().gmemPasses, 1u);
+    CHECK_EQ(r.fake->stats().tileLoads, 0u);   // (nothing of it was written: undefined in Metal, and not read from DRAM)
+}
+
+// an explicit clear and a sampled read bind scratch rather than fault: whatever asks for the memory gets it
+TEST(a_clear_or_a_sampled_read_of_a_memoryless_texture_binds_scratch) {
+    Rig r;
+    auto t = memorylessTarget(r);
+    RenderPass a;
+    a.color0 = t.get();
+    a.load = LoadAction::kClear;
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->clear(a));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK(t->hasBacking() && t->memoryValid());
+    CHECK(t->gpuAddress() != 0);
+}
