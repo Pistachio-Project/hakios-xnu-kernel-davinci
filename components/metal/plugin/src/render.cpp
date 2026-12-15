@@ -3490,34 +3490,49 @@ void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t lengt
 }  // namespace render
 
 namespace {
-// boot-arg metal_deadmrt=0 (HAKIOS_METAL_DEADMRT, set by the plug-in; default 1: on): no attachment is dead (GmemPlan::dead), each keeps its bin and its writes
-namespace {
 std::atomic<unsigned> gMemorylessTrace{0};
-// one line for a closed pass that holds a memoryless attachment: how it was drawn and what its attachments did (metal_mltrace=N, the first N)
+// the memoryless attachments of PASS whose scratch holds pixels now (Texture::memoryValid): what a load of them reads
+uint32_t memorylessValid(const RenderPass& pass) {
+    uint32_t v = 0;
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+        const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
+        if (t != nullptr && t->memoryless() && t->memoryValid()) v |= 1u << i;
+    }
+    return v;
+}
+// one line for a closed pass that holds a memoryless attachment: how it was drawn and what its attachments did (metal_mltrace=N, the first N).
+// VALID: those whose scratch held pixels as the pass began (before its own store), i.e. whether its load could read anything
 void traceMemoryless(const char* how, const RenderPass& pass, const render::GmemPlan* plan, uint32_t written, uint32_t read, uint32_t load, uint32_t store, bool goesOn,
-                     uint32_t draws, uint32_t fetches) {
+                     uint32_t draws, uint32_t fetches, uint32_t valid) {
     if (gMemorylessTrace.load(std::memory_order_relaxed) == 0) return;
     bool any = false;
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
         any = any || (t != nullptr && t->memoryless());
     }
-    if (!any || gMemorylessTrace.fetch_sub(1) == 0) return;
+    if (!any) return;
+    // (a countdown that never wraps: two threads closing passes at once take one line each, and none past N)
+    unsigned left = gMemorylessTrace.load(std::memory_order_relaxed);
+    do {
+        if (left == 0) return;
+    } while (!gMemorylessTrace.compare_exchange_weak(left, left - 1, std::memory_order_relaxed));
     char line[512];
-    int n = std::snprintf(line, sizeof line, "hakios-metal: mltrace: %s, %u draws (%u fetching), written %#x read %#x load %#x store %#x%s%s; dead %#x unplanned %#x;", how, draws, fetches,
-                          written, read, load, store, goesOn ? " goes on" : "", "", plan != nullptr ? plan->dead : 0u, plan != nullptr ? plan->unplanned : 0u);
+    int n = std::snprintf(line, sizeof line, "hakios-metal: mltrace: %s, %u draws (%u fetching), written %#x read %#x load %#x store %#x%s; dead %#x unplanned %#x;", how, draws, fetches,
+                          written, read, load, store, goesOn ? " goes on" : "", plan != nullptr ? plan->dead : 0u, plan != nullptr ? plan->unplanned : 0u);
     for (uint32_t i = 0; i < kMaxColorOutputs && n > 0 && size_t(n) < sizeof line - 80; i++) {
         const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
         if (t == nullptr) continue;
         const LoadAction la = i == 0 ? pass.load : pass.more[i - 1].load;
         const StoreAction sa = i == 0 ? pass.store : pass.more[i - 1].store;
         n += std::snprintf(line + n, sizeof line - size_t(n), " [%u %ux%u f%u%s ld%u st%u%s]", i, t->width(), t->height(), unsigned(t->format()), t->memoryless() ? " ML" : "",
-                           unsigned(la), unsigned(sa), t->memoryless() ? (t->memoryValid() ? " valid" : " unvalid") : "");
+                           unsigned(la), unsigned(sa), t->memoryless() ? (((valid >> i) & 1) ? " valid" : " unvalid") : "");
     }
     std::fprintf(stderr, "%s\n", line);
 }
 }  // namespace
 
+namespace {
+// boot-arg metal_deadmrt=0 (HAKIOS_METAL_DEADMRT, set by the plug-in; default 1: on): no attachment is dead (GmemPlan::dead), each keeps its bin and its writes
 bool deadMrtOn() {
     static const bool on = [] { const char* e = getenv("HAKIOS_METAL_DEADMRT"); return e == nullptr || e[0] != '0'; }();
     return on;
@@ -3796,17 +3811,33 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         joins = false;
         open_->goesOn = true;
     }
-    // A pass that does not join the open one but draws on over its memoryless attachments (the same texture, a Load: the encoder's later draws, whose
-    // Clear the plug-in spent) continues them, and the open pass is their only holder: tiles that kept one alone put it nowhere, the next pass then
-    // loaded nothing (no scratch was valid) and drew over whatever the tiles last held. As for a split, what its tiles wrote is stored.
-    if (!joins && open_ != nullptr && !(gmemOff_ & kGmemMemorylessReal)) {
-        for (uint32_t i = 0; i < kMaxColorOutputs && !open_->goesOn; i++) {
+    // A draw that does not join the open pass but Loads one of its attachments (the same texture, level and slice: the encoder's later draws, whose
+    // Clear the plug-in spent and whose memoryless Load it keeps only past the first draw) goes on over it, and the open pass is the only holder of
+    // what it drew there when the attachment is memoryless or its store is DontCare: tiles that kept it alone stored nothing, so the pass that
+    // follows loaded nothing (a memoryless scratch never valid: its load dropped) or stale memory, and drew over that. As for a split
+    // (goesOn) or a copy in the middle of the encoder (freshen), what the tiles wrote is stored. (metal_memoryless=2 stores memoryless ones anyway.)
+    // An attachment the open pass had dead (GmemPlan::dead: its like never read it) had its writes dropped: the pass that goes on reads it, so a
+    // fetch of it there is noted against the open pass's like (ORIGIN below), which then keeps it -- else it stayed dead for good, as the like
+    // never saw the read, and every such frame drew over nothing.
+    uint64_t originKind = 0;
+    uint32_t originOrdinal = 0, originDead = 0;
+    if (!joins && open_ != nullptr && open_->gmem) {
+        uint32_t continued = 0;
+        for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const render::Attachment was = render::attachmentOf(open_->pass, i), now = render::attachmentOf(pass, i);
-            if (now.texture != nullptr && now.texture->memoryless() && now.texture == was.texture && now.level == was.level && now.slice == was.slice &&
-                now.load == LoadAction::kLoad) {
+            if (now.texture == nullptr || now.texture != was.texture || now.level != was.level || now.slice != was.slice || now.load != LoadAction::kLoad) continue;
+            continued |= 1u << i;
+            const bool unkept = now.texture->memoryless() ? !(gmemOff_ & kGmemMemorylessReal) : was.store == StoreAction::kDontCare;
+            if (unkept && !open_->goesOn) {
                 open_->goesOn = true;
-                counts_.memorylessContinued++;
+                counts_.continuedStores++;
             }
+        }
+        if ((open_->plan.dead & continued) != 0) {
+            originKind = open_->kind, originOrdinal = open_->ordinal, originDead = open_->plan.dead & continued;
+        } else if ((open_->originDead & continued) != 0) {
+            // (a chain of such passes: the first one's like is still the one to tell)
+            originKind = open_->originKind, originOrdinal = open_->originOrdinal, originDead = open_->originDead & continued;
         }
     }
     if (!joins) {
@@ -4133,6 +4164,9 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         gmemClears_ = 0;
         open_->kind = kind;
         open_->ordinal = ordinal;
+        open_->originKind = originKind;
+        open_->originOrdinal = originOrdinal;
+        open_->originDead = originDead;
         useAttachments(pass, gmem && !dual);
         counts_.passes++;
     }
@@ -4148,6 +4182,11 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         for (uint32_t i = 0; i < kMaxTextureSlots && i < program.fs.k.numTextureSlots; i++) {
             if (program.fs.k.textures[i].fbTarget != 0) open_->read |= 1u << (program.fs.k.textures[i].fbTarget - 1u);
         }
+    }
+    // (a fetch of what a pass before this one, which this goes on over, had dead: that pass's like keeps it from now on -- ORIGIN above)
+    if ((fetched & open_->originDead) != 0 && open_->originKind != 0) {
+        queue_.noteRead(open_->originKind, open_->originOrdinal, fetched & open_->originDead);
+        open_->originDead &= ~fetched;
     }
     open_->lastFetched = program.fs.fbRead != 0;
     open_->fetches += program.fs.fbRead != 0 ? 1 : 0;
@@ -4517,6 +4556,7 @@ void CommandBuffer::closePass() {
         // A memoryless attachment is neither stored nor loaded by tiles that have no pixels of it in memory: it is stored only for the
         // draws that go on after a split (they read memory) -- the scratch bound for that now -- and loaded only when something wrote its
         // scratch before (Texture::memoryValid). A pass that keeps one in its tiles alone makes no scratch and moves no bytes for it.
+        const uint32_t validBefore = memorylessValid(open_->pass);   // (for metal_mltrace: what the load could read, before this pass's store)
         {
             for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
                 const Texture* t = i == 0 ? open_->pass.color0 : open_->pass.more[i - 1].texture;
@@ -4538,7 +4578,8 @@ void CommandBuffer::closePass() {
                 }
             }
         }
-        traceMemoryless(open_->dual ? "tiles (dual)" : "tiles", open_->pass, &plan, open_->written, open_->read, load, store, open_->goesOn, open_->draws, open_->fetches);
+        traceMemoryless(open_->dual ? "tiles (dual)" : "tiles", open_->pass, &plan, open_->written, open_->read, load, store, open_->goesOn, open_->draws, open_->fetches,
+                        validBefore);
         open_->resolveTile = tileResolve.mask;
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             if (!((tileResolve.mask >> i) & 1)) continue;
@@ -4654,7 +4695,8 @@ void CommandBuffer::closePass() {
         }
     }
     if (!open_->gmem) {
-        traceMemoryless("sysmem", open_->pass, nullptr, open_->written, open_->read, 0, 0, open_->goesOn, open_->draws, open_->fetches);
+        traceMemoryless("sysmem", open_->pass, nullptr, open_->written, open_->read, 0, 0, open_->goesOn, open_->draws, open_->fetches,
+                        memorylessValid(open_->pass));
         // (drawn in sysmem, or recorded both ways and taken as sysmem: the pixels are in memory now, which a pass that loads them reads)
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const Texture* t = i == 0 ? open_->pass.color0 : open_->pass.more[i - 1].texture;

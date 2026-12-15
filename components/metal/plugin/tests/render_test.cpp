@@ -8253,8 +8253,36 @@ TEST(a_pass_that_goes_on_over_a_memoryless_attachment_without_joining_stores_it)
     CHECK(cb->status() == CommandBuffer::kCompleted);
     CHECK_EQ(r.fake->stats().faults, 0u);
     CHECK_EQ(cb->counts().passes, 2u);
-    CHECK_EQ(cb->counts().memorylessContinued, 1u);
+    CHECK_EQ(cb->counts().continuedStores, 1u);
     CHECK(t->hasBacking() && t->memoryValid());   // (stored into a scratch by the first pass's tiles, loaded by the second's)
+    const auto s = r.fake->stats();
+    CHECK_EQ(s.tileStores, 1u);   // the first pass's tiles store it (the second's DontCare, unsplit: nothing)
+    CHECK_EQ(s.tileLoads, 1u);    // ...and the second's load it: before, no store, the load dropped (never valid), the tiles drew over leftovers
+}
+
+// The same for a real attachment whose store is DontCare (the memoryless mask with metal_memoryless=0: the plug-in drops its Store): the first
+// pass's tiles stored nothing, and the pass that went on loaded the memory as it was before the encoder
+TEST(a_pass_that_goes_on_over_a_dontcare_attachment_without_joining_stores_it) {
+    Rig r;
+    auto t = target(r);
+    RenderPass a;
+    a.color0 = t.get();
+    a.load = LoadAction::kClear;
+    a.store = StoreAction::kDontCare;
+    a.clearColor[0] = 1.0;
+    RenderPass b = a;
+    b.load = LoadAction::kLoad;
+    render::Options o1, o2;
+    o2.dedupRegs = false;
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}, o1));
+    CHECK(cb->draw(flatProgram(), b, wholeDraw(), Bindings{}, Bindings{}, o2));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(cb->counts().passes, 2u);
+    CHECK_EQ(cb->counts().continuedStores, 1u);
+    CHECK_EQ(r.fake->stats().tileStores, 1u);
 }
 
 // A pass of the same kind of attachment that does NOT continue another (a Clear of its own, a new encoder) is stored by nothing, as before
@@ -8273,7 +8301,7 @@ TEST(a_pass_that_clears_a_memoryless_attachment_of_its_own_leaves_the_one_before
     cb->commit();
     cb->waitUntilCompleted();
     CHECK(cb->status() == CommandBuffer::kCompleted);
-    CHECK_EQ(cb->counts().memorylessContinued, 0u);
+    CHECK_EQ(cb->counts().continuedStores, 0u);
     CHECK(!t->hasBacking());
 }
 

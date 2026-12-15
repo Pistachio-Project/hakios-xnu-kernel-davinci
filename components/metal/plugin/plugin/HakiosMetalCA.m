@@ -6920,8 +6920,9 @@ hm_memoryless_load_dropped(void)
  * GMEM pass keeps it in its tiles and loads and stores nothing of it; a pass that must draw it in sysmem (tiled rendering off, fewer draws
  * than metal_gmem_draws, a draw the tiles cannot replay) binds it a pooled scratch buffer from the texture cache on first need. On by default
  * since 2026-12-15 (runs 163936, 171721, 191903: GPU time 22-25 s against 24-30, fps alike); metal_memoryless=0: real shared memory as before
- * (the kept pool below); metal_memoryless=2: made lazily all the same, but drawn as real memory is (scratch bound, what the tiles wrote stored: a bisect
- * for the lock-screen clock); metal_mltrace=N: the first N closed passes with a memoryless attachment say how they went (tiles or sysmem, loads, stores). A texture the core refuses as memoryless (layered, 3D, mipped, multisample,
+ * (the kept pool below). metal_memoryless=2 is a bisect for the lock-screen clock: made lazily all the same, but drawn as real memory is (scratch
+ * bound, what the tiles wrote stored). metal_mltrace=N: the first N closed passes with a memoryless attachment print one line each (tiles or
+ * sysmem, draws, written/read/load/store masks, and per attachment whether its scratch held pixels before the pass). A texture the core refuses as memoryless (layered, 3D, mipped, multisample,
  * depth, compressed, written by a kernel) takes that old path too. The fps report's "memoryless" line says how many were made, how many
  * passes kept one in tiles alone, the bytes of tile loads and stores and of memory that saved, and the scratches made for fallbacks. */
 static BOOL
