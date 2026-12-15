@@ -8273,6 +8273,122 @@ TEST(a_sysmem_pass_zero_fills_a_memoryless_attachment_it_fetches_before_any_pass
     CHECK_EQ(fillsOf(LoadAction::kDontCare, true, false, 1), 0u);   // a real texture is the app's
 }
 
+// ...and what it reads is zeros, not what the recycled memory held (the fake runs the fill, not the draw: the scratch is the fill's)
+TEST(a_sysmem_pass_reads_zeros_from_a_memoryless_scratch_that_held_leftovers) {
+    const Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+    Rig r;
+    auto t = memorylessTarget(r);
+    std::string why;
+    CHECK(t->tryBindScratch(&why));
+    auto* bytes = static_cast<uint8_t*>(t->buffer()->contents());
+    memset(bytes, 0xab, t->backingBytes());   // (another texture's pixels)
+    RenderPass a;
+    a.color0 = t.get();
+    a.load = LoadAction::kDontCare;
+    a.store = StoreAction::kDontCare;
+    auto cb = r.queue->commandBuffer();
+    cb->setGmem(false);
+    CHECK(cb->draw(fb, a, wholeDraw(6), Bindings{}, Bindings{}));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    const TextureLevel L = t->level(0);
+    uint32_t nonzero = 0;
+    for (uint32_t y = 0; y < L.height; y++) {
+        for (uint32_t x = 0; x < L.width * 4; x++) nonzero += bytes[L.offset + uint64_t(y) * L.pitch + x] != 0;
+    }
+    CHECK_EQ(nonzero, 0u);
+}
+
+// A later draw of a sysmem pass that is the first to read a memoryless attachment (the first draw left it alone: a write mask of nothing)
+// begins a pass of its own, whose head zeroes it; one the first draw wrote is read as it was. A GMEM pass fills nothing and binds no scratch,
+// and a pass recorded both ways zeroes it in its sysmem head only, so that taken as tiles it fills nothing either.
+TEST(a_later_sysmem_draw_that_first_reads_a_memoryless_attachment_begins_a_pass_that_zeroes_it) {
+    const Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+    Program none = flatProgram();
+    none.blend.writeMask = 0;
+    for (const bool writesFirst : {false, true}) {
+        Rig r;
+        auto t = memorylessTarget(r);
+        RenderPass a;
+        a.color0 = t.get();
+        a.load = LoadAction::kDontCare;
+        a.store = StoreAction::kDontCare;
+        auto cb = r.queue->commandBuffer();
+        cb->setGmem(false);
+        CHECK(cb->draw(writesFirst ? flatProgram() : none, a, wholeDraw(6), Bindings{}, Bindings{}));
+        CHECK(cb->draw(fb, a, wholeDraw(6), Bindings{}, Bindings{}));
+        CHECK(cb->draw(fb, a, wholeDraw(6), Bindings{}, Bindings{}));   // (zeroed by then: it joins)
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(cb->counts().passes, writesFirst ? 1u : 2u);
+        CHECK_EQ(cb->counts().zeroSplits, writesFirst ? 0u : 1u);
+        CHECK_EQ(r.fake->stats().fills, writesFirst ? 0u : 1u);
+    }
+    {
+        Rig r;
+        auto t = memorylessTarget(r);
+        RenderPass a;
+        a.color0 = t.get();
+        a.load = LoadAction::kDontCare;
+        a.store = StoreAction::kDontCare;
+        const uint64_t madeBefore = Texture::scratchesMade();
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->draw(fb, a, wholeDraw(6), Bindings{}, Bindings{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(cb->counts().gmemPasses, 1u);
+        CHECK_EQ(r.fake->stats().fills, 0u);
+        CHECK_EQ(Texture::scratchesMade(), madeBefore);
+    }
+    for (const bool weighted : {false, true}) {   // (a fetching draw weighs 9: tiles; unweighted, 1 draw under the bar of 2: sysmem)
+        Rig r;
+        auto t = memorylessTarget(r);
+        RenderPass a;
+        a.color0 = t.get();
+        a.load = LoadAction::kDontCare;
+        a.store = StoreAction::kDontCare;
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemMinDraws(2);
+        cb->setGmemOff(CommandBuffer::kGmemAlwaysDual | (weighted ? 0u : CommandBuffer::kGmemFetchWeight));
+        CHECK(cb->draw(fb, a, wholeDraw(6), Bindings{}, Bindings{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(cb->counts().gmemPasses, weighted ? 1u : 0u);
+        CHECK_EQ(r.fake->stats().fills, weighted ? 0u : 1u);
+    }
+}
+
+// A sysmem pass that never wrote a memoryless attachment leaves it unwritten: the next pass that reads it zeroes it again rather than read
+// the leftovers as the first pass's pixels
+TEST(a_sysmem_pass_that_never_wrote_a_memoryless_attachment_leaves_it_unwritten) {
+    const Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+    Program none = flatProgram();
+    none.blend.writeMask = 0;
+    Rig r;
+    auto t = memorylessTarget(r);
+    RenderPass a;
+    a.color0 = t.get();
+    a.load = LoadAction::kDontCare;
+    a.store = StoreAction::kDontCare;
+    for (const auto& [program, valid] : {std::pair<const Program*, bool>{&none, false}, {&fb, true}}) {
+        auto cb = r.queue->commandBuffer();
+        cb->setGmem(false);
+        CHECK(cb->draw(*program, a, wholeDraw(6), Bindings{}, Bindings{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK(t->memoryValid() == valid);
+    }
+    CHECK_EQ(r.fake->stats().fills, 1u);
+}
+
 // ---- a memoryless attachment the encoder's later draws go on over (the lock-screen clock: its RG32Float mask, Clear then Loads)
 // Two draws into one memoryless attachment that do not join (their options differ): the tiles of the first held it alone, so the pass that follows
 // loaded nothing and drew over what the tiles last had. It is stored now, as for a split, and the second pass loads what the first drew.

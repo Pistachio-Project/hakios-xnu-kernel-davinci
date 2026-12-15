@@ -3500,10 +3500,32 @@ uint32_t memorylessValid(const RenderPass& pass) {
     }
     return v;
 }
+// the memoryless attachments of PASS
+uint32_t memorylessOf(const RenderPass& pass) {
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+        const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
+        if (t != nullptr && t->memoryless()) m |= 1u << i;
+    }
+    return m;
+}
+// the attachments a draw reads as it draws: those its stage fetches (FETCHED), and those it draws with blending or with a write mask
+// that keeps part of the old pixel
+uint32_t attachmentsRead(const Program& program, const RenderPass& pass, uint32_t fetched) {
+    uint32_t r = fetched;
+    const uint32_t drawn = render::drawnAttachments(program, pass);
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+        if (((drawn >> i) & 1) == 0) continue;
+        const ColorBlend& cb = i == 0 ? program.blend : program.moreBlend[i - 1];
+        if (cb.enabled || (cb.writeMask & 0xf) != 0xf) r |= 1u << i;
+    }
+    return r;
+}
 // one line for a closed pass that holds a memoryless attachment: how it was drawn and what its attachments did (metal_mltrace=N, the first N).
 // VALID: those whose scratch held pixels as the pass began (before its own store), i.e. whether its load could read anything
+// ZEROED: those a sysmem head filled with zeros as the pass began (drawWith: read before anything wrote them)
 void traceMemoryless(const char* how, const RenderPass& pass, const render::GmemPlan* plan, uint32_t written, uint32_t read, uint32_t load, uint32_t store, bool goesOn,
-                     uint32_t draws, uint32_t fetches, uint32_t valid) {
+                     uint32_t draws, uint32_t fetches, uint32_t valid, uint32_t zeroed = 0) {
     if (gMemorylessTrace.load(std::memory_order_relaxed) == 0) return;
     bool any = false;
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
@@ -3517,8 +3539,8 @@ void traceMemoryless(const char* how, const RenderPass& pass, const render::Gmem
         if (left == 0) return;
     } while (!gMemorylessTrace.compare_exchange_weak(left, left - 1, std::memory_order_relaxed));
     char line[512];
-    int n = std::snprintf(line, sizeof line, "hakios-metal: mltrace: %s, %u draws (%u fetching), written %#x read %#x load %#x store %#x%s; dead %#x unplanned %#x;", how, draws, fetches,
-                          written, read, load, store, goesOn ? " goes on" : "", plan != nullptr ? plan->dead : 0u, plan != nullptr ? plan->unplanned : 0u);
+    int n = std::snprintf(line, sizeof line, "hakios-metal: mltrace: %s, %u draws (%u fetching), written %#x read %#x load %#x store %#x zeroed %#x%s; dead %#x unplanned %#x;", how, draws,
+                          fetches, written, read, load, store, zeroed, goesOn ? " goes on" : "", plan != nullptr ? plan->dead : 0u, plan != nullptr ? plan->unplanned : 0u);
     for (uint32_t i = 0; i < kMaxColorOutputs && n > 0 && size_t(n) < sizeof line - 80; i++) {
         const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
         if (t == nullptr) continue;
@@ -3811,6 +3833,15 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         joins = false;
         open_->goesOn = true;
     }
+    // A draw that reads a memoryless attachment its sysmem pass has nothing of yet (not valid as the pass began, not cleared or zeroed by
+    // its head, no draw of it wrote it) reads its scratch's leftovers (ZERO_FILL below, which sees only a pass's first draw): it begins a pass
+    // of its own, whose head zeroes it. Its scratch is memory, so what the draws before wrote there stays. (Not one recorded for tiles too:
+    // the GMEM recording is kept as it is, and a dual pass taken as sysmem reads what it read before.)
+    const uint32_t mlRead = attachmentsRead(program, pass, fetched) & memorylessOf(pass);
+    if (joins && !open_->gmem && (mlRead & ~open_->mlDefined) != 0) {
+        joins = false;
+        counts_.zeroSplits++;
+    }
     // A draw that does not join the open pass but Loads one of its attachments (the same texture, level and slice: the encoder's later draws, whose
     // Clear the plug-in spent and whose memoryless Load it keeps only past the first draw) goes on over it, and the open pass is the only holder of
     // what it drew there when the attachment is memoryless or its store is DontCare: tiles that kept it alone stored nothing, so the pass that
@@ -3932,11 +3963,8 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
     clk.mark(render::phase::kPlan);
     // A GMEM pass that no sysmem recording stands beside encodes a memoryless attachment's address as the Gpu's sink and binds it no memory (Texture::Unbacked):
     // its tiles neither load nor store it. Any other pass -- sysmem, or recorded both ways -- binds the scratch as it asks for the address
-    uint32_t memoryless_ = 0;
-    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
-        const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
-        if (t != nullptr && t->memoryless()) memoryless_ |= 1u << i;
-    }
+    const uint32_t memoryless_ = memorylessOf(pass);
+    uint32_t zeroFill = 0, mlValidAtOpen = 0;   // (a pass that opens: its memoryless attachments its sysmem head zeroes, and those valid before it)
     std::optional<Texture::Unbacked> unbacked;
     const bool mlReal = (gmemOff_ & kGmemMemorylessReal) != 0;   // (metal_memoryless=2: lazily made, but in tiles as real memory is: scratch bound, written ones stored)
     if (memoryless_ != 0 && gmem && !dual && !mlReal) unbacked.emplace();
@@ -3969,13 +3997,11 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         // the lock-screen clock drew right at first and over leftovers after. Its head fills it with zeros, as a Clear of 0 would (not an
         // attachment the pass clears, nor one a pass wrote: its pixels are the app's). Only attachments the first draw reads: a pass that
         // writes one whole (CoreAnimation's full-screen ones) moves no byte more.
-        uint32_t zeroFill = 0;
+        // (a later draw that first reads one ends the pass and begins another, which zeroes it: the split above)
+        mlValidAtOpen = memorylessValid(pass);
         for (uint32_t i = 0; i < kMaxColorOutputs && memoryless_ != 0 && (!gmem || dual); i++) {
-            const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
-            if (((memoryless_ >> i) & 1) == 0 || t->memoryValid() || (i == 0 ? pass.load : pass.more[i - 1].load) == LoadAction::kClear) continue;
-            const ColorBlend& cb = i == 0 ? program.blend : program.moreBlend[i - 1];
-            const bool drawn = ((render::drawnAttachments(program, pass) >> i) & 1) != 0;
-            if (((fetched >> i) & 1) != 0 || (drawn && (cb.enabled || (cb.writeMask & 0xf) != 0xf))) zeroFill |= 1u << i;
+            if (((mlRead >> i) & 1) == 0 || ((mlValidAtOpen >> i) & 1) != 0 || (i == 0 ? pass.load : pass.more[i - 1].load) == LoadAction::kClear) continue;
+            zeroFill |= 1u << i;
         }
         RenderPass zeroPass;
         if (zeroFill != 0) {
@@ -4198,6 +4224,12 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         open_->originKind = originKind;
         open_->originOrdinal = originOrdinal;
         open_->originDead = originDead;
+        // (what of its memoryless attachments a sysmem draw may read: valid before, cleared or zeroed by the head, or read by this first
+        // draw all the same -- a format with no fill words, left as it was rather than a pass a draw)
+        uint32_t cleared = 0;
+        for (uint32_t i = 0; i < kMaxColorOutputs; i++) cleared |= (i == 0 ? pass.load : pass.more[i - 1].load) == LoadAction::kClear ? 1u << i : 0u;
+        open_->mlDefined = (mlValidAtOpen | cleared | zeroFill | mlRead) & memoryless_;
+        open_->zeroed = zeroFill;
         useAttachments(pass, gmem && !dual);
         counts_.passes++;
     }
@@ -4221,6 +4253,9 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
     }
     open_->lastFetched = program.fs.fbRead != 0;
     open_->fetches += program.fs.fbRead != 0 ? 1 : 0;
+    open_->mlDefined |= render::drawnAttachments(program, pass) & memoryless_;
+    open_->sysWritten |= render::drawnAttachments(program, pass);
+    open_->sysRead |= attachmentsRead(program, pass, fetched);
     open_->draws++;
     pm4::Stream& into = open_->gmem ? open_->bodies : stream_;
     // (each draw listed; a draw of a sysmem pass timed as well, one in tiles not: its tiles' draws interleave)
@@ -4726,12 +4761,14 @@ void CommandBuffer::closePass() {
         }
     }
     if (!open_->gmem) {
-        traceMemoryless("sysmem", open_->pass, nullptr, open_->written, open_->read, 0, 0, open_->goesOn, open_->draws, open_->fetches,
-                        memorylessValid(open_->pass));
-        // (drawn in sysmem, or recorded both ways and taken as sysmem: the pixels are in memory now, which a pass that loads them reads)
+        // (written and read here: what the draws drew into and read by a fetch, blending or a partial write mask, whichever way recorded)
+        traceMemoryless("sysmem", open_->pass, nullptr, open_->sysWritten, open_->sysRead, 0, 0, open_->goesOn, open_->draws, open_->fetches,
+                        memorylessValid(open_->pass), open_->zeroed);
+        // (drawn in sysmem, or recorded both ways and taken as sysmem: the pixels are in memory now, which a pass that loads them reads --
+        // those the pass put there: one no draw wrote, nor its head cleared, holds what it held, and a pass that reads it zeroes it first)
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const Texture* t = i == 0 ? open_->pass.color0 : open_->pass.more[i - 1].texture;
-            if (t != nullptr && t->memoryless()) t->setMemoryValid();
+            if (t != nullptr && t->memoryless() && ((open_->mlDefined >> i) & 1) != 0) t->setMemoryValid();
         }
     }
     appendStream(stream_, tail);

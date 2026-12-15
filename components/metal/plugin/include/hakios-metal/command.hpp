@@ -170,7 +170,7 @@ public:
     // What the buffer holds, counted as it is recorded: passes opened (each a pass start, its flushes and the wait for
     // idle at its tail, which is a fixed cost whatever is drawn), the draws in them, and dispatches, copies and clears
     // (each a pass of its own). What a frame's GPU time goes to is read off these beside the time (metal_fps).
-    struct Counts { uint64_t gmemLoadBytes = 0, gmemStoreBytes = 0, splitStoreBytes = 0; uint32_t splitPasses = 0, continuedStores = 0; uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0, msaaPasses = 0, tileResolves = 0, resolveBlits = 0; };   // (msaaPasses: multisample GMEM passes; tileResolves: attachments resolved by their tiles; resolveBlits: by the 2D engine after the pass; gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
+    struct Counts { uint64_t gmemLoadBytes = 0, gmemStoreBytes = 0, splitStoreBytes = 0; uint32_t splitPasses = 0, continuedStores = 0, zeroSplits = 0; uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0, msaaPasses = 0, tileResolves = 0, resolveBlits = 0; };   // (msaaPasses: multisample GMEM passes; tileResolves: attachments resolved by their tiles; resolveBlits: by the 2D engine after the pass; gmemPasses of the passes drawn in tiles, binnedPasses of those binned; zeroSplits: sysmem passes ended for a draw that read a memoryless attachment nothing wrote, render.cpp drawWith)
     bool queueBinningOk() const;
     const Counts& counts() const { return counts_; }
     // With profiling on, the command processor writes its always-on counter (CP_ALWAYS_ON_COUNTER, 19.2 MHz) at the start
@@ -483,6 +483,10 @@ private:
         // and that one's like: a fetch of one here is noted there (CommandQueue::noteRead), as its own draws' fetches are (render.cpp: drawWith)
         uint64_t originKind = 0;
         uint32_t originOrdinal = 0, originDead = 0;
+        // Its memoryless attachments a draw may read in memory (sysmem): valid as it began, cleared or zeroed by its head (ZEROED), or written
+        // by a draw since (render.cpp: drawWith, whose draw that reads another begins a pass of its own); and, for metal_mltrace, the
+        // attachments every draw wrote and read, whichever way the pass is recorded
+        uint32_t mlDefined = 0, zeroed = 0, sysWritten = 0, sysRead = 0;
     };
     void closePass();
     // A linear twin's copies of a compressed render target (dispatchAny) are by the 2D engine and read or written by the
