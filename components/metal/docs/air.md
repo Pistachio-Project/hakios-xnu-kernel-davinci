@@ -2912,6 +2912,47 @@ pipeline time (`nir_link_shader_functions`). The translator refuses them with
 failures. 21 of them call no `air.*` at all, which is why the intrinsic-free count (283) and the
 M2 count (262) differ.
 
+### Function pointers: visible function tables, handles and the call through them
+
+A pipeline links visible functions (`MTLLinkedFunctions`, and the additional binary functions of
+`-newRenderPipelineStateWithAdditionalBinaryFunctions:error:`), and a shader may call one by name
+(`NAME.MTL_VISIBLE_FN_REF`, named by `air.visible_function_references`) or take it out of a
+`visible_function_table` at run time: `air.get_function_pointer_visible_function_table(table, i)`,
+then a call through the pointer it returns. RenderBox's `uber_fragment` does the latter behind its
+`has_function_table` constant (RenderBox's `default.metallib`: `composite_color`, `filter_custom`
+and `sample_custom` take the table or a function pointer as an argument), CoreImage's ubershader
+the same. Adreno has no indirect call, so this frontend does what it does with a pointer into a
+buffer: it resolves the pointer while translating, and what it cannot resolve it chooses among.
+
+- **The order of the linked functions is the numbering of the handles.** The k-th function of
+  `air_to_nir_options.linked` is handle k + 1; zero is no function. The runtime builds the list
+  (the vertex stage's linked functions, the fragment stage's, then the additional binary
+  functions), a pipeline derived from another appends and so keeps the numbers a table was filled
+  with, and the stage cache key already folds the names and bitcode in that order
+  (`compiler.cpp`), so another order is another stage.
+- **The table is a device buffer of eight-byte entries, the handle in the low word.**
+  `!air.visible_function_table` input nodes (gated or not by `air.function_constant`: the
+  argument is there whatever the constants say) are an argument holding a buffer pointer, and the
+  buffer becomes a *resource of the shader only when a read of it is lowered*
+  (`air_function_table_used`, bit set in `air_shader_info.function_tables`): a pipeline whose
+  constants fold every read away binds nothing, and one that links nothing has no function a
+  handle could name, so its pointer is the null function and no table is read either.
+- **A pointer is a resolution, here a choice.** `air_val.linked_fn` is "the k-th linked
+  function", `air_val.fn` "this function of the module, used as a value" (RenderBox hands
+  `custom_fn` to `sample_custom` that way; a call of it is a call by name). The intrinsic builds a
+  chain of `air_val_ptr_select` on `handle == k + 1`, ending in the null function, so a handle
+  naming nothing calls nothing. A call through a choice (`call_through_pointer`) is a switch:
+  one block per arm, each arm the call of one linked function (inlined like any callee), the
+  result carried out of the arms in one local variable. The cost is that a call site is as big as
+  every function the pipeline links together.
+- **What is refused, by name:** a function chosen at run time that returns an aggregate, a choice
+  passed *down* as a function argument (a single function is passed fine), a linked function
+  whose result width differs from the call's. Compute pipelines do not link functions at all yet.
+
+`air2nir --link NAME=FILE` (before the mode) gives a module the functions a pipeline would link;
+`tools/kernels/vft_fs.ll` (+ `vft_fn_a.ll`, `vft_fn_b.ll`) and `fnptr_fs.ll` are the fixtures
+`compiler_test` compiles.
+
 ### 5a. Is there a path from a `nir_shader` to a draw on the phone? Yes.
 
 This was the open question, because nothing here had run. The answer is that the harness can ride
