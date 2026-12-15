@@ -351,10 +351,21 @@ rh_send(const uint32_t *addresses, const uint32_t *values, unsigned n, const cha
 }
 
 /*
+ * davinci (Mi 9T) shares this file with sunfish and sweet; there the slot set is also driven by ddr.c, adsp.c's rails, the
+ * touch drivers and bt_uart.c, through rpmh.h under hakios_rpmh_lock() (ACTIVE TCS0, 0x18220d00).
+ */
+static bool
+rh_davinci(void)
+{
+	return strcmp(hakios_board()->name, "davinci") == 0;
+}
+
+/*
  * On davinci the BCM votes go through the slot set the memory's own vote (ddr.c) uses: rpmh.h's send under the SoC's lock
  * (hakios_rpmh_lock), which forces the slot set's control, enable and wait registers as it needs them. rh_send() above wants
- * TCS0 and TCS1 pristine and refuses ("no empty idle ACTIVE TCS", EBUSY) when the loader left a wait mask or the
- * AMC enable bit behind (TCS0 wait=0x3, TCS1 control=0x10000 on davinci, 2026-12-15). sunfish keeps rh_send().
+ * TCS0 and TCS1 pristine and refuses ("no empty idle ACTIVE TCS", EBUSY): adsp.c's rails_locked() leaves TCS0's wait mask
+ * at 0x3 after its lcx/lmx request (it clears trigger, mode and enable, never the wait), and TCS1 keeps the AMC enable bit
+ * the loader left (control 0x10000). Logs 204426 and 214742, 2026-12-15. sunfish and sweet keep rh_send().
  */
 static int
 rh_transmit(const uint32_t *addresses, const uint32_t *values, unsigned n, const char *what)
@@ -362,10 +373,10 @@ rh_transmit(const uint32_t *addresses, const uint32_t *values, unsigned n, const
 	static vm_offset_t rsc;
 	const char *problem;
 
-	if (strcmp(hakios_board()->name, "davinci") != 0) {
+	if (!rh_davinci()) {
 		return rh_send(addresses, values, n, what);
 	}
-	if (!rsc) {
+	if (!rsc && hakios_board()->rpmh.rsc != 0) {
 		rsc = ml_io_map(hakios_board()->rpmh.rsc, 0x10000);
 	}
 	if (!rsc) {
@@ -378,6 +389,24 @@ rh_transmit(const uint32_t *addresses, const uint32_t *values, unsigned n, const
 		printf("rpmh: %s: %s\n", what, problem);
 	}
 	return problem == NULL ? 0 : strcmp(problem, RPMH_SAYS_BUSY) == 0 ? EBUSY : strcmp(problem, RPMH_SAYS_NO_ANSWER) == 0 ? ETIMEDOUT : EINVAL;
+}
+
+/*
+ * rh_send() for the regulator and clock votes: on davinci under hakios_rpmh_lock(), since the TCS0 rh_send() may pick is the
+ * one the drivers above (and rh_transmit) write under that lock; rh_lock alone does not keep them out. Elsewhere as before.
+ */
+static int
+rh_send_shared(const uint32_t *addresses, const uint32_t *values, unsigned n, const char *what)
+{
+	int error;
+
+	if (!rh_davinci()) {
+		return rh_send(addresses, values, n, what);
+	}
+	hakios_rpmh_lock();
+	error = rh_send(addresses, values, n, what);
+	hakios_rpmh_unlock();
+	return error;
 }
 
 int
@@ -405,7 +434,7 @@ hakios_rpmh_vreg_enable(const char *res, unsigned mv)
 		/* HPM (raw 7) is supported by this PMIC5 LDO; enable comes last. */
 		const uint32_t addresses[3] = {address, address + 8, address + 4};
 		const uint32_t values[3] = {mv, 7, 1};
-		error = rh_send(addresses, values, 3, "L11C");
+		error = rh_send_shared(addresses, values, 3, "L11C");
 	}
 out:
 	if (error) {
@@ -442,7 +471,7 @@ hakios_rpmh_vreg_set(const char *res, unsigned mv)
 		const uint32_t addresses[3] = {address, address + 8, address + 4};
 		const uint32_t values[3] = {mv, 7, 1};
 
-		error = rh_send(addresses, values, 3, res);
+		error = rh_send_shared(addresses, values, 3, res);
 	}
 out:
 	printf("rpmh: %s %u mV: %s (errno %d)\n", res, mv, error ? "FAILED" : "on", error);
@@ -474,7 +503,7 @@ hakios_rpmh_vreg_off(const char *res)
 		const uint32_t addresses[1] = {address + 4};
 		const uint32_t values[1] = {0};
 
-		error = rh_send(addresses, values, 1, res);
+		error = rh_send_shared(addresses, values, 1, res);
 	}
 out:
 	printf("rpmh: %s off: %s (errno %d)\n", res, error ? "FAILED" : "done", error);
@@ -506,7 +535,7 @@ hakios_rpmh_rfclk_enable(const char *res)
 		const uint32_t addresses[1] = {address + 4};
 		const uint32_t values[1] = {1};
 
-		error = rh_send(addresses, values, 1, res);
+		error = rh_send_shared(addresses, values, 1, res);
 	}
 out:
 	printf("rpmh: clock %s: %s (errno %d)\n", res, error ? "FAILED" : "on", error);
@@ -527,6 +556,15 @@ hakios_rpmh_arc_votes(const char *const *res, const uint32_t *level, unsigned n)
 
 	if (n == 0 || n > 3) {
 		return EINVAL;
+	}
+	/*
+	 * Not on davinci: there these votes never reached RPMh (TCS0 left with adsp.c's wait mask: "mpss: rail votes 16" in every
+	 * run to 2026-12-15), and the levels go out raw (384) where rpmhpd sends the level's place in cmd-db's list (adsp.c's
+	 * rail_position()). Now that rh_transmit() leaves TCS0 clean they would go through; an ARC vote is not for a side effect.
+	 */
+	if (rh_davinci()) {
+		printf("rpmh: rail votes (%s %u, ...): not sent on davinci\n", res[0], level[0]);
+		return ENOTSUP;
 	}
 	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
 		return EBUSY;
@@ -756,7 +794,7 @@ rail_release(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	}
 	if (!error) {
 		values[0] = values[1] = values[2] = BCM_VOTE(0, 0);
-		error = rh_send(addresses, values, 3, "crypto path released");
+		error = rh_transmit(addresses, values, 3, "crypto path released");
 	}
 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
 	printf("rpmh: rail_release: the crypto engine's path given back: %d\n", error);
@@ -794,7 +832,7 @@ bcm_zero(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 				error = rh_lookup(name, RH_BCM, &address);
 			}
 			if (!error) {
-				error = rh_send(&address, &value, 1, "bcm_zero");
+				error = rh_transmit(&address, &value, 1, "bcm_zero");
 			}
 			__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
 			printf("rpmh: bcm_zero: %s (%#x) to nothing: %d\n", name, address, error);
