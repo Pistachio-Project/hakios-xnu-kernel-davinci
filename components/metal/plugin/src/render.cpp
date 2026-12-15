@@ -3821,14 +3821,14 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
     // never saw the read, and every such frame drew over nothing.
     uint64_t originKind = 0;
     uint32_t originOrdinal = 0, originDead = 0;
-    if (!joins && open_ != nullptr && open_->gmem) {
+    if (!joins && open_ != nullptr) {
         uint32_t continued = 0;
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const render::Attachment was = render::attachmentOf(open_->pass, i), now = render::attachmentOf(pass, i);
             if (now.texture == nullptr || now.texture != was.texture || now.level != was.level || now.slice != was.slice || now.load != LoadAction::kLoad) continue;
             continued |= 1u << i;
             const bool unkept = now.texture->memoryless() ? !(gmemOff_ & kGmemMemorylessReal) : was.store == StoreAction::kDontCare;
-            if (unkept && !open_->goesOn) {
+            if (unkept && open_->gmem && !open_->goesOn) {   // (a sysmem pass's pixels are in memory already)
                 open_->goesOn = true;
                 counts_.continuedStores++;
             }
