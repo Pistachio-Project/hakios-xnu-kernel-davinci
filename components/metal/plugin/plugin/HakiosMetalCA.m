@@ -6910,8 +6910,9 @@ hm_memoryless_load_dropped(void)
 }
 /* boot-arg metal_memoryless=1: a MTLStorageModeMemoryless colour texture is made with no memory at all (hakios_metal_texture_new_memoryless). A
  * GMEM pass keeps it in its tiles and loads and stores nothing of it; a pass that must draw it in sysmem (tiled rendering off, fewer draws
- * than metal_gmem_draws, a draw the tiles cannot replay) binds it a pooled scratch buffer from the texture cache on first need. Off by default:
- * the texture is then real shared memory as before (the kept pool below). A texture the core refuses as memoryless (layered, 3D, mipped, multisample,
+ * than metal_gmem_draws, a draw the tiles cannot replay) binds it a pooled scratch buffer from the texture cache on first need. On by default
+ * since 2026-12-15 (runs 163936, 171721, 191903: GPU time 22-25 s against 24-30, fps alike); metal_memoryless=0: real shared memory as before
+ * (the kept pool below). A texture the core refuses as memoryless (layered, 3D, mipped, multisample,
  * depth, compressed, written by a kernel) takes that old path too. The fps report's "memoryless" line says how many were made, how many
  * passes kept one in tiles alone, the bytes of tile loads and stores and of memory that saved, and the scratches made for fallbacks. */
 static BOOL
@@ -6919,7 +6920,7 @@ hm_memoryless_real(void)
 {
 	static int on = -1;
 
-	if (on < 0) on = hm_boot_arg_set("metal_memoryless=1");
+	if (on < 0) on = !hm_boot_arg_set("metal_memoryless=0");
 	return on;
 }
 static unsigned hm_memoryless_made_real, hm_memoryless_reported;

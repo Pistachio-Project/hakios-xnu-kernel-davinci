@@ -53,7 +53,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `adreno_keep` | With boot-arg adreno_keep=1 and all 21 steps done, nothing is undone: the 3D core stays powered and taking commands, and the service HakiosGPU (iokit/Kernel/arm/HakiosGPU.cpp) hands it to programs through the interface of Linux's msm driver, which Mesa's freedreno speaks. |
 | `adreno_only` | adreno_only=K step K alone |
 | `adreno_pause` | adreno_pause=MS how long the newest step waits after announcing a group of accesses, so that the line reaches the persistent / USB log before a possible reset (default 1500) |
-| `adreno_protect` | adreno_protect=1 (default 0, off: no behaviour change): the command processor's register protection. |
+| `adreno_protect` | adreno_protect=1 (default 1 since 2026-12-15, run 174546: no fault, fps alike; 0: off): the command processor's register protection. |
 | `adreno_skip` | ran there: adreno=21 adreno_keep=1 adreno_pause=0 adreno_zap_fresh=1 adreno_skip=4096 adreno_delay=0. |
 | `adreno_speed` | The default (adreno_speed=5 for 565): the fastest that speed bin 0x80 (this Mi 9T) reaches, 610 MHz at the rail's TURBO level 320 (RPMh's gfx.lvl, mx.lvl have it: logs/145651-run.log). |
 | `adreno_trust` | adreno_trust=1: with no zap shader, leave secure mode by writing RBBM_SECVID_TRUST_CNTL (linux a6xx_gpu.c hw_init does that when a device has no zap shader). |
@@ -1025,7 +1025,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `heic_sw` | Only with boot-arg heic_sw=1 (heic_sw=2 also lists the HEVC encoders VideoToolbox then has, "hakios: heic: ..."). Default 0 (off) for the first phone A/B. Status: opt-in, untested on the device (2026-12-15); expect no "-12782" / "session write failed" from chronod and icons found on the second boot. |
+| `heic_sw` | heic_sw=N of kern.bootargs: N, or 1 when it is not there (default since 2026-12-15: runs 160316/161242, chronod's 177 failed HEIC writes a boot gone; heic_sw=0 turns it off) Default 0 (off) for the first phone A/B. Status: opt-in, untested on the device (2026-12-15); expect no "-12782" / "session write failed" from chronod and icons found on the second boot. |
 
 ### `components/tweaks/inject_tweaks.c`
 
