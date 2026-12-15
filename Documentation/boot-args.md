@@ -780,7 +780,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `touch_lat` | touch_lat=1: a line for every touch sample, "tl: i TYPE posted US read US sent US" -- when the kernel stamped it, when this thread had it, when the event system had the event -- in microseconds of mach_absolute_time, the kernel's own time (tools/latency.py). |
 | `touch_rt` | touch_rt=0: not. |
 | `waitstack` | waitstack=1: where the window server's busy threads stand, running or waiting. Also waitstack=sb (SpringBoard's main thread through each run-loop turn longer than WS_TURN_MS), waitstack=sbfull (also every sample's whole stack) and waitstack=metal (a profile of where the window server's threads spend time inside the Metal plug-in: innermost HakiosMetal frame, its caller, the pc when outside it; a few hundred keys instead of waitstack=1's running stacks, whose table overflowed at 512). Samples every 2 ms, stacks said every 5 s. Default off. Status: debugging tool, a sampling cost while on, so not for fps A/B runs. |
-| `waitstack_ms` | the default of boot-arg waitstack_ms=N |
+| `waitstack_ms` | the default of boot-arg waitstack_ms=N (10..10000; the turn length in ms that is sampled) |
 
 ### `userland/userland/src/inject26.c`
 

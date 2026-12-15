@@ -1980,7 +1980,7 @@ static mach_port_t ws_main;            /* the process's main thread: its outer f
  * had, the path the samples share (every address in half of them or more, from the outermost in: DEPTH:ADDRESS:COUNT)
  * and the addresses most often below it and the innermost frames -- where the time goes, as a call tree's hot path.
  */
-#define WS_TURN_MS 30                           /* the default of boot-arg waitstack_ms=N */
+#define WS_TURN_MS 30                           /* the default of boot-arg waitstack_ms=N (10..10000; the turn length in ms that is sampled) */
 static unsigned ws_turn_ms = WS_TURN_MS;
 #define WS_TURN_SLOTS 2048
 static bool ws_turn_on;                         /* waitstack=sb */
@@ -3560,10 +3560,13 @@ hakios_init(void)
 			ws_main_lo = ws_main_hi - pthread_get_stacksize_np(me);
 			ws_turn_on = true;
 			{
+				/* (10..10000: below 10 nearly every turn would be said, with sbfull every sample's stack -- a flood) */
 				const char *ms = strstr(arguments, "waitstack_ms=");
+				const unsigned long value = ms != NULL && (ms == arguments || ms[-1] == ' ') ?
+				    strtoul(ms + strlen("waitstack_ms="), NULL, 10) : 0;
 
-				if (ms != NULL && (ms == arguments || ms[-1] == ' ') && strtoul(ms + strlen("waitstack_ms="), NULL, 10) != 0) {
-					ws_turn_ms = (unsigned)strtoul(ms + strlen("waitstack_ms="), NULL, 10);
+				if (value >= 10 && value <= 10000) {
+					ws_turn_ms = (unsigned)value;
 				}
 			}
 			ws_full_on = strstr(arguments, "waitstack=sbfull") != NULL || strstr(arguments, "waitstack=appfull") != NULL;
