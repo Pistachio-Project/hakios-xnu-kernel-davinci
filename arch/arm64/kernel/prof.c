@@ -314,6 +314,8 @@ prof_all_thread(__unused void *arg, __unused wait_result_t wr)
  * waitprof_ms (default 30) ms or more are logged when they end ("waitprof: LONG ..."), with the uptime they ended
  * at to be matched with the plug-in's HITCH lines; so are runnable episodes ("RUNNABLE": a thread kept off the CPUs).
  * Every waitprof_secs (default 5) the 8 waits that held threads longest in all, and the threads' time shares.
+ * A wait that has not ended after waitprof_open s (default 10; 0: off) is written once as an open "wpw ... O" line (the
+ * others are written when they end, so a hang -- every wait still open as the run is stopped -- was in no line at all).
  */
 #define WP_MAXT         4       /* (was 2: a third name, chronod on 2026-12-10, was dropped without a word) */
 #define WP_THREADS      192
@@ -349,6 +351,7 @@ struct wp_thr {
 	char name[24];
 	uint32_t cs;            /* (c_switch of the episode) */
 	uint8_t kind;           /* 0 none, 1 blocked, 2 runnable */
+	uint8_t open_said;      /* (a blocked episode that has lasted waitprof_open s has been written as an "O" line) */
 	int agg;
 	uint64_t began, last;   /* (ns) */
 	uint64_t ev;
@@ -372,6 +375,8 @@ static struct wp_target {
 } wp_t[WP_MAXT];
 static unsigned wp_n;
 static uint32_t wp_long_ms = 30, wp_secs = 5;
+/* waitprof_open (default 10 s; 0: off): a wait still going on after this long is written once, as an "O" line, without waiting for its end */
+static uint32_t wp_open_s = 10;
 /* the short lines of the profiler's own buffer ("wpw", "wps", "wpc"): from uptime waitprof_after s (with ui_bench: 85, its window) */
 static uint32_t wp_after_s;
 
@@ -665,6 +670,62 @@ wp_describe(char *out, size_t n, const struct wp_wait *w)
 	}
 }
 
+/*
+ * One "wpw" line of the profiler's own buffer: kindc B (a wait that ended), R (a stay on a run queue that ended) or O (a wait
+ * that has not ended: the thread is still in it as this line is written, ms is how long it has lasted so far).
+ */
+static void
+wp_wpw_line(struct wp_target *tg, struct wp_thr *th, uint64_t ms, char kindc)
+{
+	if (th->last / NSEC_PER_SEC >= wp_after_s && !(th->kind == 1 && th->w.trap == 368)) {
+		const struct wp_wait *w = &th->w;
+		char l[640], peer[20] = "-";
+		size_t at = 0;
+
+		at += (size_t)snprintf(l + at, sizeof(l) - at, "wpw %llu.%03llu %llu '%.20s' %llu %c %.16s p%d", th->last / NSEC_PER_SEC,
+		    th->last % NSEC_PER_SEC / NSEC_PER_MSEC, th->tid, th->name, ms, kindc, tg->name, th->pri);
+		if (th->kind == 1) {
+			at += (size_t)snprintf(l + at, sizeof(l) - at, " e%x t%lld", w->ec, (long long)w->trap);
+		} else {
+			/* state, bucket, the run queue's / the bound / the last processor, the processors idle for
+			 * the whole stay and at some time in it, the recommended ones, the user pc and x16 */
+			at += (size_t)snprintf(l + at, sizeof(l) - at, " s%x b%u rq%d bd%d lp%d ia%x io%x rec%x pc%llx x%lld", th->r_state,
+			    th->r_bucket, th->r_rq, th->r_bound, th->r_last, th->r_idle_all, th->r_idle_any, th->r_rec, th->r_upc,
+			    (long long)th->r_trap);
+		}
+		if (th->kind == 1) {
+			if (w->has_msg) {
+				at += (size_t)snprintf(l + at, sizeof(l) - at, " m%u w%x", w->msgid, w->word);
+			}
+			at += (size_t)snprintf(l + at, sizeof(l) - at, " h%u ev%llx", w->hint, w->event);
+			if (w->timeout_ms != ~0ull) {
+				at += (size_t)snprintf(l + at, sizeof(l) - at, " to%llu", w->timeout_ms);
+			}
+			if (w->trap == (uint64_t)-47) {
+				at += (size_t)snprintf(l + at, sizeof(l) - at, " r%x ut%u", w->rcv, w->utmo);
+			}
+			at += (size_t)snprintf(l + at, sizeof(l) - at, " u:%llx,%llx", w->upc, w->ulr);
+			for (unsigned i = 0; i < w->nubt && at < sizeof(l) - 20; i++) {
+				at += (size_t)snprintf(l + at, sizeof(l) - at, ",%llx", w->ubt[i]);
+			}
+			if (w->cont != 0) {
+				at += (size_t)snprintf(l + at, sizeof(l) - at, " c%llx", w->cont);
+			}
+			for (unsigned i = 0; i < w->nbt && at < sizeof(l) - 20; i++) {
+				at += (size_t)snprintf(l + at, sizeof(l) - at, "%s%llx", i == 0 ? " k:" : ",", w->bt[i]);
+			}
+			if (w->dst_how != 0 && at < sizeof(l) - 90) {
+				if (w->dst_pid > 0) {
+					proc_name(w->dst_pid, peer, sizeof(peer));
+				}
+				at += (size_t)snprintf(l + at, sizeof(l) - at, " d%d %s %c%u%s %s", w->dst_pid, peer, w->dst_how,
+				    w->dst_hops, w->dst_throttled ? "T" : "", w->dst_svc[0] ? w->dst_svc : "-");
+			}
+		}
+		loader_wp_line(l);
+	}
+}
+
 static void
 wp_end_episode(struct wp_target *tg, struct wp_thr *th)
 {
@@ -690,53 +751,7 @@ wp_end_episode(struct wp_target *tg, struct wp_thr *th)
 		 * and every long stay on a run queue ("wpw end tid 'name' ms B|R process pPRIORITY ..."), but a parked workqueue thread's
 		 * (workq_kernreturn: it waits for work). All numbers hexadecimal but the times, the pid and the ids.
 		 */
-		if (th->last / NSEC_PER_SEC >= wp_after_s && !(th->kind == 1 && th->w.trap == 368)) {
-			const struct wp_wait *w = &th->w;
-			char l[640], peer[20] = "-";
-			size_t at = 0;
-
-			at += (size_t)snprintf(l + at, sizeof(l) - at, "wpw %llu.%03llu %llu '%.20s' %llu %c %.16s p%d", th->last / NSEC_PER_SEC,
-			    th->last % NSEC_PER_SEC / NSEC_PER_MSEC, th->tid, th->name, ms, th->kind == 1 ? 'B' : 'R', tg->name, th->pri);
-			if (th->kind == 1) {
-				at += (size_t)snprintf(l + at, sizeof(l) - at, " e%x t%lld", w->ec, (long long)w->trap);
-			} else {
-				/* state, bucket, the run queue's / the bound / the last processor, the processors idle for
-				 * the whole stay and at some time in it, the recommended ones, the user pc and x16 */
-				at += (size_t)snprintf(l + at, sizeof(l) - at, " s%x b%u rq%d bd%d lp%d ia%x io%x rec%x pc%llx x%lld", th->r_state,
-				    th->r_bucket, th->r_rq, th->r_bound, th->r_last, th->r_idle_all, th->r_idle_any, th->r_rec, th->r_upc,
-				    (long long)th->r_trap);
-			}
-			if (th->kind == 1) {
-				if (w->has_msg) {
-					at += (size_t)snprintf(l + at, sizeof(l) - at, " m%u w%x", w->msgid, w->word);
-				}
-				at += (size_t)snprintf(l + at, sizeof(l) - at, " h%u ev%llx", w->hint, w->event);
-				if (w->timeout_ms != ~0ull) {
-					at += (size_t)snprintf(l + at, sizeof(l) - at, " to%llu", w->timeout_ms);
-				}
-				if (w->trap == (uint64_t)-47) {
-					at += (size_t)snprintf(l + at, sizeof(l) - at, " r%x ut%u", w->rcv, w->utmo);
-				}
-				at += (size_t)snprintf(l + at, sizeof(l) - at, " u:%llx,%llx", w->upc, w->ulr);
-				for (unsigned i = 0; i < w->nubt && at < sizeof(l) - 20; i++) {
-					at += (size_t)snprintf(l + at, sizeof(l) - at, ",%llx", w->ubt[i]);
-				}
-				if (w->cont != 0) {
-					at += (size_t)snprintf(l + at, sizeof(l) - at, " c%llx", w->cont);
-				}
-				for (unsigned i = 0; i < w->nbt && at < sizeof(l) - 20; i++) {
-					at += (size_t)snprintf(l + at, sizeof(l) - at, "%s%llx", i == 0 ? " k:" : ",", w->bt[i]);
-				}
-				if (w->dst_how != 0 && at < sizeof(l) - 90) {
-					if (w->dst_pid > 0) {
-						proc_name(w->dst_pid, peer, sizeof(peer));
-					}
-					at += (size_t)snprintf(l + at, sizeof(l) - at, " d%d %s %c%u%s %s", w->dst_pid, peer, w->dst_how,
-					    w->dst_hops, w->dst_throttled ? "T" : "", w->dst_svc[0] ? w->dst_svc : "-");
-				}
-			}
-			loader_wp_line(l);
-		}
+		wp_wpw_line(tg, th, ms, th->kind == 1 ? 'B' : 'R');
 	}
 	th->kind = 0;
 }
@@ -893,6 +908,7 @@ wp_sample(struct wp_target *tg, uint64_t now_ns, uint64_t dt_ms)
 				continue;       /* (it woke meanwhile: the reading is not of this wait) */
 			}
 			th->kind = 1;
+			th->open_said = 0;
 			th->pri = pri;
 			th->cs = cs;
 			th->ev = ev;
@@ -908,6 +924,11 @@ wp_sample(struct wp_target *tg, uint64_t now_ns, uint64_t dt_ms)
 			}
 		}
 		th->last = now_ns;
+		if (th->kind == 1 && !th->open_said && wp_open_s != 0 && now_ns - th->began >= (uint64_t)wp_open_s * NSEC_PER_SEC) {
+			/* a wait that has not ended in waitprof_open s: it may never (a hang is such a wait, and one still open when the run ends is in no "wpw" line otherwise) */
+			th->open_said = 1;
+			wp_wpw_line(tg, th, (now_ns - th->began) / NSEC_PER_MSEC, 'O');
+		}
 		if (th->agg >= 0) {
 			tg->agg[th->agg].ms += (uint32_t)dt_ms;
 			tg->agg[th->agg].smp++;
@@ -1064,6 +1085,7 @@ waitprof_start(void)
 	}
 	PE_parse_boot_argn("waitprof_after", &wp_after_s, sizeof(wp_after_s));
 	PE_parse_boot_argn("waitprof_secs", &wp_secs, sizeof(wp_secs));
+	PE_parse_boot_argn("waitprof_open", &wp_open_s, sizeof(wp_open_s));
 	wp_secs = MAX(wp_secs, 1);
 	for (p = arg; *p != 0 && wp_n < WP_MAXT; p = q) {
 		struct wp_target *tg = &wp_t[wp_n];
