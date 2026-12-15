@@ -18,6 +18,9 @@
  *   6  DECODE  venus-test.h264 (the image's fw/: a 320x240 clip of ffmpeg's testsrc, 10 frames) decoded in split mode
  *              (UBWC reference frames on OUTPUT, linear NV12 on OUTPUT2), buffers in 40 MiB of low memory at IOVA
  *              0x40400000; each frame's luma CRC32 said, to compare with ffmpeg's decode of the same clip.
+ *   7  SERVICE the HakiosVideo IOKit service (drivers/iokit/BoardVideo.cpp) for VideoToolbox's decoder of ours
+ *              (components/video/video_decoder.c; boot-arg hakios_vdec=1 as well, it is off without): the core stays
+ *              running, one H.264 session at a time, decoded into VideoToolbox's own surfaces (hakios_vzc=0: copied).
  *
  * The register facts and the order are Yofuness/ios-sunfish's (MIT; phone/wifi/venus_core.c, docs/features/video.md:
  * the iOS 16.5 port of this phone, which decoded H.264 and HEVC with it), there from downstream msm-4.14's
@@ -1283,7 +1286,7 @@ balloc(uint32_t size)
 	size = (uint32_t)round_page(size);
 	if (size == 0 || nmems == MEMS || (uint64_t)iova + size > (dc.zc ? LENT_IOVA : BUF_IOVA_END)) {
 		say("venus: no room for a buffer of %u bytes (%d buffers, %u MiB used)\n", size, nmems,
-		    (iova_next - BUF_IOVA) >> 20);
+		    (unsigned)((iova_next - BUF_IOVA) >> 20));
 		return 0;
 	}
 	if (kmem_alloc(kernel_map, &va, size, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
@@ -2010,7 +2013,7 @@ hakios_venus_open(uint32_t width, uint32_t height, int zc)
 		return EIO;
 	}
 	say("venus: a %ux%u session for VideoToolbox%s, %u KiB of buffers\n", width, height, dc.zc ? " (zero copy)" : "",
-	    (iova_next - BUF_IOVA) >> 10);
+	    (unsigned)((iova_next - BUF_IOVA) >> 10));
 	memset(&st, 0, sizeof(st));
 	return 0;
 }

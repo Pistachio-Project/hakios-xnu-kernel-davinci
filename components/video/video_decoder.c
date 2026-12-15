@@ -25,7 +25,7 @@
  * pool (the IOSurface named to the kernel, which copies the frame into its planes), each emitted to the VideoToolbox
  * frame its tag says before that sample's decode returns. Finishing the delayed frames ends the stream (end of stream,
  * all frames taken), and the next sample starts the session again.
- * boot-arg hakios_vdec=0: never used. Says once per process when it decodes, and why it declines when it does.
+ * boot-arg hakios_vdec=1 (off by default; with venus=7): used. Without it the decoder always declines. Says once per process when it decodes, and why it declines when it does.
   */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -634,7 +634,7 @@ create_instance(FourCharCode codec, CFAllocatorRef allocator, VTVideoDecoderRef 
 		snprintf(line, sizeof(line), "hakios-video: %s (%d) asked for a '%c%c%c%c' decoder; %s\n", getprogname(), getpid(),
 		    codec >> 24, (codec >> 16) & 0xff, (codec >> 8) & 0xff, codec & 0xff,
 		    service != MACH_PORT_NULL ? "the hardware's" : enabled ? "no HakiosVideo service (venus=7): declined" :
-		    "hakios_vdec=0: declined");
+		    "hakios_vdec=1 not given: declined");
 		say(line);
 	}
 	if (service == MACH_PORT_NULL) {
@@ -653,7 +653,7 @@ ExampleIPBDecoderRegister(void)
 	size_t size = sizeof(args) - 1;
 	OSStatus status;
 
-	enabled = !(sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "hakios_vdec=0") != NULL);
+	enabled = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "hakios_vdec=1") != NULL;   /* off by default */
 	zero_copy = strstr(args, "hakios_vzc=0") == NULL;      /* (the kernel copying each frame: to compare) */
 	base_class.version = 1;
 	base_class.storage = sizeof(struct decoder);
