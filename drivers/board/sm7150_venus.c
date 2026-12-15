@@ -1,14 +1,15 @@
 /*
  * The SM7150's video engine ("Venus", VPU5/IRIS1, HFI generation 1): Qualcomm's hardware H.264/HEVC decoder of the
- * Pixel 4a. Brought up in steps, as the audio DSP was (sm7150_adsp.c); boot-arg venus=N runs steps 1 to N once, about
- * venus_delay seconds after the kernel starts (default 60: after the modem and the audio DSP), and says what each did.
+ * Pixel 4a and, on the same SoC, of the Mi 9T (davinci: carveout 0x93400000, iris clock 192 MHz). Brought up in steps,
+ * as the audio DSP was (adsp.c); boot-arg venus=N runs steps 1 to N once, about venus_delay seconds after the kernel
+ * starts (default 60: after the modem and the audio DSP), and says what each did. Off unless venus is given.
  *
  *   1  PROBE   read only: the GCC video clocks, the SMMU's stream matches for the video SIDs (0x1080 mask 0x60), the
  *              MM2/MM3 BCMs in cmd-db; the video clock controller only when its AHB clock is on.
- *   2  POWER   MM2 + MM3 bandwidth, gcc_video_ahb (HW_CTL cleared) and gcc_video_axi, video PLL0 at 480 MHz (L 0x19, or
- *              0x14 where the efuse disables multipipe), the iris clock 240 MHz, GDSCs mvsc and mvs0, the branch clocks;
+ *   2  POWER   MM2 + MM3 bandwidth, gcc_video_ahb (HW_CTL cleared) and gcc_video_axi, video PLL0 at 384 MHz (L 0x14; the
+ *              Pixel's L 0x19 is not used on davinci), the iris clock 192 MHz, GDSCs mvsc and mvs0, the branch clocks;
  *              the wrapper's HW version read; then everything off again in the opposite order.
- *   3  FIRMWARE venus.mdt and venus.bNN (the image's fw/) into the carveout at 0x94800000, authenticated and started by
+ *   3  FIRMWARE venus.mdt and venus.bNN (the image's fw/) into the carveout at 0x93400000, authenticated and started by
  *              TrustZone (PAS 9), the video memory protection set; the core's status read; then PAS shutdown.
  *   4  HFI     the queue block (3 MiB of the loader's low memory) shown to the core at IOVA 0x40000000 through an SMMU
  *              bank of its own (SIDs 0x1080 mask 0x60), the queue table, CTRL_INIT; SYS_INIT and the firmware's
@@ -50,6 +51,7 @@ struct hakios_smmu_space;                                               /* sm715
 extern struct hakios_smmu_space *hakios_sm7150_smmu_space(const uint32_t *sids, const uint32_t *masks, unsigned n, uint64_t iova,
     uint64_t size);
 extern bool hakios_sm7150_smmu_space_map(struct hakios_smmu_space *sp, uint64_t iova, uint64_t pa, uint64_t bytes);
+extern int hakios_sm7150_smmu_space_bank(const struct hakios_smmu_space *sp);
 extern void hakios_sm7150_smmu_space_fault(const struct hakios_smmu_space *sp, uint32_t *fsr, uint64_t *far, uint32_t *gfsr,
     uint32_t *gfsynr1);
 
@@ -143,10 +145,12 @@ extern void hakios_sm7150_smmu_space_fault(const struct hakios_smmu_space *sp, u
 #define HFI_MSG_SYS_PROPERTY_INFO 0x2000au
 #define HFI_MSG_EVENT_NOTIFY    0x21001u
 #define HFI_PROPERTY_SYS_IMAGE_VERSION 0x6u
+#define HFI_PROPERTY_PARAM_CODEC_SUPPORTED 0x1009u              /* { dec_codecs, enc_codecs } (mainline hfi_helper.h:444,1034) */
+#define HFI_PROPERTY_PARAM_MAX_SESSIONS_SUPPORTED 0x1010u      /* { max_sessions } */
 
 /* the firmware: TrustZone's PAS 9, into the carveout the tree reserves (pil_video_region) */
 #define PAS_VENUS               9
-#define FW_MEMORY               0x94800000ull
+#define FW_MEMORY               0x93400000ull   /* xiaomi-sdmmagpie.dts pil_video_region (no-map), inside the loader's reserved block */
 #define FW_SIZE                 0x00500000ull
 #define MDT_RELOC               (1u << 27)
 #define MDT_TYPE_HASH           (2u << 24)
@@ -558,7 +562,11 @@ power_off(void)
 static bool
 power_on(void)
 {
-	uint32_t l = (rd(efuse) & EFUSE_NO_MPIPE) ? 0x14 : 0x19;
+	/*
+	 * davinci (Mi 9T): Android bound only vidc1, allowed 200 MHz (android-dmesg.txt:591-593), so the iris clock is
+	 * PLL0/2 = 192 MHz (L 0x14) whatever the efuse says (step 1 prints it); the faster L 0x19 (240 MHz) is not used.
+	 */
+	uint32_t l = 0x14;
 	bool axi;
 
 	if (hakios_rpmh_bcm_votes(bcms, 2, BCM_ON_VOTE) != 0) {
@@ -772,6 +780,7 @@ fw_start(void)
 /* ---- step 4: the HFI queues and SYS_INIT ---- */
 
 static struct hakios_smmu_space *space;
+static void say_codecs(void);
 static volatile uint32_t *qb;           /* the queue block, write-combined */
 static uint64_t qb_pa;
 static uint32_t pkt[1024];
@@ -940,6 +949,10 @@ hfi_start(void)
 	if (space == NULL) {
 		space = hakios_sm7150_smmu_space(sids, masks, 1, IOVA_BASE, IOVA_SIZE);
 	}
+	if (space != NULL) {
+		say("venus: SMMU context bank %d chosen for SIDs %#x/%#x, IOVA %#llx+%#llx\n", hakios_sm7150_smmu_space_bank(space),
+		    VIDEO_SIDS, VIDEO_SID_MASK, (unsigned long long)IOVA_BASE, (unsigned long long)IOVA_SIZE);
+	}
 	if (qb == NULL) {
 		qb_pa = hakios_lowdma_take(QSHARED, &virt);
 		qb = (volatile uint32_t *)virt;
@@ -1009,6 +1022,7 @@ hfi_start(void)
 		if (pkt[2] != 0) {
 			return false;
 		}
+		say_codecs();
 		if (q_write(version) && q_wait(HFI_MSG_SYS_PROPERTY_INFO, 1000) && pkt[0] >= 16 + 128) {
 			char text[129];
 
@@ -1024,6 +1038,42 @@ hfi_start(void)
 		(void)q_wait(0, 50);
 	}
 	return true;
+}
+
+/*
+ * The codec masks of SYS_INIT_DONE (decides what the block can do on this SKU): the properties start at pkt[4], the first
+ * one normally HFI_PROPERTY_PARAM_CODEC_SUPPORTED (as mainline's hfi_parser.c walks them). Their sizes vary, so anything
+ * but a first-word match is a scan for the id and said so. Bits: H.264 0x2, VP8 0x1000, HEVC 0x2000, VP9 0x4000 (decode
+ * and encode masks separately; MPEG2 0x8, VC1 0x20...). Read only; the raw first words are printed as the ground truth.
+ */
+static void
+say_codecs(void)
+{
+	uint32_t n = MIN(pkt[0] / 4, (uint32_t)(sizeof(pkt) / sizeof(pkt[0])));
+	uint32_t at = 0, sessions = 0;
+	bool have_sessions = false;
+
+	say("venus: SYS_INIT_DONE words: %#x %#x %#x %#x %#x %#x %#x %#x (of %u)\n", pkt[4], pkt[5], pkt[6], pkt[7], pkt[8],
+	    pkt[9], pkt[10], pkt[11], n);
+	for (uint32_t i = 4; i + 2 < n; i++) {
+		if (pkt[i] == HFI_PROPERTY_PARAM_CODEC_SUPPORTED) {
+			at = i;
+			break;
+		}
+	}
+	if (at == 0) {
+		say("venus: codecs: property %#x not in the answer\n", HFI_PROPERTY_PARAM_CODEC_SUPPORTED);
+		return;
+	}
+	for (uint32_t i = at + 3; i + 1 < n; i++) {
+		if (pkt[i] == HFI_PROPERTY_PARAM_MAX_SESSIONS_SUPPORTED) {
+			sessions = pkt[i + 1];
+			have_sessions = true;
+			break;
+		}
+	}
+	say("venus: codecs: decode %#x, encode %#x, max sessions %u%s%s\n", pkt[at + 1], pkt[at + 2], sessions,
+	    have_sessions ? "" : " (property not found)", at == 4 ? "" : " (found by scan, not first: layout unverified)");
 }
 
 /* ---- the run ---- */
@@ -1080,7 +1130,7 @@ venus_go(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	uint32_t steps = 0;
 
 	if (!hakios_board_has(HAKIOS_HAS_WIFI_WCN3990)) {
-		return;         /* the Pixel 4a (the SM7150 board) only */
+		return;         /* the SM7150 boards with the modem Wi-Fi feature only: the Pixel 4a and davinci */
 	}
 	if (PE_parse_boot_argn("venus", &steps, sizeof(steps)) && steps != 0 &&
 	    kernel_thread_start(venus_thread, NULL, &thread) == KERN_SUCCESS) {

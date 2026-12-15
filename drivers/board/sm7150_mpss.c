@@ -3239,6 +3239,14 @@ hakios_sm7150_smmu_space_unmap(struct hakios_smmu_space *sp, uint64_t iova, uint
 	smmu_space_tlb(sp);
 }
 
+/* the context bank a space got (the choice is printed by the caller: it must not collide with GPU/ADSP/Wi-Fi/camera) */
+int hakios_sm7150_smmu_space_bank(const struct hakios_smmu_space *sp);
+int
+hakios_sm7150_smmu_space_bank(const struct hakios_smmu_space *sp)
+{
+	return sp != NULL ? sp->bank : -1;
+}
+
 /* the space's fault status and address; the global fault status and syndrome */
 void hakios_sm7150_smmu_space_fault(const struct hakios_smmu_space *sp, uint32_t *fsr, uint64_t *far, uint32_t *gfsr,
     uint32_t *gfsynr1);

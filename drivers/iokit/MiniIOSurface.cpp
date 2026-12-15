@@ -3330,3 +3330,54 @@ IOSurfaceRootUserClient::trapRelease(void * p1, void * p2, void * p3, void * p4,
 	IOLockUnlock(gSurfaceLock);
 	return ref ? kIOReturnSuccess : kIOReturnNotFound;
 }
+
+/*
+ * The loader's memory below 4 GB (boot-args lowdma=ADDRESS lowdma_mb=N, arch/arm64/boot/src/window.c), kept for the kernel
+ * while UEFI lives and outside the kernel's own window. On davinci the RMTFS buffer sits at lowdma + 4 MiB (sm7150_mpss.c);
+ * takes come from the top and never go below lowdma + 10 MiB. Handed out from its top down, mapped write-combined, never
+ * given back; nothing else in the kernel takes from it. 0 when there is no such memory, or not that much of it left.
+ */
+extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+
+extern "C" uint64_t
+hakios_lowdma_take(size_t bytes, uint8_t ** virt)
+{
+	/*
+	 * Taken from by drivers on threads of their own (the video SMMU tables, Venus's queues): the top moves by
+	 * compare-and-swap, so that two at once never get the same memory.
+	 * Every take is said once (a handful a boot), for who has which.
+	 */
+	static volatile uint64_t base, top;
+	static volatile UInt32 ready;
+	uint64_t old, at;
+
+	if (OSCompareAndSwap(0, 1, &ready)) {
+		uint64_t from = 0;
+		uint32_t mb = 0;
+
+		if (PE_parse_boot_argn("lowdma", &from, sizeof(from)) && PE_parse_boot_argn("lowdma_mb", &mb, sizeof(mb)) &&
+		    from != 0 && mb != 0 && from + ((uint64_t) mb << 20) <= 0x100000000ULL) {
+			/* the first 10 MiB are not ours: 4 MiB the board keeps and the RMTFS buffer (6 MiB) at lowdma + 4 MiB */
+			base = from + 0xa00000ULL;
+			top = from + ((uint64_t) mb << 20);
+			if (top < base) {
+				top = 0;
+			}
+		}
+		OSCompareAndSwap(1, 2, &ready);
+	}
+	while (ready != 2) {
+		/* (the first caller is reading the boot-args) */
+	}
+	do {
+		old = top;
+		if (old == 0 || bytes > old - base || ((old - bytes) & ~(uint64_t) PAGE_MASK) < base) {
+			IOLog("lowdma: %zu bytes asked for, %llu KB left: none\n", bytes, old != 0 ? (old - base) >> 10 : 0);
+			return 0;
+		}
+		at = (old - bytes) & ~(uint64_t) PAGE_MASK;
+	} while (!OSCompareAndSwap64(old, at, (volatile UInt64 *) &top));
+	*virt = (uint8_t *) ml_io_map_wcomb((vm_offset_t) at, (vm_size_t) bytes);
+	IOLog("lowdma: %zu KB at %#llx (%llu KB left)%s\n", bytes >> 10, at, (at - base) >> 10, *virt == NULL ? ": NOT MAPPED" : "");
+	return *virt != NULL ? at : 0;
+}
