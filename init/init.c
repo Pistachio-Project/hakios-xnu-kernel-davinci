@@ -2435,6 +2435,55 @@ static const char launchd_disabled_plist[] =
 	"</dict>\n"
 	"</plist>\n";
 
+/*
+ * icons_cache_fix=0 (default 1) leaves the icon cache directory as the last boot made it. iconservicesagent starts by
+ * looking at its cache directory (/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/
+ * Library/Caches/com.apple.IconsCache): it empties the cache and draws every icon again unless __cache_info__ is there
+ * and holds this build's ProductBuildVersion, the directory belongs to the user _iconservices (uid 276), and the
+ * directory has no access control list. The container manager here gives its containers an ACL, and a directory the
+ * agent makes inside inherits it; init takes the list off and gives the directory to uid 276 before launchd starts, on
+ * the kept volume. One line says what the directory was, whatever the arg (icons_cache_fix=0 only reads).
+ */
+#define ICONS_CACHE "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache"
+#define ICONS_UID   276
+#define FILESEC_NONE ((const void *)1)          /* KAUTH_FILESEC_NONE: chmod_extended takes the list off */
+
+static void
+icons_cache_fix(void)
+{
+	static unsigned char sec[4096];
+	struct stat st, info, index;
+	size_t size = sizeof(sec);
+	const char *arg = boot_arg("icons_cache_fix");
+	const int fix = !(arg != NULL && *arg == '0');
+	int has_info, has_index;
+
+	if (!var_kept) {
+		return;
+	}
+	if (lstat(ICONS_CACHE, &st) != 0) {
+		printf("init: icons_cache: %s: %s (the agent makes it)\n", ICONS_CACHE, strerror(errno));
+		return;
+	}
+	if (lstat_extended(ICONS_CACHE, &st, sec, &size) != 0) {
+		size = 0;
+	}
+	has_info = stat(ICONS_CACHE "/__cache_info__", &info) == 0;
+	has_index = stat(ICONS_CACHE "/store.index", &index) == 0;
+	printf("init: icons_cache: mode %o owner %u:%u acl %zu bytes, __cache_info__ %s (%lld bytes), store.index %s (%lld bytes)\n",
+	    (unsigned)st.st_mode, (unsigned)st.st_uid, (unsigned)st.st_gid, size, has_info ? "there" : "missing",
+	    has_info ? (long long)info.st_size : 0LL, has_index ? "there" : "missing", has_index ? (long long)index.st_size : 0LL);
+	if (!fix) {
+		return;
+	}
+	if (size != 0 && chmod_extended(ICONS_CACHE, KAUTH_UID_NONE, KAUTH_GID_NONE, -1, FILESEC_NONE) == 0) {
+		printf("init: icons_cache: access control list taken off\n");
+	}
+	if (st.st_uid != ICONS_UID && chown(ICONS_CACHE, ICONS_UID, (int)st.st_gid) == 0) {
+		printf("init: icons_cache: owner %u -> %d\n", (unsigned)st.st_uid, ICONS_UID);
+	}
+}
+
 /* (the key we add, and where: launchd's own file is XML, a dict of label -> true/false) */
 static const char launchd_off_entry[] = "\t<key>com.apple.locationd</key>\n\t<true/>\n";
 #define LAUNCHD_DISABLED_MAX 16384
@@ -3190,6 +3239,7 @@ main(int argc, char **argv, char **envp)
 	mount_writable();
 	enable_swap();
 	restore_var();
+	icons_cache_fix();
 	metal_cache_parent();
 	clock_floor();
 	clock_rtc();
