@@ -2274,6 +2274,29 @@ static std::string nirOf(const char* kernel) {
     return text;
 }
 
+// sincos's two results go the right way (tri_sincos_vs): the cosine through the pointer, the sine as the call's value. The
+// compile check in compiler_matches_the_stage_fixtures would pass with the two swapped; this one reads air2nir's NIR, so it
+// runs only where that tool is (make test MESA=1).
+TEST(sincos_stores_the_cosine_through_its_pointer_and_returns_the_sine) {
+    if (!hasCompiler()) return;
+    const std::string nir = nirOf("tri_sincos_vs");
+    if (nir.empty()) {
+        std::printf("       (no air2nir in this build: which sincos result is stored is not checked)\n");
+        return;
+    }
+    const auto defOf = [&](const char* op) -> std::string {   // "%N" of the line "%N = OP %..."
+        const size_t at = nir.find(std::string(" = ") + op + " %");
+        if (at == std::string::npos) return "";
+        const size_t s = nir.rfind('%', at);
+        return s == std::string::npos ? "" : nir.substr(s, at - s);
+    };
+    const std::string sn = defOf("fsin"), cs = defOf("fcos");
+    CHECK(!sn.empty());
+    CHECK(!cs.empty());
+    CHECK(nir.find("@store_scratch (" + cs + ",") != std::string::npos);
+    CHECK(nir.find("@store_scratch (" + sn + ",") == std::string::npos);
+}
+
 // The slice write's per-element division is done once: the loop of a 33-element slice (11 x 3) starts at the thread's
 // local_invocation_index and steps by the group's size (x * y * z), the column and row carried along (x += N % sx, a carry
 // into y when x passes sx) instead of i % sx and i / sx each time. Read off air2nir's NIR, so it is checked only where that
