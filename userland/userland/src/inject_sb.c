@@ -2446,12 +2446,19 @@ home_screen_keep_visible(void)
  * Control Center's material rebuilt only when it must be (boot-arg sb_ccbg=1 log, =2 skip; default off).
  * Each warm open of Control Center runs a trait pass whose registry block calls -[UIView _invalidateBackground] (UIKitCore
  * 0x184804170) on ~31 views: 105-110 ms of material and glass rebuild in a 256-275 ms turn (run 212247, steps 16/18). The
- * two callers that may be skipped are known by their return address: the trait registry's block (0x1847f45b0, after its
- * objc_msgSend) and _invalidateBackgroundForVisibilityChange's Swift tail call (0x184804148). A view in Control Center's
+ * one caller that may be skipped is known by its return address: the trait registry's block (0x1847f45b0, after its
+ * objc_msgSend), which calls only because a trait the background registered for changed. A view in Control Center's
  * window whose whole trait collection equals the one its material was last built for is skipped; one in a hidden or
  * detached window (the dismiss) is skipped without comparing and without storing, so the next visible call compares with the
- * collection of the last build. The first call per view, and every other caller, run the original. The collection is stored
- * (retained by an associated object of the view, not the other way round) after the original returns: no tail call.
+ * collection of the last build. The first call per view, and every other caller, run the original -- among them
+ * _invalidateBackgroundForVisibilityChange's Swift tail call (0x184804148): it invalidates for a subtree's visibility, an
+ * input the trait collection does not hold, so equal traits there say nothing (it is counted, and seen only at the
+ * cold open). The collection is stored (retained by an associated object of the view, not the other way round) after
+ * every original call made for a view in Control Center, hidden or not, so it is always the one of the last build; a
+ * view that moved to another window loses it. No tail call: the hook's frame stays in sbstack.
+ * sb_ccbg=1 runs every call and keeps the store as =2 would, saying for the first CCBG_LOG_CALLS calls what =2 would do
+ * (skip=) and the traits that differ between now and the last build (now= only in the current collection, was= only in
+ * the stored one).
  */
 #define CCBG_SITE_REGISTRY 0x1847f45b0UL
 #define CCBG_SITE_VISIBILITY 0x184804148UL
@@ -2464,43 +2471,102 @@ static char ccbg_key;
 static Class ccbg_window_class;
 static unsigned ccbg_skipped, ccbg_ran, ccbg_registry, ccbg_visibility, ccbg_other, ccbg_logged, ccbg_calls;
 
-static const char *
+static void
 ccbg_desc(id object, char *buffer, size_t length)
 {
 	id description = object ? ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName("description")) : NULL;
 	const char *utf8 = description ? ((const char *(*)(id, SEL))objc_msgSend)(description, sel_registerName("UTF8String")) : NULL;
 
 	snprintf(buffer, length, "%s", utf8 ? utf8 : "(nil)");
-	return buffer;
+}
+
+/* the items of description `a` (split at ',' ';' '<' '>') that are not items of `b`, joined by '|' into out */
+static void
+ccbg_diff(const char *a, const char *b, char *out, size_t length)
+{
+	size_t used = 0;
+
+	out[0] = 0;
+	for (const char *p = a; *p != 0;) {
+		const char *end;
+		size_t n;
+		bool found = false;
+
+		while (*p == ' ' || *p == ',' || *p == ';' || *p == '<' || *p == '>') p++;
+		for (end = p; *end != 0 && *end != ',' && *end != ';' && *end != '<' && *end != '>'; end++) {
+		}
+		n = (size_t)(end - p);
+		while (n > 0 && p[n - 1] == ' ') n--;
+		if (n == 0) {
+			p = end;
+			continue;
+		}
+		for (const char *q = b; *q != 0 && !found;) {
+			const char *qend;
+			size_t m;
+
+			while (*q == ' ' || *q == ',' || *q == ';' || *q == '<' || *q == '>') q++;
+			for (qend = q; *qend != 0 && *qend != ',' && *qend != ';' && *qend != '<' && *qend != '>'; qend++) {
+			}
+			m = (size_t)(qend - q);
+			while (m > 0 && q[m - 1] == ' ') m--;
+			found = m == n && memcmp(p, q, n) == 0;
+			q = qend;
+		}
+		if (!found && used + n + 2 < length) {
+			if (used != 0) out[used++] = '|';
+			memcpy(out + used, p, n);
+			used += n;
+			out[used] = 0;
+		}
+		p = end;
+	}
+}
+
+static void
+ccbg_say_counts(void)
+{
+	say("hakios: sb_ccbg: skipped %u, ran %u (registry %u, visibility %u, other %u)\n", ccbg_skipped, ccbg_ran,
+	    ccbg_registry, ccbg_visibility, ccbg_other);
 }
 
 static void
 ccbg_invalidate_background(id self, SEL selector)
 {
-	uintptr_t site = ((uintptr_t)__builtin_return_address(0) & 0x7fffffffffUL) - slide;
-	bool allowed = site == CCBG_SITE_REGISTRY || site == CCBG_SITE_VISIBILITY;
-	id window, stored, tc = NULL;
-	bool hidden, equal = false, in_cc;
+	uintptr_t site;
+	id window, stored, tc;
+	bool hidden, equal = false, skip;
 
+	/* (UIKit's state is the main thread's: any other caller is let through untouched) */
 	if (!pthread_main_np()) {
 		original_invalidate_background(self, selector);
 		return;
 	}
+	site = ((uintptr_t)__builtin_return_address(0) & 0x7fffffffffUL) - slide;
 	window = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("window"));
 	stored = objc_getAssociatedObject(self, &ccbg_key);
-	in_cc = window != NULL && ccbg_window_class != NULL &&
-	    ((BOOL (*)(id, SEL, Class))objc_msgSend)(window, sel_registerName("isKindOfClass:"), ccbg_window_class);
-	if (!in_cc && !(window == NULL && stored != NULL)) {
+	if (window != NULL && !((BOOL (*)(id, SEL, Class))objc_msgSend)(window, sel_registerName("isKindOfClass:"), ccbg_window_class)) {
+		/* (not Control Center's: a view that was in it built its material for another window now; it starts afresh) */
+		original_invalidate_background(self, selector);
+		if (stored != NULL) {
+			objc_setAssociatedObject(self, &ccbg_key, NULL, OBJC_ASSOCIATION_RETAIN);
+		}
+		return;
+	}
+	if (window == NULL && stored == NULL) {
 		original_invalidate_background(self, selector);
 		return;
 	}
 	hidden = window == NULL || ((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isHidden"));
-	if (!hidden || ccbg_mode == 1) {
-		tc = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("traitCollection"));
+	/* (held across the original call: the store is made after it, and the view's collection may be replaced meanwhile) */
+	tc = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("traitCollection"));
+	if (tc != NULL) {
+		CFRetain((CFTypeRef)tc);
 	}
 	if (tc != NULL && stored != NULL) {
 		equal = ((BOOL (*)(id, SEL, id))objc_msgSend)(tc, sel_registerName("isEqual:"), stored);
 	}
+	skip = site == CCBG_SITE_REGISTRY && stored != NULL && (hidden || equal);
 	ccbg_calls++;
 	if (site == CCBG_SITE_REGISTRY) {
 		ccbg_registry++;
@@ -2510,30 +2576,46 @@ ccbg_invalidate_background(id self, SEL selector)
 		ccbg_other++;
 	}
 	if (ccbg_mode == 1 && ccbg_logged < CCBG_LOG_CALLS) {
-		char now[160], before[160];
+		static char now[2048], before[2048], only_now[360], only_before[360];
 
 		ccbg_logged++;
-		say("hakios: sb_ccbg: call %u site=%#lx class=%s hidden=%d key=%d stored=%d equal=%d now=%s was=%s\n", ccbg_calls,
-		    (unsigned long)site, class_getName(object_getClass(self)), hidden,
+		ccbg_desc(tc, now, sizeof(now));
+		if (stored != NULL) {
+			ccbg_desc(stored, before, sizeof(before));
+			ccbg_diff(now, before, only_now, sizeof(only_now));
+			ccbg_diff(before, now, only_before, sizeof(only_before));
+		} else {
+			snprintf(only_now, sizeof(only_now), "%.300s", now);
+			snprintf(only_before, sizeof(only_before), "(none)");
+		}
+		say("hakios: sb_ccbg: call %u site=%#lx class=%s hidden=%d key=%d stored=%d equal=%d skip=%d now=%s was=%s\n",
+		    ccbg_calls, (unsigned long)site, class_getName(object_getClass(self)), hidden,
 		    window ? (int)((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isKeyWindow")) : -1, stored != NULL,
-		    equal, ccbg_desc(tc, now, sizeof(now)), stored ? ccbg_desc(stored, before, sizeof(before)) : "(none)");
+		    equal, skip, only_now, only_before);
 	}
-	if (ccbg_mode == 2 && allowed && stored != NULL && (hidden || equal)) {
+	if (ccbg_mode == 2 && skip) {
 		ccbg_skipped++;
-		if (ccbg_calls % CCBG_SAY_EVERY == 1 || ccbg_skipped == 1) {
-			say("hakios: sb_ccbg: skipped %u, ran %u (registry %u, visibility %u, other %u)\n", ccbg_skipped, ccbg_ran,
-			    ccbg_registry, ccbg_visibility, ccbg_other);
+		if (ccbg_skipped == 1 || ccbg_calls % CCBG_SAY_EVERY == 1) {
+			ccbg_say_counts();
+		}
+		if (tc != NULL) {
+			CFRelease((CFTypeRef)tc);
 		}
 		return;
 	}
 	ccbg_ran++;
 	original_invalidate_background(self, selector);
-	if (!hidden && tc != NULL) {
-		objc_setAssociatedObject(self, &ccbg_key, tc, OBJC_ASSOCIATION_RETAIN);
+	/* (what =2 ran, its material was built for: kept, hidden or not; =1's calls that =2 would skip leave it as =2 would) */
+	if (tc != NULL) {
+		if (!skip) {
+			objc_setAssociatedObject(self, &ccbg_key, tc, OBJC_ASSOCIATION_RETAIN);
+		}
+		CFRelease((CFTypeRef)tc);
+	} else if (!skip && stored != NULL) {
+		objc_setAssociatedObject(self, &ccbg_key, NULL, OBJC_ASSOCIATION_RETAIN);
 	}
 	if (ccbg_mode == 2 && ccbg_calls % CCBG_SAY_EVERY == 1) {
-		say("hakios: sb_ccbg: skipped %u, ran %u (registry %u, visibility %u, other %u)\n", ccbg_skipped, ccbg_ran,
-		    ccbg_registry, ccbg_visibility, ccbg_other);
+		ccbg_say_counts();
 	}
 }
 
@@ -2563,6 +2645,7 @@ cc_background_skip(void)
 		say("hakios: sb_ccbg: -[UIView _invalidateBackground] replaced (mode %d)\n", ccbg_mode);
 	}
 #else
+	(void)ccbg_invalidate_background;
 	say("hakios: sb_ccbg: only for iOS 27's UIKitCore; left alone\n");
 #endif
 }
