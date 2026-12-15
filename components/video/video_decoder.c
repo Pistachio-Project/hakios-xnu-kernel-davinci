@@ -17,7 +17,8 @@
  * pointer in them is signed with address diversity and a discriminator of its field, which the structures below carry
  * (__ptrauth), so they are filled in at run time, where the compiler signs each store.
  *
- * HEVC: 'hvc1' and 'hev1' are registered as well (the format's parameter sets, VPS, SPS and PPS, go to the kernel as Annex B
+ * HEVC (boot-arg hakios_vhevc=1 as well, off by default: without it HEIC images and HEVC video stay VideoToolbox's
+ * software decoder's, as before): 'hvc1' and 'hev1' are registered as well (the format's parameter sets, VPS, SPS and PPS, go to the kernel as Annex B
  * as H.264's SPS and PPS do; the NAL length size is the hvcC's). Only 8-bit 4:2:0 Main (NV12, '420v') is taken: Main 10, 4:2:2
  * and the rest are declined at the session's start, VideoToolbox's software decoder takes them. The kernel service decides
  * whether the firmware has the codec (kIOReturnUnsupported: declined as well).
@@ -144,7 +145,7 @@ struct decoder {
 static struct base_class base_class;
 static struct decoder_class decoder_class;
 static struct vtable vtable;
-static int enabled, zero_copy;
+static int enabled, zero_copy, hevc_enabled;
 
 /* whether `word' (NAME=VALUE) is one of the boot-args, as a word of its own */
 static bool
@@ -391,6 +392,12 @@ start_session(void *object, VTVideoDecoderSession session, CMVideoFormatDescript
 	if (have != 0 || count == 0) {
 		say(d->hevc ? "hakios-video: no HEVC parameter sets in the format: declined\n" :
 		    "hakios-video: no H.264 parameter sets in the format: declined\n");
+		CFRelease(surface);
+		CFRelease(a);
+		return kVTCouldNotFindVideoDecoderErr;
+	}
+	if (unit != 1 && unit != 2 && unit != 4) {     /* (a length of 0 bytes never moves on in decode_frame: none taken) */
+		say("hakios-video: a NAL length size that is not 1, 2 or 4: declined\n");
 		CFRelease(surface);
 		CFRelease(a);
 		return kVTCouldNotFindVideoDecoderErr;
@@ -767,6 +774,8 @@ ExampleIPBDecoderRegister(void)
 		return 0;       /* (nothing registered: VideoToolbox's own decoders alone, as without this file) */
 	}
 	zero_copy = !boot_arg(args, "hakios_vzc=0");     /* hakios_vzc=0: the kernel copies each frame instead (to compare) */
+	/* hakios_vhevc=1 (with hakios_vdec=1; off by default): HEVC ('hvc1', 'hev1': Main, 8-bit) to the hardware as well; without it HEIC images and HEVC video stay software */
+	hevc_enabled = boot_arg(args, "hakios_vhevc=1");
 	base_class.version = 1;
 	base_class.storage = sizeof(struct decoder);
 	base_class.invalidate = invalidate;
@@ -783,10 +792,10 @@ ExampleIPBDecoderRegister(void)
 	info = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
 	    &kCFTypeDictionaryValueCallBacks);
 	status = VTRegisterVideoDecoderWithInfo(CODEC_H264, info, create_instance);
-	if (status == 0) {
+	if (status == 0 && hevc_enabled) {
 		status = VTRegisterVideoDecoderWithInfo(CODEC_HVC1, info, create_instance);
 	}
-	if (status == 0) {
+	if (status == 0 && hevc_enabled) {
 		status = VTRegisterVideoDecoderWithInfo(CODEC_HEV1, info, create_instance);
 	}
 	CFRelease(info);

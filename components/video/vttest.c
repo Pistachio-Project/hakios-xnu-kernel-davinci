@@ -6,11 +6,12 @@
  * kernel's step 6 reads it).
  *
  * hakios-vttest --boot: the same for every venus-test*.h264 in /hakios/share and /hakios/fw once the phone has started
- * (120 s: the first minutes are slow with the services settling, which timed every decoder far too slow), then every
- * venus-test*.hevc the same way (HEVC Main, 8-bit: venus-test.hevc coded 320x240, venus-test-ctu64.hevc with 64x64
- * coding blocks, so coded 320x256 and cropped), when boot-arg vttest=1 asks for it; nothing otherwise (every image's job
- * list starts it: root26-darwin.sh). The clips this file knows the luma CRC32s of (ffmpeg's decode of them: crcs[]) are
- * said to match or not, frame by frame. A clip of more than 12 frames gets its
+ * (120 s: the first minutes are slow with the services settling, which timed every decoder far too slow), when
+ * boot-arg vttest=1 asks for it; nothing otherwise (every image's job list starts it: root26-darwin.sh). Then every
+ * venus-test*.hevc the same way (HEVC Main, 8-bit, x265, 16x16 coding blocks unless said: venus-test.hevc 320x240;
+ * venus-test-ctu64.hevc 320x240 with 64x64 blocks, the last row of them partly outside the picture, no cropping;
+ * venus-test-crop.hevc 320x180, coded 320x184 and cropped by the SPS's conformance window). The clips this file knows
+ * the luma CRC32s of (ffmpeg's decode of them: known[]) are said to match or not, frame by frame. A clip of more than 12 frames gets its
  * CRCs eight to a line rather than a line a frame, and every clip the time its decode took.
  */
 #include <CoreFoundation/CoreFoundation.h>
@@ -46,6 +47,8 @@ static const struct { const char *name; uint32_t crc[10]; } known[] = {
 	                       0x648e6064, 0xe713fde4 } },
 	{ "venus-test-ctu64.hevc", { 0xa376b9ca, 0xb4004688, 0x09f10212, 0x4593778e, 0x5f31a9fa, 0xc53ad563, 0x5c5c200e,
 	                             0x731247c6, 0x767f0197, 0xc3c30052 } },
+	{ "venus-test-crop.hevc", { 0x421cf4b7, 0xc90daec4, 0x5b31fd98, 0x2ce428e0, 0x8fb645c4, 0x1b8f6476, 0x578f5719,
+	                            0x16031af8, 0x3dc094bd, 0x4f6a9495 } },
 };
 
 /* the NAL unit's type: H.264 in the low 5 bits of its first byte, HEVC in bits 1-6 */

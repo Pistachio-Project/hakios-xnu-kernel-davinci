@@ -336,6 +336,8 @@ HakiosVideoUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
 	if (selector == 0) {
 		if (gVideoOwner != NULL) {
 			ret = kIOReturnBusy;
+		} else if (args->scalarInputCount == 4 && args->scalarInput[3] > 1) {
+			ret = kIOReturnUnsupported;     /* (a codec other than 0 H.264 and 1 HEVC: never taken for H.264) */
 		} else if ((ret = fromErrno(hakios_venus_open((uint32_t)args->scalarInput[0], (uint32_t)args->scalarInput[1],
 		    args->scalarInputCount >= 3 && args->scalarInput[2] == 1,
 		    args->scalarInputCount == 4 && args->scalarInput[3] == 1 ? 0x2000u : 2u /* HFI_CODEC_ */))) ==

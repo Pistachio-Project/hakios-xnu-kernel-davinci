@@ -712,10 +712,16 @@ core_status(const char *when)
 	    rd(core + CTRL_STATUS), rd(core + VERSION_INFO), rd(core + WRAP_CPU_STATUS), rd(core + WRAP_INTR_STATUS));
 }
 
-/* TrustZone gives the image up; only with the power on (collapsing under a live core hangs the bus) */
+/*
+ * TrustZone gives the image up; only with the power on (collapsing under a live core hangs the bus). fw_running is
+ * cleared only when TrustZone said the shutdown was done (0, as every run so far): a refused one leaves the image
+ * TrustZone's, and so the power on (the callers power off only when !fw_running).
+ */
 static void
 fw_stop(void)
 {
+	int status;
+
 	if (!fw_running) {
 		return;
 	}
@@ -724,8 +730,12 @@ fw_stop(void)
 		return;
 	}
 	tz_bandwidth(true);
-	(void)pas("shutdown", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, PAS_VENUS, 0, 0);
+	status = pas("shutdown", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, PAS_VENUS, 0, 0);
 	tz_bandwidth(false);
+	if (status != 0) {
+		say("venus: STOP: TrustZone did not shut the firmware down (%d): the power is left on\n", status);
+		return;
+	}
 	fw_running = false;
 }
 
@@ -2017,6 +2027,8 @@ core_up(void)
 			fw_stop();
 			if (!fw_running) {
 				power_off();
+			} else {
+				svc_dead = true;        /* (TrustZone may still hold the image: never loaded over, never powered off) */
 			}
 		}
 	}
@@ -2034,6 +2046,7 @@ core_down(void)
 	if (!fw_running) {
 		power_off();
 		core_on = false;
+		svc_dead = false;       /* (a core that had stopped answering is gone: the next open starts a fresh one) */
 		say("venus: the core is down\n");
 	} else {
 		svc_dead = true;
@@ -2089,8 +2102,7 @@ open_locked(uint32_t width, uint32_t height, int zc, uint32_t codec)
 		idle_deadline = 0;
 		(void)thread_call_cancel(idle_call);
 		if (svc_dead && core_on) {      /* (a core that stopped answering: the firmware let go, then started again) */
-			core_down();
-			svc_dead = core_on;     /* (still on: the firmware may run with a clock off, left alone) */
+			core_down();    /* (svc_dead stays set when it could not: the firmware may run, left alone) */
 		}
 		if (!svc_dead && !core_on) {
 			if (!core_up()) {
@@ -2388,6 +2400,8 @@ venus_thread(__unused void *parameter, __unused wait_result_t result)
 		if (autostart == 1 && idle_s != 0 && idle_s <= 3600) {
 			idle_call = thread_call_allocate(idle_fire, NULL);
 			svc_auto = idle_call != NULL;
+		} else if (autostart == 1) {
+			say("venus: venus_idle=%u is not 1 to 3600: venus_auto=1 ignored, the core stays running\n", idle_s);
 		}
 		if (svc_auto) {     /* the core stays off: published as it is, started by the first open */
 			svc_up = true;
