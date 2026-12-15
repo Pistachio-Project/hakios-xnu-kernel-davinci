@@ -2443,7 +2443,7 @@ home_screen_keep_visible(void)
 
 
 /*
- * Control Center's material rebuilt only when it must be (boot-arg sb_ccbg=1 log, =2 skip; default off).
+ * Control Center's material rebuilt only when it must be (boot-arg sb_ccbg=1 log, =2 skip, =3 skip with printed-trait equality and per-burst counts; default off).
  * Each warm open of Control Center runs a trait pass whose registry block calls -[UIView _invalidateBackground] (UIKitCore
  * 0x184804170) on ~31 views: 105-110 ms of material and glass rebuild in a 256-275 ms turn (run 212247, steps 16/18). The
  * one caller that may be skipped is known by its return address: the trait registry's block (0x1847f45b0, after its
@@ -2463,13 +2463,21 @@ home_screen_keep_visible(void)
 #define CCBG_SITE_REGISTRY 0x1847f45b0UL
 #define CCBG_SITE_VISIBILITY 0x184804148UL
 #define CCBG_LOG_CALLS 60
+#define CCBG_LOG_INTERESTING 200
 #define CCBG_SAY_EVERY 50
+#define CCBG_BURST_GAP 0.5
+#define CCBG_DESC 4096
 
 static void (*original_invalidate_background)(id, SEL);
 static int ccbg_mode;
 static char ccbg_key;
 static Class ccbg_window_class;
 static unsigned ccbg_skipped, ccbg_ran, ccbg_registry, ccbg_visibility, ccbg_other, ccbg_logged, ccbg_calls;
+static unsigned ccbg_logged_interesting, ccbg_soft;
+/* (mode 3: the calls of one burst -- the ones less than CCBG_BURST_GAP s apart -- counted, to tell the steps apart) */
+static unsigned ccbg_bursts, ccbg_b_calls, ccbg_b_skipped, ccbg_b_registry, ccbg_b_visibility, ccbg_b_other, ccbg_b_hidden,
+    ccbg_b_soft;
+static double ccbg_b_start, ccbg_b_last;
 
 static void
 ccbg_desc(id object, char *buffer, size_t length)
@@ -2523,6 +2531,41 @@ ccbg_diff(const char *a, const char *b, char *out, size_t length)
 	}
 }
 
+/* the description of a trait collection without its object address; NULL when the buffer was too small to hold it all */
+static const char *
+ccbg_printed(id object, char *buffer, size_t length)
+{
+	const char *p;
+
+	ccbg_desc(object, buffer, length);
+	if (strlen(buffer) + 1 >= length || (p = strstr(buffer, "0x")) == NULL) {
+		return NULL;
+	}
+	for (p += 2; (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'); p++) {
+	}
+	return p;
+}
+
+static double
+ccbg_uptime(void)
+{
+	static mach_timebase_info_data_t tb;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return (double)mach_absolute_time() * tb.numer / tb.denom / 1e9;
+}
+
+static void
+ccbg_say_burst(const char *what)
+{
+	say("hakios: sb_ccbg: burst %u %s at uptime %.3f-%.3f s: %u calls, %u skipped (%u of them equal only as printed), %u ran; "
+	    "registry %u, visibility %u, other %u; %u in a hidden window\n", ccbg_bursts, what, ccbg_b_start, ccbg_b_last,
+	    ccbg_b_calls, ccbg_b_skipped, ccbg_b_soft, ccbg_b_calls - ccbg_b_skipped, ccbg_b_registry, ccbg_b_visibility,
+	    ccbg_b_other, ccbg_b_hidden);
+}
+
 static void
 ccbg_say_counts(void)
 {
@@ -2535,7 +2578,7 @@ ccbg_invalidate_background(id self, SEL selector)
 {
 	uintptr_t site;
 	id window, stored, tc;
-	bool hidden, equal = false, skip;
+	bool hidden, equal = false, skip, soft = false;
 
 	/* (UIKit's state is the main thread's: any other caller is let through untouched) */
 	if (!pthread_main_np()) {
@@ -2565,9 +2608,44 @@ ccbg_invalidate_background(id self, SEL selector)
 	}
 	if (tc != NULL && stored != NULL) {
 		equal = ((BOOL (*)(id, SEL, id))objc_msgSend)(tc, sel_registerName("isEqual:"), stored);
+		if (!equal && ccbg_mode == 3 && site == CCBG_SITE_REGISTRY) {
+			/* (isEqual: is false for collections that print alike -- run 220249 calls 7 and 56 -- through a trait the description
+			 * omits: the traits the description prints are the ones the material is known to read, so those alone decide) */
+			static char printed_now[CCBG_DESC], printed_was[CCBG_DESC];
+			const char *a = ccbg_printed(tc, printed_now, sizeof(printed_now));
+			const char *b = ccbg_printed(stored, printed_was, sizeof(printed_was));
+
+			soft = equal = a != NULL && b != NULL && strcmp(a, b) == 0;
+		}
 	}
 	skip = site == CCBG_SITE_REGISTRY && stored != NULL && (hidden || equal);
 	ccbg_calls++;
+	if (ccbg_mode == 3) {
+		double now_s = ccbg_uptime();
+
+		if (ccbg_b_calls != 0 && now_s - ccbg_b_last > CCBG_BURST_GAP) {
+			ccbg_say_burst("ended");
+			ccbg_b_calls = ccbg_b_skipped = ccbg_b_registry = ccbg_b_visibility = ccbg_b_other = ccbg_b_hidden = ccbg_b_soft = 0;
+		}
+		if (ccbg_b_calls == 0) {
+			ccbg_bursts++;
+			ccbg_b_start = now_s;
+		}
+		ccbg_b_last = now_s;
+		ccbg_b_calls++;
+		ccbg_b_hidden += hidden;
+		ccbg_b_registry += site == CCBG_SITE_REGISTRY;
+		ccbg_b_visibility += site == CCBG_SITE_VISIBILITY;
+		ccbg_b_other += site != CCBG_SITE_REGISTRY && site != CCBG_SITE_VISIBILITY;
+		if (skip) {
+			ccbg_b_skipped++;
+			ccbg_b_soft += soft;
+			ccbg_soft += soft;
+		}
+		if (ccbg_b_calls % 10 == 0) {
+			ccbg_say_burst("so far");
+		}
+	}
 	if (site == CCBG_SITE_REGISTRY) {
 		ccbg_registry++;
 	} else if (site == CCBG_SITE_VISIBILITY) {
@@ -2575,10 +2653,13 @@ ccbg_invalidate_background(id self, SEL selector)
 	} else {
 		ccbg_other++;
 	}
-	if (ccbg_mode == 1 && ccbg_logged < CCBG_LOG_CALLS) {
+	if (ccbg_mode == 1 && (ccbg_logged < CCBG_LOG_CALLS ||
+	    ((site == CCBG_SITE_REGISTRY || (stored != NULL && !equal)) && ccbg_logged_interesting < CCBG_LOG_INTERESTING))) {
 		static char now[2048], before[2048], only_now[360], only_before[360];
 
-		ccbg_logged++;
+		if (ccbg_logged++ >= CCBG_LOG_CALLS) {
+			ccbg_logged_interesting++;
+		}
 		ccbg_desc(tc, now, sizeof(now));
 		if (stored != NULL) {
 			ccbg_desc(stored, before, sizeof(before));
@@ -2593,7 +2674,7 @@ ccbg_invalidate_background(id self, SEL selector)
 		    window ? (int)((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isKeyWindow")) : -1, stored != NULL,
 		    equal, skip, only_now, only_before);
 	}
-	if (ccbg_mode == 2 && skip) {
+	if (ccbg_mode >= 2 && skip) {
 		ccbg_skipped++;
 		if (ccbg_skipped == 1 || ccbg_calls % CCBG_SAY_EVERY == 1) {
 			ccbg_say_counts();
@@ -2614,7 +2695,7 @@ ccbg_invalidate_background(id self, SEL selector)
 	} else if (!skip && stored != NULL) {
 		objc_setAssociatedObject(self, &ccbg_key, NULL, OBJC_ASSOCIATION_RETAIN);
 	}
-	if (ccbg_mode == 2 && ccbg_calls % CCBG_SAY_EVERY == 1) {
+	if (ccbg_mode >= 2 && ccbg_calls % CCBG_SAY_EVERY == 1) {
 		ccbg_say_counts();
 	}
 }
@@ -2631,7 +2712,7 @@ cc_background_skip(void)
 		return;
 	}
 	ccbg_mode = at[strlen("sb_ccbg=")] - '0';
-	if (ccbg_mode != 1 && ccbg_mode != 2) {
+	if (ccbg_mode < 1 || ccbg_mode > 3) {
 		return;
 	}
 	ccbg_window_class = objc_getClass("SBControlCenterWindow");
