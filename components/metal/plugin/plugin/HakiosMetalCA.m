@@ -6710,6 +6710,21 @@ hm_memoryless_load_dropped(void)
 	if (on < 0) on = !hm_boot_arg_set("metal_memoryless_gmem=0");
 	return on;
 }
+/* boot-arg metal_memoryless=1: a MTLStorageModeMemoryless colour texture is made with no memory at all (hakios_metal_texture_new_memoryless). A
+ * GMEM pass keeps it in its tiles and loads and stores nothing of it; a pass that must draw it in sysmem (metal_gmem=0, fewer draws than
+ * metal_gmem_draws, a draw the tiles cannot replay) binds it a pooled scratch buffer from the texture cache on first need. Off by default:
+ * the texture is then real shared memory as before (the kept pool below). A texture the core refuses as memoryless (layered, 3D, mipped, multisample,
+ * depth, compressed, written by a kernel) takes that old path too. The fps report's "memoryless" line says how many were made, how many
+ * passes kept one in tiles alone, the bytes of tile loads and stores and of memory that saved, and the scratches made for fallbacks. */
+static BOOL
+hm_memoryless_real(void)
+{
+	static int on = -1;
+
+	if (on < 0) on = hm_boot_arg_set("metal_memoryless=1");
+	return on;
+}
+static unsigned hm_memoryless_made_real, hm_memoryless_reported;
 static unsigned hm_layouts_made[6], hm_layouts_reported[6];
 /* the linear textures by why-not: storage, usage, format, size class (big/small), view bit, CPU-visible; the commonest printed with the layout line */
 static struct hm_linear_kind { uint32_t key; unsigned count; unsigned w, h; } hm_linear_kinds[24];
@@ -7107,7 +7122,19 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 		}
 	} else {
 		texture = NULL;
-		if (memoryless) {
+		if (memoryless && hm_memoryless_real() && [descriptor textureType] == MTLTextureType2D && [descriptor mipmapLevelCount] == 1 &&
+		    [descriptor sampleCount] == 1 && (usage & MTLTextureUsageRenderTarget) != 0 && (usage & MTLTextureUsageShaderWrite) == 0) {
+			texture = hakios_metal_texture_new_memoryless(_gpu, coreFormat, (unsigned)[descriptor width], (unsigned)[descriptor height],
+								      (unsigned)usage);
+			if (texture != NULL) {
+				__atomic_add_fetch(&hm_memoryless_made_real, 1, __ATOMIC_RELAXED);
+				HM_ONCE("metal_memoryless=1: a %lux%lu memoryless texture (format %lu) made with no memory: kept in GMEM, a scratch bound only if a pass draws it in sysmem\n",
+					(unsigned long)[descriptor width], (unsigned long)[descriptor height], (unsigned long)[descriptor pixelFormat]);
+			} else {
+				HM_ONCE("metal_memoryless=1: a memoryless texture was refused as one without memory (%s): made with memory as before\n", hakios_metal_error());
+			}
+		}
+		if (texture == NULL && memoryless) {
 			texture = hm_memoryless_take(shape[0], shape[1], shape[2], shape[3], shape[4], usage);
 		}
 		if (texture == NULL) {
@@ -7134,7 +7161,7 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 							    (unsigned long)usage, hakios_metal_error()]);
 	}
 	HakiosMetalTexture *made = [[HakiosMetalTexture alloc] initWithHakiosDevice:self texture:texture descriptor:descriptor usage:usage];
-	if (memoryless && made != nil) [made hakiosKeepMemoryAs:shape];
+	if (memoryless && made != nil && !hakios_metal_texture_is_memoryless(texture)) [made hakiosKeepMemoryAs:shape];
 	if (made != nil && rt8 != 0) {
 		[made hakiosSetReportedFormat:[descriptor pixelFormat]];
 		__atomic_add_fetch(&hm_rt8_stored[rt8 == MTLPixelFormatRGBA8Unorm ? 0 : 1], 1, __ATOMIC_RELAXED);
@@ -10314,6 +10341,15 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				if (c != 0) snprintf(reasons + strlen(reasons), sizeof(reasons) - strlen(reasons), "%s%s %u", reasons[0] ? ", " : "", hm_rt8_why[i], c);
 			}
 			hm_print("fps: ... rt8: %u textures stored as 8-bit (fmt115 %u, fmt65 %u), %u excluded (%s)\n", a + b, a, b, k, k ? reasons : "none");
+		}
+		if (hm_memoryless_real() && __atomic_load_n(&hm_memoryless_made_real, __ATOMIC_RELAXED) != hm_memoryless_reported) {
+			uint64_t scratches, gmem_only, not_moved, not_allocated;
+
+			hakios_metal_memoryless_stats(&scratches, &gmem_only, &not_moved, &not_allocated);
+			hm_memoryless_reported = __atomic_load_n(&hm_memoryless_made_real, __ATOMIC_RELAXED);
+			hm_print("fps: ... memoryless (metal_memoryless=1): %u textures made with no memory, %llu attachments kept in tiles alone (%.1f MB of tile "
+				 "loads and stores not moved, %.1f MB not allocated), %llu scratch buffers bound for sysmem passes\n", hm_memoryless_reported,
+				 (unsigned long long)gmem_only, not_moved / 1e6, not_allocated / 1e6, (unsigned long long)scratches);
 		}
 		if (memcmp(hm_layouts_made, hm_layouts_reported, sizeof(hm_layouts_made)) != 0) {
 			hm_print("fps: ... textures made by layout: %u UBWC 8-bit, %u UBWC fp16 | linear: %u small, %u mipped, %u not 2D, %u large 2D unmipped "
