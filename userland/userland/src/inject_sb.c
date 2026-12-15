@@ -2626,33 +2626,47 @@ home_screen_keep_visible(void)
 
 
 /*
- * Control Center's material rebuilt only when it must be (boot-arg sb_ccbg=1 log, =2 skip; default off).
+ * Control Center's material rebuilt only when it must be (boot-arg sb_ccbg=1 log, =2 skip, =3 skip with printed-trait equality; default off).
  * Each warm open of Control Center runs a trait pass whose registry block calls -[UIView _invalidateBackground] (UIKitCore
- * 0x184804170) on ~31 views: 105-110 ms of material and glass rebuild in a 256-275 ms turn (run 212247, steps 16/18). The
- * one caller that may be skipped is known by its return address: the trait registry's block (0x1847f45b0, after its
- * objc_msgSend), which calls only because a trait the background registered for changed. A view in Control Center's
- * window whose whole trait collection equals the one its material was last built for is skipped; one in a hidden or
- * detached window (the dismiss) is skipped without comparing and without storing, so the next visible call compares with the
- * collection of the last build. The first call per view, and every other caller, run the original -- among them
+ * 0x184804170): 31 samples (105-110 ms) of material and glass rebuild in a 256-275 ms turn (run 212247, steps 16/18), 18-22
+ * of them a forced layoutBelowIfNeeded under it. The one caller that may be skipped is known by its return address: the
+ * trait registry's block (0x1847f45b0, after its objc_msgSend), which calls only because a trait the background registered
+ * for changed. A view in Control Center's window whose whole trait collection equals the one its material was last built
+ * for is skipped; one in a hidden or detached window (the dismiss) is skipped without comparing and without storing, so the
+ * next visible call compares with the collection of the last build -- but only while the settings traits (dark mode,
+ * contrast, bold text, Dynamic Type) are the stored ones: such a change made while Control Center is closed rebuilds at
+ * once. The first call per view, and every other caller, run the original -- among them
  * _invalidateBackgroundForVisibilityChange's Swift tail call (0x184804148): it invalidates for a subtree's visibility, an
- * input the trait collection does not hold, so equal traits there say nothing (it is counted, and seen only at the
- * cold open). The collection is stored (retained by an associated object of the view, not the other way round) after
- * every original call made for a view in Control Center, hidden or not, so it is always the one of the last build; a
- * view that moved to another window loses it. No tail call: the hook's frame stays in sbstack.
- * sb_ccbg=1 runs every call and keeps the store as =2 would, saying for the first CCBG_LOG_CALLS calls what =2 would do
- * (skip=) and the traits that differ between now and the last build (now= only in the current collection, was= only in
- * the stored one).
+ * input the trait collection does not hold (seen at the cold open), and the background setter (0x1847a781c, in an unnamed
+ * Swift function at 0x1847a75e8 that calls it or _updateBackground). The collection is stored (retained by an associated
+ * object of the view) after every original call made for a view in Control Center, hidden or not, so it is always the one
+ * of the last build; a view that moved to another window loses it. No tail call: the hook's frame stays in sbstack.
+ * =3 also counts as equal two collections that isEqual: tells apart but that print alike (address left out) unless the
+ * traits that differ (-changedTraitsFromTraitCollection:) name the glass elevation; the first 20 such skips are said.
+ * Every mode counts the calls of each burst (calls less than CCBG_BURST_GAP s apart) and says them every 10 calls and when
+ * the next burst starts, at rwtouch's uptime, so a burst maps to its ui_bench step.
+ * sb_ccbg=1 runs every call and keeps the store as =3 would, saying for the first CCBG_LOG_CALLS calls -- then for up to
+ * CCBG_LOG_INTERESTING more at the registry site or stored and unequal -- what =3 would do (skip=), the trait names that
+ * differ from the last build (changed=), and the printed traits only in the current collection (now=) or the stored (was=).
  */
 #define CCBG_SITE_REGISTRY 0x1847f45b0UL
 #define CCBG_SITE_VISIBILITY 0x184804148UL
 #define CCBG_LOG_CALLS 60
+#define CCBG_LOG_INTERESTING 200
 #define CCBG_SAY_EVERY 50
+#define CCBG_BURST_GAP 0.5
+#define CCBG_DESC 4096
 
 static void (*original_invalidate_background)(id, SEL);
 static int ccbg_mode;
 static char ccbg_key;
 static Class ccbg_window_class;
 static unsigned ccbg_skipped, ccbg_ran, ccbg_registry, ccbg_visibility, ccbg_other, ccbg_logged, ccbg_calls;
+static unsigned ccbg_logged_interesting, ccbg_soft;
+/* (mode 3: the calls of one burst -- the ones less than CCBG_BURST_GAP s apart -- counted, to tell the steps apart) */
+static unsigned ccbg_bursts, ccbg_b_calls, ccbg_b_skipped, ccbg_b_registry, ccbg_b_visibility, ccbg_b_other, ccbg_b_hidden,
+    ccbg_b_soft;
+static double ccbg_b_start, ccbg_b_last;
 
 static void
 ccbg_desc(id object, char *buffer, size_t length)
@@ -2706,11 +2720,88 @@ ccbg_diff(const char *a, const char *b, char *out, size_t length)
 	}
 }
 
+/* the description of a trait collection without its object address; NULL when the buffer was too small to hold it all */
+static const char *
+ccbg_printed(id object, char *buffer, size_t length)
+{
+	const char *p;
+
+	ccbg_desc(object, buffer, length);
+	if (strlen(buffer) + 1 >= length || (p = strstr(buffer, "0x")) == NULL) {
+		return NULL;
+	}
+	for (p += 2; (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'); p++) {
+	}
+	return p;
+}
+
+/* (rwtouch's clock for its "ui_bench: step N ... at uptime" lines (rwtouch.c uptime()): CLOCK_MONOTONIC, which on Darwin
+ * runs on through sleep, where mach_absolute_time stops -- so a burst maps to a step even after the phone slept) */
+static double
+ccbg_uptime(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+/* the names of the traits that differ between two collections (-changedTraitsFromTraitCollection:, iOS 18 on): the ones the
+ * description leaves out as well */
+static void
+ccbg_changed(id now, id was, char *buffer, size_t length)
+{
+	SEL changed = sel_registerName("changedTraitsFromTraitCollection:");
+
+	if (now == NULL || was == NULL ||
+	    !((BOOL (*)(id, SEL, SEL))objc_msgSend)(now, sel_registerName("respondsToSelector:"), changed)) {
+		snprintf(buffer, length, "(unknown)");
+		return;
+	}
+	ccbg_desc(((id (*)(id, SEL, id))objc_msgSend)(now, changed, was), buffer, length);
+	for (char *p = buffer; *p != 0; p++) {
+		if (*p == '\n') *p = ' ';
+	}
+}
+
+/* the traits a user changes in Settings (dark mode, Increase Contrast, Bold Text, Dynamic Type) equal in both: a hidden-window
+ * skip is safe only for those, since no later call is known to come for a view whose material registered only for them */
+static bool
+ccbg_settings_equal(id now, id was)
+{
+	static const char *const integers[] = { "userInterfaceStyle", "accessibilityContrast", "legibilityWeight" };
+	id a, b;
+
+	if (now == NULL || was == NULL) {
+		return false;
+	}
+	for (size_t i = 0; i < sizeof(integers) / sizeof(integers[0]); i++) {
+		SEL get = sel_registerName(integers[i]);
+
+		if (((long (*)(id, SEL))objc_msgSend)(now, get) != ((long (*)(id, SEL))objc_msgSend)(was, get)) {
+			return false;
+		}
+	}
+	a = ((id (*)(id, SEL))objc_msgSend)(now, sel_registerName("preferredContentSizeCategory"));
+	b = ((id (*)(id, SEL))objc_msgSend)(was, sel_registerName("preferredContentSizeCategory"));
+	return a == b || (a != NULL && b != NULL && ((BOOL (*)(id, SEL, id))objc_msgSend)(a, sel_registerName("isEqual:"), b));
+}
+
+static void
+ccbg_say_burst(const char *what)
+{
+	say("hakios: sb_ccbg: burst %u %s at uptime %.3f-%.3f s: %u calls, %u %s (%u of them equal only as printed), %u ran; "
+	    "registry %u, visibility %u, other %u; %u in a hidden window\n", ccbg_bursts, what, ccbg_b_start, ccbg_b_last,
+	    ccbg_b_calls, ccbg_b_skipped, ccbg_mode == 1 ? "=3 would skip" : "skipped", ccbg_b_soft,
+	    ccbg_mode == 1 ? ccbg_b_calls : ccbg_b_calls - ccbg_b_skipped, ccbg_b_registry, ccbg_b_visibility, ccbg_b_other,
+	    ccbg_b_hidden);
+}
+
 static void
 ccbg_say_counts(void)
 {
-	say("hakios: sb_ccbg: skipped %u, ran %u (registry %u, visibility %u, other %u)\n", ccbg_skipped, ccbg_ran,
-	    ccbg_registry, ccbg_visibility, ccbg_other);
+	say("hakios: sb_ccbg: skipped %u (%u equal only as printed), ran %u (registry %u, visibility %u, other %u)\n",
+	    ccbg_skipped, ccbg_soft, ccbg_ran, ccbg_registry, ccbg_visibility, ccbg_other);
 }
 
 static void
@@ -2718,7 +2809,8 @@ ccbg_invalidate_background(id self, SEL selector)
 {
 	uintptr_t site;
 	id window, stored, tc;
-	bool hidden, equal = false, skip;
+	bool hidden, strict = false, equal = false, skip, soft = false, settled;
+	static char changed[512];
 
 	/* (UIKit's state is the main thread's: any other caller is let through untouched) */
 	if (!pthread_main_np()) {
@@ -2746,11 +2838,57 @@ ccbg_invalidate_background(id self, SEL selector)
 	if (tc != NULL) {
 		CFRetain((CFTypeRef)tc);
 	}
+	changed[0] = 0;
 	if (tc != NULL && stored != NULL) {
-		equal = ((BOOL (*)(id, SEL, id))objc_msgSend)(tc, sel_registerName("isEqual:"), stored);
+		strict = equal = ((BOOL (*)(id, SEL, id))objc_msgSend)(tc, sel_registerName("isEqual:"), stored);
+		if (!strict && ccbg_mode != 2 && site == CCBG_SITE_REGISTRY) {
+			/* (=3, and =1 to tell what =3 would do: isEqual: is false for collections that print alike -- run 220249 calls 7
+			 * and 56 -- through a trait the description omits. Equal as printed counts, except when the omitted trait is
+			 * the glass elevation, which the material reads (-[UITraitCollection _glassElevationLevel] under
+			 * _invalidateBackground in run 212247's dismiss turn L25761). Unproven that nothing else omitted is read: the
+			 * soft skips are counted and the first named, to look for a stale material on the phone) */
+			static char printed_now[CCBG_DESC], printed_was[CCBG_DESC];
+			const char *a = ccbg_printed(tc, printed_now, sizeof(printed_now));
+			const char *b = ccbg_printed(stored, printed_was, sizeof(printed_was));
+
+			if (a != NULL && b != NULL && strcmp(a, b) == 0) {
+				ccbg_changed(tc, stored, changed, sizeof(changed));
+				soft = equal = strstr(changed, "GlassElevation") == NULL && strstr(changed, "glassElevation") == NULL;
+			}
+		}
 	}
-	skip = site == CCBG_SITE_REGISTRY && stored != NULL && (hidden || equal);
+	/* (a hidden or detached window's call is skipped unstored only while the user's settings traits are the stored ones: a
+	 * dark mode or Dynamic Type change made while Control Center is closed rebuilds there and then, since no call at the next
+	 * open is known to come for every view that registered for it) */
+	settled = hidden && stored != NULL && ccbg_settings_equal(tc, stored);
+	skip = site == CCBG_SITE_REGISTRY && stored != NULL && (settled || equal);
 	ccbg_calls++;
+	{
+		double now_s = ccbg_uptime();
+
+		if (ccbg_b_calls != 0 && now_s - ccbg_b_last > CCBG_BURST_GAP) {
+			ccbg_say_burst("ended");
+			ccbg_b_calls = ccbg_b_skipped = ccbg_b_registry = ccbg_b_visibility = ccbg_b_other = ccbg_b_hidden = ccbg_b_soft = 0;
+		}
+		if (ccbg_b_calls == 0) {
+			ccbg_bursts++;
+			ccbg_b_start = now_s;
+		}
+		ccbg_b_last = now_s;
+		ccbg_b_calls++;
+		ccbg_b_hidden += hidden;
+		ccbg_b_registry += site == CCBG_SITE_REGISTRY;
+		ccbg_b_visibility += site == CCBG_SITE_VISIBILITY;
+		ccbg_b_other += site != CCBG_SITE_REGISTRY && site != CCBG_SITE_VISIBILITY;
+		if (skip) {
+			ccbg_b_skipped++;
+			ccbg_b_soft += soft;
+			ccbg_soft += soft;
+		}
+		if (ccbg_b_calls % 10 == 0) {
+			ccbg_say_burst("so far");
+		}
+	}
 	if (site == CCBG_SITE_REGISTRY) {
 		ccbg_registry++;
 	} else if (site == CCBG_SITE_VISIBILITY) {
@@ -2758,26 +2896,37 @@ ccbg_invalidate_background(id self, SEL selector)
 	} else {
 		ccbg_other++;
 	}
-	if (ccbg_mode == 1 && ccbg_logged < CCBG_LOG_CALLS) {
+	if (ccbg_mode == 1 && (ccbg_logged < CCBG_LOG_CALLS ||
+	    ((site == CCBG_SITE_REGISTRY || (stored != NULL && !strict)) && ccbg_logged_interesting < CCBG_LOG_INTERESTING))) {
 		static char now[2048], before[2048], only_now[360], only_before[360];
 
-		ccbg_logged++;
+		if (ccbg_logged++ >= CCBG_LOG_CALLS) {
+			ccbg_logged_interesting++;
+		}
 		ccbg_desc(tc, now, sizeof(now));
 		if (stored != NULL) {
 			ccbg_desc(stored, before, sizeof(before));
 			ccbg_diff(now, before, only_now, sizeof(only_now));
 			ccbg_diff(before, now, only_before, sizeof(only_before));
+			if (!strict && changed[0] == 0) {
+				ccbg_changed(tc, stored, changed, sizeof(changed));
+			}
 		} else {
 			snprintf(only_now, sizeof(only_now), "%.300s", now);
 			snprintf(only_before, sizeof(only_before), "(none)");
 		}
-		say("hakios: sb_ccbg: call %u site=%#lx class=%s hidden=%d key=%d stored=%d equal=%d skip=%d now=%s was=%s\n",
-		    ccbg_calls, (unsigned long)site, class_getName(object_getClass(self)), hidden,
+		say("hakios: sb_ccbg: call %u at uptime %.3f site=%#lx class=%s hidden=%d key=%d stored=%d equal=%d soft=%d settled=%d "
+		    "skip=%d changed=%.300s now=%s was=%s\n", ccbg_calls, ccbg_b_last, (unsigned long)site,
+		    class_getName(object_getClass(self)), hidden,
 		    window ? (int)((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isKeyWindow")) : -1, stored != NULL,
-		    equal, skip, only_now, only_before);
+		    strict, soft, settled, skip, changed[0] != 0 ? changed : "-", only_now, only_before);
 	}
-	if (ccbg_mode == 2 && skip) {
+	if (ccbg_mode >= 2 && skip) {
 		ccbg_skipped++;
+		if (soft && ccbg_soft <= 20) {
+			say("hakios: sb_ccbg: soft skip %u (%s, uptime %.3f): isEqual: false, printed alike; changed %.300s\n", ccbg_soft,
+			    class_getName(object_getClass(self)), ccbg_b_last, changed);
+		}
 		if (ccbg_skipped == 1 || ccbg_calls % CCBG_SAY_EVERY == 1) {
 			ccbg_say_counts();
 		}
@@ -2788,7 +2937,7 @@ ccbg_invalidate_background(id self, SEL selector)
 	}
 	ccbg_ran++;
 	original_invalidate_background(self, selector);
-	/* (what =2 ran, its material was built for: kept, hidden or not; =1's calls that =2 would skip leave it as =2 would) */
+	/* (what =2/=3 ran, its material was built for: kept, hidden or not; =1's calls that =3 would skip leave it as =3 would) */
 	if (tc != NULL) {
 		if (!skip) {
 			objc_setAssociatedObject(self, &ccbg_key, tc, OBJC_ASSOCIATION_RETAIN);
@@ -2797,7 +2946,7 @@ ccbg_invalidate_background(id self, SEL selector)
 	} else if (!skip && stored != NULL) {
 		objc_setAssociatedObject(self, &ccbg_key, NULL, OBJC_ASSOCIATION_RETAIN);
 	}
-	if (ccbg_mode == 2 && ccbg_calls % CCBG_SAY_EVERY == 1) {
+	if (ccbg_mode >= 2 && ccbg_calls % CCBG_SAY_EVERY == 1) {
 		ccbg_say_counts();
 	}
 }
@@ -2814,7 +2963,7 @@ cc_background_skip(void)
 		return;
 	}
 	ccbg_mode = at[strlen("sb_ccbg=")] - '0';
-	if (ccbg_mode != 1 && ccbg_mode != 2) {
+	if (ccbg_mode < 1 || ccbg_mode > 3) {
 		return;
 	}
 	ccbg_window_class = objc_getClass("SBControlCenterWindow");
