@@ -771,6 +771,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `ca_vbl` | ca_vbl=1: CoreAnimation's frame clock from the display driver's refresh notifications. |
 | `ca_warm_bg` | ca_warm_bg=1: the window server's shader warm-up off its main thread. Without it, on the first boot after the Metal plug-in's compiler changed (cold stage cache), two uber shaders took 14 s each and every process that asked +[CADisplay displays] meanwhile was refused and aborted in query_displays. The addresses are iOS 27.2's cache. davinci A/B: 50.5 fps (below base 51.9/51.5). Status: rejected for fps, opt-in for cold-cache first boots only. |
 | `camtl` | camtl=1 leaves the device where it is, for the boot that means to put CoreAnimation on the Metal road deliberately -- which needs QuartzCore's default.metallib in the image first, or this same assertion comes back. |
+| `cm_orient_fix` | cm_orient_fix=1: CoreMotion's CLOrientationNotifier::sendConfiguration looks before it calls (upstream 06ac0061) |
 | `dyldcount` | ---- boot-arg dyldcount=1: who asks dyld which image an address is in ------------------------------------------- |
 | `edrserver` | edrserver=1 (instead of edrstub=1): libEDR's own server in the window server, so that its clients get an answer at once. |
 | `edrstub` | edrstub=1: libEDR's client calls answer "no EDR" (-1) at once. |
