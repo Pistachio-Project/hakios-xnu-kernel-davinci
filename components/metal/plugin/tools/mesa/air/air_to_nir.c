@@ -2661,6 +2661,37 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
    return air_error(c, "interface: an input with no key this translator knows");
 }
 
+/* A colour output narrower than four components (a float2 [[color(1)]], RenderBox's coverage). The
+ * hardware's RENDER_COMPONENTS names all four components of a target a stage writes (turnip's
+ * tu6_emit_fs_outputs, link.cpp), so the two registers after the shader's own pair are read by the
+ * RB, and by a blend factor that names the source alpha: ir3 leaves them as the register file held
+ * them. The output is declared vec4 and the components the shader does not carry are (0, 0, 0, 1),
+ * the default a blend sees for a missing channel. */
+static bool
+is_padded_colour(unsigned location, unsigned comps)
+{
+   return location >= FRAG_RESULT_DATA0 && location < FRAG_RESULT_DATA0 + MAX_DRAW_BUFFERS && comps < 4;
+}
+
+static void
+store_output_var(struct air_ctx *c, nir_variable *var, nir_def *d)
+{
+   if (is_padded_colour(var->data.location, d->num_components) && glsl_get_vector_elements(var->type) == 4) {
+      const bool fl = glsl_type_is_float_16_32(var->type);
+      nir_def *comp[4];
+      for (unsigned i = 0; i < 4; i++) {
+         if (i < d->num_components)
+            comp[i] = nir_channel(&c->b, d, i);
+         else if (fl)
+            comp[i] = nir_imm_floatN_t(&c->b, i == 3 ? 1.0 : 0.0, d->bit_size);
+         else
+            comp[i] = nir_imm_intN_t(&c->b, i == 3 ? 1 : 0, d->bit_size);
+      }
+      d = nir_vec(&c->b, comp, 4);
+   }
+   nir_store_var(&c->b, var, d, BITFIELD_MASK(d->num_components));
+}
+
 static bool
 translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
                  const struct air_type *t, unsigned *next_varying)
@@ -2748,6 +2779,12 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    }
 
    nir_variable *var = make_io_var(c, nir_var_shader_out, t, location, name);
+   if (is_padded_colour(location, air_nir_components(t))) {
+      const bool fl = air_type_is_float(air_type_scalar(t));
+      const unsigned bits = air_nir_bit_size(c, t);
+      var->type = fl ? (bits == 16 ? glsl_f16vec_type(4) : glsl_vec_type(4))
+                     : glsl_vector_type(bits == 16 ? GLSL_TYPE_INT16 : GLSL_TYPE_INT, 4);
+   }
    var->data.index = index;
    var->data.driver_location = c->nir->num_outputs++;
    c->outputs[field].location = location;
@@ -3941,8 +3978,7 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
          nir_def *d = v->elems[i]->def;
          if (io_is_boolean(rt->members[i]) && d->bit_size == 1)
             d = nir_b2iN(&c->b, d, 32);   /* see io_is_boolean */
-         nir_store_var(&c->b, c->outputs[i].var, d,
-                       BITFIELD_MASK(d->num_components));
+         store_output_var(c, c->outputs[i].var, d);
       }
       return true;
    }
@@ -3950,7 +3986,7 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       return air_error(c, "instruction: a returned value that is not a number");
    if (!c->num_outputs || !c->outputs[0].var)
       return air_error(c, "interface: a returned value with no output");
-   nir_store_var(&c->b, c->outputs[0].var, v->def, BITFIELD_MASK(v->def->num_components));
+   store_output_var(c, c->outputs[0].var, v->def);
    return true;
 }
 
