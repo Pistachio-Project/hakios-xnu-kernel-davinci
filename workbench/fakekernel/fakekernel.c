@@ -95,6 +95,12 @@ assert_wait_timeout(void *event, int interruptible __unused, uint32_t interval, 
 	pthread_mutex_unlock(&big);
 }
 
+void
+assert_wait_timeout_with_leeway(void *event, int interruptible, int urgency __unused, uint32_t interval, uint32_t leeway __unused, uint64_t scale)
+{
+	assert_wait_timeout(event, interruptible, interval, scale);
+}
+
 wait_result_t
 thread_block(thread_continue_t continuation __unused)
 {
@@ -844,6 +850,20 @@ ml_get_topology_info(void)
 		topology.cpus[i].l2_access_penalty = (fake_small_cores >> i) & 1;
 	}
 	return &topology;
+}
+
+void
+delay_for_interval_with_leeway(uint32_t interval, uint32_t leeway, uint32_t scale)
+{
+	(void)leeway;
+	delay_for_interval(interval, scale);
+}
+
+uint32_t
+hakios_kthr_leeway_ms(uint32_t ms)
+{
+	(void)ms;
+	return 0;
 }
 
 void

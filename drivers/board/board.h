@@ -542,6 +542,7 @@ void hakios_board_init(void);
 #define HK_E_WIFI       4u      /* Wi-Fi's link thread */
 #define HK_E_POLL       8u      /* battery, thermal, haptic and IMU service loops */
 #define HK_E_AUDIO      16u     /* the audio feeder (opt-in: ebind=31) */
+#define HK_E_KPOLL      32u     /* periodic kernel pollers off the UI path: backlight, GPU clock measurer (amp_kthr_e=0 off) */
 void hakios_thread_prefer_e(unsigned int group, const char *what);
 
 #endif /* _HAKIOS_BOARD_H */

@@ -46,7 +46,9 @@ void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 void nanoseconds_to_absolutetime(uint64_t nanoseconds, uint64_t *result);
 void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline);  /* now + interval x scale */
 void delay(int usec);
-void delay_for_interval(uint32_t interval, uint32_t scale);     /* (scale: nanoseconds a unit) */
+void delay_for_interval(uint32_t interval, uint32_t scale);
+void delay_for_interval_with_leeway(uint32_t interval, uint32_t leeway, uint32_t scale);
+uint32_t hakios_kthr_leeway_ms(uint32_t ms);     /* (scale: nanoseconds a unit) */
 typedef unsigned long clock_sec_t;
 typedef unsigned int clock_usec_t;
 void clock_get_calendar_microtime(clock_sec_t *seconds, clock_usec_t *micro);
@@ -141,6 +143,9 @@ int suser(kauth_cred_t cred, unsigned short *acflag);   /* 0 for root, else EPER
 
 void assert_wait(void *event, int interruptible);
 void assert_wait_timeout(void *event, int interruptible, uint32_t interval, uint64_t scale);
+#define TIMEOUT_URGENCY_SYS_NORMAL      0x00
+#define TIMEOUT_URGENCY_LEEWAY          0x20
+void assert_wait_timeout_with_leeway(void *event, int interruptible, int urgency, uint32_t interval, uint32_t leeway, uint64_t scale);
 wait_result_t thread_block(thread_continue_t continuation);
 void thread_wakeup(void *event);
 kern_return_t kernel_thread_start(thread_continue_t fn, void *arg, thread_t *thread);

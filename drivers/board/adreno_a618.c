@@ -113,6 +113,9 @@ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);       /* pmap_paddr_t */
 /* Mach MIG declaration is not included by BSD's exported thread.h. */
 extern kern_return_t thread_terminate(thread_t);
+/* osfmk/kern/hakios_amp.c (amp_kthr_e): the E cluster for a poller off the UI path (board.h HK_E_KPOLL = 32), and the timer leeway it may have in ms (0 with amp_kthr_e=0) */
+extern void hakios_thread_prefer_e(unsigned int group, const char *what);
+extern uint32_t hakios_kthr_leeway_ms(uint32_t ms);
 void a618_adreno_init(void);
 
 static uint32_t last_step, skip_steps, pause_ms = 1500, fine, start_delay_s = 40, keep;
@@ -3685,6 +3688,8 @@ gpu_clock_thread(__unused void *arg, __unused wait_result_t result)
 	uint64_t last_submissions = 0;
 	uint32_t cap = 0, vote = 0x3fff;
 
+	hakios_thread_prefer_e(32 /* HK_E_KPOLL */, "gpu clock measurer");      /* (a diagnostic: nothing in a frame waits for it) */
+
 	PE_parse_boot_argn("ddr_cap", &cap, sizeof(cap));
 	PE_parse_boot_argn("ddr_vote", &vote, sizeof(vote));
 	/*
@@ -3709,7 +3714,7 @@ gpu_clock_thread(__unused void *arg, __unused wait_result_t result)
 		for (uint32_t i = 0; i < 5000 / step_ms; i++) {
 			uint64_t now, age;
 
-			sleep_ms(gpu_screen_dark ? 100 : step_ms);   /* (the measuring thread: ten times less often for a dark screen) */
+			delay_for_interval_with_leeway(gpu_screen_dark ? 100 : step_ms, hakios_kthr_leeway_ms(5), NSEC_PER_MSEC);   /* (the measuring thread: ten times less often for a dark screen; 5 ms of leeway: amp_kthr_e) */
 			if (!gpu_kept) {
 				(void)thread_terminate(current_thread());
 				thread_block(THREAD_CONTINUE_NULL);
@@ -4131,8 +4136,12 @@ gpu_pm_thread(__unused void *arg, __unused wait_result_t result)
 		uint64_t now, deadline;
 		uint32_t idle_ms, want;
 
+		uint64_t leeway;
+
 		clock_interval_to_deadline(look_ms, NSEC_PER_MSEC, &deadline);
-		assert_wait_deadline((event_t)&gpu_pm_event, THREAD_UNINT, deadline);
+		/* 2 ms of leeway (amp_kthr_e): the 10 ms looks of the quiet GPU coalesce with other timers; a submission wakes it at once (gpu_pm_event) and the up-ramp is not waited for here */
+		nanoseconds_to_absolutetime((uint64_t)hakios_kthr_leeway_ms(2) * NSEC_PER_MSEC, &leeway);
+		assert_wait_deadline_with_leeway((event_t)&gpu_pm_event, THREAD_UNINT, TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY, deadline, leeway);
 		thread_block(THREAD_CONTINUE_NULL);
 		if (!gpu_kept) {
 			(void)thread_terminate(current_thread());
