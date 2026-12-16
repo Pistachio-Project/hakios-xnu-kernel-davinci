@@ -5442,14 +5442,16 @@ link_nap(uint32_t *idle_us, bool busy)
 		sleep_us(1000);
 		return;
 	}
-	bool said = link_kicked;        /* (an interrupt or a kick came while the last look ran: what the next look finds was announced) */
+	/*
+	 * (an interrupt or a kick came while the last look ran: what the next look finds was announced). Taken and cleared in one
+	 * exchange: a kick between a plain read and the clear was lost and cost the whole wait, 10 ms on the busy path below; one
+	 * after the exchange is seen by the check after assert_wait.
+	 */
+	bool said = __atomic_exchange_n(&link_kicked, false, __ATOMIC_SEQ_CST);
 
-	bool link_kicked_now = link_kicked;
-
-	if (busy || link_kicked) {
-		link_kicked = false;
+	if (busy || said) {
 		*idle_us = 1000;
-		if (busy && !link_kicked_now && !link_poll && link_irq_attached && link_irq_glink != 0 && link_irq_misses < LINK_IRQ_MISSES_MAX) {
+		if (busy && !said && !link_poll && link_irq_attached && link_irq_glink != 0 && link_irq_misses < LINK_IRQ_MISSES_MAX) {
 			*idle_us = LINK_BUSY_BACKSTOP_US;       /* (the look drained the queue: the next batch comes with a doorbell) */
 		}
 	} else {
