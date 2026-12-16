@@ -4823,6 +4823,34 @@ hm_own_cache_dir(const char *dir)
 		if (hm_boot_arg_set("metal_bind_scratch=0")) setenv("HAKIOS_METAL_BIND_SCRATCH", "0", 1);
 		/* boot-arg metal_costfloor=0 / metal_spareuses=0 (default 1: on): the pass-cost floor, the buffer-use lists kept (command.cpp) */
 		if (hm_boot_arg_set("metal_costfloor=0")) setenv("HAKIOS_METAL_COSTFLOOR", "0", 1);
+		/* boot-arg metal_f32=1 (default unset: nothing changes; bisect knob for the hero clock's streaks): every 16-bit float and integer
+		 * arithmetic, phi, varying, texture result and colour output of a graphics stage is compiled at 32 bits (memory, texture and render target
+		 * formats unchanged), so a half-precision ir3 codegen bug cannot be the cause. metal_f32=2: only stages whose function name starts with
+		 * path_, filter_, accumulator_ or primitive_image. Only in SpringBoard, or the processes of metal_f32_procs=NAME,NAME. Part of the stage
+		 * cache's key (compiler.cpp), so cached 16-bit stages are never used. */
+		{
+			const int f32 = hm_boot_arg_set("metal_f32=1") ? 1 : hm_boot_arg_set("metal_f32=2") ? 2 : 0;
+
+			if (f32 != 0) {
+				const char *prog = getprogname();
+				const char *list = strstr(args, "metal_f32_procs=");
+				int mine = list == NULL && strcmp(prog, "SpringBoard") == 0;
+
+				if (list != NULL) {
+					size_t n = strlen(prog);
+
+					for (list += strlen("metal_f32_procs="); *list != 0 && *list != ' '; ) {
+						if (strncmp(list, prog, n) == 0 && (list[n] == ',' || list[n] == ' ' || list[n] == 0)) mine = 1;
+						while (*list != 0 && *list != ' ' && *list != ',') list++;
+						if (*list == ',') list++;
+					}
+				}
+				if (mine) {
+					setenv("HAKIOS_METAL_F32", f32 == 1 ? "1" : "2", 1);
+					hm_print("metal_f32=%d: 16-bit arithmetic compiled at 32 bits in %s\n", f32, prog);
+				}
+			}
+		}
 		/* boot-arg metal_reorder_loads=0 (default 1: on): read-only SSBO loads marked reorderable (compiler.cpp) */
 		if (hm_boot_arg_set("metal_reorder_loads=0")) setenv("HAKIOS_METAL_REORDER_LOADS", "0", 1);
 		/* boot-arg metal_ib_zero=0 (default 1: on): an explicit imageblock is zeroed at kernel entry (W * H + 1 elements, then a barrier), so
