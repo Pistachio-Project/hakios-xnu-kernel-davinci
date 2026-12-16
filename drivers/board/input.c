@@ -181,12 +181,58 @@ note_finger(uint32_t type, uint32_t finger, uint64_t now)
 	}
 }
 
+/*
+ * Boot-arg touch_coalesce=1: a MOVE of a finger whose earlier MOVE has not been read yet replaces that
+ * one (the newest position, the newest time); a DOWN or UP of the finger is never replaced or passed.
+ * Off by default: every report is queued. With touch_lock held; true: the MOVE was folded in.
+ */
+static bool
+coalesce_move(uint32_t finger, uint32_t x, uint32_t y, uint64_t now)
+{
+	static int on = -1;
+	uint32_t i;
+
+	if (on < 0) {
+		uint32_t arg = 0;
+
+		on = PE_parse_boot_argn("touch_coalesce", &arg, sizeof(arg)) && arg == 1;
+	}
+	if (!on) {
+		return false;
+	}
+	for (i = touch_tail; i != touch_head; i--) {
+		struct hakios_touch *q = &touch_queue[(i - 1) % TOUCH_QUEUE];
+
+		if (q->finger != finger) {
+			continue;
+		}
+		if (q->type != HAKIOS_TOUCH_MOVE) {
+			return false;
+		}
+		q->time = now;
+		q->x = x > 65535 ? 65535 : x;
+		q->y = y > 65535 ? 65535 : y;
+		return true;
+	}
+	return false;
+}
+
 static void
 touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
 {
 	struct hakios_touch *t;
 
 	lck_mtx_lock(&touch_lock);
+	if (type == HAKIOS_TOUCH_MOVE) {
+		uint64_t now = mach_absolute_time();
+
+		if (coalesce_move(finger, x, y, now)) {
+			note_finger(type, finger, now);
+			lck_mtx_unlock(&touch_lock);
+			wakeup(&touch_queue);
+			return;
+		}
+	}
 	if (touch_tail - touch_head == TOUCH_QUEUE) {
 		touch_head++;                   /* nobody reads: drop the oldest */
 	}
