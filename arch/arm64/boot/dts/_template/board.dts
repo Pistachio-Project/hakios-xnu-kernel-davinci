@@ -356,7 +356,7 @@
 		// firmware = "fw-bt";          // the small image's directory with the controller's firmware (default fw)
 		// rampatch = "msbtfw11.mbn";   // the patch to its ROM, from the phone's own vendor/firmware (bt_fw=0: not sent)
 		// interrupt = <604>;              // the serial engine's GIC SPI (its dt node: GIC_SPI 604): the receive waits on it
-		//                                 // by default (bt_uart.c). bt_irq=0:: the FIFO polled every 100 us
+		//                                 // by default (bt_uart.c). bt_irq=0: the FIFO polled every 100 us
 		// nvm = "msnv11.bin";          // its configuration, sent after the patch; without either the ROM runs as it is
 	// };
 };

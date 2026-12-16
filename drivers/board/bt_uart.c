@@ -457,6 +457,7 @@ static uint32_t uart_spi;      /* the board's bluetooth { interrupt } (or the Mi
 static int rx_event;
 static volatile uint64_t rx_irqs, rx_timeouts;
 static uint64_t rx_t0, rx_said;
+static unsigned rx_missed;      /* timeouts that found words in the FIFO with no interrupt so far */
 
 static void
 uart_interrupt(__unused void *context, uint32_t intid)
@@ -495,6 +496,16 @@ rx_wait(uint64_t deadline, bool first)
 	}
 	if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
 		rx_timeouts++;          /* (the deadline's look at the FIFO is the poll fallback) */
+		if (rx_irqs == 0 && (rd(SE(0x804)) & 0x1ffffff) != 0 && ++rx_missed >= 4) {
+			/* words came and the interrupt never did: a wrong SPI; the 100 us poll, not 100 ms waits for every event */
+			gic_v3_spi_mask(32 + uart_spi);
+			gic_v3_spi_detach(32 + uart_spi);
+			irq_attached = false;
+			bt_host_idle_ms = 5;
+			hakios_say("bt-uart: GIC SPI %u never fired while the FIFO filled: interrupt given up, the receive polls every 100 us\n",
+			    uart_spi);
+			return;
+		}
 	}
 	if (rx_said == 0 && now_us() - rx_t0 >= 10000000) {
 		rx_said = 1;
@@ -1009,8 +1020,8 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 
 		PE_parse_boot_argn("bt_irq", &want_irq, sizeof(want_irq));      /* bt_irq=0: the 100 us poll; default: the receive waits on the engine's interrupt, see rx_wait() */
 		uart_spi = W->interrupt;
-		if (want_irq != 0 && uart_spi == 0 && W->serial_engine == 0x898000) {
-			uart_spi = 604;     /* (the Mi 9T's UART engine, GIC_SPI 604: a board.dts without the entry still gets the interrupt) */
+		if (want_irq != 0 && uart_spi == 0 && W->serial_engine == 0x88c000) {
+			uart_spi = 604;     /* (the Mi 9T's BT UART, QUP0 SE3 at 0x88c000: GIC_SPI 604 in sdmmagpie-qupv3.dtsi/sm7150.dtsi) */
 		}
 		if (want_irq != 0 && uart_spi != 0) {
 			if (gic_v3_spi_attach(32 + uart_spi, false, uart_interrupt, NULL) == KERN_SUCCESS) {
@@ -1019,6 +1030,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 				irq_attached = true;
 				rx_t0 = now_us();
 				rx_said = 0;
+				rx_missed = 0;
 				bt_host_kick = uart_kick;
 				bt_host_idle_ms = 100;
 			}
