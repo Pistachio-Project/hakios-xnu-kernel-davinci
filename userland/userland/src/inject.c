@@ -1142,6 +1142,8 @@ micros(uint64_t absolute)
 	return absolute * timebase.numer / timebase.denom / 1000;
 }
 
+/* boot-arg cm_orient_fix=1: CoreMotion's CLOrientationNotifier::sendConfiguration looks before it calls (upstream 06ac0061) */
+#include "coremotion_fix.h"
 /* the phone's orientation, as a service of its own beside the touch screen and the buttons */
 #include "hid_orientation.h"
 /* ... and the accelerometer's samples, for Darwin's motion stack, as another */
@@ -3528,6 +3530,17 @@ hakios_init(void)
 		return;
 	}
 	slide = (uintptr_t)cache - CACHE_BASE;
+	{
+		/* boot-arg cm_orient_fix=1: CoreMotion's CLOrientationNotifier::sendConfiguration looks at its driver interface before
+		 * it calls through it (coremotion_fix.h; upstream 06ac0061: without it backboardd, SpringBoard and locationd died in about
+		 * one boot of two once the orientation service appeared). Off unless asked; the patch compares its words first. */
+		char arguments[1024] = "";
+		size_t size = sizeof(arguments) - 1;
+
+		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && strstr(arguments, "cm_orient_fix=1") != NULL) {
+			coremotion_orientation_fix(slide, say);
+		}
+	}
 	if (strcmp(name, "SpringBoard") == 0 || strcmp(name, "Preferences") == 0) {
 		char arguments[1024] = "";
 		size_t size = sizeof(arguments) - 1;
