@@ -2824,3 +2824,91 @@ TEST(stage_cache_a_symlink_at_the_temporary_name_is_not_followed_and_the_directo
     unlink(victim.c_str());
     removeCacheDir(base);
 }
+
+// boot-arg metal_f32 (HAKIOS_METAL_F32, read at each compile): 16-bit float and integer arithmetic is done at 32 bits, so a half
+// precision ir3 codegen bug cannot be behind a visual fault. Off, the stage is what it always was.
+namespace {
+struct F32Build {
+    std::shared_ptr<CompiledStage> stage;
+    unsigned full = 0, half = 0;   // ir3's instructions writing full and half registers (a note of the compile)
+    std::string f32Note;
+};
+
+F32Build buildWithF32(const std::vector<uint8_t>& bc, const char* mode, std::string* why) {
+    F32Build r;
+    if (mode != nullptr) setenv("HAKIOS_METAL_F32", mode, 1);
+    std::string drop;
+    while (takeCacheNote(&drop)) {}
+    r.stage = compileStage(bc.data(), bc.size(), why);
+    unsetenv("HAKIOS_METAL_F32");
+    std::string note;
+    while (takeCacheNote(&note)) {
+        const size_t at = note.find(" instructions writing full registers, ");
+        if (note.compare(0, 4, "ir3 ") == 0 && at != std::string::npos) {
+            r.full = unsigned(strtoul(note.c_str() + note.rfind(' ', at - 1) + 1, nullptr, 10));
+            r.half = unsigned(strtoul(note.c_str() + at + strlen(" instructions writing full registers, "), nullptr, 10));
+        }
+        if (note.compare(0, 4, "f32 ") == 0) r.f32Note = note;
+    }
+    return r;
+}
+}  // namespace
+
+TEST(metal_f32_leaves_no_half_register_in_a_half_math_stage_and_off_changes_nothing) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("half_math_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    F32Build off1 = buildWithF32(bc, nullptr, &why);
+    F32Build off2 = buildWithF32(bc, "0", &why);
+    F32Build on = buildWithF32(bc, "1", &why);
+    F32Build named = buildWithF32(bc, "2", &why);   // (the function's name is half_math_fs: not one of the chain's)
+    CHECK(off1.stage != nullptr && off2.stage != nullptr && on.stage != nullptr && named.stage != nullptr);
+    if (!off1.stage || !off2.stage || !on.stage || !named.stage) { std::printf("       half_math_fs: %s\n", why.c_str()); return; }
+    std::printf("       half_math_fs: words off %zu, f32=1 %zu; writing half: off %u, f32=1 %u; %s\n", off1.stage->words.size(), on.stage->words.size(),
+                off1.half, on.half, on.f32Note.c_str());
+    CHECK(off1.half > 0u);   // the fixture does have half registers to lose
+    CHECK_EQ(on.half, 0u);
+    CHECK(on.f32Note.size() > 0u);
+    CHECK(off1.f32Note.empty());
+    // off: the same words, whether the variable is unset or 0
+    CHECK(off1.stage->words == off2.stage->words);
+    CHECK(off1.stage->words != on.stage->words);
+    // mode 2: a stage whose name is not path_/filter_/accumulator_/primitive_image is untouched
+    CHECK(named.stage->words == off1.stage->words);
+    // the output was half, now float written, converted by the target's format
+    CHECK_EQ(on.stage->stage.colorHalf[0], uint8_t(0));
+    CHECK_EQ(off1.stage->stage.colorHalf[0], uint8_t(1));
+}
+
+// The two RenderBox filter stages of the hero clock, from the chain's own bitcode (outside the repository: skipped when it is not there),
+// compiled both ways; the word counts are printed for the record.
+TEST(metal_f32_compiles_the_hero_clock_filter_stages_and_mode_2_takes_their_names) {
+    if (!hasCompiler()) return;
+    for (const char* name : {"filter_blur_fragment", "filter_distance_fragment", "path_interior_fragment", "path_distance_fragment", "accumulator_color_fragment"}) {
+        const std::string path = std::string("/home/emurat/Projects/ios/davinci-data/work/heroclock/chain/") + name + ".air.bc";
+        std::vector<uint8_t> bc;
+        if (FILE* f = fopen(path.c_str(), "rb")) {
+            uint8_t buffer[4096];
+            size_t n;
+            while ((n = fread(buffer, 1, sizeof buffer, f)) > 0) bc.insert(bc.end(), buffer, buffer + n);
+            fclose(f);
+        }
+        if (bc.empty()) {
+            std::printf("       (%s not there: skipped)\n", path.c_str());
+            continue;
+        }
+        std::string why1, why2, why3;
+        F32Build off = buildWithF32(bc, nullptr, &why1);
+        F32Build on = buildWithF32(bc, "1", &why2);
+        F32Build two = buildWithF32(bc, "2", &why3);
+        if (off.stage == nullptr) { std::printf("       %s: refused off: %s\n", name, why1.c_str()); continue; }
+        CHECK(on.stage != nullptr);
+        CHECK(two.stage != nullptr);
+        if (on.stage == nullptr || two.stage == nullptr) { std::printf("       %s: refused f32: %s / %s\n", name, why2.c_str(), why3.c_str()); continue; }
+        std::printf("       %s: words off %zu, f32=1 %zu, f32=2 %zu; half writes off %u, f32=1 %u; %s\n", name, off.stage->words.size(), on.stage->words.size(),
+                    two.stage->words.size(), off.half, on.half, on.f32Note.c_str());
+        CHECK(two.stage->words == on.stage->words);   // all five names are in mode 2's list
+    }
+}

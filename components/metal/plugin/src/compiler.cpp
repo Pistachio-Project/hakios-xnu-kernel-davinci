@@ -385,6 +385,7 @@ struct Translation {
     ir3_shader* shader = nullptr;         // the hand-built shader; its variant hangs off it
     ir3_shader_variant* v = nullptr;
     std::string mix;                      // the final ir3 instruction mix of the stage (irMix), kept in the stage's listing when no disassembly is made
+    std::string f32Note;                  // metal_f32: what the promotion left, told with the cache notes
     std::string irNote;                   // what ir3's code is made of (half and full writes), told with the cache notes
     uint32_t* bin = nullptr;              // the assembled binary (ralloc'd under the variant)
     uint8_t fbTargets[kMaxTextureSlots] = {};   // lowerFbRead's slots: n + 1 where colour attachment n is read
@@ -1027,9 +1028,355 @@ std::string irMix(struct ir3* ir) {
     return buf;
 }
 
+// boot-arg metal_f32=1 / 2 (HAKIOS_METAL_F32, set by the plug-in for SpringBoard or metal_f32_procs=; default unset: nothing here runs, the code
+// generated is what it always was). A bisect knob for the lock-screen hero clock's streaks: every 16-bit float and integer ARITHMETIC of a
+// graphics stage is done at 32 bits, so that a half-precision ir3 codegen bug cannot be the cause if the streaks stay. 1: every stage; 2: only a
+// stage whose function name starts with path_, filter_, accumulator_ or primitive_image. Memory, texture and render target FORMATS are not
+// touched (a 16-bit buffer load is still one, converted at once; a half colour output is stored as float and the format converts it), nor are
+// kernels. In the stage cache's key when on. Read at each compile (the tests compile with it on and off in one process).
+int f32Mode() {
+    const char* e = getenv("HAKIOS_METAL_F32");
+    return e != nullptr && e[0] == '1' ? 1 : e != nullptr && e[0] == '2' ? 2 : 0;
+}
+
+bool f32Applies(int mode, const char* name) {
+    if (mode == 1) return true;
+    if (mode != 2 || name == nullptr) return false;
+    static const char* const kPrefixes[] = {"path_", "filter_", "accumulator_", "primitive_image"};
+    for (const char* p : kPrefixes) {
+        if (strncmp(name, p, strlen(p)) == 0) return true;
+    }
+    return false;
+}
+
+bool f32Fixed(nir_alu_type t) {   // a type with a size of its own, other than bool1: the op's width is not ours to change
+    const unsigned s = nir_alu_type_get_type_size(t);
+    return s != 0 && s != 1;
+}
+
+// nir_lower_bit_size's callback: an ALU instruction with a 16-bit result or source is done at 32 bits (not the ones whose types name a size:
+// the conversions, packs, b2f16...: the peephole below takes the pairs they make with the lowering's own conversions away)
+unsigned f32BitSize(const nir_instr* instr, void*) {
+    if (instr->type != nir_instr_type_alu) return 0;
+    const nir_alu_instr* a = nir_instr_as_alu(instr);
+    const nir_op_info& info = nir_op_infos[a->op];
+    if (f32Fixed(info.output_type)) return 0;
+    bool any16 = a->def.bit_size == 16;
+    for (unsigned i = 0; i < info.num_inputs; i++) {
+        if (f32Fixed(info.input_types[i])) return 0;
+        if (nir_src_bit_size(a->src[i].src) == 16) any16 = true;
+    }
+    return any16 ? 32 : 0;
+}
+
+nir_def* f32Widen(nir_builder* b, nir_def* d, nir_alu_type base) {
+    if (d->bit_size != 16) return d;
+    return base == nir_type_float ? nir_f2f32(b, d) : base == nir_type_int ? nir_i2i32(b, d) : nir_u2u32(b, d);
+}
+
+nir_def* f32Narrow(nir_builder* b, nir_def* d, nir_alu_type base) {
+    return base == nir_type_float ? nir_f2f16(b, d) : base == nir_type_int ? nir_i2i16(b, d) : nir_u2u16(b, d);
+}
+
+// The 32-bit value a 16-bit one was made from, when a conversion made it: nullptr when it was not. A whole vector (D's producer's own swizzle is
+// applied), the caller swizzles it for its own use.
+nir_def* f32WideInt(nir_builder* b, nir_def* d, bool sext);
+nir_alu_instr* f32AluOf(nir_def* d) { return d->parent_instr->type == nir_instr_type_alu ? nir_instr_as_alu(d->parent_instr) : nullptr; }
+
+nir_def* f32WideFloat(nir_builder* b, nir_def* d) {
+    nir_alu_instr* p = f32AluOf(d);
+    if (p == nullptr || nir_op_infos[p->op].num_inputs != 1) return nullptr;
+    switch (p->op) {
+    case nir_op_f2f16: case nir_op_f2f16_rtne: case nir_op_f2f16_rtz:
+        return nir_src_bit_size(p->src[0].src) == 32 ? nir_ssa_for_alu_src(b, p, 0) : nullptr;
+    case nir_op_b2f16:
+        return nir_b2f32(b, nir_ssa_for_alu_src(b, p, 0));
+    case nir_op_u2f16: case nir_op_i2f16: {
+        nir_def* w = f32WideInt(b, nir_ssa_for_alu_src(b, p, 0), p->op == nir_op_i2f16);
+        return w == nullptr ? nullptr : p->op == nir_op_u2f16 ? nir_u2f32(b, w) : nir_i2f32(b, w);
+    }
+    default:
+        return nullptr;
+    }
+}
+
+nir_def* f32WideInt(nir_builder* b, nir_def* d, bool sext) {
+    nir_alu_instr* p = f32AluOf(d);
+    if (p == nullptr || nir_op_infos[p->op].num_inputs != 1) return nullptr;
+    const bool wide = nir_src_bit_size(p->src[0].src) == 32;
+    nir_def* in = nir_ssa_for_alu_src(b, p, 0);
+    nir_def* r = nullptr;
+    switch (p->op) {
+    case nir_op_u2u16: case nir_op_i2i16: r = wide ? in : nullptr; break;
+    case nir_op_f2u16: r = wide ? nir_f2u32(b, in) : nullptr; break;
+    case nir_op_f2i16: r = wide ? nir_f2i32(b, in) : nullptr; break;
+    case nir_op_b2i16: return nir_b2i32(b, in);
+    default: return nullptr;
+    }
+    if (r == nullptr) return nullptr;
+    return sext ? nir_ishr_imm(b, nir_ishl_imm(b, r, 16), 16) : nir_iand_imm(b, r, 0xffff);
+}
+
+// What the lowering's conversions leave: a conversion of a value that a conversion made reads the value it was made from (the rounding to
+// half is the precision this knob gives up), through f32WideFloat and f32WideInt
+bool f32Peephole(nir_builder* b, nir_instr* instr, void*) {
+    if (instr->type != nir_instr_type_alu) return false;
+    nir_alu_instr* a = nir_instr_as_alu(instr);
+    if (nir_op_infos[a->op].num_inputs != 1 || a->def.bit_size == 16 || nir_src_bit_size(a->src[0].src) != 16) return false;
+    const nir_alu_type in = nir_op_infos[a->op].input_types[0];
+    if (nir_alu_type_get_type_size(in) != 0 && nir_alu_type_get_type_size(in) != 16) return false;
+    b->cursor = nir_before_instr(instr);
+    nir_def* src = a->src[0].src.ssa;
+    nir_def* w = nullptr;
+    switch (a->op) {
+    case nir_op_u2u32: case nir_op_u2f32: case nir_op_u2u64: case nir_op_u2f64: w = f32WideInt(b, src, false); break;
+    case nir_op_i2i32: case nir_op_i2f32: case nir_op_i2i64: case nir_op_i2f64: w = f32WideInt(b, src, true); break;
+    default:
+        if (nir_alu_type_get_base_type(in) == nir_type_float) w = f32WideFloat(b, src);
+        break;
+    }
+    if (w == nullptr) return false;
+    unsigned swz[NIR_MAX_VEC_COMPONENTS];
+    for (unsigned i = 0; i < a->def.num_components; i++) swz[i] = a->src[0].swizzle[i];
+    nir_def* sw = nir_swizzle(b, w, swz, a->def.num_components);
+    nir_def* r = nullptr;
+    switch (a->op) {
+    case nir_op_f2f32: case nir_op_u2u32: case nir_op_i2i32: r = sw; break;   // (the 32-bit value is the result)
+    case nir_op_u2u64: r = nir_u2u64(b, sw); break;
+    case nir_op_i2i64: r = nir_i2i64(b, sw); break;
+    case nir_op_f2f64: r = nir_f2f64(b, sw); break;
+    case nir_op_u2f64: r = nir_u2f64(b, sw); break;
+    case nir_op_i2f64: r = nir_i2f64(b, sw); break;
+    default: r = nir_build_alu1(b, a->op, sw); break;   // (u2f32, i2f32, f2u32, f2i32, f2b1, ...: the same op on the wide value)
+    }
+    nir_def_rewrite_uses(&a->def, r);
+    nir_instr_remove(instr);
+    return true;
+}
+
+// A mov, vec or bcsel of 16-bit values has no type of its own (NIR calls the data uint): done at 32 bits as the float they are when anything they
+// are made of is one, so that the conversions around it fold away, else as the integers they are
+bool f32Floatish(nir_def* d, int depth) {
+    switch (d->parent_instr->type) {
+    case nir_instr_type_alu: {
+        const nir_alu_instr* p = nir_instr_as_alu(d->parent_instr);
+        if (nir_alu_type_get_base_type(nir_op_infos[p->op].output_type) == nir_type_float) return true;
+        if (depth == 0) return false;
+        if (p->op != nir_op_mov && p->op != nir_op_bcsel && !nir_op_is_vec(p->op)) return false;
+        for (unsigned i = p->op == nir_op_bcsel ? 1 : 0; i < nir_op_infos[p->op].num_inputs; i++) {
+            if (f32Floatish(p->src[i].src.ssa, depth - 1)) return true;
+        }
+        return false;
+    }
+    case nir_instr_type_tex: return nir_alu_type_get_base_type(nir_instr_as_tex(d->parent_instr)->dest_type) == nir_type_float;
+    case nir_instr_type_intrinsic: {
+        const nir_intrinsic_instr* i = nir_instr_as_intrinsic(d->parent_instr);
+        switch (i->intrinsic) {
+        case nir_intrinsic_ddx: case nir_intrinsic_ddx_fine: case nir_intrinsic_ddx_coarse:
+        case nir_intrinsic_ddy: case nir_intrinsic_ddy_fine: case nir_intrinsic_ddy_coarse:
+            return true;
+        case nir_intrinsic_load_deref:   // (a variable of a float type: the inputs, before ir3 lowers them)
+            return glsl_type_is_float_16_32_64(nir_src_as_deref(i->src[0])->type) || glsl_get_base_type(glsl_without_array_or_matrix(nir_src_as_deref(i->src[0])->type)) == GLSL_TYPE_FLOAT16;
+        default:
+            return nir_intrinsic_has_dest_type(i) && nir_alu_type_get_base_type(nir_intrinsic_dest_type(i)) == nir_type_float;
+        }
+    }
+    default: return false;
+    }
+}
+
+bool f32Agnostic(nir_builder* b, nir_instr* instr, void*) {
+    if (instr->type != nir_instr_type_alu) return false;
+    nir_alu_instr* a = nir_instr_as_alu(instr);
+    if (a->def.bit_size != 16 || (a->op != nir_op_mov && a->op != nir_op_bcsel && !nir_op_is_vec(a->op))) return false;
+    bool fl = f32Floatish(&a->def, 4);
+    if (!fl) {   // ...or read as a float by what uses it
+        nir_foreach_use(u, &a->def) {
+            const nir_instr* i = nir_src_parent_instr(u);
+            if (i->type != nir_instr_type_alu) continue;
+            const nir_alu_instr* c = nir_instr_as_alu(i);
+            const nir_alu_src* cs = container_of(u, nir_alu_src, src);
+            if (nir_alu_type_get_base_type(nir_op_infos[c->op].input_types[cs - c->src]) == nir_type_float) fl = true;
+        }
+    }
+    const nir_alu_type base = fl ? nir_type_float : nir_type_uint;
+    b->cursor = nir_before_instr(instr);
+    nir_def* wide[NIR_MAX_VEC_COMPONENTS];
+    unsigned n = 0;
+    nir_def* cond = nullptr;
+    if (a->op == nir_op_bcsel) {
+        cond = nir_ssa_for_alu_src(b, a, 0);
+        for (unsigned i = 1; i <= 2; i++) wide[n++] = f32Widen(b, nir_ssa_for_alu_src(b, a, i), base);
+        nir_def* r = nir_bcsel(b, cond, wide[0], wide[1]);
+        nir_def_rewrite_uses(&a->def, f32Narrow(b, r, base));
+    } else if (a->op == nir_op_mov) {
+        nir_def_rewrite_uses(&a->def, f32Narrow(b, f32Widen(b, nir_ssa_for_alu_src(b, a, 0), base), base));
+    } else {
+        for (unsigned i = 0; i < nir_op_infos[a->op].num_inputs; i++) wide[n++] = f32Widen(b, nir_ssa_for_alu_src(b, a, i), base);
+        nir_def_rewrite_uses(&a->def, f32Narrow(b, nir_vec(b, wide, n), base));
+    }
+    nir_instr_remove(instr);
+    return true;
+}
+
+// a 16-bit intrinsic that moves a typed value (an input, an output, an image) is made at 32 bits, as widenHalfVarying does for the vertex
+// outputs and the fragment inputs, and a texture takes its sources and gives its result at 32 bits: the sampler converts from the format
+bool f32Edges(nir_builder* b, nir_instr* instr, void*) {
+    if (instr->type == nir_instr_type_tex) {
+        nir_tex_instr* tex = nir_instr_as_tex(instr);
+        bool progress = false;
+        b->cursor = nir_before_instr(instr);
+        for (unsigned i = 0; i < tex->num_srcs; i++) {
+            if (nir_src_bit_size(tex->src[i].src) != 16) continue;
+            nir_src_rewrite(&tex->src[i].src, f32Widen(b, tex->src[i].src.ssa, nir_alu_type_get_base_type(nir_tex_instr_src_type(tex, i))));
+            progress = true;
+        }
+        if (tex->def.bit_size == 16) {
+            const nir_alu_type base = nir_alu_type_get_base_type(tex->dest_type);
+            tex->def.bit_size = 32;
+            tex->dest_type = nir_alu_type(base | 32);
+            b->cursor = nir_after_instr(instr);
+            nir_def* n = f32Narrow(b, &tex->def, base);
+            nir_def_rewrite_uses_after(&tex->def, n, n->parent_instr);
+            progress = true;
+        }
+        return progress;
+    }
+    if (instr->type != nir_instr_type_intrinsic) return false;
+    nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+    unsigned data = ~0u;   // the source holding a stored value
+    switch (intr->intrinsic) {
+    case nir_intrinsic_store_output: data = 0; break;
+    case nir_intrinsic_image_store: case nir_intrinsic_bindless_image_store: data = 3; break;
+    default: break;
+    }
+    if (data != ~0u && nir_intrinsic_has_src_type(intr) && nir_src_bit_size(intr->src[data]) == 16) {
+        const nir_alu_type base = nir_alu_type_get_base_type(nir_intrinsic_src_type(intr));
+        b->cursor = nir_before_instr(instr);
+        nir_src_rewrite(&intr->src[data], f32Widen(b, intr->src[data].ssa, base));
+        nir_intrinsic_set_src_type(intr, nir_alu_type(base | 32));
+        return true;
+    }
+    bool typedLoad = false;
+    switch (intr->intrinsic) {
+    case nir_intrinsic_load_input: case nir_intrinsic_load_interpolated_input: case nir_intrinsic_image_load:
+    case nir_intrinsic_bindless_image_load: typedLoad = true; break;
+    default: break;
+    }
+    if (typedLoad && nir_intrinsic_has_dest_type(intr) && intr->def.bit_size == 16) {
+        const nir_alu_type base = nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr));
+        intr->def.bit_size = 32;
+        nir_intrinsic_set_dest_type(intr, nir_alu_type(base | 32));
+        b->cursor = nir_after_instr(instr);
+        nir_def* n = f32Narrow(b, &intr->def, base);
+        nir_def_rewrite_uses_after(&intr->def, n, n->parent_instr);
+        return true;
+    }
+    switch (intr->intrinsic) {   // a derivative, as lowerHalfDerivative has it
+    case nir_intrinsic_ddx: case nir_intrinsic_ddx_fine: case nir_intrinsic_ddx_coarse:
+    case nir_intrinsic_ddy: case nir_intrinsic_ddy_fine: case nir_intrinsic_ddy_coarse:
+        if (intr->def.bit_size != 16) return false;
+        b->cursor = nir_before_instr(instr);
+        nir_src_rewrite(&intr->src[0], nir_f2f32(b, intr->src[0].ssa));
+        intr->def.bit_size = 32;
+        b->cursor = nir_after_instr(instr);
+        {
+            nir_def* n = nir_f2f16(b, &intr->def);
+            nir_def_rewrite_uses_after(&intr->def, n, n->parent_instr);
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
+// What a phi's 16-bit value is: float when a source is made by a float operation or a use reads it as a float, else the integer it was
+// narrowed from. A wrong guess costs a bit pattern (the conversions are inverse for any integer), never the shader's structure.
+nir_alu_type f32PhiBase(nir_phi_instr* phi) {
+    nir_foreach_phi_src(s, phi) {
+        const nir_alu_instr* p = nir_src_as_alu_instr(s->src);
+        if (p != nullptr && nir_alu_type_get_base_type(nir_op_infos[p->op].output_type) == nir_type_float) return nir_type_float;
+    }
+    nir_foreach_use(u, &phi->def) {
+        const nir_instr* i = nir_src_parent_instr(u);
+        if (i->type != nir_instr_type_alu) continue;
+        const nir_alu_instr* a = nir_instr_as_alu(i);
+        const nir_alu_src* as = container_of(u, nir_alu_src, src);
+        if (nir_alu_type_get_base_type(nir_op_infos[a->op].input_types[as - a->src]) == nir_type_float) return nir_type_float;
+    }
+    return nir_type_uint;
+}
+
+bool f32Phis(nir_shader* nir) {
+    bool progress = false;
+    nir_foreach_function_impl(impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        nir_foreach_block(block, impl) {
+            nir_foreach_phi_safe(phi, block) {
+                if (phi->def.bit_size != 16) continue;
+                const nir_alu_type base = f32PhiBase(phi);
+                nir_phi_instr* wide = nir_phi_instr_create(nir);
+                nir_foreach_phi_src(s, phi) {
+                    b.cursor = nir_after_block_before_jump(s->pred);
+                    nir_phi_instr_add_src(wide, s->pred, f32Widen(&b, s->src.ssa, base));
+                }
+                nir_def_init(&wide->instr, &wide->def, phi->def.num_components, 32);
+                nir_instr_insert_before(&phi->instr, &wide->instr);
+                b.cursor = nir_after_phis(block);
+                nir_def* n = f32Narrow(&b, &wide->def, base);
+                nir_def_rewrite_uses(&phi->def, n);
+                nir_instr_remove(&phi->instr);
+                progress = true;
+            }
+        }
+    }
+    return progress;
+}
+
+// the arithmetic, phis, inputs, outputs, textures and images of the shader at 32 bits; what is left at 16 are the memory loads and stores (and
+// their conversions). Returns how many 16-bit results remain, for the note.
+unsigned f32Promote(nir_shader* nir) {
+    nir_shader_instructions_pass(nir, f32Agnostic, nir_metadata_control_flow, nullptr);
+    nir_lower_bit_size(nir, f32BitSize, nullptr);
+    nir_shader_instructions_pass(nir, f32Edges, nir_metadata_control_flow, nullptr);
+    for (int round = 0; round < 4; round++) {
+        bool progress = nir_shader_instructions_pass(nir, f32Peephole, nir_metadata_control_flow, nullptr);
+        progress = f32Phis(nir) || progress;
+        progress = nir_opt_constant_folding(nir) || progress;
+        progress = nir_copy_prop(nir) || progress;
+        progress = nir_opt_dce(nir) || progress;
+        if (!progress) break;
+    }
+    unsigned left = 0;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                nir_def* d = nullptr;
+                switch (instr->type) {
+                case nir_instr_type_alu: d = &nir_instr_as_alu(instr)->def; break;
+                case nir_instr_type_tex: d = &nir_instr_as_tex(instr)->def; break;
+                case nir_instr_type_intrinsic: d = nir_intrinsic_infos[nir_instr_as_intrinsic(instr)->intrinsic].has_dest ? &nir_instr_as_intrinsic(instr)->def : nullptr; break;
+                case nir_instr_type_phi: d = &nir_instr_as_phi(instr)->def; break;
+                default: break;
+                }
+                if (d != nullptr && d->bit_size == 16) left++;
+            }
+        }
+    }
+    return left;
+}
+
 bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     ir3_compiler* compiler = theCompiler();
     nir_shader* nir = t.nir;
+    int f32Run = 0;
+    if (order == PassOrder::kGraphics) {
+        const int f32 = f32Mode();
+        if (f32 != 0 && f32Applies(f32, t.info.entry_point != nullptr ? t.info.entry_point : t.name())) {
+            f32Promote(nir);   // (before ir3's lowering: arithmetic, phis, textures; the inputs and outputs are still variables, done again after it)
+            f32Run = f32;
+        }
+    }
     // what the consumer owes before ir3: the front end emits NIR's own system values, as the SPIR-V one does
     nir_lower_system_values(nir);
     nir_lower_compute_system_values(nir, nullptr);   // a no-op outside compute, run for every stage as ir3_cmdline.c runs it
@@ -1059,6 +1406,12 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     t.shader->nir = nir;
     ir3_nir_post_finalize(t.shader);
     phase("ir3_nir_post_finalize");
+    if (f32Run != 0) {
+        // the inputs, outputs and images are intrinsics now, and ir3's lowering made conversions of its own
+        const unsigned left = f32Promote(nir);
+        ir3_optimize_loop(compiler, &t.shader->options.nir_options, nir);
+        t.f32Note = std::string("f32 ") + t.name() + ": promoted to 32 bits (metal_f32=" + std::to_string(f32Run) + "), " + std::to_string(left) + " 16-bit results left";
+    }
     // (and what the widening left -- f2f16 of an f2f32 -- folded as ir3's own passes leave nothing to fold: its variant
     // lowering asserts that the loop has no more to do)
     if (nir_shader_intrinsics_pass(nir, widenHalfVarying, nir_metadata_control_flow, nullptr)) {
@@ -1663,6 +2016,7 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
     const uint32_t layout[3] = {uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel)), iboBase};
     mix(kCacheBuild, strlen(kCacheBuild));
     mix(layout, sizeof(layout));
+    if (f32Mode() != 0) mix(f32Mode() == 1 ? "f32=1" : "f32=2", 6);   // (off: the old key, the old stages)
     if (reorderLoadsOn()) mix("reorder-loads", 14);   // (off: the old key, the old stages)
     if (!imageblockZeroOn()) mix("ib-no-zero", 11);   // (on: the key without it)
     if (!imageblockParallelOn()) mix("ib-serial", 10);   // (on: the key without it)
@@ -2178,6 +2532,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
     }
     phase("walks before lowering");
     if (!compileVariant(t, PassOrder::kGraphics, why)) return nullptr;
+    if (!t.f32Note.empty()) cacheNote(t.f32Note);
     if (!t.irNote.empty()) cacheNote(t.irNote);
     if (!t.mix.empty()) cacheNote("ir3 " + name + " " + t.mix);
     phase("compileVariant (NIR, ir3)");
