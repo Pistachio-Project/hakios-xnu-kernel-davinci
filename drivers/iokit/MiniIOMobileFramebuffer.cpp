@@ -457,7 +457,7 @@ usToAbs(uint64_t us)
 }
 
 /*
- * Boot-arg fb_te_vsync=1 (default 0): the panel's refresh as an interrupt. The tear check of ping-pong 0 raises its RD_PTR
+ * Boot-arg fb_te_vsync=0 (default 1 since hm-irq2; 0 gives back the timer's vsync): the panel's refresh as an interrupt. The tear check of ping-pong 0 raises its RD_PTR
  * interrupt a line after every tear-effect pulse of the panel (bsd-side: drivers/board/adreno.c hakios_display_te_start(): MDP
  * INTR bit 12 through SPI 83), which this panel's INTF counters (standing still: fb_scan finds nothing) cannot say. Each
  * interrupt's time becomes the model's start and the smoothed distance of them its period, so that the vsync told to the
@@ -468,7 +468,7 @@ extern "C" bool hakios_display_te_start(void (*callback)(uint64_t at));
 extern "C" bool hakios_display_te_alive(void);
 extern "C" void hakios_display_te_info2(uint64_t * intf_irqs, uint32_t * intf_line, uint32_t * intf_en, uint32_t * intf_status, uint32_t * gpio);
 extern "C" void hakios_display_te_info(uint64_t * irqs, uint64_t * spurious, uint32_t * status, uint32_t * enable, uint32_t * line, uint32_t * tear);
-static TUNABLE(uint32_t, gTeVsync, "fb_te_vsync", 0);
+static TUNABLE(uint32_t, gTeVsync, "fb_te_vsync", 1);
 #define TE_SILENT_US    100000
 struct te_state {
 	bool            started, fed, silent;   /* fed: gPanel is kept from the interrupts (no INTF counters) */
@@ -476,6 +476,7 @@ struct te_state {
 	uint64_t        startedAt, seenAt, t0, n0;
 	uint64_t        count, coalesced, fallbacks, period;
 	uint32_t        good;
+	bool            said;                   /* the one status line */
 	uint64_t        pMin, pMax, pSum, pN;   /* this window */
 	uint64_t        framesSeen, repeated, skipped;
 	uint64_t        logAt, logCount, logFirst;
@@ -494,6 +495,7 @@ teIrq(uint64_t at)
 }
 
 static void teLog(uint64_t now);
+extern "C" void loader_log_line(const char *line);
 
 /* Is the interrupt silent? Then the model is off (and says so once); the timer carries the vsync as before. */
 static void
@@ -530,6 +532,14 @@ teLog(uint64_t now)
 	if (gTe.logAt == 0) {
 		gTe.logAt = now;
 		return;
+	}
+	if (!gTe.said && now - gTe.startedAt >= usToAbs(10000000)) {
+		char line[128];
+
+		gTe.said = true;
+		snprintf(line, sizeof(line), "fb: vsync by TE interrupt (fb_te_vsync=1, 0 = timer): %llu irqs in 10 s, %s",
+		    (unsigned long long)gTe.count, gTe.silent ? "silent: timer fallback" : "ok");
+		loader_log_line(line);
 	}
 	if (now - gTe.logAt < usToAbs(5000000)) {
 		return;
