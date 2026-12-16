@@ -715,6 +715,7 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 	bool woken = false, safety = false;     /* (the last wait was an interrupt's / a safety sleep) */
 	unsigned misses = 0, empty_wakes = 0;
 	uint64_t summary_at = 0;
+	bool status_said = false;
 
 	printf("buttons: step 1: map the PMIC arbiter (%#x, %#x, %#x) and read its version\n", board->spmi.core, board->spmi.cnfg,
 	    board->spmi.observer);
@@ -803,6 +804,11 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 				summary_at = up_ms + 10 * 1000;
 			}
 			if (up_ms >= summary_at) {
+				if (!status_said) {
+					status_said = true;
+					say("buttons: status: %s (buttons_irq=%u), %llu interrupts, %llu backstop timeouts\n",
+					    irq_on ? "interrupt-driven (safety sleep when idle)" : "polled every 16 ms", irq_want, irq_count, irq_timeouts);
+				}
 				say_summary();
 				summary_at = up_ms + 60 * 1000;
 			}
