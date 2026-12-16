@@ -3726,8 +3726,8 @@ wp_irq_rings_waiting(void)
 static bool
 wp_ce_wait(uint32_t ms, bool (*pending)(void))
 {
-	if (g_wlan_ce_wait == 0 || wp.regs == NULL) {
-		return false;
+	if (g_wlan_ce_wait == 0 || wp.regs == NULL || g_wlan_halt || g_wlan_crashed || g_modem_crashed) {
+		return false;           /* (the registers are gone while a restart is under way: the old sleep) */
 	}
 	if (wp_irq_state == 0) {
 		wp_irq_setup();
@@ -3737,6 +3737,7 @@ wp_ce_wait(uint32_t ms, bool (*pending)(void))
 	}
 	assert_wait_timeout((event_t)&wlan_kick_chan, THREAD_UNINT, ms * 1000u, NSEC_PER_USEC);
 	for (unsigned i = 0; i < 2; i++) {
+		wp_ce(wp_irq_ce[i])[0x2c / 4] |= 1u;    /* (again each time: a restart of the WLAN domain resets the copy engines) */
 		wp_ce(wp_irq_ce[i])[0x30 / 4] = 0x1f;   /* the status taken back: only what comes after raises it */
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
@@ -6387,6 +6388,9 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 			 * the cache is what is read afterwards: one answer for every kind of scan) */
 			if (fresh) {
 				g_scan_req = 1;                         /* the service loop scans and then posts SCAN_DONE */
+				if (g_wlan_ce_wait != 0) {
+					thread_wakeup((event_t)&wlan_kick_chan);        /* (the station loop's idle wait) */
+				}
 			} else {
 				ew_a80211_event(10, NULL, 0);           /* the cache is fresh enough (or there is no service loop to scan for us) */
 			}
@@ -6607,6 +6611,9 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 			memset(a, 0, sizeof(a));
 			g_join_result = 0;
 			g_ujoin_pending = 1;
+			if (g_wlan_ce_wait != 0) {
+				thread_wakeup((event_t)&wlan_kick_chan);        /* (the station loop's idle wait) */
+			}
 			err = 0;
 		}
 		break;
