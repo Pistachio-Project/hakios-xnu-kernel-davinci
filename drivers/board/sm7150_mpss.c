@@ -3662,6 +3662,99 @@ wp_desc(unsigned r, unsigned i)
 	return (struct wp_desc *)(wp.pool + wp_cfg[r].ring) + i;
 }
 
+/*
+ * Boot-arg wlan_ce_wait=1 (default 0: the idle station loop sleeps 2 ms at a time, as before): the idle wait ends on the radio's copy
+ * engine interrupts (sm7150.dtsi wifi: CE n on GIC_SPI 414 + n, level; ath10k wcn3990_ce_regs HOST_IE at +0x2c, copy-complete bit 0,
+ * HOST_IS at +0x30 cleared by writing 0x1f): CE1 (HTT: frames, TX completions) and CE2 (WMI events). A frame queued for transmit also
+ * wakes it (ew_net_transmit). The wait lasts at most 100 ms (the timeout is the fallback: the old looks still happen, just later); if
+ * the interrupts cannot be attached, the old 2 ms sleep stays. Masked at the GIC by the handler, unmasked only while the loop waits.
+ * (sunfish 32e7c83e)
+ */
+#define WP_CE_SPI(ce)           (32 + 414 + (ce))
+#define WP_CE_WAIT_MS           100u
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_unmask(uint32_t intid);
+static uint32_t g_wlan_ce_wait;         /* boot-arg wlan_ce_wait */
+static const unsigned wp_irq_ce[2] = { 1, 2 }, wp_irq_ring[2] = { 2, 3 };
+static int wp_irq_state;                /* 0 not tried, 1 attached, -1 not */
+static volatile uint64_t wp_irq_rings, wp_irq_timeouts;
+static char wlan_kick_chan;
+
+static void
+wp_ce_interrupt(__unused void *context, uint32_t intid)
+{
+	gic_v3_spi_mask(intid);         /* (level: quiet until the loop has taken what came and cleared the status) */
+	wp_irq_rings++;
+	thread_wakeup((event_t)&wlan_kick_chan);
+}
+
+static void
+wp_irq_setup(void)
+{
+	wp_irq_state = -1;
+	for (unsigned i = 0; i < 2; i++) {
+		if (gic_v3_spi_attach(WP_CE_SPI(wp_irq_ce[i]), false, wp_ce_interrupt, NULL) != KERN_SUCCESS) {
+			ev("EW: the copy engine interrupts could not be had (CE%u): the 2 ms sleep stays", wp_irq_ce[i]);
+			return;
+		}
+		gic_v3_spi_mask(WP_CE_SPI(wp_irq_ce[i]));
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		wp_ce(wp_irq_ce[i])[0x2c / 4] |= 1u;    /* copy complete raises the CE's interrupt */
+	}
+	wp_irq_state = 1;
+	ev("EW: copy engine interrupts CE1, CE2 (SPI %u, %u) attached: the idle wait lasts up to %u ms", 414 + 1, 414 + 2, WP_CE_WAIT_MS);
+}
+
+/* something in a destination ring the interrupts cover (the descriptor wp_poll takes next has bytes) */
+static bool
+wp_irq_rings_waiting(void)
+{
+	for (unsigned i = 0; i < 2; i++) {
+		struct wp_desc *d = wp_desc(wp_irq_ring[i], wp.sw[wp_irq_ring[i]]);
+
+		wp_sync(d, sizeof(*d));
+		if (*(volatile uint16_t *)&d->nbytes != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* The idle wait of the station loop: false when the interrupts are not in use (the caller sleeps as before). */
+static bool
+wp_ce_wait(uint32_t ms, bool (*pending)(void))
+{
+	if (g_wlan_ce_wait == 0 || wp.regs == NULL) {
+		return false;
+	}
+	if (wp_irq_state == 0) {
+		wp_irq_setup();
+	}
+	if (wp_irq_state <= 0) {
+		return false;
+	}
+	assert_wait_timeout((event_t)&wlan_kick_chan, THREAD_UNINT, ms * 1000u, NSEC_PER_USEC);
+	for (unsigned i = 0; i < 2; i++) {
+		wp_ce(wp_irq_ce[i])[0x30 / 4] = 0x1f;   /* the status taken back: only what comes after raises it */
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	for (unsigned i = 0; i < 2; i++) {
+		gic_v3_spi_unmask(WP_CE_SPI(wp_irq_ce[i]));
+	}
+	__builtin_arm_dmb(11);
+	if (wp_irq_rings_waiting() || pending()) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	} else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
+		wp_irq_timeouts++;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		gic_v3_spi_mask(WP_CE_SPI(wp_irq_ce[i]));
+	}
+	return true;
+}
+
 static void
 wp_repost(unsigned r)
 {
@@ -5634,7 +5727,16 @@ ew_net_transmit(mbuf_t m, size_t len)
 	ew.txq_len[(ew.head + ew.n) % EW_TXQ] = (uint16_t)len;
 	ew.n++;
 	lck_mtx_unlock(ew.lock);
+	if (g_wlan_ce_wait != 0) {
+		thread_wakeup((event_t)&wlan_kick_chan);        /* (the station loop's idle wait) */
+	}
 	return true;
+}
+
+static bool
+wp_ce_tx_pending(void)
+{
+	return ew.n != 0;
 }
 
 /*
@@ -7595,7 +7697,9 @@ wlan_station_loop(void)
 				} else {
 					idle_ms = 2;
 				}
-				sleep_ms(idle_ms);
+				if (!wp_ce_wait(MAX(idle_ms, WP_CE_WAIT_MS), wp_ce_tx_pending)) {
+					sleep_ms(idle_ms);
+				}
 			}
 			if (nt_us() >= next_mon) {
 				uint8_t c[16];
@@ -9163,6 +9267,7 @@ hakios_mpss_sm7150_start(void)
 	PE_parse_boot_argn("wlan_dark_scan_min_s", &g_dark_scan_min_s, sizeof(g_dark_scan_min_s));
 	PE_parse_boot_argn("dark_pm", &g_dark_pm, sizeof(g_dark_pm));
 	PE_parse_boot_argn("mpss_irq", &g_mpss_irq, sizeof(g_mpss_irq));
+	PE_parse_boot_argn("wlan_ce_wait", &g_wlan_ce_wait, sizeof(g_wlan_ce_wait));
 	if ((g_dark_pm & 1) != 0) {
 		/* the dark pace only (lit never reads these); a longer value given by hand stays */
 		if (g_dark_poll_ms < 100) g_dark_poll_ms = 100;
