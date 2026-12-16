@@ -86,6 +86,8 @@ static bool broken, leaving;
 static bool writing;
 
 /*
+ * haptic_ldo_idle_ms=1000 (default; 100 gives the old 10 wakes a second): an idle motor's thread is woken by the write that begins
+ * a waveform, so its timeout is only a backstop for a lost wake.
  * haptic_fast=1 (the default; 0 gives the old behaviour): a write that begins a waveform wakes the motor's thread at once
  * (it looked every 5 ms before, and a sleep of 5 ms may be longer), and the voltage is written the first time only
  * (it is the same every time and the LDO is off while it is written: 4 transfers fewer before the motor is on).
@@ -94,6 +96,7 @@ static bool writing;
  */
 extern volatile uint64_t hakios_touch_down_us;
 static uint32_t fast = 1, trace;
+static uint32_t idle_ms = 1000;        /* boot-arg haptic_ldo_idle_ms: the idle sleep's backstop (a write wakes the thread; 100 = the old poll) */
 static int wake_event;
 static bool vset_done;
 
@@ -579,7 +582,7 @@ serve(void)
 		if (fast && state == IDLE && !leaving) {
 			/* asleep until a waveform begins (the write wakes the thread; 100 ms, not 5, for the run's end and trouble:
 			 * 200 wakeups a second for nothing while the motor is idle) */
-			assert_wait_timeout((event_t)&wake_event, THREAD_UNINT, 100, NSEC_PER_MSEC);
+			assert_wait_timeout((event_t)&wake_event, THREAD_UNINT, idle_ms, NSEC_PER_MSEC);
 			/* look again at once only for a waveform that has begun and is not stale; one that is stale is dropped above
 			 * (it was a continue-loop without a sleep for as long as nothing new was written: tid 208, 3.5-4.8 s of a P core
 			 * in every 5 s), and never more than a few times in a row */
@@ -698,6 +701,9 @@ hakios_haptic_ldo_init(void)
 	}
 	PE_parse_boot_argn("haptic_ldo_max_ms", &max_ms, sizeof(max_ms));
 	PE_parse_boot_argn("haptic_fast", &fast, sizeof(fast));
+	if (PE_parse_boot_argn("haptic_ldo_idle_ms", &idle_ms, sizeof(idle_ms)) && idle_ms < 10) {
+		idle_ms = 10;
+	}
 	PE_parse_boot_argn("haptic_trace", &trace, sizeof(trace));
 	max_ms = max_ms < LDO_MIN_PLAY_MS ? LDO_MIN_PLAY_MS : max_ms > LDO_MAX_PLAY_MS ? LDO_MAX_PLAY_MS : max_ms;
 	level = level > 3 ? 3 : level;
