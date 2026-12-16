@@ -1935,7 +1935,8 @@ dyld_count_start(const char *arguments)
  * (com.apple.coreanimation.*), whose stacks run deeper than the frames kept: waiting, the ten innermost frames, "|",
  * then the outermost; running, "run |" and the outermost alone -- which of the run loop's callouts it is in. (iOS 27.2:
  * the frame is drawn by IOMFBServer::thread_body's run loop on display_timer_callback; a frame_info thread beside it;
- * the render thread found waiting on the Metal plug-in's surface lock inside MetalContext::get_surface.)
+ * the render thread found waiting on the Metal plug-in's surface lock inside MetalContext::get_surface.
+ * Also waitstack=app (Settings' main thread in its first 3 s, see wa_start) and waitstack_app=NAME (another program for it).)
  */
 #define WS_SLOTS 4096   /* (was 512: the running keys of one block alone overflowed it; ~800 KB of bss, window server only) */
 #define WS_DEPTH 20
@@ -2786,6 +2787,267 @@ hakios_rt_dump(uint64_t start_mach, uint64_t end_mach, const char *tag)
 	__atomic_store_n(&rt_dumping, 0, __ATOMIC_RELEASE);
 }
 
+/*
+ * Boot-arg waitstack=app (waitstack_app=NAME, default Preferences): the main thread of that application, sampled every 2 ms
+ * from its launch for the first 3 s, and for 1.5 s at each later activation (UIApplicationDidBecomeActiveNotification; the
+ * first one, during the launch window, is not counted), at most 6 windows a process. init adds this library to the program
+ * for the boot-arg alone (init/init.c configure_inject), so the image needs no WAITSTACK_APP=1 build. Each window is said
+ * once, when it ends, in at most 51 lines: the samples by innermost frame and by their first four frames (a stack
+ * signature: pc, lr and two return addresses), top 25 of each, the count of samples running or blocked in a trap
+ * (mach_msg, another Mach trap, a BSD system call: the svc before the pc, x16 the trap number). Frames as waitstack=1's.
+ */
+#define WA_FIRST_MS 3000
+#define WA_AGAIN_MS 1500
+#define WA_WINDOWS 6
+#define WA_LEAF_SLOTS 1024
+#define WA_STACK_SLOTS 1024
+#define WA_TOP 25
+#define WA_PERIOD_US 2000
+static char wa_name[32] = "Preferences";
+static bool wa_armed, wa_request;               /* in a window; an activation asks for one (not while armed) */
+static uint64_t wa_until;                       /* uptime ns the window ends */
+static unsigned wa_windows;
+static uint32_t wa_samples, wa_running, wa_mach_msg, wa_trap, wa_bsd, wa_lost;
+static struct {
+	uintptr_t pc;
+	uint32_t count;
+} wa_leaf[WA_LEAF_SLOTS];
+static struct {
+	uintptr_t frames[4];
+	uint32_t count;
+} wa_stack[WA_STACK_SLOTS];
+
+/* waitstack=app on the boot-arg line (a token of its own) and the name it is for: true when this program is that one */
+static bool
+wa_wanted(const char *arguments, const char *name)
+{
+	const char *a;
+	bool on = false;
+
+	for (const char *w = strstr(arguments, "waitstack=app"); w != NULL && !on; w = strstr(w + 13, "waitstack=app")) {
+		on = (w == arguments || w[-1] == ' ') && (w[13] == ' ' || w[13] == 0);
+	}
+	if (!on) {
+		return false;
+	}
+	a = strstr(arguments, "waitstack_app=");
+	if (a != NULL && (a == arguments || a[-1] == ' ')) {
+		size_t i = 0;
+
+		for (a += strlen("waitstack_app="); *a != 0 && *a != ' ' && i < sizeof(wa_name) - 1; a++) {
+			wa_name[i++] = *a;
+		}
+		wa_name[i] = 0;
+	}
+	return strcmp(name, wa_name) == 0;
+}
+
+static void
+wa_activated(__unused CFNotificationCenterRef center, __unused void *observer, __unused CFNotificationName notification,
+    __unused const void *object, __unused CFDictionaryRef info)
+{
+	if (!wa_armed) {
+		wa_request = true;
+	}
+}
+
+static void
+wa_leaf_add(uintptr_t pc)
+{
+	unsigned i = (unsigned)((pc >> 2) * 2654435761u % WA_LEAF_SLOTS);
+
+	for (unsigned k = 0; k < WA_LEAF_SLOTS; k++, i = (i + 1) % WA_LEAF_SLOTS) {
+		if (wa_leaf[i].count == 0 || wa_leaf[i].pc == pc) {
+			wa_leaf[i].pc = pc;
+			wa_leaf[i].count++;
+			return;
+		}
+	}
+	wa_lost++;
+}
+
+static void
+wa_stack_add(const uintptr_t frames[4])
+{
+	uint64_t key = 1469598103934665603ull;
+	unsigned i;
+
+	for (unsigned f = 0; f < 4; f++) {
+		key = (key ^ frames[f]) * 1099511628211ull;
+	}
+	i = (unsigned)(key % WA_STACK_SLOTS);
+	for (unsigned k = 0; k < WA_STACK_SLOTS; k++, i = (i + 1) % WA_STACK_SLOTS) {
+		if (wa_stack[i].count == 0 || memcmp(wa_stack[i].frames, frames, sizeof(wa_stack[i].frames)) == 0) {
+			memcpy(wa_stack[i].frames, frames, sizeof(wa_stack[i].frames));
+			wa_stack[i].count++;
+			return;
+		}
+	}
+	wa_lost++;
+}
+
+/* one sample of the main thread: stopped, its pc, lr and the first two return addresses read, and what it is in, resumed */
+static void
+wa_sample(void)
+{
+	arm_thread_state64_t st;
+	mach_msg_type_number_t sn = ARM_THREAD_STATE64_COUNT;
+	uintptr_t frames[4] = { 0 };
+	unsigned n = 0;
+	int kind = 0;                               /* 0 running, 1 mach_msg, 2 another Mach trap, 3 a BSD system call */
+
+	if (thread_suspend(ws_main) != KERN_SUCCESS) {
+		return;
+	}
+	if (thread_get_state(ws_main, ARM_THREAD_STATE64, (thread_state_t)&st, &sn) == KERN_SUCCESS) {
+		const uintptr_t pc = (uintptr_t)ptrauth_strip((void *)__darwin_arm_thread_state64_get_pc(st), ptrauth_key_function_pointer);
+		uintptr_t fp = (uintptr_t)__darwin_arm_thread_state64_get_fp(st);
+		uint32_t insn = 0;
+		vm_size_t read = 0;
+
+		frames[n++] = pc;
+		frames[n++] = (uintptr_t)ptrauth_strip((void *)__darwin_arm_thread_state64_get_lr(st), ptrauth_key_return_address);
+		/* (the main thread's stack is read where it lies, between its bounds: it is stopped) */
+		for (int d = 0; d < 16 && n < 4 && fp != 0 && (fp & 7) == 0 && fp >= ws_main_lo && fp + 16 <= ws_main_hi; d++) {
+			uint64_t frame[2];
+
+			memcpy(frame, (const void *)fp, sizeof(frame));
+			if (frame[1] != 0) {
+				frames[n++] = (uintptr_t)ptrauth_strip((void *)(uintptr_t)frame[1], ptrauth_key_return_address);
+			}
+			fp = (uintptr_t)frame[0];
+		}
+		if (vm_read_overwrite(mach_task_self(), (vm_address_t)(pc - 4), 4, (vm_address_t)(uintptr_t)&insn, &read) == KERN_SUCCESS &&
+		    read == 4 && insn == 0xd4001001u) {
+			const int64_t trap = (int64_t)st.__x[16];
+
+			kind = trap == -25 ? 1 : trap < 0 ? 2 : 3;
+		}
+	}
+	thread_resume(ws_main);
+	if (n == 0) {
+		return;
+	}
+	wa_samples++;
+	if (kind == 0) {
+		wa_running++;
+	} else {
+		if (kind == 1) {
+			wa_mach_msg++;
+		} else if (kind == 2) {
+			wa_trap++;
+		} else {
+			wa_bsd++;
+		}
+	}
+	wa_leaf_add(frames[0]);
+	wa_stack_add(frames);
+}
+
+/* the window's line, then its top 25 innermost frames and top 25 stack signatures, and the tables cleared */
+static void
+wa_say(uintptr_t cache, size_t cache_length)
+{
+	char line[480];
+	size_t used;
+
+	snprintf(line, sizeof(line), "hakios: waitstack=app: %s window %u of %u: %u samples at 2 ms, %u running, %u blocked "
+	    "(mach_msg %u, other Mach trap %u, BSD call %u), %u past the tables\n", wa_name, wa_windows, WA_WINDOWS,
+	    wa_samples, wa_running, wa_mach_msg + wa_trap + wa_bsd, wa_mach_msg, wa_trap, wa_bsd, wa_lost);
+	write(2, line, strlen(line));
+	for (unsigned said = 0; said < WA_TOP; said++) {
+		unsigned best = WA_LEAF_SLOTS;
+
+		for (unsigned i = 0; i < WA_LEAF_SLOTS; i++) {
+			if (wa_leaf[i].count != 0 && (best == WA_LEAF_SLOTS || wa_leaf[i].count > wa_leaf[best].count)) best = i;
+		}
+		if (best == WA_LEAF_SLOTS) break;
+		used = (size_t)snprintf(line, sizeof(line), "hakios: waitapp leaf %u:", wa_leaf[best].count);
+		ws_frame(line + used, sizeof(line) - used, wa_leaf[best].pc, cache, cache_length);
+		used += strlen(line + used);
+		line[used++] = '\n';
+		write(2, line, used);
+		wa_leaf[best].count = 0;
+	}
+	for (unsigned said = 0; said < WA_TOP; said++) {
+		unsigned best = WA_STACK_SLOTS;
+
+		for (unsigned i = 0; i < WA_STACK_SLOTS; i++) {
+			if (wa_stack[i].count != 0 && (best == WA_STACK_SLOTS || wa_stack[i].count > wa_stack[best].count)) best = i;
+		}
+		if (best == WA_STACK_SLOTS) break;
+		used = (size_t)snprintf(line, sizeof(line), "hakios: waitapp stack %u:", wa_stack[best].count);
+		for (unsigned f = 0; f < 4 && wa_stack[best].frames[f] != 0; f++) {
+			ws_frame(line + used, sizeof(line) - used, wa_stack[best].frames[f], cache, cache_length);
+			used += strlen(line + used);
+		}
+		line[used++] = '\n';
+		write(2, line, used);
+		wa_stack[best].count = 0;
+	}
+	memset(wa_leaf, 0, sizeof(wa_leaf));
+	memset(wa_stack, 0, sizeof(wa_stack));
+	wa_samples = wa_running = wa_mach_msg = wa_trap = wa_bsd = wa_lost = 0;
+}
+
+static void *
+wa_sampler(void *unused)
+{
+	size_t cache_length = 0;
+	const uintptr_t cache = (uintptr_t)_dyld_get_shared_cache_range(&cache_length);
+
+	(void)unused;
+	pthread_setname_np("hakios.waitapp");
+	for (;;) {
+		if (wa_armed) {
+			usleep(WA_PERIOD_US);
+			if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= wa_until) {
+				wa_armed = false;
+				wa_say(cache, cache_length);
+			} else {
+				wa_sample();
+			}
+		} else if (wa_request && wa_windows < WA_WINDOWS) {
+			wa_request = false;
+			wa_windows++;
+			wa_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + WA_AGAIN_MS * 1000000ull;
+			wa_armed = true;
+		} else if (wa_windows >= WA_WINDOWS) {
+			return NULL;                    /* (all windows said: the thread is done) */
+		} else {
+			usleep(WA_PERIOD_US * 5);
+			wa_request = false;
+		}
+	}
+}
+
+/* waitstack=app in this program (called from the constructor, on the main thread) */
+static void
+wa_start(const char *name)
+{
+	const pthread_t me = pthread_self();
+	pthread_t thread;
+	const int console = open("/dev/console", O_WRONLY | O_NOCTTY);
+
+	if (console >= 0) {                     /* (an application's stderr goes nowhere: its lines to the console) */
+		dup2(console, 2);
+		close(console);
+	}
+	ws_main = mach_thread_self();
+	ws_main_hi = (uintptr_t)pthread_get_stackaddr_np(me);
+	ws_main_lo = ws_main_hi - pthread_get_stacksize_np(me);
+	wa_windows = 1;
+	wa_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + WA_FIRST_MS * 1000000ull;
+	wa_armed = true;
+	CFNotificationCenterAddObserver(CFNotificationCenterGetLocalCenter(), NULL, wa_activated,
+	    CFSTR("UIApplicationDidBecomeActiveNotification"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+	if (pthread_create(&thread, NULL, wa_sampler, NULL) == 0) {
+		pthread_detach(thread);
+	}
+	say("hakios: waitstack=app: %s's main thread sampled every 2 ms for %u ms from launch, %u ms at each activation (%u windows)\n",
+	    name, WA_FIRST_MS, WA_AGAIN_MS, WA_WINDOWS);
+}
+
 static void
 wait_stack_start(const char *arguments)
 {
@@ -3542,32 +3804,31 @@ hakios_init(void)
 			coremotion_orientation_fix(slide, say);
 		}
 	}
-	if (strcmp(name, "SpringBoard") == 0 || strcmp(name, "Preferences") == 0) {
+	/* boot-arg waitstack=app: the main thread of Settings (or waitstack_app=NAME) sampled per launch window (wa_start). Without
+	 * the boot-args (its sandbox may refuse kern.bootargs) Settings still gets it: this library is there then only in an image
+	 * made with WAITSTACK_APP=1 (root26-darwin.sh). */
+	{
 		char arguments[1024] = "";
 		size_t size = sizeof(arguments) - 1;
-		const bool sb = strcmp(name, "SpringBoard") == 0;
-
-		/* boot-arg waitstack=sb: the sampler in SpringBoard instead (its image made with WAITSTACK_SB=1, root26-darwin.sh),
-		 * and its main thread's long run loop turns profiled (ws_turn_say); waitstack=app: the same in Settings
-		 * (Preferences; WAITSTACK_APP=1) */
-		/* (in Settings without the boot-args: its sandbox may refuse kern.bootargs; this library is there only in an
-		 * image made with WAITSTACK_APP=1) */
 		const bool got = sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0;
 
-		if (!sb && !got) {
-			strlcpy(arguments, "waitstack=appfull", sizeof(arguments));
+		if (got ? wa_wanted(arguments, name) : strcmp(name, "Preferences") == 0) {
+			wa_start(name);
+			return;
 		}
-		if ((got || !sb) && strstr(arguments, sb ? "waitstack=sb" : "waitstack=app") != NULL) {
-			if (!sb) {
-				/* (an application's stderr goes nowhere: its lines to the console instead, as inject_axdbg.c's) */
-				const int console = open("/dev/console", O_WRONLY | O_NOCTTY);
+	}
+	if (strcmp(name, "Preferences") == 0) {
+		return;
+	}
+	if (strcmp(name, "SpringBoard") == 0) {
+		char arguments[1024] = "";
+		size_t size = sizeof(arguments) - 1;
 
-				if (console >= 0) {
-					dup2(console, 2);
-					close(console);
-				}
-				say("hakios: %s: main-thread turn sampler on (boot-args %s)\n", name, got ? "read" : "refused");
-			}
+		/* boot-arg waitstack=sb: the sampler in SpringBoard (its image made with WAITSTACK_SB=1, root26-darwin.sh), and its main
+		 * thread's long run loop turns profiled (ws_turn_say) */
+		const bool got = sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0;
+
+		if (got && strstr(arguments, "waitstack=sb") != NULL) {
 			const pthread_t me = pthread_self();   /* (the constructor runs on the main thread) */
 
 			ws_main_hi = (uintptr_t)pthread_get_stackaddr_np(me);
@@ -3583,7 +3844,7 @@ hakios_init(void)
 					ws_turn_ms = (unsigned)value;
 				}
 			}
-			ws_full_on = strstr(arguments, "waitstack=sbfull") != NULL || strstr(arguments, "waitstack=appfull") != NULL;
+			ws_full_on = strstr(arguments, "waitstack=sbfull") != NULL;
 			CFRunLoopAddObserver(CFRunLoopGetMain(), CFRunLoopObserverCreate(NULL, kCFRunLoopAfterWaiting, true, LONG_MIN,
 			    ws_turn_observer, NULL), kCFRunLoopCommonModes);
 			CFRunLoopAddObserver(CFRunLoopGetMain(), CFRunLoopObserverCreate(NULL, kCFRunLoopBeforeWaiting, true, LONG_MAX,

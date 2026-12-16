@@ -234,7 +234,7 @@ CONF
 [ -z "${LAYERS:-}" ] || echo "/hakios/lib/libhakios-layers.dylib $LAYERS" >> $T/etc/inject.conf
 # WAITSTACK_SB=1: libhakios.dylib in SpringBoard as well, for its thread sampler (boot-arg waitstack=sb, inject.c)
 [ -z "${WAITSTACK_SB:-}" ] || echo "/hakios/lib/libhakios.dylib SpringBoard" >> "$T/etc/inject.conf"
-# WAITSTACK_APP=1: and in Settings (Preferences), for waitstack=app
+# WAITSTACK_APP=1: and in Settings (Preferences), for waitstack=app (init adds it from the boot-arg alone, so this is not needed then)
 [ -z "${WAITSTACK_APP:-}" ] || echo "/hakios/lib/libhakios.dylib Preferences" >> "$T/etc/inject.conf"
 # WAITSTACK_AUDIO (default on; WAITSTACK_AUDIO=0 leaves it out): libhakios.dylib in audiomxd, for the sampler of boot-arg
 # waitstack=audio (inject.c, audio_sampler_start): where a thread of audiomxd that burns over a second of processor time in 5 s
