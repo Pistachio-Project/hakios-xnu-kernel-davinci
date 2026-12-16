@@ -116,6 +116,7 @@
 #include "ca_paths.h"
 #include "stitch_cache.h"
 #include "frame_score.h"
+#include "glyph_dump.h"
 #include "hm_caps.h"
 
 /* --- printing ----------------------------------------------------------------------------------------------- */
@@ -1515,7 +1516,10 @@ static BOOL hm_fnptr_render_on(void);
 	NSMutableArray *_turned;                 /* HakiosMetalTexture: turned framebuffers drawn here, copied into their surfaces at commit */
 	NSMutableArray *_arenas;                 /* HakiosMetalBuffer: the arenas its encoders' small bytes are in (hm_arena_*) */
 	NSUInteger _arenaUsed;                   /* ...of the last of them */
+	NSMutableArray *_glyphPasses;            /* metal_glyphdump: the glyph-chain passes recorded (HMGlyphPass); nil when off or not claimed */
+	unsigned _glyphSerial;                   /* ...this buffer's number among the claimed (0: not claimed, ~0: refused by the budget) */
 }
+- (void)hakiosGlyphPass:(const struct hakios_metal_render_pass *)pass progs:(unsigned)progs;
 - (instancetype)initWithHakiosQueue:(HakiosMetalCommandQueue *)queue;
 - (HakiosMetalBuffer *)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
 - (void)hakiosTurnAtCommit:(id)texture;
@@ -1606,6 +1610,7 @@ static BOOL hm_fnptr_render_on(void);
 	NSMutableIndexSet *_visibilityCounted;      /* the result words (offset / 8) a draw of this encoder has counted into */
 	struct ca_paths_map _mask;                  /* CoreAnimation's path mask: each band's columns where it may not be 0 */
 	BOOL _inPathDraw;                           /* -hakiosPathDraw: is drawing (its draw is not judged again) */
+	unsigned _glyphProgs;                       /* metal_glyphdump: the glyph-chain pipelines this pass drew (hm_gd_chain_bits) */
 }
 - (instancetype)initWithHakiosCommandBuffer:(HakiosMetalCommandBuffer *)commandBuffer pass:(const struct hakios_metal_render_pass *)pass
 			       colorTexture:(HakiosMetalTexture *)texture;
@@ -9141,6 +9146,207 @@ hm_arenas_give(NSArray *arenas)
 	pthread_mutex_unlock(&hm_arena_lock);
 }
 
+/* ---------------------------------------------------------------------------------------------------------------------------------
+ * boot-arg metal_glyphdump=N (default 0: nothing is recorded, nothing is drawn or encoded differently): a bisect for the lock-screen
+ * clock's streaks. The first N command buffers of SpringBoard that hold a pass of RenderBox's glyph chain (path_distance,
+ * path_interior, plane_color, accumulator_color, filter_distance, filter_blur, primitive_image: the names metal_rbtrace uses) are
+ * read back once the GPU has completed them. At the end of each such pass its colour attachments and its stencil plane are copied by
+ * the 2D engine into linear snapshots of their own (the pass's own state: later passes of the buffer reuse the targets; the S8
+ * plane is tiled, the CPU cannot address it, and is copied out as a tiled 8-bit image into an R8Uint texture); a memoryless
+ * attachment is reported as not readable. The completion handler then logs each snapshot as plugin/glyph_dump.h digests it ("gdump:"
+ * lines: format, size, pitch, the area drawn, a 48 x 12 grid, the per-column min/max over all rows of the first 200 columns, and the
+ * count of columns that are constant over all rows). At most 8 passes a buffer and, over the whole boot, HM_GD_LINES lines.
+ * --------------------------------------------------------------------------------------------------------------------------------- */
+#define HM_GD_LINES 400          /* the log's budget for the boot, whatever N is */
+#define HM_GD_PASSES 8           /* passes recorded of one command buffer */
+#define HM_GD_PLANES 9           /* 8 colour attachments and the stencil plane */
+
+static const char *const hm_gd_names[] = {"path_distance", "path_interior", "plane_color", "accumulator_color", "filter_distance", "filter_blur",
+					  "primitive_image"};
+
+static unsigned
+hm_gd_budget(void)
+{
+	static unsigned n;
+	static int known;
+
+	if (!known) {
+		n = strcmp(getprogname(), "SpringBoard") == 0 ? hm_boot_arg_uint("metal_glyphdump=") : 0;
+		known = 1;
+	}
+	return n;
+}
+
+/* the glyph-chain pipelines in PROGRAM's name, as a bit each (the names are those hm_rbtrace_chain has, without "_fragment") */
+static unsigned
+hm_gd_chain_bits(const char *program)
+{
+	unsigned bits = 0;
+
+	for (unsigned i = 0; program != NULL && i < sizeof(hm_gd_names) / sizeof(hm_gd_names[0]); i++) {
+		if (strstr(program, hm_gd_names[i]) != NULL) bits |= 1u << i;
+	}
+	return bits;
+}
+
+struct hm_gd_plane {
+	hakios_metal_texture *snap;         /* the linear copy (owned), NULL when there is none */
+	unsigned index, format, width, height, bpp;   /* the attachment (8 the stencil plane) */
+	char note[96];                      /* why there is no snapshot */
+};
+
+@interface HMGlyphPass : NSObject {
+@public
+	unsigned progs, serial;                     /* the pipelines drawn; the pass's place in the buffer */
+	unsigned count;
+	struct hm_gd_plane plane[HM_GD_PLANES];
+}
+@end
+
+@implementation HMGlyphPass
+- (void)dealloc
+{
+	for (unsigned i = 0; i < count; i++) {
+		if (plane[i].snap != NULL) hakios_metal_texture_free(plane[i].snap);
+	}
+	[super dealloc];
+}
+@end
+
+static unsigned hm_gd_lines_used;
+static pthread_mutex_t hm_gd_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+hm_gd_emit(void *context, const char *line)
+{
+	(void)context;
+	hm_print("%s\n", line);
+	hm_gd_lines_used++;
+}
+
+/* the copies of one pass's attachments, recorded into CB after the pass (the buffer's order: the 2D engine's copy closes the pass,
+ * then reads what its draws wrote). A refused copy is left out and noted, never failing the buffer. */
+static HMGlyphPass *
+hm_gd_snapshot(hakios_metal_cb *cb, hakios_metal_device *device, const struct hakios_metal_render_pass *pass, unsigned progs, unsigned serial)
+{
+	HMGlyphPass *gp = [[HMGlyphPass alloc] init];
+
+	gp->progs = progs;
+	gp->serial = serial;
+	hakios_metal_cb_skip_refused(cb, 1);
+	for (unsigned i = 0; i < 9; i++) {
+		hakios_metal_texture *t = i == 0 ? pass->color0 : i < 8 ? pass->more[i - 1].texture : pass->stencil;
+		struct hm_gd_plane *pl = &gp->plane[gp->count];
+		const unsigned level = i == 0 ? pass->color0_level : i < 8 ? pass->more[i - 1].level : 0;
+
+		if (t == NULL) continue;
+		gp->count++;
+		pl->index = i;
+		pl->format = i == 8 ? 261 : hakios_metal_texture_format(t);
+		pl->width = hakios_metal_texture_width(t) >> level ? hakios_metal_texture_width(t) >> level : 1;
+		pl->height = hakios_metal_texture_height(t) >> level ? hakios_metal_texture_height(t) >> level : 1;
+		pl->bpp = i == 8 ? 1 : hakios_metal_texture_bytes_per_pixel(t);
+		if (i < 8 && hakios_metal_texture_is_memoryless(t)) {
+			snprintf(pl->note, sizeof(pl->note), "memoryless, not readable");
+			continue;
+		}
+		if (hakios_metal_texture_type(t) != 2) {
+			snprintf(pl->note, sizeof(pl->note), "texture type %u, not read", hakios_metal_texture_type(t));
+			continue;
+		}
+		{
+			hakios_metal_texture *from = t, *view = NULL;
+			hakios_metal_texture *snap;
+
+			if (i == 8) {
+				view = hakios_metal_texture_new_view(t, 261, 2, 0, 1, 0, 1);
+				if (view == NULL) {
+					snprintf(pl->note, sizeof(pl->note), "no stencil view: %.60s", hakios_metal_error());
+					continue;
+				}
+				from = view;
+			}
+			snap = hakios_metal_texture_new(device, 2, i == 8 ? 13 : pl->format, pl->width, pl->height, 3);
+			if (snap == NULL) {
+				snprintf(pl->note, sizeof(pl->note), "no snapshot texture: %.60s", hakios_metal_error());
+			} else if (hakios_metal_cb_blit(cb, from, i == 8 ? 0 : level, 0, 0, pl->width, pl->height, snap, 0, 0, 0, pl->width, pl->height, 0) != 0) {
+				snprintf(pl->note, sizeof(pl->note), "copy refused: %.70s", hakios_metal_error());
+				hakios_metal_texture_free(snap);
+			} else {
+				pl->snap = snap;
+			}
+			if (view != NULL) hakios_metal_texture_free(view);
+		}
+	}
+	hakios_metal_cb_skip_refused(cb, !hm_strict());
+	return gp;
+}
+
+/* the log of one command buffer's recorded passes, once the GPU has them done */
+static void
+hm_gd_report(NSArray *passes, unsigned serial)
+{
+	pthread_mutex_lock(&hm_gd_lock);
+	for (HMGlyphPass *gp in passes) {
+		char names[160] = "";
+
+		for (unsigned i = 0; i < sizeof(hm_gd_names) / sizeof(hm_gd_names[0]); i++) {
+			if (gp->progs & (1u << i)) {
+				strlcat(names, names[0] ? "+" : "", sizeof(names));
+				strlcat(names, hm_gd_names[i], sizeof(names));
+			}
+		}
+		if (hm_gd_lines_used + 1 > HM_GD_LINES) break;
+		hm_print("gdump: cb%u p%u progs %s, %u planes (state at the end of the pass)\n", serial, gp->serial, names, gp->count);
+		hm_gd_lines_used++;
+		for (unsigned i = 0; i < gp->count; i++) {
+			struct hm_gd_plane *pl = &gp->plane[i];
+			char tag[48];
+
+			snprintf(tag, sizeof(tag), "cb%u p%u %s%u", serial, gp->serial, pl->index == 8 ? "s" : "c", pl->index == 8 ? 8u : pl->index);
+			if (pl->snap == NULL) {
+				if (hm_gd_lines_used + 1 > HM_GD_LINES) break;
+				hm_print("gdump: %s f%u %ux%u: %s\n", tag, pl->format, pl->width, pl->height, pl->note);
+				hm_gd_lines_used++;
+				continue;
+			}
+			if (hm_gd_lines_used + 16 > HM_GD_LINES) break;
+			{
+				const uint8_t *rows = hakios_metal_texture_contents(pl->snap);
+				const uint64_t pitch = hakios_metal_texture_bytes_per_row(pl->snap);
+				const unsigned bpp = hakios_metal_texture_bytes_per_pixel(pl->snap);
+				const uint64_t size = pitch * pl->height;
+				uint8_t *copy = rows != NULL && pitch >= (uint64_t)pl->width * bpp ? malloc(size) : NULL;
+
+				if (copy == NULL) {
+					hm_print("gdump: %s f%u %ux%u: snapshot not readable (rows %p pitch %llu)\n", tag, pl->format, pl->width, pl->height, (const void *)rows,
+						 (unsigned long long)pitch);
+					hm_gd_lines_used++;
+					continue;
+				}
+				/* (the rows are write-combined memory: copied out once, then read from the heap) */
+				memcpy(copy, rows, size);
+				{
+					struct gdump_plane p = {copy, pitch, pl->width, pl->height, bpp, pl->index == 8 ? 261u : pl->format, 0, pl->index == 8};
+
+					p.channel = gdump_default_channel(p.format);
+					gdump_digest(&p, tag, hm_gd_emit, NULL);
+				}
+				free(copy);
+			}
+		}
+	}
+	if (hm_gd_lines_used + 1 > HM_GD_LINES) {
+		static int said;
+
+		if (!said) hm_print("gdump: line budget spent (%u lines), no more\n", HM_GD_LINES);
+		said = 1;
+	}
+	pthread_mutex_unlock(&hm_gd_lock);
+}
+
+static _Atomic unsigned hm_gd_buffers;   /* command buffers claimed by metal_glyphdump so far */
+
 @implementation HakiosMetalCommandBuffer
 
 /* LENGTH bytes copied into this buffer's arena: the arena, and where in it at *OFFSET; nil for more than an arena holds
@@ -11728,6 +11934,41 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 	}
 	hakios_metal_cb_commit(_cb, hm_completed, self);
 	return later;   /* NO: the caller makes the scheduled stage now, as it always did (-hakiosScheduledNow) */
+}
+
+/* metal_glyphdump: a render encoder of this buffer ended a pass that drew glyph-chain pipelines (PROGS, hm_gd_chain_bits). The first
+ * pass of a buffer claims one of the N buffers (the others of the boot are left alone); its attachments are copied after the pass,
+ * and the digest is logged when the buffer completes */
+- (void)hakiosGlyphPass:(const struct hakios_metal_render_pass *)pass progs:(unsigned)progs
+{
+	if (_glyphSerial == ~0u || hakios_metal_cb_error(_cb)[0] != '\0') return;
+	if (_glyphSerial == 0) {
+		unsigned n = atomic_fetch_add(&hm_gd_buffers, 1);
+
+		if (n >= hm_gd_budget()) {
+			_glyphSerial = ~0u;
+			return;
+		}
+		_glyphSerial = n + 1;
+		_glyphPasses = [[NSMutableArray alloc] init];
+		HM_ONCE("metal_glyphdump: the glyph chain's passes are copied out and logged (gdump: lines)\n");
+		{
+			NSMutableArray *passes = _glyphPasses;
+			const unsigned serial = _glyphSerial;
+
+			[self addCompletedHandler:^(id<MTLCommandBuffer> done) {   /* (the block holds PASSES) */
+				hm_gd_report(passes, serial);
+			}];
+		}
+	}
+	if ([_glyphPasses count] >= HM_GD_PASSES) return;
+	{
+		HMGlyphPass *gp = hm_gd_snapshot(_cb, [(HakiosMetalDevice *)[(id<MTLCommandBuffer>)self device] hakiosDevice], pass, progs,
+						 (unsigned)[_glyphPasses count]);
+
+		[_glyphPasses addObject:gp];
+		[gp release];
+	}
 }
 
 - (void)hakiosTurnAtCommit:(id)texture
@@ -14683,6 +14924,7 @@ hm_rbtrace_draw(const char *program, const struct hakios_metal_render_pass *pass
 	hm_geom(hakios_metal_program_name(program), vs, _vsOffsets, _vsHighest, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, &_pass);
 	hm_rbtrace_draw(hakios_metal_program_name([_pipeline hakiosProgram]), &_pass, fsTex, _fsHighestTexture, (unsigned)primitive, (unsigned)start,
 			(unsigned)count, (unsigned)instances, (unsigned)baseInstance, indexBuffer != nil ? (int)indexType + 1 : 0);
+	if (hm_gd_budget() != 0) _glyphProgs |= hm_gd_chain_bits(hakios_metal_program_name([_pipeline hakiosProgram]));
 	if (hm_trace_draw([_pipeline hakiosProgram], hakios_metal_program_name([_pipeline hakiosProgram]), &_pass, fsTex, _fsHighestTexture, (unsigned)primitive, 0)) {
 		return;
 	}
@@ -14972,6 +15214,10 @@ hm_rbtrace_draw(const char *program, const struct hakios_metal_render_pass *pass
 			hm_print("refused: the resolve of colour attachment %u: %s\n", i, hakios_metal_error());
 			hakios_metal_cb_refuse([self hakiosCb], hakios_metal_error());
 		}
+	}
+	if (_glyphProgs != 0 && _sub == NULL) {
+		[_commandBuffer hakiosGlyphPass:&_pass progs:_glyphProgs];   /* (metal_glyphdump: only ever set when it is on) */
+		_glyphProgs = 0;
 	}
 	/* the bindings were handed to hakios-metal at each draw, which holds them until the GPU is done */
 	[_scratch release];
