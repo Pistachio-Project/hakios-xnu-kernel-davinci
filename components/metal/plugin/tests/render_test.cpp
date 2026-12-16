@@ -2473,6 +2473,54 @@ TEST(a_turned_copy_sets_the_2d_rotation_and_takes_the_sides_swapped) {
     CHECK_EQ(lastReg(plain, REG_A6XX_RB_2D_BLIT_CNTL) & 7u, 0u);
 }
 
+// the S8 plane of a Depth32Float_Stencil8 texture (its X32_Stencil8 view) is copied out as a tiled 8-bit image into a linear R8Uint one
+// (metal_glyphdump): the source words say TILE6_3 at the plane's address and 128-byte pitch; the depth plane itself stays refused
+TEST(a_stencil_plane_is_copied_out_by_the_2d_engine_as_a_tiled_8_bit_image) {
+    using namespace a6xx;
+    Rig r;
+    std::string why;
+    TextureDesc d;
+    d.format = PixelFormat::kDepth32FloatStencil8;
+    d.width = 569;
+    d.height = 40;
+    d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    std::shared_ptr<Texture> ds = Texture::make(*r.gpu, d, &why);
+    CHECK(ds != nullptr);
+    if (ds == nullptr) return;
+    std::shared_ptr<Texture> sv = Texture::view(ds, PixelFormat::kX32Stencil8, TextureType::k2D, 0, 1, 0, 1, &why);
+    TextureDesc o;
+    o.format = PixelFormat::kR8Uint;
+    o.width = 569;
+    o.height = 40;
+    o.usage = kTextureUsageRead | kTextureUsageWrite;
+    std::shared_ptr<Texture> out = Texture::make(*r.gpu, o, &why);
+    CHECK(sv != nullptr && out != nullptr);
+    if (sv == nullptr || out == nullptr) return;
+    auto table = newBuffer(*r.gpu, render::kTableBytes, &why);
+    auto lastReg = [](const pm4::Stream& st, uint32_t reg) {
+        uint32_t v = 0xdeadbeef;
+        const auto& w = st.words();
+        for (size_t i = 0; i < w.size();) {
+            pm4::Header h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kRegisters && reg >= h.reg && reg < h.reg + h.count) v = w[i + 1 + (reg - h.reg)];
+            i += 1 + h.count;
+        }
+        return v;
+    };
+    pm4::Stream st;
+    const render::BlitRect all{0, 0, 569, 40};
+    CHECK(render::encodeBlit(st, *sv, 0, all, *out, 0, all, false, table->gpuAddress(), static_cast<uint8_t*>(table->contents()), &why, render::Options{}));
+    const uint32_t src = lastReg(st, REG_A6XX_SP_PS_2D_SRC_INFO);
+    CHECK_EQ((src & A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK) >> A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT, uint32_t(TILE6_3));
+    CHECK_EQ(lastReg(st, REG_A6XX_SP_PS_2D_SRC_INFO + 2), uint32_t(ds->gpuAddress() + ds->stencilOffset()));
+    CHECK_EQ(lastReg(st, REG_A6XX_SP_PS_2D_SRC_INFO + 4), sp2dSrcPitch(640));   // 569 -> 640 bytes (128-byte pitch)
+    CHECK_EQ(lastReg(st, REG_A6XX_RB_2D_DST_INFO) & A6XX_RB_2D_DST_INFO_TILE_MODE__MASK, uint32_t(TILE6_LINEAR));
+    // the depth plane itself, and a copy into a depth texture, stay refused
+    pm4::Stream bad;
+    CHECK(!render::encodeBlit(bad, *ds, 0, all, *out, 0, all, false, table->gpuAddress(), static_cast<uint8_t*>(table->contents()), &why, render::Options{}));
+    CHECK(!render::encodeBlit(bad, *out, 0, all, *ds, 0, all, false, table->gpuAddress(), static_cast<uint8_t*>(table->contents()), &why, render::Options{}));
+}
+
 TEST(a_clear_fills_the_target_through_the_2d_engine_before_the_draw) {
     using namespace a6xx;
     Rig r;

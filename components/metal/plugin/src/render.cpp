@@ -3311,8 +3311,11 @@ uint32_t halfBitsOf(float f) { return halfOf(f); }
 bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, BlitRect s, const Texture& dst, uint32_t dstLevel, BlitRect d, bool linear,
                 uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o) {
     const FormatInfo &sf = src.info(), &df = dst.info();
-    if (sf.depth || df.depth) {
-        return refuse(why, std::string("a copy of a ") + (sf.depth ? sf.name : df.name) + " texture: a depth texture is tiled, the 2D copy is written for linear ones");
+    // (the S8 plane of a Depth32Float_Stencil8 texture, as its X32_Stencil8 view, is the one depth layout this reads: tiled TILE6_3 as a
+    // plain 8-bit image, turnip's own way to copy stencil out (r2d_src with the stencil format). metal_glyphdump reads it back so)
+    const bool stencilSrc = src.format() == PixelFormat::kX32Stencil8;
+    if ((sf.depth && !stencilSrc) || df.depth) {
+        return refuse(why, std::string("a copy of a ") + (sf.depth && !stencilSrc ? sf.name : df.name) + " texture: a depth texture is tiled, the 2D copy is written for linear ones");
     }
     // A compressed texture on either side (UBWC, read and written by the 2D engine through its flag buffer as turnip's
     // r2d_src and r2d_dst do over a UBWC view): a copy of its own format, pixel for pixel, of its one level -- or a
@@ -3429,7 +3432,11 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
         regs(stream, REG_A6XX_SP_PS_2D_SRC_INFO, {tiled, sp2dSrcSize(SL.width, SL.height), uint32_t(from), uint32_t(from >> 32), sp2dSrcPitch(uint32_t(SL.pitch))});
         regs(stream, REG_A6XX_SP_PS_2D_SRC_FLAGS, {uint32_t(src.flagAddress()), uint32_t(src.flagAddress() >> 32), A6XX_SP_PS_2D_SRC_FLAGS_PITCH(src.flagPitch())});
     } else {
-        regs(stream, REG_A6XX_SP_PS_2D_SRC_INFO, {srcInfo, sp2dSrcSize(SL.width, SL.height), uint32_t(from),
+        // (a stencil plane: the same words with the tile mode TILE6_3 and no flags)
+        const uint32_t plain = stencilSrc ? (srcInfo & ~A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK) |
+                                                field(TILE6_3, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK)
+                                          : srcInfo;
+        regs(stream, REG_A6XX_SP_PS_2D_SRC_INFO, {plain, sp2dSrcSize(SL.width, SL.height), uint32_t(from),
                                                   uint32_t(from >> 32), sp2dSrcPitch(uint32_t(SL.pitch))});
         regs(stream, REG_A6XX_SP_PS_2D_SRC_FLAGS, {0, 0, 0});
     }
