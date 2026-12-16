@@ -251,12 +251,31 @@ gic_distributor_settle(void)
 	}
 }
 
+/*
+ * The SPI gic_v3_spi_reroute() is moving (0: none) and what a driver did to it meanwhile (GIC_MOVE_*): the move masks the
+ * line and enables it again, and a driver's mask in between (its handler on the old processor, its thread disarming)
+ * must not be undone by that -- the move masks it again after (gic_spi_route_locked()).
+ */
+#define GIC_MOVE_NONE   0u
+#define GIC_MOVE_MASKED 1u
+#define GIC_MOVE_ON     2u
+static uint32_t gic_moving, gic_moving_done;
+
+static inline void
+gic_move_note(uint32_t intid, uint32_t what)
+{
+	if (os_atomic_load(&gic_moving, seq_cst) == intid) {
+		os_atomic_store(&gic_moving_done, what, seq_cst);
+	}
+}
+
 void
 gic_v3_spi_mask(uint32_t intid)
 {
 	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
 		gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
 		gic_distributor_settle();
+		gic_move_note(intid, GIC_MOVE_MASKED);
 	}
 }
 
@@ -282,6 +301,7 @@ gic_v3_spi_unmask(uint32_t intid)
 {
 	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
 		gic_write32(gicd_base + GICD_ISENABLER(intid / 32), 1u << (intid % 32));
+		gic_move_note(intid, GIC_MOVE_ON);
 	}
 }
 
@@ -342,18 +362,47 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 	return KERN_SUCCESS;
 }
 
-/* (gic_spi_lock held, the SPI attached) points the route at `route` (Aff3 left as it is: one cluster set) with the line masked meanwhile */
-static void
-gic_spi_route_locked(uint32_t intid, uint64_t route)
+static inline bool
+gic_spi_enabled(uint32_t intid)
 {
-	bool was_enabled = (gic_read32(gicd_base + GICD_ISENABLER(intid / 32)) & (1u << (intid % 32))) != 0;
+	return (gic_read32(gicd_base + GICD_ISENABLER(intid / 32)) & (1u << (intid % 32))) != 0;
+}
 
-	gic_v3_spi_mask(intid);
+/*
+ * (gic_spi_lock held, the SPI attached) points the route at `route` (Aff3 left as it is: one cluster set) with the line masked
+ * meanwhile. Drivers mask and unmask their lines without this lock (handlers, threads), so the enable state read here may
+ * change under the move: a driver's mask in the window is kept (masked again after), a driver's unmask is not lost (the
+ * line ends enabled). `only_enabled`: a line masked now is left alone (gic_v3_spi_reroute(): it is moved at a later pass,
+ * when it is on; a masked line may be a driver's arming in progress, and a move then could leave it masked for good).
+ */
+static bool
+gic_spi_route_locked(uint32_t intid, uint64_t route, bool only_enabled)
+{
+	bool was_enabled;
+	uint32_t done;
+
+	os_atomic_store(&gic_moving_done, GIC_MOVE_NONE, seq_cst);
+	os_atomic_store(&gic_moving, intid, seq_cst);
+	was_enabled = gic_spi_enabled(intid);
+	if (only_enabled && !was_enabled) {
+		os_atomic_store(&gic_moving, 0, seq_cst);
+		return false;
+	}
+	gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));        /* (not gic_v3_spi_mask(): not a driver's wish) */
+	gic_distributor_settle();
 	*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = route;
 	gic_distributor_settle();
-	if (was_enabled) {
-		gic_v3_spi_unmask(intid);       /* (as it was: a line that was masked is not enabled by a route) */
+	done = os_atomic_load(&gic_moving_done, seq_cst);
+	if ((was_enabled && done != GIC_MOVE_MASKED) || done == GIC_MOVE_ON) {
+		gic_write32(gicd_base + GICD_ISENABLER(intid / 32), 1u << (intid % 32));
 	}
+	os_atomic_store(&gic_moving, 0, seq_cst);
+	if (os_atomic_load(&gic_moving_done, seq_cst) == GIC_MOVE_MASKED) {
+		/* (a driver's mask that landed between the enable above and the end of the move) */
+		gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
+		gic_distributor_settle();
+	}
+	return true;
 }
 
 /*
@@ -375,7 +424,7 @@ gic_v3_spi_route_cpu(uint32_t intid, int cpu)
 	simple_lock(&gic_spi_lock, LCK_GRP_NULL);       /* (against attach and detach of the table's slots, and another route) */
 	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
 		if (gic_spi[i].intid == intid) {
-			gic_spi_route_locked(intid, cdp->cpu_phys_id & 0xffffff);
+			(void)gic_spi_route_locked(intid, cdp->cpu_phys_id & 0xffffff, false);
 			gic_spi[i].pinned = true;
 			ok = true;
 			break;
@@ -418,7 +467,9 @@ gic_v3_spi_reroute(int (*pick)(uint32_t intid), uint32_t *moved, int *to, unsign
 		if ((*(volatile uint64_t *)(gicd_base + GICD_IROUTER(id)) & 0xffffff) == route) {
 			continue;
 		}
-		gic_spi_route_locked(id, route);
+		if (!gic_spi_route_locked(id, route, true)) {
+			continue;
+		}
 		if (n < max) {
 			moved[n] = id;
 			to[n] = cpu;
