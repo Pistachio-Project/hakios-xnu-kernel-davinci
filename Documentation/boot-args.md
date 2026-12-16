@@ -562,7 +562,7 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `bt` | bt=-1: read and log only; bt=1: power, UART and HCI identification; bt=2: then the controller Darwin's (bluetoothd's); bt=0/absent: off. |
 | `bt_fw` | bt_fw=0: at bt=2, the controller handed over as its ROM runs, without the firmware bluetooth { } names |
-| `bt_irq` | bt_irq=1 (default 0: the FIFO is looked at every 100 us, about 1,300 wakes a second): once the controller is Darwin's, the receive waits on the serial engine's interrupt (board: bluetooth { interrupt }, GIC SPI) -- masked by its handler, unmasked only while the thread waits -- or on bt_host's kick (… |
+| `bt_irq` | bt_irq (default 1; bt_irq=0 looks at the FIFO every 100 us again, about 1,300 wakes a second): once the controller is Darwin's, the receive waits on the serial engine's interrupt (board: bluetooth { interrupt }, GIC SPI) -- masked by its handler, unmasked only while the thread waits -- or on bt_host… |
 
 ### `bsd/dev/board/net.c`
 
