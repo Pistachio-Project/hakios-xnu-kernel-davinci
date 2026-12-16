@@ -490,7 +490,7 @@ diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
  	vm_pageout_state.vm_page_free_count_init = vm_page_free_count;
  
  	vm_pageout_state.vm_pageout_considered_page_last = 0;
-@@ -6004,6 +6085,303 @@
+@@ -6004,6 +6085,309 @@
  
  
  
@@ -504,6 +504,8 @@ diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
 +#define VM_IDLE_COMPRESS_SUBBATCH_PAGES ((uint32_t)((16u << 20) >> PAGE_SHIFT))   /* 16 MiB (the source's 4096 4K pages) */
 +#define VM_IDLE_COMPRESS_BACKOFF_STREAK 12u
 +
++/* printf does not reach the run log on davinci; the loader log line does (0002) */
++extern void loader_log_line(const char *line);
 +static uint32_t vm_idle_compress_target_mb = 3200;
 +static uint32_t vm_idle_compress_interval_sec = 3;
 +static uint32_t vm_idle_compress_batch_pages = 32768;
@@ -663,9 +665,11 @@ diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
 +		vm_idle_compress_pages_moved += moved;
 +		if (moved > 0 && !logged_first_move) {
 +			logged_first_move = true;
-+			printf("[vm-idle-compress] first pass moved=%u scanned=%u runs=%u free=%u target=%uMiB\n",
++			char line[160];
++			snprintf(line, sizeof(line), "[vm-idle-compress] first pass moved=%u scanned=%u runs=%u free=%u target=%uMiB\n",
 +			    (unsigned)moved, (unsigned)scanned, (unsigned)vm_idle_compress_runs,
 +			    vm_page_free_count, target_mb);
++			loader_log_line(line);
 +		}
 +
 +		/*
@@ -784,10 +788,12 @@ diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
 +	    NULL, MAXPRI_THROTTLE, &idle_comp_thread);
 +	if (kr == KERN_SUCCESS && idle_comp_thread != THREAD_NULL) {
 +		thread_deallocate(idle_comp_thread);
-+		printf("[vm-idle-compress] started target=%uMiB interval=%us batch=%u max_comp=%uMiB delay=%us free_min=%u free_target=%u\n",
++		char line[200];
++		snprintf(line, sizeof(line), "[vm-idle-compress] started target=%uMiB interval=%us batch=%u max_comp=%uMiB delay=%us free_min=%u free_target=%u\n",
 +		    vm_idle_compress_target_mb, vm_idle_compress_interval_sec,
 +		    vm_idle_compress_batch_pages, vm_idle_compress_max_comp_mb,
 +		    vm_idle_compress_startup_delay_sec, vm_page_free_min, vm_page_free_target);
++		loader_log_line(line);
 +	}
 +}
 +
