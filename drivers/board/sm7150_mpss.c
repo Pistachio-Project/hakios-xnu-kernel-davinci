@@ -3663,7 +3663,7 @@ wp_desc(unsigned r, unsigned i)
 }
 
 /*
- * Boot-arg wlan_ce_wait=0 (default 1 since hm-irq2: wlan_ce_wait=0 gives back the old 2 ms sleep of the idle station loop): the idle wait ends on the radio's copy
+ * Boot-arg wlan_ce_wait=1 (default 0: the idle station loop sleeps 2 ms at a time, as before): the idle wait ends on the radio's copy
  * engine interrupts (sm7150.dtsi wifi: CE n on GIC_SPI 414 + n, level; ath10k wcn3990_ce_regs HOST_IE at +0x2c, copy-complete bit 0,
  * HOST_IS at +0x30 cleared by writing 0x1f): CE1 (HTT: frames, TX completions) and CE2 (WMI events). A frame queued for transmit also
  * wakes it (ew_net_transmit). The wait lasts at most 100 ms (the timeout is the fallback: the old looks still happen, just later); if
@@ -3675,7 +3675,7 @@ wp_desc(unsigned r, unsigned i)
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 extern void gic_v3_spi_mask(uint32_t intid);
 extern void gic_v3_spi_unmask(uint32_t intid);
-static uint32_t g_wlan_ce_wait = 1;     /* boot-arg wlan_ce_wait (default 1: interrupt-driven idle wait, 0 = the 2 ms sleep) */
+static uint32_t g_wlan_ce_wait;         /* boot-arg wlan_ce_wait */
 static const unsigned wp_irq_ce[2] = { 1, 2 }, wp_irq_ring[2] = { 2, 3 };
 static int wp_irq_state;                /* 0 not tried, 1 attached, -1 not */
 static volatile uint64_t wp_irq_rings, wp_irq_timeouts;
@@ -3752,23 +3752,6 @@ wp_ce_wait(uint32_t ms, bool (*pending)(void))
 	}
 	for (unsigned i = 0; i < 2; i++) {
 		gic_v3_spi_mask(WP_CE_SPI(wp_irq_ce[i]));
-	}
-	{
-		/* one status line, 10 s after the first wait: which mode, and what the interrupts did */
-		static uint64_t first_wait;
-		static bool said;
-		uint64_t now = mach_absolute_time(), ns;
-
-		if (first_wait == 0) {
-			first_wait = now;
-		} else if (!said) {
-			absolutetime_to_nanoseconds(now - first_wait, &ns);
-			if (ns >= 10 * NSEC_PER_SEC) {
-				said = true;
-				hakios_say("wlan: idle wait by copy engine interrupt (wlan_ce_wait=1, 0 = 2 ms poll): %llu irqs, %llu timeouts "
-				    "(%u ms backstop)\n", (unsigned long long)wp_irq_rings, (unsigned long long)wp_irq_timeouts, WP_CE_WAIT_MS);
-			}
-		}
 	}
 	return true;
 }
