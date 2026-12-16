@@ -4095,6 +4095,8 @@ hm_fr_by_seq(const void *a, const void *b)
 	return x < y ? -1 : x > y ? 1 : 0;
 }
 
+static void hm_pp_prelink(id library);   /* (ccprelink=1) below: the pipelines of earlier boots, linked when a pass ends */
+
 /* One pass over the recipes for LIBRARY, on the replay queue, in the order the earlier boot first used them. The thread asks
  * for QOS_CLASS_USER_INITIATED for the first 3 s of the pass (the first pass at the start of a process is the one the live
  * path is waiting behind, and a request's QoS is what MTLCompilerService serves it at), then QOS_CLASS_UTILITY. */
@@ -4205,6 +4207,7 @@ mark:
 				 applicable, (void *)library, built, us / 1000, skipped, failed, pass, began, hm_fn_since());
 		}
 	}
+	hm_pp_prelink(library);
 }
 
 /* the first time a process sees a library (up to 16 of them): a replay pass for it on the replay queue */
@@ -6458,12 +6461,463 @@ hm_pipeline_note(double ms)
 	(void)lastCompileMs;
 }
 
+/*
+ * boot-arg ccprelink=1 (default 0: nothing is recorded, nothing is prelinked): the render pipelines of the first Control Center
+ * pull (ui_bench step 14: two frames of 60-70 ms, backboardd linking about 40 pipelines on first use, 1.5 ms of CPU each) are
+ * linked at boot idle instead. Like the function replay above (which it needs: metal_fn_memo and metal_fn_replay on), the
+ * pipelines of earlier boots are kept as recipes -- HAKIOS_METAL_CACHE/functions/PROCESS.pipes, one record for each distinct
+ * descriptor with the recipes of its two functions, the colour/depth/sample state and the vertex descriptor, and how many
+ * were wanted -- and when a fn replay pass for a library ends, the records whose functions that library has are linked, on the
+ * replay queue at utility QoS, from the functions the replay put in the memo. A prelinked state waits in a table until a call
+ * for the same descriptor (the same function objects, the same recorded state) takes it: each state is handed out once, so
+ * what a client gets is what a fresh link would have been; a call with none waiting links as ever. A recipe goes when 4
+ * boots did not ask for it. The line "ccprelink:" says what each pass did and each state handed out. This comment is the
+ * documentation: ccprelink=; python3 -I tools/bootargs.py --write, then --check.
+ */
+#define HM_PP_MAX 384
+#define HM_PP_AGE 4
+
+struct hm_pp_color { uint32_t format, blend, rgbOp, alphaOp, srcRGB, dstRGB, srcA, dstA, mask; };
+struct hm_pp_vattr { uint32_t format, offset, buffer; };
+struct hm_pp_vlay { uint32_t stride, step, rate; };
+struct hm_pp_desc {   /* what tells one pipeline from another (zero-filled first: compared with memcmp) */
+	uint32_t samples, depth, stencil, topology, hasVD, noFS, pad[2];
+	struct hm_pp_color color[8];
+	struct hm_pp_vattr attr[HM_MAX_VERTEX_ATTRIBUTES];
+	struct hm_pp_vlay lay[HM_MAX_VERTEX_ATTRIBUTES];
+	char label[64];
+};
+struct hm_pp_rec {
+	uint32_t age, copies, seq, touched;   /* not the identity */
+	struct hm_pp_desc d;
+	struct fn_recipe vs, fs;
+};
+struct hm_pp_head { uint32_t magic, size, n, pad; char build[64]; };
+#define HM_PP_MAGIC 0x48504d50u
+
+static os_unfair_lock hm_pp_lock = OS_UNFAIR_LOCK_INIT;
+static struct hm_pp_rec *hm_pp_list;
+static uint32_t hm_pp_n, hm_pp_seqno;
+static BOOL hm_pp_dirty, hm_pp_scheduled;
+static NSMutableDictionary *hm_pp_have;    /* key -> NSNumber: states made or asked for in this boot (live, handed out, prelinked) */
+static NSMutableDictionary *hm_pp_ready;   /* key -> NSMutableArray of prelinked states waiting */
+static unsigned hm_pp_hits, hm_pp_unrec[4];   /* [0] descriptor, [1] function not recorded, [3] roundtrip */
+
+static BOOL
+hm_pp_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) on = hm_boot_arg_set("ccprelink=1") && hm_fn_replay_on() ? 1 : 0;
+	return on;
+}
+
+/* the descriptor's identity into O; NO when it is not one a record can rebuild */
+static BOOL
+hm_pp_fill(MTLRenderPipelineDescriptor *d, struct hm_pp_desc *o)
+{
+	MTLVertexDescriptor *vd = [d vertexDescriptor];
+	const char *label = [[d label] UTF8String];
+	SEL linked = sel_getUid("vertexLinkedFunctions"), flinked = sel_getUid("fragmentLinkedFunctions"), arch = sel_getUid("binaryArchives");
+
+	memset(o, 0, sizeof(*o));
+	if (label != NULL) {
+		if (strlen(label) >= sizeof(o->label)) return NO;
+		strcpy(o->label, label);
+	}
+	if ([d vertexFunction] == nil) return NO;
+	if (([d respondsToSelector:linked] && ((id (*)(id, SEL))objc_msgSend)(d, linked) != nil) ||
+	    ([d respondsToSelector:flinked] && ((id (*)(id, SEL))objc_msgSend)(d, flinked) != nil) ||
+	    ([d respondsToSelector:arch] && [((id (*)(id, SEL))objc_msgSend)(d, arch) count] != 0)) return NO;
+	o->samples = (uint32_t)[d rasterSampleCount];
+	o->depth = (uint32_t)[d depthAttachmentPixelFormat];
+	o->stencil = (uint32_t)[d stencilAttachmentPixelFormat];
+	o->topology = (uint32_t)[d inputPrimitiveTopology];
+	o->noFS = [d fragmentFunction] == nil;
+	for (unsigned i = 0; i < 8; i++) {
+		MTLRenderPipelineColorAttachmentDescriptor *c = [[d colorAttachments] objectAtIndexedSubscript:i];
+
+		if (c == nil) continue;
+		o->color[i] = (struct hm_pp_color){ (uint32_t)[c pixelFormat], [c isBlendingEnabled] ? 1 : 0, (uint32_t)[c rgbBlendOperation],
+			(uint32_t)[c alphaBlendOperation], (uint32_t)[c sourceRGBBlendFactor], (uint32_t)[c destinationRGBBlendFactor],
+			(uint32_t)[c sourceAlphaBlendFactor], (uint32_t)[c destinationAlphaBlendFactor], (uint32_t)[c writeMask] };
+	}
+	o->hasVD = vd != nil;
+	for (unsigned i = 0; vd != nil && i < HM_MAX_VERTEX_ATTRIBUTES; i++) {
+		MTLVertexAttributeDescriptor *a = [[vd attributes] objectAtIndexedSubscript:i];
+		MTLVertexBufferLayoutDescriptor *l = [[vd layouts] objectAtIndexedSubscript:i];
+
+		if (a != nil) o->attr[i] = (struct hm_pp_vattr){ (uint32_t)[a format], (uint32_t)[a offset], (uint32_t)[a bufferIndex] };
+		if (l != nil) o->lay[i] = (struct hm_pp_vlay){ (uint32_t)[l stride], (uint32_t)[l stepFunction], (uint32_t)[l stepRate] };
+	}
+	return YES;
+}
+
+/* the recipe that made FN (a live call's, kept by the replay's index): NO when FN is not one the memo holds with a recipe */
+static BOOL
+hm_pp_recipe_of(id fn, struct fn_recipe *out)
+{
+	BOOL ok = NO;
+
+	if (hm_fr_dir() == NULL) return NO;
+	os_unfair_lock_lock(&hm_fn_lock);
+	for (NSData *k in hm_fn_table) {
+		HMFnMemoEntry *e = [hm_fn_table objectForKey:k];
+		NSNumber *at;
+
+		if (e->value != fn) continue;
+		at = [hm_fr_index objectForKey:k];
+		if (at != nil && [at unsignedIntValue] < hm_fr_n) {
+			*out = hm_fr_list[[at unsignedIntValue]];
+			out->age = 0;
+			out->seq = 0;
+			ok = YES;
+		}
+		break;
+	}
+	os_unfair_lock_unlock(&hm_fn_lock);
+	return ok;
+}
+
+/* the function a recipe makes in LIBRARY (the replay's memo entry, retained), or nil when this library has not got it */
+static id
+hm_pp_function(id library, const struct fn_recipe *r)
+{
+	NSString *name = [NSString stringWithUTF8String:r->name];
+	NSString *spec = [NSString stringWithUTF8String:r->spec] ?: @"";
+	BOOL ok = NO;
+	NSData *air = nil, *key;
+	NSArray *declared;
+	MTLFunctionConstantValues *values;
+
+	if (name == nil || r->kind == 0xff) return nil;
+	declared = hm_fn_declared(library, name, &ok, &air);
+	if (!ok || [air length] != sizeof(r->air) || memcmp([air bytes], r->air, sizeof(r->air)) != 0 || [declared count] != r->ndecl) return nil;
+	values = [[[MTLFunctionConstantValues alloc] init] autorelease];
+	for (unsigned j = 0; j < r->nconst; j++) {
+		[values setConstantValue:r->c[j].bytes type:(MTLDataType)r->c[j].type atIndex:r->c[j].index];
+	}
+	key = hm_fn_make_key(library, name, values, r->kind == 1, r->kind == 1 ? spec : nil, r->kind == 1 ? (NSUInteger)r->options : 0, NULL);
+	return key != nil ? [hm_fn_lookup(key) autorelease] : nil;
+}
+
+static NSData *
+hm_pp_key(const struct hm_pp_desc *d, id vs, id fs)
+{
+	NSMutableData *k = [NSMutableData dataWithBytes:d length:sizeof(*d)];
+	uintptr_t p[2] = { (uintptr_t)vs, (uintptr_t)fs };
+
+	[k appendBytes:p length:sizeof(p)];
+	return k;
+}
+
+static void
+hm_pp_save_now(void)
+{
+	struct hm_pp_head head;
+	struct hm_pp_rec *copy;
+	uint32_t n;
+	char path[600], tmp[640];
+	const char *dir = hm_fr_dir();
+	int fd, ok;
+
+	if (dir == NULL) return;
+	os_unfair_lock_lock(&hm_pp_lock);
+	hm_pp_dirty = hm_pp_scheduled = NO;
+	n = hm_pp_n;
+	copy = (struct hm_pp_rec *)malloc((n != 0 ? n : 1) * sizeof(*copy));
+	if (copy != NULL) memcpy(copy, hm_pp_list, (size_t)n * sizeof(*copy));
+	os_unfair_lock_unlock(&hm_pp_lock);
+	if (copy == NULL) return;
+	memset(&head, 0, sizeof(head));
+	head.magic = HM_PP_MAGIC;
+	head.size = (uint32_t)sizeof(struct hm_pp_rec);
+	head.n = n;
+	strlcpy(head.build, hm_stitch_os_build(), sizeof(head.build));
+	snprintf(path, sizeof(path), "%s/%s.pipes", dir, hm_fr_process);
+	snprintf(tmp, sizeof(tmp), "%s.%d.tmp", path, (int)getpid());
+	unlink(tmp);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_EXCL, 0600);
+	ok = fd >= 0 && write(fd, &head, sizeof(head)) == (ssize_t)sizeof(head) &&
+	     (n == 0 || write(fd, copy, (size_t)n * sizeof(*copy)) == (ssize_t)((size_t)n * sizeof(*copy)));
+	if (fd >= 0) close(fd);
+	if (ok && rename(tmp, path) == 0) hm_print("ccprelink: wrote %u pipeline recipes\n", n);
+	else {
+		hm_print("ccprelink: the pipeline recipes could not be written (errno %d)\n", errno);
+		unlink(tmp);
+	}
+	free(copy);
+}
+
+/* loads the file once (this boot's records are added after them); called with no lock held */
+static void
+hm_pp_load(void)
+{
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		const char *dir = hm_fr_dir();
+		char path[600];
+		struct hm_pp_head head;
+		int fd;
+
+		hm_pp_list = (struct hm_pp_rec *)calloc(HM_PP_MAX, sizeof(struct hm_pp_rec));
+		hm_pp_have = [[NSMutableDictionary alloc] init];
+		hm_pp_ready = [[NSMutableDictionary alloc] init];
+		if (dir == NULL || hm_pp_list == NULL) return;
+		snprintf(path, sizeof(path), "%s/%s.pipes", dir, hm_fr_process);
+		fd = open(path, O_RDONLY);
+		if (fd < 0) return;
+		if (read(fd, &head, sizeof(head)) == (ssize_t)sizeof(head) && head.magic == HM_PP_MAGIC && head.size == sizeof(struct hm_pp_rec) &&
+		    head.n <= HM_PP_MAX && strncmp(head.build, hm_stitch_os_build(), sizeof(head.build)) == 0 &&
+		    read(fd, hm_pp_list, (size_t)head.n * sizeof(struct hm_pp_rec)) == (ssize_t)((size_t)head.n * sizeof(struct hm_pp_rec))) {
+			uint32_t kept = 0;
+
+			for (uint32_t i = 0; i < head.n; i++) {
+				if (hm_pp_list[i].age + 1 >= HM_PP_AGE) continue;
+				hm_pp_list[kept] = hm_pp_list[i];
+				hm_pp_list[kept].age++;
+				hm_pp_list[kept].touched = 0;
+				kept++;
+			}
+			hm_pp_n = kept;
+			hm_print("ccprelink: %u pipeline recipes recorded by earlier boots (%u dropped as unused)\n", kept, head.n - kept);
+		} else {
+			hm_print("ccprelink: the pipeline recipe file is not used (size, build or layout differ)\n");
+		}
+		close(fd);
+	});
+}
+
+/* a client asked for the pipeline of DESC (functions VS, FS): kept in the records (age 0, how many were asked this boot), and
+ * counted as made; saved a little later */
+static void
+hm_pp_note(const struct hm_pp_desc *d, const struct fn_recipe *vsr, const struct fn_recipe *fsr, NSData *key)
+{
+	uint32_t i;
+	BOOL schedule = NO;
+
+	os_unfair_lock_lock(&hm_pp_lock);
+	for (i = 0; i < hm_pp_n; i++) {
+		if (memcmp(&hm_pp_list[i].d, d, sizeof(*d)) == 0 && fn_recipe_same(&hm_pp_list[i].vs, vsr) &&
+		    (d->noFS || fn_recipe_same(&hm_pp_list[i].fs, fsr))) break;
+	}
+	if (i == hm_pp_n) {
+		if (hm_pp_n < HM_PP_MAX) hm_pp_n++;
+		else {   /* full: the longest unused goes */
+			uint32_t worst = 0;
+
+			for (uint32_t j = 1; j < hm_pp_n; j++) {
+				if (hm_pp_list[j].age > hm_pp_list[worst].age) worst = j;
+			}
+			i = worst;
+		}
+		memset(&hm_pp_list[i], 0, sizeof(hm_pp_list[i]));
+		hm_pp_list[i].d = *d;
+		hm_pp_list[i].vs = *vsr;
+		if (!d->noFS) hm_pp_list[i].fs = *fsr;
+		hm_pp_dirty = YES;
+	}
+	if (!hm_pp_list[i].touched) {
+		hm_pp_list[i].touched = 1;
+		hm_pp_list[i].copies = 0;
+		hm_pp_list[i].seq = ++hm_pp_seqno;
+		hm_pp_dirty = YES;
+	}
+	if (hm_pp_list[i].copies < 4) {
+		hm_pp_list[i].copies++;
+		hm_pp_dirty = YES;
+	}
+	if (hm_pp_list[i].age != 0) {
+		hm_pp_list[i].age = 0;
+		hm_pp_dirty = YES;
+	}
+	if (hm_pp_dirty && !hm_pp_scheduled) schedule = hm_pp_scheduled = YES;
+	os_unfair_lock_unlock(&hm_pp_lock);
+	os_unfair_lock_lock(&hm_fn_lock);
+	[hm_pp_have setObject:@([[hm_pp_have objectForKey:key] unsignedIntValue] + 1) forKey:key];
+	os_unfair_lock_unlock(&hm_fn_lock);
+	if (schedule) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ hm_pp_save_now(); });
+	}
+}
+
+/* the descriptor of a client's call: YES with a state to hand out in *TAKEN (retained, autoreleased; nil: link as ever) when
+ * ccprelink is on and the descriptor is one a record can describe; the call is noted either way */
+static BOOL
+hm_pp_enter(MTLRenderPipelineDescriptor *descriptor, id *taken, struct hm_pp_desc *d, struct fn_recipe *vsr, struct fn_recipe *fsr, NSData **key)
+{
+	id vs = [descriptor vertexFunction], fs = [descriptor fragmentFunction];
+
+	*taken = nil;
+	if (!hm_pp_on() || descriptor == nil || ![descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]]) return NO;
+	hm_pp_load();
+	if (hm_pp_list == NULL) return NO;
+	if (!hm_pp_fill(descriptor, d)) {
+		__atomic_fetch_add(&hm_pp_unrec[0], 1, __ATOMIC_RELAXED);
+		return NO;
+	}
+	memset(fsr, 0, sizeof(*fsr));
+	if (!hm_pp_recipe_of(vs, vsr) || (fs != nil && !hm_pp_recipe_of(fs, fsr))) {
+		__atomic_fetch_add(&hm_pp_unrec[1], 1, __ATOMIC_RELAXED);
+		return NO;
+	}
+	*key = hm_pp_key(d, vs, fs);
+	os_unfair_lock_lock(&hm_fn_lock);
+	{
+		NSMutableArray *a = [hm_pp_ready objectForKey:*key];
+
+		if ([a count] != 0) {
+			*taken = [[[a lastObject] retain] autorelease];
+			[a removeLastObject];
+			hm_pp_hits++;
+		}
+	}
+	os_unfair_lock_unlock(&hm_fn_lock);
+	if (*taken != nil && hm_pp_hits <= 80) {
+		hm_print("ccprelink: used the prelinked %s + %s (%u used so far, t=%.1f s)\n", [[vs name] UTF8String], fs != nil ? [[fs name] UTF8String] : "-", hm_pp_hits, hm_fn_since());
+	}
+	return YES;
+}
+
+/* The prelink pass for LIBRARY: its end, on the replay queue. Each record with its functions in this library and fewer states
+ * made or asked for than it was wanted gets states linked (the descriptor rebuilt from the record, and read back to be the
+ * record's own, or the record is left). A pass for a library the records are not for does nothing. */
+static void
+hm_pp_prelink(id library)
+{
+	struct hm_pp_rec *list;
+	uint32_t n;
+	unsigned made = 0, skipped = 0, failed = 0, mine = 0;
+	unsigned long long t0 = hm_stitch_now_us();
+	double began = hm_fn_since();
+	id device = [library respondsToSelector:@selector(device)] ? [library device] : nil;
+
+	if (!hm_pp_on() || device == nil || ![device isKindOfClass:[HakiosMetalDevice class]]) return;
+	hm_pp_load();
+	if (hm_pp_list == NULL) return;
+	pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+	os_unfair_lock_lock(&hm_pp_lock);
+	n = hm_pp_n;
+	list = (struct hm_pp_rec *)malloc((n != 0 ? n : 1) * sizeof(*list));
+	if (list != NULL) memcpy(list, hm_pp_list, (size_t)n * sizeof(*list));
+	os_unfair_lock_unlock(&hm_pp_lock);
+	if (list == NULL || n == 0) {
+		free(list);
+		return;
+	}
+	qsort_b(list, n, sizeof(*list), ^int(const void *a, const void *b) {
+		uint32_t x = ((const struct hm_pp_rec *)a)->touched ? ((const struct hm_pp_rec *)a)->seq : 0, y = ((const struct hm_pp_rec *)b)->touched ? ((const struct hm_pp_rec *)b)->seq : 0;
+
+		return x < y ? -1 : x > y ? 1 : 0;
+	});
+	for (uint32_t i = 0; i < n; i++) @autoreleasepool {
+		const struct hm_pp_rec *r = &list[i];
+		id vs = hm_pp_function(library, &r->vs), fs = r->d.noFS ? nil : hm_pp_function(library, &r->fs);
+		NSData *key;
+		unsigned have, want = r->copies;
+
+		if (vs == nil || (!r->d.noFS && fs == nil)) continue;
+		mine++;
+		key = hm_pp_key(&r->d, vs, fs);
+		for (;;) {
+			MTLRenderPipelineDescriptor *d;
+			struct hm_pp_desc back;
+			NSError *error = nil;
+			id state;
+
+			os_unfair_lock_lock(&hm_fn_lock);
+			have = [[hm_pp_have objectForKey:key] unsignedIntValue];
+			os_unfair_lock_unlock(&hm_fn_lock);
+			if (have >= want || !hm_pp_on()) {
+				if (have >= want) skipped++;
+				break;
+			}
+			d = [[[MTLRenderPipelineDescriptor alloc] init] autorelease];
+			[d setVertexFunction:vs];
+			if (fs != nil) [d setFragmentFunction:fs];
+			if (r->d.label[0] != 0) [d setLabel:[NSString stringWithUTF8String:r->d.label]];
+			[d setRasterSampleCount:r->d.samples];
+			[d setDepthAttachmentPixelFormat:(MTLPixelFormat)r->d.depth];
+			[d setStencilAttachmentPixelFormat:(MTLPixelFormat)r->d.stencil];
+			[d setInputPrimitiveTopology:(MTLPrimitiveTopologyClass)r->d.topology];
+			for (unsigned c = 0; c < 8; c++) {
+				MTLRenderPipelineColorAttachmentDescriptor *a = [[d colorAttachments] objectAtIndexedSubscript:c];
+				const struct hm_pp_color *k = &r->d.color[c];
+
+				[a setPixelFormat:(MTLPixelFormat)k->format];
+				[a setBlendingEnabled:k->blend != 0];
+				[a setRgbBlendOperation:(MTLBlendOperation)k->rgbOp];
+				[a setAlphaBlendOperation:(MTLBlendOperation)k->alphaOp];
+				[a setSourceRGBBlendFactor:(MTLBlendFactor)k->srcRGB];
+				[a setDestinationRGBBlendFactor:(MTLBlendFactor)k->dstRGB];
+				[a setSourceAlphaBlendFactor:(MTLBlendFactor)k->srcA];
+				[a setDestinationAlphaBlendFactor:(MTLBlendFactor)k->dstA];
+				[a setWriteMask:(MTLColorWriteMask)k->mask];
+			}
+			if (r->d.hasVD) {
+				MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+
+				for (unsigned v = 0; v < HM_MAX_VERTEX_ATTRIBUTES; v++) {
+					MTLVertexAttributeDescriptor *a = [[vd attributes] objectAtIndexedSubscript:v];
+					MTLVertexBufferLayoutDescriptor *l = [[vd layouts] objectAtIndexedSubscript:v];
+
+					[a setFormat:(MTLVertexFormat)r->d.attr[v].format];
+					[a setOffset:r->d.attr[v].offset];
+					[a setBufferIndex:r->d.attr[v].buffer];
+					[l setStride:r->d.lay[v].stride];
+					[l setStepFunction:(MTLVertexStepFunction)r->d.lay[v].step];
+					[l setStepRate:r->d.lay[v].rate];
+				}
+				[d setVertexDescriptor:vd];
+			}
+			if (!hm_pp_fill(d, &back) || memcmp(&back, &r->d, sizeof(back)) != 0) {
+				__atomic_fetch_add(&hm_pp_unrec[3], 1, __ATOMIC_RELAXED);
+				failed++;
+				break;
+			}
+			state = [(HakiosMetalDevice *)device hakiosRenderPipelineTimed:d error:&error];
+			if (state == nil) {
+				failed++;
+				break;
+			}
+			os_unfair_lock_lock(&hm_fn_lock);
+			{
+				NSMutableArray *a = [hm_pp_ready objectForKey:key];
+
+				if (a == nil) {
+					a = [NSMutableArray array];
+					[hm_pp_ready setObject:a forKey:key];
+				}
+				[a addObject:state];
+				[hm_pp_have setObject:@(have + 1) forKey:key];
+			}
+			os_unfair_lock_unlock(&hm_fn_lock);
+			made++;
+		}
+	}
+	free(list);
+	hm_print("ccprelink: library %p: %u pipelines linked ahead of use in %llu ms, %u records already made or asked for, %u failed (%u of the records are this library's; "
+		 "t=%.1f..%.1f s; not recorded so far: %u descriptor, %u function, %u roundtrip)\n", (void *)library, made, (hm_stitch_now_us() - t0) / 1000, skipped, failed, mine, began,
+		 hm_fn_since(), hm_pp_unrec[0], hm_pp_unrec[1], hm_pp_unrec[3]);
+}
+
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error
 {
 	struct timespec began;
+	struct hm_pp_desc ppd;
+	struct fn_recipe ppvs, ppfs;
+	NSData *ppkey = nil;
+	id ppTaken = nil;
+	BOOL ppNote = hm_pp_enter(descriptor, &ppTaken, &ppd, &ppvs, &ppfs, &ppkey);
 
+	if (ppTaken != nil) {   /* (ccprelink=1) linked at boot idle: handed out once */
+		hm_pp_note(&ppd, &ppvs, &ppfs, ppkey);
+		return ppTaken;
+	}
 	clock_gettime(CLOCK_MONOTONIC, &began);
 	id made = [self hakiosRenderPipelineTimed:descriptor error:error];
+	if (made != nil && ppNote) hm_pp_note(&ppd, &ppvs, &ppfs, ppkey);
 	{
 		struct timespec done;
 
