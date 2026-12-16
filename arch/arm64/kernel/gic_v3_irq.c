@@ -143,6 +143,7 @@ struct gic_spi {
 	void    *context;
 	uint32_t busy;                      /* handlers of it running now */
 	uint64_t count;
+	bool     pinned;                    /* a driver routed it itself (gic_v3_spi_route_cpu()): gic_v3_spi_reroute() leaves it */
 };
 static struct gic_spi gic_spi[GIC_SPI_MOST];
 static decl_simple_lock_data(, gic_spi_lock);
@@ -250,12 +251,31 @@ gic_distributor_settle(void)
 	}
 }
 
+/*
+ * The SPI gic_v3_spi_reroute() is moving (0: none) and what a driver did to it meanwhile (GIC_MOVE_*): the move masks the
+ * line and enables it again, and a driver's mask in between (its handler on the old processor, its thread disarming)
+ * must not be undone by that -- the move masks it again after (gic_spi_route_locked()).
+ */
+#define GIC_MOVE_NONE   0u
+#define GIC_MOVE_MASKED 1u
+#define GIC_MOVE_ON     2u
+static uint32_t gic_moving, gic_moving_done;
+
+static inline void
+gic_move_note(uint32_t intid, uint32_t what)
+{
+	if (os_atomic_load(&gic_moving, seq_cst) == intid) {
+		os_atomic_store(&gic_moving_done, what, seq_cst);
+	}
+}
+
 void
 gic_v3_spi_mask(uint32_t intid)
 {
 	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
 		gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
 		gic_distributor_settle();
+		gic_move_note(intid, GIC_MOVE_MASKED);
 	}
 }
 
@@ -281,6 +301,7 @@ gic_v3_spi_unmask(uint32_t intid)
 {
 	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
 		gic_write32(gicd_base + GICD_ISENABLER(intid / 32), 1u << (intid % 32));
+		gic_move_note(intid, GIC_MOVE_ON);
 	}
 }
 
@@ -318,6 +339,7 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 	slot->handler = handler;
 	slot->context = context;
 	slot->count = 0;
+	slot->pinned = false;
 	os_atomic_store(&slot->intid, intid, release);
 
 	/*
@@ -340,6 +362,49 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 	return KERN_SUCCESS;
 }
 
+static inline bool
+gic_spi_enabled(uint32_t intid)
+{
+	return (gic_read32(gicd_base + GICD_ISENABLER(intid / 32)) & (1u << (intid % 32))) != 0;
+}
+
+/*
+ * (gic_spi_lock held, the SPI attached) points the route at `route` (Aff3 left as it is: one cluster set) with the line masked
+ * meanwhile. Drivers mask and unmask their lines without this lock (handlers, threads), so the enable state read here may
+ * change under the move: a driver's mask in the window is kept (masked again after), a driver's unmask is not lost (the
+ * line ends enabled). `only_enabled`: a line masked now is left alone (gic_v3_spi_reroute(): it is moved at a later pass,
+ * when it is on; a masked line may be a driver's arming in progress, and a move then could leave it masked for good).
+ */
+static bool
+gic_spi_route_locked(uint32_t intid, uint64_t route, bool only_enabled)
+{
+	bool was_enabled;
+	uint32_t done;
+
+	os_atomic_store(&gic_moving_done, GIC_MOVE_NONE, seq_cst);
+	os_atomic_store(&gic_moving, intid, seq_cst);
+	was_enabled = gic_spi_enabled(intid);
+	if (only_enabled && !was_enabled) {
+		os_atomic_store(&gic_moving, 0, seq_cst);
+		return false;
+	}
+	gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));        /* (not gic_v3_spi_mask(): not a driver's wish) */
+	gic_distributor_settle();
+	*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = route;
+	gic_distributor_settle();
+	done = os_atomic_load(&gic_moving_done, seq_cst);
+	if ((was_enabled && done != GIC_MOVE_MASKED) || done == GIC_MOVE_ON) {
+		gic_write32(gicd_base + GICD_ISENABLER(intid / 32), 1u << (intid % 32));
+	}
+	os_atomic_store(&gic_moving, 0, seq_cst);
+	if (os_atomic_load(&gic_moving_done, seq_cst) == GIC_MOVE_MASKED) {
+		/* (a driver's mask that landed between the enable above and the end of the move) */
+		gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
+		gic_distributor_settle();
+	}
+	return true;
+}
+
 /*
  * Routes an attached SPI to processor `cpu` instead of the one that attached it (for the interrupts of the radio and the like,
  * which belong on an A55; call it right after the attach, it leaves the line enabled: hakios_amp_irq_cpu() of osfmk/kern/hakios_amp.c says which, boot-arg irq_e=0: none). Masked while the
@@ -350,34 +415,69 @@ bool
 gic_v3_spi_route_cpu(uint32_t intid, int cpu)
 {
 	cpu_data_t *cdp;
-	uint64_t route;
+	bool ok = false;
 
 	if (gicd_base == 0 || cpu < 0 || cpu > ml_get_max_cpu_number() || intid < GIC_INTID_SPI_MIN || intid > gic_intid_most ||
 	    (cdp = cpu_datap(cpu)) == NULL) {
 		return false;
 	}
-	route = cdp->cpu_phys_id & 0xffffff;
 	simple_lock(&gic_spi_lock, LCK_GRP_NULL);       /* (against attach and detach of the table's slots, and another route) */
-	{
-		bool attached = false, was_enabled;
-
-		for (unsigned i = 0; i < GIC_SPI_MOST && !attached; i++) {
-			attached = gic_spi[i].intid == intid;
-		}
-		if (!attached) {
-			simple_unlock(&gic_spi_lock);
-			return false;
-		}
-		was_enabled = (gic_read32(gicd_base + GICD_ISENABLER(intid / 32)) & (1u << (intid % 32))) != 0;
-		gic_v3_spi_mask(intid);
-		*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = route;
-		gic_distributor_settle();
-		if (was_enabled) {
-			gic_v3_spi_unmask(intid);       /* (as it was: a line that was masked is not enabled by a route) */
+	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
+		if (gic_spi[i].intid == intid) {
+			(void)gic_spi_route_locked(intid, cdp->cpu_phys_id & 0xffffff, false);
+			gic_spi[i].pinned = true;
+			ok = true;
+			break;
 		}
 	}
 	simple_unlock(&gic_spi_lock);
-	return true;
+	return ok;
+}
+
+/*
+ * Moves every attached SPI that no driver pinned (gic_v3_spi_route_cpu() pins) to the processor pick(intid) names (-1: leave
+ * it), when it is not there already: for the device interrupts that belong on the A55 cores (hakios_amp_irq_pick()). Callable
+ * again and again (cheap: one register read per interrupt; the amp thread does it every 500 ms, the drivers attach at their own
+ * times). At most `max` moves are recorded in moved[] / to[] (the interrupt, the logical processor); returns how many were made.
+ * The line is masked while its route changes and enabled again if it was (a level-triggered one still asserted is taken at
+ * the new processor, an edge latched while masked too); a handler running on the old processor finishes there.
+ * IROUTER, GICv3: Aff3 [39:32], Aff2.Aff1.Aff0 [23:0], bit 31 (any processor) clear, as at the attach.
+ */
+unsigned gic_v3_spi_reroute(int (*pick)(uint32_t intid), uint32_t *moved, int *to, unsigned max);
+unsigned
+gic_v3_spi_reroute(int (*pick)(uint32_t intid), uint32_t *moved, int *to, unsigned max)
+{
+	unsigned n = 0;
+
+	if (gicd_base == 0) {
+		return 0;
+	}
+	simple_lock(&gic_spi_lock, LCK_GRP_NULL);
+	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
+		uint32_t id = gic_spi[i].intid;
+		int cpu;
+		cpu_data_t *cdp;
+		uint64_t route;
+
+		if (id == 0 || gic_spi[i].pinned || (cpu = pick(id)) < 0 || cpu > ml_get_max_cpu_number() ||
+		    (cdp = cpu_datap(cpu)) == NULL) {
+			continue;
+		}
+		route = cdp->cpu_phys_id & 0xffffff;
+		if ((*(volatile uint64_t *)(gicd_base + GICD_IROUTER(id)) & 0xffffff) == route) {
+			continue;
+		}
+		if (!gic_spi_route_locked(id, route, true)) {
+			continue;
+		}
+		if (n < max) {
+			moved[n] = id;
+			to[n] = cpu;
+		}
+		n++;
+	}
+	simple_unlock(&gic_spi_lock);
+	return n < max ? n : max;
 }
 
 /* ... and gives it back: disabled, nothing pending, and no handler of it running when this returns. */
