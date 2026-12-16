@@ -318,7 +318,7 @@ static TUNABLE(uint32_t, gScan, "fb_scan", 1);
 static TUNABLE(uint32_t, gScanLeadUs, "fb_scan_lead", 2000);
 
 /*
- * Boot-arg fb_scanout=1 or 2 (default 0): the display block fetches the window server's surface itself instead of this driver
+ * Boot-arg fb_scanout=1 or 2 (default 2 since 12-16; fb_cpu_copy=1 copies): the display block fetches the window server's surface itself instead of this driver
  * copying it to the panel's memory (the 828 x 1792 surfaces are made of memory in one piece below 4 GB, MiniIOSurface.cpp; the pipe
  * that the firmware has pointed at the loader's framebuffer is pointed at the surface and flushed, board/adreno.c). 1: as it
  * is, at the panel's top left (shows whether the fetch works; no scaler); 2: scaled to the panel by the pipe's scaler. A frame
@@ -332,7 +332,13 @@ extern "C" bool hakios_display_scanout_show(uint32_t phys, uint32_t stride, uint
 extern "C" bool hakios_display_scanout_latched(void);
 extern "C" bool hakios_display_scanout_settle(void);
 extern "C" void hakios_display_scanout_restore(void);
-static TUNABLE(uint32_t, gScanout, "fb_scanout", 0);
+/*
+ * Boot-arg fb_cpu_copy=1 (default 0): every frame is copied to the panel's memory by the CPU, as before scan-out was the default.
+ * fb_scanout now defaults to 2 (ring 2: zero copy, released on the TE interrupt); a frame that does not qualify, or a board without
+ * the display pipe, is copied as ever. fb_scanout=0 does the same as fb_cpu_copy=1. Status: default (scan-out).
+ */
+static TUNABLE_WRITEABLE(uint32_t, gScanout, "fb_scanout", 2);
+static TUNABLE(uint32_t, gCpuCopy, "fb_cpu_copy", 0);
 static bool gScanoutReady, gScanoutGaveUp;
 /*
  * Boot-arg fb_scanout_async=0 (default 1): a flip is not waited for. The flush is written and the swap completes at once, as a copy
@@ -1186,6 +1192,10 @@ IOMobileFramebuffer::start(IOService * provider)
 			    TE_SILENT_US / 1000);
 		}
 	}
+	if (gCpuCopy != 0) {
+		gScanout = 0;
+		loader_log_line("fb: fb_cpu_copy=1, every frame is copied by the CPU");
+	}
 	if (gScanout >= 1 && gScanout <= 2 && !gScanoutGaveUp) {
 		gScanoutReady = hakios_display_scanout_open(gScanout, fPanelWidth, fPanelHeight, fRowBytes);
 		if (gScanoutReady) {
@@ -1203,6 +1213,7 @@ IOMobileFramebuffer::start(IOService * provider)
 		if (gScanoutReady) {
 			MiniIOSurfaceScanoutSize(fWidth, fHeight);
 		}
+		loader_log_line(gScanoutReady ? "fb: scan-out on, no CPU copy of frames (fb_cpu_copy=1 to copy)" : "fb: scan-out unavailable, frames are copied");
 		IOLog("MiniIOMobileFramebuffer: fb_scanout=%u: %s (surfaces of %ux%u made in one piece below 4 GB)\n", gScanout,
 		    gScanoutReady ? "the display block can fetch from surfaces" : "not possible on this board, frames are copied", fWidth,
 		    fHeight);
@@ -3148,7 +3159,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		scanoutFlip();
 	}
 	drawn = mach_absolute_time();
-	if (recorded != NULL) {
+	if (recorded != NULL && gRecSeconds != 0) {
 		record(recorded);
 	}
 	fSwapsShown++;
