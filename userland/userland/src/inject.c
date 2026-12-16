@@ -2797,7 +2797,7 @@ hakios_rt_dump(uint64_t start_mach, uint64_t end_mach, const char *tag)
  * signature: pc, lr and two return addresses), top 25 of each, the count of samples running or blocked in a trap
  * (mach_msg, another Mach trap, a BSD system call: the svc before the pc, x16 the trap number). Frames as waitstack=1's.
  * Running samples also by their owner: the first frame, walking up to 12 frame-pointer returns, whose image is not a
- * runtime one (libobjc, libswiftCore, libsystem_*, libdispatch, dyld, CoreFoundation, Foundation, libc++): top 30 owner
+ * runtime one (libobjc, libswift*, libsystem_*, libdispatch, dyld, CoreFoundation, Foundation, libc++): top 30 owner
  * frames, then top 15 owner images by name ("waitlaunch owner" and "waitlaunch image" lines).
  */
 #define WA_FIRST_MS 3000
@@ -2843,7 +2843,7 @@ static struct {
 	char name[WA_NAME];
 } wa_cache[WA_CACHE_SLOTS];
 
-static const char *const wa_runtime[] = { "libobjc", "libswiftCore", "libsystem_", "libdispatch", "libdyld", "dyld",
+static const char *const wa_runtime[] = { "libobjc", "libswift", "libsystem_", "libdispatch", "libdyld", "dyld",
 	"CoreFoundation", "Foundation", "libc++" };
 
 /*
@@ -3020,6 +3020,9 @@ wa_sample(void)
 			memcpy(frame, (const void *)fp, sizeof(frame));
 			if (frame[1] != 0) {
 				frames[n++] = (uintptr_t)ptrauth_strip((void *)(uintptr_t)frame[1], ptrauth_key_return_address);
+			}
+			if ((uintptr_t)frame[0] <= fp) {
+				break;                  /* (a caller's frame lies above its callee's: a loop or a bad link ends the walk) */
 			}
 			fp = (uintptr_t)frame[0];
 		}
