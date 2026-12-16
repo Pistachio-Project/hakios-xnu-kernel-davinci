@@ -662,12 +662,17 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_bitfield_insert(&c->b, a[0], a[1], nir_u2u32(&c->b, a[2]),
                               nir_u2u32(&c->b, a[3]));
    } else if (!strcmp(op, "dfdx")) {
-      r = nir_ddx(&c->b, a[0]);
+      /* FINE, not NIR's plain ddx: Apple's derivative is the difference of the lane's own
+       * horizontal (vertical) pair, so each row of a quad gets its own. Plain ddx is what ir3
+       * emits as dsx, the COARSE one, which hands every lane of the quad the top row's (left
+       * column's) difference -- RenderBox's filter_distance divides by |dfdx|+|dfdy|, so the
+       * quad's other row was softened by the wrong width. Fine is dsxpp.1 + a macro on a6xx. */
+      r = nir_ddx_fine(&c->b, a[0]);
    } else if (!strcmp(op, "dfdy")) {
-      r = nir_ddy(&c->b, a[0]);
+      r = nir_ddy_fine(&c->b, a[0]);
    } else if (!strcmp(op, "fwidth")) {
-      r = nir_fadd(&c->b, nir_fabs(&c->b, nir_ddx(&c->b, a[0])),
-                   nir_fabs(&c->b, nir_ddy(&c->b, a[0])));
+      r = nir_fadd(&c->b, nir_fabs(&c->b, nir_ddx_fine(&c->b, a[0])),
+                   nir_fabs(&c->b, nir_ddy_fine(&c->b, a[0])));
    } else if (!strcmp(op, "get_simd_width") || !strcmp(op, "get_thread_execution_width") ||
               !strcmp(op, "get_simdgroup_size")) {
       /* air.get_simdgroup_size.i16 (metal_simdgroup's __metal_get_simdgroup_size, the
