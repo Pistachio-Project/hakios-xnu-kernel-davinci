@@ -548,7 +548,8 @@ teLog(uint64_t now)
 	drift = (int64_t) (gTe.seenAt - gTe.t0) - (int64_t) (gTe.n0 * nominal);
 	absolutetime_to_nanoseconds(drift < 0 ? (uint64_t) -drift : (uint64_t) drift, &ns);
 	hakios_display_te_info(&irqs, &spur, &status, &enable, &line, &tear);
-	{
+	if (gTe.count == 0) {
+		/* (only while no TE interrupt has come: the pin's 700 samples spin a thread call for 17.5 ms, every 5 s) */
 		uint64_t iirq;
 		uint32_t iline, ien, istat, gpio;
 
