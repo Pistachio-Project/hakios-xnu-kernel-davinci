@@ -9187,7 +9187,7 @@ hm_arenas_give(NSArray *arenas)
  * lines: format, size, pitch, the area drawn, a 48 x 12 grid, the per-column min/max over all rows of the first 200 columns, and the
  * count of columns that are constant over all rows). At most 8 passes a buffer and, over the whole boot, HM_GD_LINES lines.
  * --------------------------------------------------------------------------------------------------------------------------------- */
-#define HM_GD_LINES 400          /* the log's budget for the boot, whatever N is */
+#define HM_GD_LINES 1200         /* the log's budget for the boot, whatever N is */
 #define HM_GD_PASSES 8           /* passes recorded of one command buffer */
 #define HM_GD_PLANES 9           /* 8 colour attachments and the stencil plane */
 
@@ -11974,8 +11974,9 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 {
 	if (_glyphSerial == ~0u || hakios_metal_cb_error(_cb)[0] != '\0') return;
 	if (_glyphSerial == 0) {
-		/* plane_color alone (every colour clear of the UI) does not claim a buffer: the first dump spent N=1 on one (run 135318) */
-		if ((progs & ~(1u << 2)) == 0) return;
+		/* only a pass past the path stage (accumulator, filters, primitive_image) claims a buffer: plane_color alone (every colour
+		 * clear, run 135318) and the path passes (clean in run 142046, five buffers of them spent the budget) do not */
+		if ((progs & ~7u) == 0) return;
 		unsigned n = atomic_fetch_add(&hm_gd_buffers, 1);
 
 		if (n >= hm_gd_budget()) {
