@@ -440,15 +440,16 @@ diff --git a/makedefs/MakeInc.top b/makedefs/MakeInc.top
 diff --git a/osfmk/conf/files b/osfmk/conf/files
 --- a/osfmk/conf/files
 +++ b/osfmk/conf/files
-@@ -173,6 +173,7 @@ osfmk/kern/processor.c		standard
+@@ -173,6 +173,8 @@ osfmk/kern/processor.c		standard
  osfmk/kern/recount.c		standard
  osfmk/kern/restartable.c		standard
  osfmk/kern/sched_average.c		standard
 +osfmk/kern/hakios_amp.c		standard
++osfmk/kern/hakios_sctrace.c		standard
  #ifdef __AMP__
  osfmk/kern/sched_amp.c		standard
  osfmk/kern/sched_amp_common.c	standard
-@@ -407,3 +408,6 @@ osfmk/corecrypto/ccsha512_ltc_di.c	standard
+@@ -407,3 +409,6 @@ osfmk/corecrypto/ccsha512_ltc_di.c	standard
  
  osfmk/prng/prng_random.c	standard
  osfmk/prng/entropy.c   standard
