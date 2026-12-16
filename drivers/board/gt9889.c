@@ -882,6 +882,19 @@ irq_stats(void)
 	static uint64_t last_us, last_c, last_t;
 	uint64_t now = now_us(), c = __atomic_load_n(&irq_count, __ATOMIC_SEQ_CST);
 
+	static bool status_said;
+	static uint64_t first_us;
+
+	if (first_us == 0) {
+		first_us = now;
+	}
+	if (!status_said && now - first_us >= 10000000) {
+		/* one line, 10 s after the thread started: which mode is active and what the interrupt has done */
+		status_said = true;
+		say("gt9889: status: %s (touch_irq=%u), %llu interrupts, %llu backstop timeouts, %llu spurious, %llu looks\n",
+		    irq_mode ? "interrupt-driven (100 ms backstop)" : irq_attached ? "interrupt given up: latch polled" : "latch polled (no interrupt)",
+		    irq_want, c, irq_timeouts, __atomic_load_n(&irq_spurious, __ATOMIC_SEQ_CST), (unsigned long long)seen.looks);
+	}
 	if (!irq_attached || now - last_us < 5000000) {
 		return;
 	}
