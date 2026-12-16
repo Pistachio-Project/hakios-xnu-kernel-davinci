@@ -110,6 +110,76 @@ static uint32_t samp_ms = 10;
 static uint64_t samp_unit_us;   /* the length of a sample of the last 5 s, in us */
 
 /*
+ * Boot-arg amp_samp_jit=0 turns this off (default on): the sampler's period is drawn at random from 75-125% of amp_samp
+ * (the mean stays amp_samp). Why: logs/153927-run.log, 60 windows: the sampler counted kernel_task on the A76 pair for
+ * 1.5-1.8 s of every 5 s while the scheduler hook's exact per-thread times (the ktopslide lines) said 0.2-0.3 s: three
+ * to ten times too much. The threads it found "running" (tids 508, 203, 242, 230, 191, all of them in delay_for_interval
+ * with 8 or 10 ms periods) have the period of the sampler itself: their timers expire in the same tick as the sampler's,
+ * so each sample caught them just woken and dispatching, every time, though each ran 7-14 ms in the window (aliasing:
+ * a sampler at a fixed 10 ms looks at the same phase of every 10 ms periodic thread). Not interrupt time (the irq
+ * share of the kernel_task samples is 1-2%) and not a stale pr->active_thread (not running: 1-5%). A random period
+ * breaks the lock-step. And the "amp: top" line of kernel_task is no longer the sampler's count at all: its P and E ms
+ * are the exact per-thread times (see report_top), the sampler's split by bucket only scaled to them.
+ */
+static uint32_t samp_jit = 1;
+static uint32_t samp_rng = 0x9e3779b9u;
+
+static uint32_t
+samp_period_us(void)
+{
+	uint32_t base = (samp_ms ? samp_ms : 250) * 1000;
+
+	if (!samp_jit || !samp_ms) {
+		return base;
+	}
+	samp_rng ^= samp_rng << 13;
+	samp_rng ^= samp_rng >> 17;
+	samp_rng ^= samp_rng << 5;
+	return base - base / 4 + samp_rng % (base / 2 + 1);
+}
+
+/*
+ * Boot-arg amp_kthr_e=0 turns this off (default on): the kernel's own threads are no longer treated as "the UI".
+ *  - kernel_task is not exempt from the placement rules of task_is_ui(): its yield-loop threads are bound to E by
+ *    amp_spin and, with amp_ui_spill, its FG/IN groups may spill (FIX stays on P: nothing kernel_task runs at fixed
+ *    priority moves unless a driver asks for E below);
+ *  - the driver pollers that are not on the input -> render -> present path ask for the E cluster (HK_E_KPOLL of board.h,
+ *    ebind bit 32: backlight, the GPU clock measurer, the Wi-Fi service thread via ebind bit 4) and sleep with 1-5 ms of timer leeway
+ *    (hakios_kthr_leeway_ms() of board/time.h), so that their 8-100 ms wakeups coalesce instead of each pulling an A76 out of idle.
+ * Not moved, by evidence (logs/153927-run.log ktop, kernel P use 0.1-0.8 s a 5 s): 'frames to the panel' (the presenter, E already,
+ * bound by its driver), 'thread call high' #1/#2 (0.7-1.0 s of P a 5 s: the presenter's tick, gTeTickCall, and every IOKit
+ * timer of FIX priority run there; the frame's deadline passes through them), the touch threads, the cpufreq governor (it
+ * raises the clock when the UI wants it) and gpu_pm (up-ramp on a GPU submission: it only gets leeway). Threads of other
+ * drivers are not named: amp_kthr_ms=N (default 0, opt-in) binds, every 5 s, up to 4 of the kernel threads that ran N ms or more
+ * of P in the window and are neither bound, real-time nor one of those names -- the unnamed UFS waiters and tid 170 are
+ * apfs/pager threads of the page-in path, so that is a measurement, not a default.
+ */
+uint32_t hakios_kthr_e = 1;
+static bool kthr_parsed;
+static uint32_t kthr_ms;
+#define KTHR_BIND_MAX 32
+static uint32_t kthr_bound;
+
+static void
+kthr_parse(void)
+{
+	if (!kthr_parsed) {
+		kthr_parsed = true;
+		PE_parse_boot_argn("amp_kthr_e", &hakios_kthr_e, sizeof(hakios_kthr_e));
+		PE_parse_boot_argn("amp_kthr_ms", &kthr_ms, sizeof(kthr_ms));
+	}
+}
+
+/* the timer leeway a driver's periodic wait may have (board/time.h): ms with amp_kthr_e=1 (the default), else 0 */
+uint32_t hakios_kthr_leeway_ms(uint32_t ms);
+uint32_t
+hakios_kthr_leeway_ms(uint32_t ms)
+{
+	kthr_parse();
+	return hakios_kthr_e ? ms : 0;
+}
+
+/*
  * Boot-arg amp_ksamp=0 turns this off (default on): what the sampler's "kernel_task" is. In logs/134554-run.log the
  * sampler put kernel_task on the A76 pair for 1.3-2.1 s of every 5 s, during the scripted swipes and at rest after them,
  * while the kernel threads' own run time (the ktop lines, counted at each switch) added up to 60-180 ms: the rest is
@@ -326,6 +396,11 @@ sample_once(void)
  * A thread that runs at that moment has neither. Switch: boot-arg amp_ktop=0.
  */
 static uint32_t ktop_on = 1;
+/* kernel_task's exact P and E ms of the last 5 s (report_ktop), valid from the second report on; used by report_top */
+static uint64_t kt_ex_p, kt_ex_e;
+static bool kt_ex_ok, kt_seen_prev;
+static bool find_psets(pset_id_t *e_pset, pset_id_t *p_pset);
+static bool pset_has_cpu_up(pset_id_t id);
 static struct { uint64_t tid, p, e; } kt_prev[KT_MAX];
 
 struct kt_row {
@@ -366,7 +441,8 @@ report_ktop(void)
 {
 	static struct { uint64_t tid, p, e; } now_t[KT_MAX];
 	struct kt_row top[KT_TOP];
-	unsigned int ntop = 0, nnow = 0;
+	thread_t cand[4];
+	unsigned int ntop = 0, nnow = 0, ncand = 0;
 	uint64_t tot_p = 0, tot_e = 0;
 	thread_t t;
 	char line[300];
@@ -399,6 +475,26 @@ report_ktop(void)
 		ms = dp + de;
 		if (ms == 0) {
 			continue;
+		}
+		if (kthr_ms && hakios_kthr_e && kt_seen_prev && dp >= kthr_ms && ncand < 4 && kthr_bound + ncand < KTHR_BIND_MAX) {
+			/* amp_kthr_ms: a kernel thread that used N ms of P in the window: not bound, not real-time, not a latency thread by name */
+			bool ok;
+			char nm[MAXTHREADNAMESIZE];
+
+			s = splsched();
+			thread_lock(t);
+			ok = t->active && t->th_bound_pset_id == THREAD_BOUND_PSET_NONE && t->bound_processor == PROCESSOR_NULL &&
+			    t->sched_mode != TH_MODE_REALTIME && t != current_thread();
+			thread_unlock(t);
+			splx(s);
+			bzero(nm, sizeof(nm));
+			if (ok && get_bsdthread_info(t) != NULL) {
+				bsd_getthreadname(get_bsdthread_info(t), nm);
+			}
+			if (ok && strncmp(nm, "thread call", 11) != 0 && strcmp(nm, "frames to the panel") != 0) {
+				thread_reference(t);
+				cand[ncand++] = t;
+			}
 		}
 		for (at = 0; at < ntop && top[at].p + top[at].e >= ms; at++) {
 		}
@@ -434,6 +530,26 @@ report_ktop(void)
 	task_unlock(kernel_task);
 	bzero(kt_prev, sizeof(kt_prev));
 	memcpy(kt_prev, now_t, nnow * sizeof(now_t[0]));
+	kt_ex_p = tot_p;
+	kt_ex_e = tot_e;
+	kt_ex_ok = kt_seen_prev;
+	kt_seen_prev = true;
+	if (ncand) {
+		pset_id_t e_pset, p_pset;
+		bool psets = find_psets(&e_pset, &p_pset) && pset_has_cpu_up(e_pset);
+
+		for (unsigned int i = 0; i < ncand; i++) {
+			if (psets && thread_soft_bind_pset_id(cand[i], e_pset, 0) == KERN_SUCCESS) {
+				char say[120];
+
+				kthr_bound++;
+				snprintf(say, sizeof(say), "amp: kthr: tid %llu (%u of at most %u) soft-bound to the E cluster (ran >= %u ms of P in 5 s)\n",
+				    (unsigned long long)cand[i]->thread_id, kthr_bound, KTHR_BIND_MAX, kthr_ms);
+				amp_say(say);
+			}
+			thread_deallocate(cand[i]);
+		}
+	}
 	snprintf(line, sizeof(line), "amp: ktopslide %#lx kernel_task %u threads P ms %llu E ms %llu\n",
 	    (unsigned long)vm_kernel_slide, nnow, (unsigned long long)tot_p, (unsigned long long)tot_e);
 	amp_say(line);
@@ -549,7 +665,7 @@ task_info_locked(task_t want, char *name, size_t len, int *role)
 static void
 report_top(uint64_t window)
 {
-	char line[300];
+	char line[340];
 
 	for (int rank = 0; rank < 10; rank++) {
 		unsigned int best = AMP_TASKS;
@@ -562,6 +678,9 @@ report_top(uint64_t window)
 
 			for (int b = 0; b < TH_BUCKET_SCHED_MAX; b++) {
 				p += samp[i].n[0][b];
+			}
+			if (samp[i].task == kernel_task && kt_ex_ok && samp_unit_us) {
+				p = (uint32_t)(kt_ex_p * 1000 / samp_unit_us);  /* (exact, in samples) */
 			}
 			if (p > best_p) {
 				best_p = p;
@@ -577,13 +696,37 @@ report_top(uint64_t window)
 		}
 		lck_mtx_unlock(&tasks_threads_lock);
 		at = snprintf(line, sizeof(line), "amp: top%d %s role %d P ms", rank, name, role);
+		/* kernel_task: the exact per-thread times, split by the sampler's bucket shares (its count alone is 3-10x too high, see amp_samp_jit) */
+		bool exact = samp[best].task == kernel_task && kt_ex_ok;
+		uint64_t sampled[2] = { 0, 0 };
+
+		if (exact) {
+			for (int w = 0; w < 2; w++) {
+				for (int b = 0; b < TH_BUCKET_SCHED_MAX; b++) {
+					sampled[w] += samp[best].n[w][b];
+				}
+			}
+		}
 		for (int w = 0; w < 2; w++) {
+			uint64_t want_ms = w ? kt_ex_e : kt_ex_p;
+
 			for (int b = 0; b < TH_BUCKET_SCHED_MAX; b++) {
-				at += snprintf(line + at, sizeof(line) - at, "%s%llu", b == 0 ? (w ? " | E ms " : " ") : "/", (unsigned long long)samp[best].n[w][b] * samp_unit_us / 1000);
+				uint64_t ms = (uint64_t)samp[best].n[w][b] * samp_unit_us / 1000;
+
+				if (exact) {
+					/* (a window with no sample of its own: all of it in the FIX share, the kernel's own priority) */
+					ms = sampled[w] ? (uint64_t)samp[best].n[w][b] * want_ms / sampled[w] : (b == 0 ? want_ms : 0);
+				}
+				at += snprintf(line + at, sizeof(line) - at, "%s%llu", b == 0 ? (w ? " | E ms " : " ") : "/", (unsigned long long)ms);
 				samp[best].n[w][b] = 0;
 			}
 		}
-		snprintf(line + at, sizeof(line) - at, " (FIX/FG/IN/DF/UT/BG)\n");
+		at += snprintf(line + at, sizeof(line) - at, " (FIX/FG/IN/DF/UT/BG)");
+		if (exact) {
+			at += snprintf(line + at, sizeof(line) - at, " exact, sampler said P %llu E %llu", (unsigned long long)sampled[0] * samp_unit_us / 1000,
+			    (unsigned long long)sampled[1] * samp_unit_us / 1000);
+		}
+		snprintf(line + at, sizeof(line) - at, "\n");
 		amp_say(line);
 	}
 	(void)window;
@@ -650,10 +793,12 @@ task_boosted_receiver(task_t t)
 static bool
 task_is_ui(task_t t)
 {
+	/* (kernel_task is UI only with amp_kthr_e=0, as before) */
+	kthr_parse();
 	const char *n = task_best_name(t);
 	int role = proc_get_effective_task_policy(t, TASK_POLICY_ROLE);
 
-	if (t == kernel_task || ui_name_match(n)) {
+	if ((t == kernel_task && !hakios_kthr_e) || ui_name_match(n)) {
 		return true;
 	}
 	if (role == TASK_FOREGROUND_APPLICATION || (hakios_amp_ui_spill && task_boosted_receiver(t))) {
@@ -1176,11 +1321,11 @@ find_psets(pset_id_t *e_pset, pset_id_t *p_pset)
  *   hakios_thread_prefer_e(HK_E_xxx, "what");     -> "amp: ebind: 'what' tid T soft-bound to the E cluster"
  *
  * A soft bind to the E pset (as amp_rt_cap and amp_spin do): the thread runs on any A55, never on an A76 while it is bound.
- * Does nothing without an E cluster (no amp=1). Boot-arg ebind=MASK: a bit per group of board.h (HK_E_*), default 15 (the ADSP, the
- * modem, Wi-Fi and the pollers: battery, thermal, haptic, IMU); 16 (the audio feeder: audio is not UI but a
+ * Does nothing without an E cluster (no amp=1). Boot-arg ebind=MASK: a bit per group of board.h (HK_E_*), default 47 (the ADSP, the
+ * modem, Wi-Fi, the pollers: battery, thermal, haptic, IMU, and 32: backlight, GPU clock measurer; 32 also needs amp_kthr_e=1); 16 (the audio feeder: audio is not UI but a
  * late period is heard) is opt-in; ebind=0 leaves every thread where the scheduler put it.
  */
-static uint32_t ebind_mask = 15;
+static uint32_t ebind_mask = 15 | 32;
 static bool ebind_parsed;
 static _Atomic uint32_t ebind_lines;
 #define EBIND_PENDING 24
@@ -1222,6 +1367,10 @@ hakios_thread_prefer_e(unsigned int group, const char *what)
 	if (!ebind_parsed) {
 		PE_parse_boot_argn("ebind", &ebind_mask, sizeof(ebind_mask));
 		ebind_parsed = true;
+	}
+	kthr_parse();
+	if (group == 32 && !hakios_kthr_e) {
+		return;         /* (HK_E_KPOLL: amp_kthr_e=0) */
 	}
 	if ((ebind_mask & group) == 0 || !find_psets(&e_pset, &p_pset) || self->th_bound_pset_id != THREAD_BOUND_PSET_NONE ||
 	    self->bound_processor != PROCESSOR_NULL) {
@@ -1549,7 +1698,7 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 
 		clock_interval_to_deadline(AMP_PERIOD_MS, NSEC_PER_MSEC, &end_ns);
 		do {
-			delay_for_interval(samp_ms ? samp_ms : 250, NSEC_PER_MSEC);
+			delay_for_interval(samp_period_us(), NSEC_PER_USEC);
 			loops++;
 			if (samp_ms) {
 				sample_once();
@@ -1612,14 +1761,14 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 		}
 		snprintf(line + at, sizeof(line) - at, "\n");
 		amp_say(line);
+		if (ktop_on) {
+			report_ktop();  /* (first: report_top() prints kernel_task's exact times from it) */
+		}
 		if (samp_ms) {
 			rt_fix_window();
 			bzero(fixthr, sizeof(fixthr));
 			report_icons();
 			report_top(now - then);
-		}
-		if (ktop_on) {
-			report_ktop();
 		}
 		if (ksamp_on && samp_ms) {
 			report_ksamp();
@@ -2245,6 +2394,16 @@ hakios_amp_start(void)
 	}
 	PE_parse_boot_argn("amp_samp", &samp_ms, sizeof(samp_ms));
 	PE_parse_boot_argn("amp_ktop", &ktop_on, sizeof(ktop_on));
+	PE_parse_boot_argn("amp_samp_jit", &samp_jit, sizeof(samp_jit));
+	kthr_parse();
+	{
+		char line[200];
+
+		/* the kernel-thread policy, once at boot (also in the loader's log) */
+		snprintf(line, sizeof(line), "amp: kthr: amp_kthr_e=%u: kernel_task %s the placement rules, pollers on E (ebind bit 32) with timer leeway; amp_kthr_ms=%u%s; amp_samp_jit=%u\n",
+		    hakios_kthr_e, hakios_kthr_e ? "under" : "exempt from", kthr_ms, kthr_ms ? " (kernel threads using that much P bound to E)" : " (off)", samp_jit);
+		amp_say(line);
+	}
 	PE_parse_boot_argn("amp_ksamp", &ksamp_on, sizeof(ksamp_on));
 	PE_parse_boot_argn("amp_pwait", &pwait_on, sizeof(pwait_on));
 	PE_parse_boot_argn("amp_look", &look_on, sizeof(look_on));

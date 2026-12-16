@@ -847,6 +847,20 @@ ml_get_topology_info(void)
 }
 
 void
+delay_for_interval_with_leeway(uint32_t interval, uint32_t leeway, uint32_t scale)
+{
+	(void)leeway;
+	delay_for_interval(interval, scale);
+}
+
+uint32_t
+hakios_kthr_leeway_ms(uint32_t ms)
+{
+	(void)ms;
+	return 0;
+}
+
+void
 delay_for_interval(uint32_t interval, uint32_t scale)
 {
 	uint64_t nanoseconds = (uint64_t)interval * scale / (fake_delay_divisor ? fake_delay_divisor : 1);

@@ -7867,6 +7867,8 @@ static void
 wlan_thread(void *arg, wait_result_t wr)
 {
 #pragma unused(arg, wr)
+	/* the Wi-Fi service loop: tid 508 of logs/153927-run.log ran on the A76 pair (up to 500 wakeups a second); like the other Wi-Fi threads (lx.c, wifi.c) it goes to E (ebind bit 4) */
+	hakios_thread_prefer_e(HK_E_WIFI, "wlan service");
 	wlfw_wmi_bringup(g_wlan_regs);
 	g_wlan_thread_running = 0;
 	ev("EW: service thread ended");
