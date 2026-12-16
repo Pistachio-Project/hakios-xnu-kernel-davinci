@@ -2793,9 +2793,12 @@ hakios_rt_dump(uint64_t start_mach, uint64_t end_mach, const char *tag)
  * from its launch for the first 3 s, and for 1.5 s at each later activation (UIApplicationDidBecomeActiveNotification; the
  * first one, during the launch window, is not counted), at most 6 windows a process. init adds this library to the program
  * for the boot-arg alone (init/init.c configure_inject), so the image needs no WAITSTACK_APP=1 build. Each window is said
- * once, when it ends, in at most 51 lines: the samples by innermost frame and by their first four frames (a stack
+ * once, when it ends, in at most 96 lines: the samples by innermost frame and by their first four frames (a stack
  * signature: pc, lr and two return addresses), top 25 of each, the count of samples running or blocked in a trap
  * (mach_msg, another Mach trap, a BSD system call: the svc before the pc, x16 the trap number). Frames as waitstack=1's.
+ * Running samples also by their owner: the first frame, walking up to 12 frame-pointer returns, whose image is not a
+ * runtime one (libobjc, libswiftCore, libsystem_*, libdispatch, dyld, CoreFoundation, Foundation, libc++): top 30 owner
+ * frames, then top 15 owner images by name ("waitlaunch owner" and "waitlaunch image" lines).
  */
 #define WA_FIRST_MS 3000
 #define WA_AGAIN_MS 1500
@@ -2804,6 +2807,14 @@ hakios_rt_dump(uint64_t start_mach, uint64_t end_mach, const char *tag)
 #define WA_STACK_SLOTS 1024
 #define WA_TOP 25
 #define WA_PERIOD_US 2000
+#define WA_WALK 12                              /* frame-pointer frames walked above pc and lr */
+#define WA_CHAIN (2 + WA_WALK)
+#define WA_OWNER_SLOTS 512
+#define WA_OWNER_TOP 30
+#define WA_IMAGE_SLOTS 64
+#define WA_IMAGE_TOP 15
+#define WA_NAME 40
+#define WA_CACHE_SLOTS 1024
 static char wa_name[64] = "Preferences";              /* (64, as init/init.c configure_inject takes it) */
 static bool wa_armed, wa_request;               /* in a window; an activation asks for one (not while armed) */
 static uint64_t wa_until;                       /* uptime ns the window ends */
@@ -2817,6 +2828,23 @@ static struct {
 	uintptr_t frames[4];
 	uint32_t count;
 } wa_stack[WA_STACK_SLOTS];
+static struct {
+	uintptr_t pc;
+	uint32_t count;
+} wa_owner[WA_OWNER_SLOTS];
+static struct {
+	char name[WA_NAME];
+	uint32_t count;
+} wa_image[WA_IMAGE_SLOTS];
+/* owner lookups by address, filled after the thread is resumed (dladdr takes dyld's lock: never while it is stopped) */
+static struct {
+	uintptr_t addr;
+	bool used, runtime;
+	char name[WA_NAME];
+} wa_cache[WA_CACHE_SLOTS];
+
+static const char *const wa_runtime[] = { "libobjc", "libswiftCore", "libsystem_", "libdispatch", "libdyld", "dyld",
+	"CoreFoundation", "Foundation", "libc++" };
 
 /*
  * waitstack_app=NAME: the application waitstack=launch and waitstack=app/appfull are for (wa_name, default Preferences). Not
@@ -2892,13 +2920,85 @@ wa_stack_add(const uintptr_t frames[4])
 	wa_lost++;
 }
 
+/*
+ * The image of an address (basename of dladdr's path, cached by address) and whether it is a runtime one. An address dladdr
+ * does not place is not runtime, named "?". Called only after the thread is resumed.
+ */
+static bool
+wa_lookup(uintptr_t addr, char name[WA_NAME])
+{
+	unsigned i = (unsigned)((addr >> 2) * 2654435761u % WA_CACHE_SLOTS);
+	Dl_info info;
+	bool runtime = false;
+
+	for (unsigned k = 0; k < WA_CACHE_SLOTS && wa_cache[i].used; k++, i = (i + 1) % WA_CACHE_SLOTS) {
+		if (wa_cache[i].addr == addr) {
+			strlcpy(name, wa_cache[i].name, WA_NAME);
+			return wa_cache[i].runtime;
+		}
+	}
+	if (dladdr((const void *)addr, &info) != 0 && info.dli_fname != NULL) {
+		const char *base = strrchr(info.dli_fname, '/');
+
+		strlcpy(name, base != NULL ? base + 1 : info.dli_fname, WA_NAME);
+	} else {
+		strlcpy(name, "?", WA_NAME);
+	}
+	for (unsigned r = 0; r < sizeof(wa_runtime) / sizeof(wa_runtime[0]); r++) {
+		if (strncmp(name, wa_runtime[r], strlen(wa_runtime[r])) == 0) {
+			runtime = true;
+		}
+	}
+	if (!wa_cache[i].used) {                /* (a full cache: looked up again next time, not stored) */
+		wa_cache[i].used = true;
+		wa_cache[i].addr = addr;
+		wa_cache[i].runtime = runtime;
+		strlcpy(wa_cache[i].name, name, WA_NAME);
+	}
+	return runtime;
+}
+
+/* a running sample's owner: the first of its frames whose image is not a runtime one, counted by address and by image */
+static void
+wa_owner_add(const uintptr_t frames[WA_CHAIN], unsigned n)
+{
+	char name[WA_NAME];
+
+	for (unsigned f = 0; f < n; f++) {
+		unsigned i = (unsigned)((frames[f] >> 2) * 2654435761u % WA_OWNER_SLOTS);
+
+		if (wa_lookup(frames[f], name)) {
+			continue;
+		}
+		for (unsigned k = 0; k < WA_OWNER_SLOTS; k++, i = (i + 1) % WA_OWNER_SLOTS) {
+			if (wa_owner[i].count == 0 || wa_owner[i].pc == frames[f]) {
+				wa_owner[i].pc = frames[f];
+				wa_owner[i].count++;
+				break;
+			}
+			if (k == WA_OWNER_SLOTS - 1) {
+				wa_lost++;
+			}
+		}
+		for (unsigned j = 0; j < WA_IMAGE_SLOTS; j++) {
+			if (wa_image[j].count == 0 || strcmp(wa_image[j].name, name) == 0) {
+				strlcpy(wa_image[j].name, name, WA_NAME);
+				wa_image[j].count++;
+				return;
+			}
+		}
+		wa_lost++;
+		return;
+	}
+}
+
 /* one sample of the main thread: stopped, its pc, lr and the first two return addresses read, and what it is in, resumed */
 static void
 wa_sample(void)
 {
 	arm_thread_state64_t st;
 	mach_msg_type_number_t sn = ARM_THREAD_STATE64_COUNT;
-	uintptr_t frames[4] = { 0 };
+	uintptr_t frames[WA_CHAIN] = { 0 };         /* pc, lr, then the return addresses of up to WA_WALK frame-pointer frames */
 	unsigned n = 0;
 	int kind = 0;                               /* 0 running, 1 mach_msg, 2 another Mach trap, 3 a BSD system call */
 
@@ -2914,7 +3014,7 @@ wa_sample(void)
 		frames[n++] = pc;
 		frames[n++] = (uintptr_t)ptrauth_strip((void *)__darwin_arm_thread_state64_get_lr(st), ptrauth_key_return_address);
 		/* (the main thread's stack is read where it lies, between its bounds: it is stopped) */
-		for (int d = 0; d < 16 && n < 4 && fp != 0 && (fp & 7) == 0 && fp >= ws_main_lo && fp + 16 <= ws_main_hi; d++) {
+		for (int d = 0; d < WA_WALK && n < WA_CHAIN && fp != 0 && (fp & 7) == 0 && fp >= ws_main_lo && fp + 16 <= ws_main_hi; d++) {
 			uint64_t frame[2];
 
 			memcpy(frame, (const void *)fp, sizeof(frame));
@@ -2949,6 +3049,9 @@ wa_sample(void)
 	}
 	wa_leaf_add(frames[0]);
 	wa_stack_add(frames);
+	if (kind == 0) {
+		wa_owner_add(frames, n);
+	}
 }
 
 /* the window's line, then its top 25 innermost frames and top 25 stack signatures, and the tables cleared */
@@ -2992,8 +3095,35 @@ wa_say(uintptr_t cache, size_t cache_length)
 		write(2, line, used);
 		wa_stack[best].count = 0;
 	}
+	for (unsigned said = 0; said < WA_OWNER_TOP; said++) {
+		unsigned best = WA_OWNER_SLOTS;
+
+		for (unsigned i = 0; i < WA_OWNER_SLOTS; i++) {
+			if (wa_owner[i].count != 0 && (best == WA_OWNER_SLOTS || wa_owner[i].count > wa_owner[best].count)) best = i;
+		}
+		if (best == WA_OWNER_SLOTS) break;
+		used = (size_t)snprintf(line, sizeof(line), "hakios: waitlaunch owner %u:", wa_owner[best].count);
+		ws_frame(line + used, sizeof(line) - used, wa_owner[best].pc, cache, cache_length);
+		used += strlen(line + used);
+		line[used++] = '\n';
+		write(2, line, used);
+		wa_owner[best].count = 0;
+	}
+	for (unsigned said = 0; said < WA_IMAGE_TOP; said++) {
+		unsigned best = WA_IMAGE_SLOTS;
+
+		for (unsigned i = 0; i < WA_IMAGE_SLOTS; i++) {
+			if (wa_image[i].count != 0 && (best == WA_IMAGE_SLOTS || wa_image[i].count > wa_image[best].count)) best = i;
+		}
+		if (best == WA_IMAGE_SLOTS) break;
+		used = (size_t)snprintf(line, sizeof(line), "hakios: waitlaunch image %u: %s\n", wa_image[best].count, wa_image[best].name);
+		write(2, line, used);
+		wa_image[best].count = 0;
+	}
 	memset(wa_leaf, 0, sizeof(wa_leaf));
 	memset(wa_stack, 0, sizeof(wa_stack));
+	memset(wa_owner, 0, sizeof(wa_owner));
+	memset(wa_image, 0, sizeof(wa_image));
 	wa_samples = wa_running = wa_mach_msg = wa_trap = wa_bsd = wa_lost = 0;
 }
 
