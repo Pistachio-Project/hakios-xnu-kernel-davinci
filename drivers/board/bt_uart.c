@@ -9,6 +9,7 @@
  * Inspect before powering; refuse a non-UART SE, a busy engine, or an unsupported PMIC arbiter.
  */
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <sys/board/bt.h>
@@ -437,12 +438,67 @@ static uint32_t rx_word;
 static unsigned rx_left;
 
 /*
+ * Boot-arg bt_irq=1 (default 0: the FIFO is looked at every 100 us, about 1,300 wakes a second): once the controller is
+ * Darwin's, the receive waits on the serial engine's interrupt (board: bluetooth { interrupt }, GIC SPI) -- masked by
+ * its handler, unmasked only while the thread waits -- or on bt_host's kick (bluetoothd put a packet into the line).
+ * The wait always ends at the caller's deadline too (5 ms busy, bt_host_idle_ms idle) and the FIFO is looked at then,
+ * so an interrupt that never comes leaves the poll's behaviour at that pace. Without the interrupt (not attached) this
+ * is the 100 us sleep as before.
+ */
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_detach(uint32_t intid);
+extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_unmask(uint32_t intid);
+extern void (*bt_host_kick)(void);
+extern volatile uint32_t bt_host_kicked;
+extern uint32_t bt_host_idle_ms;
+static bool irq_attached;
+static int rx_event;
+
+static void
+uart_interrupt(__unused void *context, uint32_t intid)
+{
+	gic_v3_spi_mask(intid);         /* (level-triggered: quiet until the thread has emptied the FIFO) */
+	thread_wakeup((event_t)&rx_event);
+}
+
+static void
+uart_kick(void)
+{
+	thread_wakeup((event_t)&rx_event);
+}
+
+/* Until DEADLINE (us) at most: something in the FIFO, or (FIRST) a kick; 100 us without the interrupt */
+static void
+rx_wait(uint64_t deadline, bool first)
+{
+	uint64_t now = now_us();
+
+	if (!irq_attached) {
+		sleep_us(100);
+		return;
+	}
+	if (now >= deadline) {
+		return;
+	}
+	wr(SE(0x648), 0xffffffff);      /* (S and M status cleared: what is left raises the line, the FIFO's words) */
+	wr(SE(0x618), 0xffffffff);
+	assert_wait_timeout((event_t)&rx_event, THREAD_UNINT, (uint32_t)(deadline - now), NSEC_PER_USEC);
+	gic_v3_spi_unmask(32 + W->interrupt);
+	if ((rd(SE(0x804)) & 0x1ffffff) != 0 || (first && bt_host_kicked)) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+		return;
+	}
+	thread_block(THREAD_CONTINUE_NULL);
+}
+
+/*
  * A byte from the controller: one the FIFO's last word still holds whatever the time, else one that comes before
  * DEADLINE. (The deadline is the wait's measure: a count of tries was, and gave up after half a second whatever the
  * deadline said. The tries left are a backstop for a clock that does not move.)
  */
 static bool
-receive_byte(uint8_t *byte, uint64_t deadline)
+receive_byte(uint8_t *byte, uint64_t deadline, bool first)
 {
 	static unsigned said;
 
@@ -488,10 +544,13 @@ receive_byte(uint8_t *byte, uint64_t deadline)
 				continue;
 			}
 		}
+		if (first && irq_attached && bt_host_kicked) {
+			return false;
+		}
 		if (now_us() >= deadline) {
 			return false;
 		}
-		sleep_us(100);
+		rx_wait(deadline, first);
 	}
 	return false;
 }
@@ -520,7 +579,7 @@ uart_stop_rx(void)
 	rx_left = 0;
 }
 
-static bool receive_byte(uint8_t *byte, uint64_t deadline);
+static bool receive_byte(uint8_t *byte, uint64_t deadline, bool first);
 
 /* The engine's own loopback (TX to RX, RFR to CTS): whether sending and receiving work at all. */
 static void
@@ -535,7 +594,7 @@ uart_loopback(void)
 	bt_wait_us(1000);
 	if (transmit(probe, sizeof(probe))) {
 		deadline = now_us() + 100000;
-		while (got < sizeof(probe) && receive_byte(&back[got], deadline)) {
+		while (got < sizeof(probe) && receive_byte(&back[got], deadline, false)) {
 			got++;
 		}
 	}
@@ -586,7 +645,7 @@ receive_event(uint8_t *event, uint64_t deadline, bool said)
 	unsigned length = 3;
 
 	for (unsigned i = 0; i < length; i++) {
-		if (!receive_byte(&event[i], deadline)) {
+		if (!receive_byte(&event[i], deadline, false)) {
 			return 0;
 		}
 		if (i == 0 && event[0] != 4) {
@@ -721,6 +780,12 @@ firmware(void)
 static void
 bt_cleanup(void)
 {
+	if (irq_attached) {
+		bt_host_kick = NULL;
+		bt_host_idle_ms = 5;
+		gic_v3_spi_detach(32 + W->interrupt);
+		irq_attached = false;
+	}
 	if (enable_changed) {
 		(void)pmic_write(0x44, 0);
 		enable_changed = false;
@@ -812,7 +877,7 @@ out_of_step(void)
 	uint8_t byte;
 
 	rx_left = 0;
-	while (dropped < 65536 && now_us() < until && receive_byte(&byte, now_us() + 5000 < until ? now_us() + 5000 : until)) {
+	while (dropped < 65536 && now_us() < until && receive_byte(&byte, now_us() + 5000 < until ? now_us() + 5000 : until, false)) {
 		dropped++;
 	}
 	hakios_say("bt-uart: %u more bytes thrown away to be in step again\n", dropped);
@@ -826,7 +891,7 @@ controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
 	uint64_t deadline = now_us() + wait_ms * 1000ull;
 	unsigned have = 0, length = 0, header;
 
-	if (room < 5 || !receive_byte(&h4[0], deadline)) {
+	if (room < 5 || !receive_byte(&h4[0], deadline, true)) {
 		return 0;
 	}
 	have = 1;
@@ -842,7 +907,7 @@ controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
 			hakios_say("bt-uart: a packet of %u bytes from the controller, room for %u: out of step\n", length, room);
 			return out_of_step();
 		}
-		if (!receive_byte(&h4[have], deadline)) {
+		if (!receive_byte(&h4[have], deadline, false)) {
 			hakios_say("bt-uart: a packet from the controller cut short after %u bytes\n", have);
 			return out_of_step();
 		}
@@ -929,9 +994,32 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 		    " (bluetooth { } names none: the controller runs its ROM)" : " (bt_fw=0)");
 	}
 	if (mode == 2) {
-		int error = board_bt_start(&qualcomm_uart);
+		int error;
+		uint32_t want_irq = 0;
+
+		PE_parse_boot_argn("bt_irq", &want_irq, sizeof(want_irq));      /* bt_irq=1: the receive waits on the engine's interrupt, see rx_wait() */
+		if (want_irq != 0 && W->interrupt != 0) {
+			if (gic_v3_spi_attach(32 + W->interrupt, false, uart_interrupt, NULL) == KERN_SUCCESS) {
+				gic_v3_spi_mask(32 + W->interrupt);     /* (unmasked only while the thread waits) */
+				wr(SE(0x614), 0x7fc0007f & ~(1u << 30));        /* (no TX watermark interrupt: its level stays up) */
+				irq_attached = true;
+				bt_host_kick = uart_kick;
+				bt_host_idle_ms = 100;
+			}
+			hakios_say("bt-uart: the serial engine's interrupt (GIC SPI %u) %s\n", W->interrupt,
+			    irq_attached ? "attached: the receive waits on it" : "could not be had: the receive polls");
+		} else if (want_irq != 0) {
+			hakios_say("bt-uart: bt_irq=1 but the board names no bluetooth { interrupt }: the receive polls\n");
+		}
+		error = board_bt_start(&qualcomm_uart);
 
 		if (error != 0) {
+			if (irq_attached) {
+				bt_host_kick = NULL;
+				bt_host_idle_ms = 5;
+				gic_v3_spi_detach(32 + W->interrupt);
+				irq_attached = false;
+			}
 			hakios_say("bt-uart: not handed to Darwin (%d)\n", error);
 			goto failed;
 		}
