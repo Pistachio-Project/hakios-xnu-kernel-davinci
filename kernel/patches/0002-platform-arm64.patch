@@ -559,17 +559,17 @@ diff --git a/osfmk/arm64/bsd_arm64.c b/osfmk/arm64/bsd_arm64.c
  
 +/* hakios: boot-arg sctrace=NAME (osfmk/kern/hakios_sctrace.c): the Mach traps of one process, counted once the arguments are in */
 +extern bool hakios_sctrace_on;
-+extern void hakios_sctrace_mach(thread_t, unsigned int, uint64_t, uint64_t);
++extern void hakios_sctrace_mach(thread_t, unsigned int, uint64_t, uint64_t, uint64_t, uint64_t);
 +
  void
  mach_syscall(struct arm_saved_state *state)
  {
-@@ -249,6 +253,9 @@ mach_syscall(struct arm_saved_state *sta
+@@ -249,6 +253,9 @@ mach_syscall(struct arm_saved_state *state)
  		}
  	}
  
 +	if (__improbable(hakios_sctrace_on)) {
-+		hakios_sctrace_mach(current_thread(), (unsigned int)call_number, (uint64_t)args.arg1, (uint64_t)args.arg2);
++		hakios_sctrace_mach(current_thread(), (unsigned int)call_number, args.arg1, args.arg2, args.arg4, args.arg5);
 +	}
  	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_TRACE,
  	    MACHDBG_CODE(DBG_MACH_EXCP_SC, (call_number)) | DBG_FUNC_START,

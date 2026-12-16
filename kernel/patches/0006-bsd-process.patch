@@ -114,7 +114,7 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
  #if CONFIG_DTRACE
  extern int32_t dtrace_systrace_syscall(struct proc *, void *, int *);
  extern void dtrace_systrace_syscall_return(unsigned short, int, int *);
-@@ -50,6 +136,9 @@ static void     arm_prepare_u32_syscall_
+@@ -50,6 +136,9 @@ static void     arm_prepare_u32_syscall_return(const struct sysent *, arm_saved_
  static void     arm_prepare_syscall_return(const struct sysent *, struct arm_saved_state *, uthread_t, int);
  static unsigned short arm_get_syscall_number(struct arm_saved_state *);
  static void     arm_trace_unix_syscall(int, struct arm_saved_state *);

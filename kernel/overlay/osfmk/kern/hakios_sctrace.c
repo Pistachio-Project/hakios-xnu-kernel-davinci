@@ -11,24 +11,29 @@
  * The hooks (one predicted-false branch each when off): unix_syscall (bsd/dev/arm/systemcalls.c) counts a BSD
  * call on entry; mach_syscall (osfmk/arm64/bsd_arm64.c) counts a Mach trap after its arguments are fetched.
  * A mach_msg trap (31 mach_msg_trap, 32 mach_msg_overwrite_trap, 47 mach_msg2_trap, numbered as the trap table
- * numbers them) with MACH_SEND_MSG counts its destination: the kobject type of the remote port (io_type of a port
- * that is a kernel object), or the name of the task whose receive right it is (a send right to another task's
- * port), or "none" when the port is in no space, or "recv" when the call only receives or the header cannot be read.
+ * numbers them) with MACH_SEND_MSG counts its destination with the message's msgh_id: the kobject type of the remote
+ * port (io_type of a port that is a kernel object), or the name of the task that holds its receive right, or "none"
+ * with the caller's name for the port (its low 24 bits) when that name is no send, send-once or receive right of the caller or the port
+ * is in no space (in transit, dead), or "recv" when the call only receives or the header cannot be read. The header is
+ * the one at the trap's first argument (31, 32: copied in; a bad pointer is only a failed copyin) or, for 47, the one
+ * mach_msg2_trap takes from its registers (remote port: low half of the 4th argument; msgh_id: high half of the 5th),
+ * as its data argument may be a vector and not a header.
  *
  * Every 5 s, for each thread of the process with more than 200 calls in the window, three lines (the top 12 of each,
  * by count):
  *   sctrace: tid 3545 calls 1234 bsd: 98=900 4=20 ...
  *   sctrace: tid 3545 calls 1234 mach: 31=800 ...
- *   sctrace: tid 3545 calls 1234 msg: kotype 13=800 proc backboardd=12 recv=3 ...
+ *   sctrace: tid 3545 calls 1234 msg: kotype 13 id 3405=800 proc backboardd id 1234=12 none 0x1103 id 77=2 recv=3 ...
  * A BSD number is the syscall number, a Mach number the trap table's. "lost" counts the calls of threads that found
  * no free slot (8 threads), "over" those with no free number (64 per table).
  *
  * Locking: none on the counting path. Each slot is written only by the thread that owns it (a syscall runs on one
  * thread); a slot is claimed by a compare-and-swap of its thread pointer. The reporter reads and clears the slots
  * without a lock, so a count made while it clears can be lost, and it can read a half-written number. That is
- * accepted for a diagnostic. The destination lookup takes the port's lock (ipc_port_translate_send, which returns
- * it locked, and is unlocked here), as ipc does; the receiver task's name is read without a lock. The hook never
- * sleeps.
+ * accepted for a diagnostic. The destination lookup is ipc_right_lookup_read (no space lock: the entry table under
+ * SMR; it returns the port locked and active, without a reference, as ipc_object_translate uses it), unlocked here.
+ * While the port is locked and in a space its receiver space, and so that space's task, cannot be torn down: the
+ * name is copied then. The hook takes no other lock; the copyin of a 31/32 header can fault the page in.
  *
  * The reporter is a kernel thread started from cpufreq.c, with the other amp reporters. It finds the process once
  * every 5 s by its name (under tasks_threads_lock, as hakios_amp.c does) and keeps a reference to its task; the
@@ -43,14 +48,14 @@
 #include <kern/queue.h>
 #include <ipc/ipc_port.h>
 #include <ipc/ipc_space.h>
+#include <ipc/ipc_right.h>
 #include <mach/message.h>
 #include <mach/vm_types.h>
 #include <mach/kern_return.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <os/atomic_private.h>
-#include <sys/systm.h>
-#include <libkern/copyio.h>      /* copyin() */
+#include <kern/misc_protos.h>   /* copyin() */
 #include <string.h>
 
 extern void loader_log_line(const char *line);
@@ -62,12 +67,18 @@ extern void loader_log_line(const char *line);
 #define SCT_NUMS       64       /* distinct numbers (or destinations) per thread and table */
 #define SCT_NAME       17       /* MAXCOMLEN + 1 */
 
-/* the keys of the destinations of a mach_msg trap: the kind in bits 32 and up, the kobject type or a name hash below */
+/*
+ * The keys of the destinations of a mach_msg trap: the kind in bits 60 and up, the msgh_id in bits 24-55, and in the
+ * low 24 bits the kobject type, a hash of the receiver's name or the caller's port name.
+ */
 #define SCT_KIND_KOT   1
 #define SCT_KIND_PROC  2
 #define SCT_KIND_NONE  3
 #define SCT_KIND_RECV  4
-#define SCT_KEY(kind, low)  (((uint64_t)(kind) << 32) | (uint32_t)(low))
+#define SCT_KEY(kind, id, low)  (((uint64_t)(kind) << 60) | ((uint64_t)(uint32_t)(id) << 24) | ((uint32_t)(low) & 0xffffffu))
+#define SCT_KEY_KIND(key)       ((unsigned)((key) >> 60))
+#define SCT_KEY_ID(key)         ((int32_t)(uint32_t)((key) >> 24))
+#define SCT_KEY_LOW(key)        ((unsigned)((key) & 0xffffffu))
 
 struct sct_cnt {
 	uint64_t key;                   /* 0: free; bsd and mach keys are number + 1 */
@@ -161,42 +172,45 @@ hakios_sctrace_bsd(thread_t th, unsigned int code)
 }
 
 /*
- * The destination of a mach_msg trap whose header is at msg, when the call sends (option & MACH_SEND_MSG). The
- * port is locked by ipc_port_translate_send and unlocked here; the receiver's name is copied while it is locked.
+ * The destination of a mach_msg send to the caller's port name remote with msgh_id id. The port comes back locked
+ * from ipc_right_lookup_read and is unlocked here; the receiver's name is copied while it is locked.
  */
 static void
-sct_msg_dest(struct sct_slot *s, uint64_t msg, uint64_t option)
+sct_msg_dest(struct sct_slot *s, mach_port_name_t remote, mach_msg_id_t id)
 {
-	mach_msg_header_t hdr;
-	ipc_port_t port = IPC_PORT_NULL;
-	uint64_t key = SCT_KEY(SCT_KIND_RECV, 0);
+	ipc_entry_bits_t bits = 0;
+	ipc_object_t object = IPC_OBJECT_NULL;
+	ipc_port_t port;
+	ipc_space_t rspace;
+	uint64_t key = SCT_KEY(SCT_KIND_NONE, id, remote);
 	char name[SCT_NAME] = "";
 
-	if (!(option & MACH_SEND_MSG) || copyin((user_addr_t)msg, &hdr, sizeof(hdr)) != 0) {
+	if (!MACH_PORT_VALID(remote) ||
+	    ipc_right_lookup_read(current_space(), remote, &bits, &object) != KERN_SUCCESS) {
 		goto done;
 	}
-	if (ipc_port_translate_send(current_space(), hdr.msgh_remote_port, &port) != KERN_SUCCESS) {
-		key = SCT_KEY(SCT_KIND_NONE, 0);
+	/* object is locked and active */
+	if ((bits & MACH_PORT_TYPE_PORT_RIGHTS) == 0) {
+		io_unlock(object);      /* (a port set) */
 		goto done;
 	}
-	if (io_is_kobject(ip_to_object(port))) {
-		key = SCT_KEY(SCT_KIND_KOT, io_type(ip_to_object(port)));
-	} else if (ip_in_a_space(port) && port->ip_receiver != NULL && port->ip_receiver->is_task != TASK_NULL) {
-		const char *n = task_best_name(port->ip_receiver->is_task);
+	port = ip_object_to_port(object);
+	if (io_is_kobject(object)) {
+		key = SCT_KEY(SCT_KIND_KOT, id, io_type(object));
+	} else if (ip_in_a_space(port) && (rspace = port->ip_receiver) != IS_NULL && rspace->is_task != TASK_NULL) {
+		const char *n = task_best_name(rspace->is_task);
 
 		strlcpy(name, n != NULL ? n : "?", SCT_NAME);
-		key = SCT_KEY(SCT_KIND_PROC, sct_hash(name));
-	} else {
-		key = SCT_KEY(SCT_KIND_NONE, 0);
+		key = SCT_KEY(SCT_KIND_PROC, id, sct_hash(name));
 	}
-	ip_mq_unlock(port);
+	io_unlock(object);
 done:
 	sct_bump(s->msg, key, name, s->msg_name, &s->over);
 }
 
-/* A Mach trap, after its arguments are fetched (mach_syscall): arg1 and arg2 are the trap's first two arguments. */
+/* A Mach trap, after its arguments are fetched (mach_syscall): argN is the trap's Nth argument. */
 void
-hakios_sctrace_mach(thread_t th, unsigned int call, uint64_t arg1, uint64_t arg2)
+hakios_sctrace_mach(thread_t th, unsigned int call, uint64_t arg1, uint64_t arg2, uint64_t arg4, uint64_t arg5)
 {
 	struct sct_slot *s;
 
@@ -208,9 +222,22 @@ hakios_sctrace_mach(thread_t th, unsigned int call, uint64_t arg1, uint64_t arg2
 	}
 	s->calls++;
 	sct_bump(s->mach, (uint64_t)call + 1, NULL, NULL, &s->over);
-	if (call == 31 || call == 32 || call == 47) {
-		/* mach_msg_trap, mach_msg_overwrite_trap, mach_msg2_trap: the header (or its data) at arg1, the option at arg2 */
-		sct_msg_dest(s, arg1, arg2);
+	if (call == 31 || call == 32) {
+		/* mach_msg_trap, mach_msg_overwrite_trap: the header at arg1, the option at arg2 */
+		mach_msg_user_header_t hdr;     /* (the user's layout: mach_msg_header_t here is the kernel's, with port pointers) */
+
+		if ((arg2 & MACH_SEND_MSG) && copyin((user_addr_t)arg1, &hdr, sizeof(hdr)) == 0) {
+			sct_msg_dest(s, hdr.msgh_remote_port, hdr.msgh_id);
+		} else {
+			sct_bump(s->msg, SCT_KEY(SCT_KIND_RECV, 0, 0), "", s->msg_name, &s->over);
+		}
+	} else if (call == 47) {
+		/* mach_msg2_trap: the options at arg2 (MACH64_SEND_MSG == MACH_SEND_MSG), the header in the registers */
+		if (arg2 & MACH64_SEND_MSG) {
+			sct_msg_dest(s, (mach_port_name_t)arg4, (mach_msg_id_t)(arg5 >> 32));
+		} else {
+			sct_bump(s->msg, SCT_KEY(SCT_KIND_RECV, 0, 0), "", s->msg_name, &s->over);
+		}
 	}
 }
 
@@ -255,17 +282,19 @@ sct_line(const char *what, const struct sct_slot *s, const struct sct_cnt *tab, 
 
 	for (k = 0; k < n && used < sizeof(line) - 64; k++) {
 		const struct sct_cnt *c = &tab[top[k]];
-		uint64_t kind = c->key >> 32;
+		unsigned kind = SCT_KEY_KIND(c->key);
 		int w;
 
 		if (names == NULL) {
 			w = snprintf(line + used, sizeof(line) - used, " %u=%u", (unsigned)(c->key - 1), c->n);
 		} else if (kind == SCT_KIND_PROC) {
-			w = snprintf(line + used, sizeof(line) - used, " proc %s=%u", names[top[k]], c->n);
+			w = snprintf(line + used, sizeof(line) - used, " proc %s id %d=%u", names[top[k]], SCT_KEY_ID(c->key), c->n);
 		} else if (kind == SCT_KIND_KOT) {
-			w = snprintf(line + used, sizeof(line) - used, " kotype %u=%u", (unsigned)(c->key & 0xffffffffu), c->n);
+			w = snprintf(line + used, sizeof(line) - used, " kotype %u id %d=%u", SCT_KEY_LOW(c->key), SCT_KEY_ID(c->key), c->n);
+		} else if (kind == SCT_KIND_NONE) {
+			w = snprintf(line + used, sizeof(line) - used, " none 0x%x id %d=%u", SCT_KEY_LOW(c->key), SCT_KEY_ID(c->key), c->n);
 		} else {
-			w = snprintf(line + used, sizeof(line) - used, " %s=%u", kind == SCT_KIND_NONE ? "none" : "recv", c->n);
+			w = snprintf(line + used, sizeof(line) - used, " recv=%u", c->n);
 		}
 		if (w > 0) {
 			used += (size_t)w;
@@ -336,11 +365,12 @@ sct_find_target(void)
 		}
 		return;
 	}
+	/* publish the new pointer before the old reference goes, so the hooks never compare with a freed task's address */
+	os_atomic_store(&sct_target, (uintptr_t)found, relaxed);
 	if (sct_task != TASK_NULL) {
 		task_deallocate(sct_task);
 	}
 	sct_task = found;
-	os_atomic_store(&sct_target, (uintptr_t)found, relaxed);
 }
 
 static void
