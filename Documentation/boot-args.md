@@ -1448,7 +1448,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `swap_mb` | swap_mb=N: Swap to files on the data volume, N MiB in total (2048 = 2 GiB, as 16 files of 128 MiB under /private/var/vm). 0 = no swap, the stock in-core compressor only. |
 | `vm_filecache_div` | vm_filecache_div=N (N > 0), off by default: the file cache protection divisor (UniXNU 5c6e178; the CONFIG_JETSAM 70 protects 14% of RAM, stock macOS 27 37%). |
 | `vm_idle_compress` | vm_idle_compress=1: start the idle compressor thread. |
-| `vm_idle_compress_batch_pages` | vm_idle_compress_batch_pages=N: pages looked at per pass (default 32768, 256..65536). |
+| `vm_idle_compress_batch_pages` | vm_idle_compress_batch_pages=N: pages looked at per pass (default 128 MiB of pages: 8192 at 16K, 256..65536). |
 | `vm_idle_compress_interval_sec` | vm_idle_compress_interval_sec=N: seconds between passes (default 3, 1..60). |
 | `vm_idle_compress_max_comp_mb` | vm_idle_compress_max_comp_mb=N: stop at N MiB of compressed pages (default 1024, min 128). |
 | `vm_idle_compress_startup_delay_sec` | vm_idle_compress_startup_delay_sec=N: wait after boot (default 60, max 600). |

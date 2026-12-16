@@ -490,18 +490,18 @@ diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
  	vm_pageout_state.vm_page_free_count_init = vm_page_free_count;
  
  	vm_pageout_state.vm_pageout_considered_page_last = 0;
-@@ -6004,6 +6085,302 @@
+@@ -6004,6 +6085,303 @@
  
  
  
 +/*
 + * Proactive bounded idle anonymous compressor (UniXNU 4a4dbb0), only with the boot-arg
 + * vm_idle_compress=1.
-+ * Runs at MAXPRI_THROTTLE in <= 4096-page (16 MiB) sub-batches up to
++ * Runs at MAXPRI_THROTTLE in <= 16 MiB sub-batches up to
 + * vm_idle_compress_batch_pages total per tick, re-checking all memory/compressor/free/
 + * hibernation guards before every sub-batch, and never calling vm_consider_swapping().
 + */
-+#define VM_IDLE_COMPRESS_SUBBATCH_PAGES 4096u
++#define VM_IDLE_COMPRESS_SUBBATCH_PAGES ((uint32_t)((16u << 20) >> PAGE_SHIFT))   /* 16 MiB (the source's 4096 4K pages) */
 +#define VM_IDLE_COMPRESS_BACKOFF_STREAK 12u
 +
 +static uint32_t vm_idle_compress_target_mb = 3200;
@@ -672,7 +672,7 @@ diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
 +		 * Trim briskly while cold pages compress; allow one clock sweep of ref-bit
 +		 * clearing before backing off on genuinely hot working sets.
 +		 */
-+		if (moved >= 512u) {
++		if (moved >= ((2u << 20) >> PAGE_SHIFT)) {            /* 2 MiB (the source's 512 4K pages) */
 +			zero_move_streak = 0;
 +			uint32_t min_sleep = (vm_idle_compress_interval_sec > 4u) ?
 +			    (vm_idle_compress_interval_sec / 2u) : 2u;
@@ -721,6 +721,7 @@ diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
 +		const uint32_t max_mem_mb = (uint32_t)(max_mem >> 20);
 +		vm_idle_compress_target_mb = (max_mem_mb * 6u) / 10u;
 +		vm_idle_compress_startup_delay_sec = 60;
++		vm_idle_compress_batch_pages = (128u << 20) >> PAGE_SHIFT;    /* 128 MiB a pass (the source's 32768 4K pages) */
 +	}
 +	if (max_mem > (8ULL * 1024ULL * 1024ULL * 1024ULL)) {
 +		/*
@@ -732,14 +733,14 @@ diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
 +		const uint32_t max_mem_mb = (uint32_t)(max_mem >> 20);
 +		vm_idle_compress_target_mb = (max_mem_mb * 7u) / 10u;
 +		vm_idle_compress_interval_sec = 10;
-+		vm_idle_compress_batch_pages = 8192;
++		vm_idle_compress_batch_pages = (32u << 20) >> PAGE_SHIFT;     /* 32 MiB (the source's 8192 4K pages) */
 +		vm_idle_compress_startup_delay_sec = 180;
 +	}
 +	/*
 +	 * Tuning, with vm_idle_compress=1 only:
 +	 * vm_idle_compress_target_mb=N: compress while used memory is over N MiB (default 60% of RAM, min 1024).
 +	 * vm_idle_compress_interval_sec=N: seconds between passes (default 3, 1..60).
-+	 * vm_idle_compress_batch_pages=N: pages looked at per pass (default 32768, 256..65536).
++	 * vm_idle_compress_batch_pages=N: pages looked at per pass (default 128 MiB of pages: 8192 at 16K, 256..65536).
 +	 * vm_idle_compress_max_comp_mb=N: stop at N MiB of compressed pages (default 1024, min 128).
 +	 * vm_idle_compress_startup_delay_sec=N: wait after boot (default 60, max 600).
 +	 */
@@ -793,7 +794,7 @@ diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
  kern_return_t
  vm_pageout_internal_start(void)
  {
-@@ -6087,6 +6464,7 @@
+@@ -6087,6 +6465,7 @@
  			panic("vm_pageout: Unable to create compressor thread no. %d (%d)\n", i, result);
  		}
  	}
