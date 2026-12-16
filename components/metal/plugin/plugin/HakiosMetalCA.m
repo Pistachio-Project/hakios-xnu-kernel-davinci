@@ -7070,7 +7070,9 @@ hm_memoryless_real(void)
 	static int on = -1;
 
 	if (on < 0) {
-		on = !hm_boot_arg_set("metal_memoryless=0");
+		/* metal_glyphdump=N also turns memoryless off: the dump reads every attachment of the glyph chain back (memoryless was ruled
+		 * out for the streaks, hc2-hc5), and the boot line has no room for metal_memoryless=0 beside the hero arguments */
+		on = !hm_boot_arg_set("metal_memoryless=0") && !hm_boot_arg_set("metal_glyphdump=");
 		if (hm_boot_arg_set("metal_mltrace=")) hakios_metal_memoryless_trace(hm_boot_arg_uint("metal_mltrace="));
 	}
 	return on;
