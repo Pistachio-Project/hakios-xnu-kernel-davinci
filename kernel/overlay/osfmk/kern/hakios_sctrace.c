@@ -31,8 +31,11 @@
  * its options) is timed from the hook before the trap to the hook after it (mach_syscall's exit, so the denied and
  * filtered paths are timed too), in mach_absolute_time, which is wall time: preemption and run-queue time count. The
  * wait is kept under the destination of the send, as the msg table names it. A receive alone is an idle wait, kept
- * under the receive port's name. The slot of a thread in a call is kept by the reporter until the call returns, so a
- * call that outlasts a period is counted in the period it returns in. Per hot thread, every 5 s:
+ * under the receive port's name. The slot of a thread in a sync RPC (or of the main thread in any wait) is kept by the
+ * reporter until the call returns, so such a call that outlasts a period is counted in the period it returns in; the
+ * idle wait of another thread that spans a period's end is not counted (it would hold one of the 8 slots). Returns
+ * are seen in mach_syscall and in thread_syscall_return (the continuation of a blocked receive,
+ * mach_msg_receive_continue); a wait is dropped after 60 s, or at the thread's next trap if its return was missed. Per hot thread, every 5 s:
  *   sctrace: tid 3545 wait: proc backboardd id 1234 n=40 us=81230 max=9120 idle 0x1103 n=300 us=5000000 max=50100 ...
  * (top 10 by total us). The main thread (the first of the task) is also kept for the whole boot, reported at most
  * every 30 s, the destinations by total us:
@@ -149,6 +152,7 @@ sct_slot_for(thread_t th)
 
 		if (os_atomic_cmpxchg(&sct_slots[i].thread, expected, me, acquire)) {
 			sct_slots[i].tid = (uint32_t)thread_tid(th);
+			sct_slots[i].wt_on = false;     /* (a wait left by the slot's last owner is not this thread's) */
 			return &sct_slots[i];
 		}
 	}
@@ -305,6 +309,7 @@ hakios_sctrace_mach(thread_t th, unsigned int call, uint64_t arg1, uint64_t arg2
 		return;
 	}
 	s->calls++;
+	s->wt_on = false;       /* (a wait whose return was not seen, as by a dead thread whose address is reused, ends) */
 	sct_bump(s->mach, (uint64_t)call + 1, NULL, NULL, &s->over);
 	if (call == 31 || call == 32) {
 		/* mach_msg_trap, mach_msg_overwrite_trap: the header at arg1, the option at arg2, the receive port at arg5 */
@@ -348,8 +353,9 @@ hakios_sctrace_mach_done(thread_t th)
 	struct sct_slot *s = sct_slot_find(th);
 	uint64_t ns = 0, us;
 
-	if (s == NULL || !s->wt_on) {
-		return;
+	if (s == NULL || !s->wt_on ||
+	    (uintptr_t)get_threadtask(th) != os_atomic_load(&sct_target, relaxed)) {
+		return;         /* (the target check: a thread of another task at a dead thread's address) */
 	}
 	s->wt_on = false;
 	absolutetime_to_nanoseconds(mach_absolute_time() - s->wt_start, &ns);
@@ -540,8 +546,9 @@ sct_report(void)
 			}
 		}
 		if (s->wt_on) {
+			/* only a sync RPC or the main thread's wait holds the slot: idle receivers would fill all 8 */
 			absolutetime_to_nanoseconds(now - s->wt_start, &ns);
-			keep = ns < SCT_STUCK_NS;
+			keep = ns < SCT_STUCK_NS && (s->wt_main || SCT_KEY_KIND(s->wt_key) != SCT_KIND_IDLE);
 			if (!keep) {
 				s->wt_on = false;
 			}
