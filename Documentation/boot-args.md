@@ -48,6 +48,7 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `adreno` | So adreno=N performs steps 1 to N and stops; a step says what it is about to touch before it touches it and what it found after, reads come before writes, and a step that does not find what it needs ends the sequence instead of going on blind. |
 | `adreno_clk` | Every 5 s while the GPU is kept (boot-arg adreno_clk=0 for none): what the core really runs at and how busy it is, from the hardware itself and not from what was asked -- the clock of the 3D core as the SoC's frequency counter measures it (sampled only while a submission is under way: the GMU gates… |
+| `adreno_clk_ms` | adreno_clk_ms=N (boot-arg, 10 to 100; default 100 since hm-irq2, 10 = the old 100 looks a second): the step of the busy-bit sampling above. |
 | `adreno_delay` | ran there: adreno=21 adreno_keep=1 adreno_pause=0 adreno_zap_fresh=1 adreno_skip=4096 adreno_delay=0. |
 | `adreno_fine` | adreno_fine=1 the newest step waits like that before every single access |
 | `adreno_keep` | With boot-arg adreno_keep=1 and all 21 steps done, nothing is undone: the 3D core stays powered and taking commands, and the service HakiosGPU (iokit/Kernel/arm/HakiosGPU.cpp) hands it to programs through the interface of Linux's msm driver, which Mesa's freedreno speaks. |
@@ -230,7 +231,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `fb_scanout_ring` | fb_scanout_ring=0 (default 1): the display fetches not the window server's surface but a copy of it in a ring of three buffers of ours (a plain memcpy, 6 MB, instead of the CPU scaling of the copy path; the pipe's scaler scales). |
 | `fb_small` | fb_small=0: the drawers anywhere, as before. |
 | `fb_swapwait` | fb_swapwait=1 (default 0; 2: see swapsBefore): SwapWait(id) is answered as the real IOMobileFramebuffer does: it returns when swap id is done (its flip has latched, or it was given up), not at once. |
-| `fb_te_vsync` | fb_te_vsync=1 (default 0): the panel's refresh as an interrupt. |
+| `fb_te_vsync` | fb_te_vsync=0 (default 1 since hm-irq2; 0 gives back the timer's vsync): the panel's refresh as an interrupt. |
 | `fb_threads` | fb_threads=N (1 to 8): so many processors scale a frame onto the panel together (see drawRows()). |
 | `fb_yuv` | fb_yuv=1: a swap layer of two planes ('420f', '420v': a video's frames, the camera's preview) is drawn as well, under the others, and the four-byte layers drawn after it in that swap are laid over it by their alpha (premultiplied, as CoreAnimation renders them). iOS hands a video to the display as a… |
 | `fbheight` | fbwidth= and fbheight= change the size reported (0: the panel's). |

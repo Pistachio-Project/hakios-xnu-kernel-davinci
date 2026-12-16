@@ -3687,14 +3687,29 @@ gpu_clock_thread(__unused void *arg, __unused wait_result_t result)
 
 	PE_parse_boot_argn("ddr_cap", &cap, sizeof(cap));
 	PE_parse_boot_argn("ddr_vote", &vote, sizeof(vote));
+	/*
+	 * adreno_clk_ms=N (boot-arg, 10 to 100; default 100 since hm-irq2, 10 = the old 100 looks a second): the step of the busy-bit
+	 * sampling above. The measuring is a diagnostic with nothing to wait for (no interrupt carries it), so it looks ten times
+	 * less often by default; the 5 s line is the same, its "looks" count is smaller.
+	 */
+	uint32_t step_ms = 100;
+
+	PE_parse_boot_argn("adreno_clk_ms", &step_ms, sizeof(step_ms));
+	step_ms = MIN(MAX(step_ms, 10u), 100u);
+	{
+		char line[96];
+
+		snprintf(line, sizeof(line), "adreno: clock thread: sampling every %u ms (adreno_clk_ms=10 for the old pace)", step_ms);
+		loader_log_line(line);
+	}
 	for (;;) {
 		uint32_t ticks = 0, busy = 0, samples = 0, idle = 0, low = ~0u, high = 0, sum_khz = 0, gx_off = 0;
 		uint64_t period = mach_absolute_time(), submissions;
 
-		for (int i = 0; i < 500; i++) {
+		for (uint32_t i = 0; i < 5000 / step_ms; i++) {
 			uint64_t now, age;
 
-			sleep_ms(gpu_screen_dark ? 100 : 10);   /* (the measuring thread: ten times less often for a dark screen) */
+			sleep_ms(gpu_screen_dark ? 100 : step_ms);   /* (the measuring thread: ten times less often for a dark screen) */
 			if (!gpu_kept) {
 				(void)thread_terminate(current_thread());
 				thread_block(THREAD_CONTINUE_NULL);
@@ -3709,7 +3724,7 @@ gpu_clock_thread(__unused void *arg, __unused wait_result_t result)
 			}
 			now = mach_absolute_time();
 			absolutetime_to_nanoseconds(now - gpu_submitted_at, &age);
-			if (age < 30 * NSEC_PER_MSEC && samples + idle < 6 && i % 50 == 25) {
+			if (age < 30 * NSEC_PER_MSEC && samples + idle < 6 && i % (500 / step_ms) == (250 / step_ms)) {
 				uint32_t hz;
 
 				lck_mtx_lock(&gpu_dcvs_lock);
