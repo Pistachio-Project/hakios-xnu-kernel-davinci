@@ -187,10 +187,11 @@ note_finger(uint32_t type, uint32_t finger, uint64_t now)
  * Off by default: every report is queued. With touch_lock held; true: the MOVE was folded in.
  */
 static bool
-coalesce_move(uint32_t finger, uint32_t x, uint32_t y, uint64_t now)
+coalesce_move(uint32_t finger, uint32_t x, uint32_t y)
 {
 	static int on = -1;
 	uint32_t i;
+	uint64_t now;
 
 	if (on < 0) {
 		uint32_t arg = 0;
@@ -209,6 +210,14 @@ coalesce_move(uint32_t finger, uint32_t x, uint32_t y, uint64_t now)
 		if (q->type != HAKIOS_TOUCH_MOVE) {
 			return false;
 		}
+		now = mach_absolute_time();
+		note_finger(HAKIOS_TOUCH_MOVE, finger, now);
+		if (latency_lines()) {
+			uint64_t ns;
+
+			absolutetime_to_nanoseconds(now, &ns);
+			hakios_tl("tl: p %u %u %u %u at %llu\n", (uint32_t)HAKIOS_TOUCH_MOVE, finger, x, y, ns / 1000);
+		}
 		q->time = now;
 		q->x = x > 65535 ? 65535 : x;
 		q->y = y > 65535 ? 65535 : y;
@@ -223,15 +232,10 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 	struct hakios_touch *t;
 
 	lck_mtx_lock(&touch_lock);
-	if (type == HAKIOS_TOUCH_MOVE) {
-		uint64_t now = mach_absolute_time();
-
-		if (coalesce_move(finger, x, y, now)) {
-			note_finger(type, finger, now);
-			lck_mtx_unlock(&touch_lock);
-			wakeup(&touch_queue);
-			return;
-		}
+	if (type == HAKIOS_TOUCH_MOVE && coalesce_move(finger, x, y)) {
+		lck_mtx_unlock(&touch_lock);
+		wakeup(&touch_queue);
+		return;
 	}
 	if (touch_tail - touch_head == TOUCH_QUEUE) {
 		touch_head++;                   /* nobody reads: drop the oldest */
