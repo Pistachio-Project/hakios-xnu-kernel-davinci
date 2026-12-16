@@ -11974,6 +11974,8 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 {
 	if (_glyphSerial == ~0u || hakios_metal_cb_error(_cb)[0] != '\0') return;
 	if (_glyphSerial == 0) {
+		/* plane_color alone (every colour clear of the UI) does not claim a buffer: the first dump spent N=1 on one (run 135318) */
+		if ((progs & ~(1u << 2)) == 0) return;
 		unsigned n = atomic_fetch_add(&hm_gd_buffers, 1);
 
 		if (n >= hm_gd_budget()) {
