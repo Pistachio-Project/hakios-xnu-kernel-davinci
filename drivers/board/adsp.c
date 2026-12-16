@@ -5366,6 +5366,8 @@ link_kick(void)
 #define ADSP_IRQ_SMP2P_SPI 172
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 static uint32_t link_irq_on = 1;
+static uint32_t link_poll;      /* adsp_poll=1: the old busy way, a look every 1 ms while traffic flows */
+#define LINK_BUSY_BACKSTOP_US 10000     /* busy and the interrupt is trusted: block on the doorbell, this long at most */
 static bool link_irq_attached;
 static volatile uint32_t link_irq_taken, link_irq_glink, link_irq_smp2p;
 static uint32_t link_waits_timed_out, link_waits_woken;
@@ -5392,14 +5394,15 @@ static void
 link_irq_start(void)
 {
 	PE_parse_boot_argn("adsp_irq", &link_irq_on, sizeof(link_irq_on));
+	PE_parse_boot_argn("adsp_poll", &link_poll, sizeof(link_poll));
 	if (link_irq_on == 0 || link_idle_on == 0 || link_irq_attached) {
 		return;
 	}
 	kern_return_t a = gic_v3_spi_attach(ADSP_IRQ_GLINK_SPI + 32, true, link_irq_handler, NULL);
 	kern_return_t b = gic_v3_spi_attach(ADSP_IRQ_SMP2P_SPI + 32, true, link_irq_handler, NULL);
 	link_irq_attached = a == KERN_SUCCESS || b == KERN_SUCCESS;
-	printf("adsp: link irq: GLINK SPI %u %s, SMP2P SPI %u %s: the link thread waits on them (backstop 100 ms once one has fired)\n",
-	    ADSP_IRQ_GLINK_SPI, a == KERN_SUCCESS ? "attached" : "NOT attached", ADSP_IRQ_SMP2P_SPI, b == KERN_SUCCESS ? "attached" : "NOT attached");
+	printf("adsp: link irq: GLINK SPI %u %s, SMP2P SPI %u %s: the link thread waits on them (backstop 100 ms once one has fired; busy: %s)\n",
+	    ADSP_IRQ_GLINK_SPI, a == KERN_SUCCESS ? "attached" : "NOT attached", ADSP_IRQ_SMP2P_SPI, b == KERN_SUCCESS ? "attached" : "NOT attached", link_poll ? "polls every 1 ms (adsp_poll=1)" : "blocks on the doorbell, 10 ms backstop");
 }
 
 static void
@@ -5439,11 +5442,18 @@ link_nap(uint32_t *idle_us, bool busy)
 		sleep_us(1000);
 		return;
 	}
-	bool said = link_kicked;        /* (an interrupt or a kick came while the last look ran: what the next look finds was announced) */
+	/*
+	 * (an interrupt or a kick came while the last look ran: what the next look finds was announced). Taken and cleared in one
+	 * exchange: a kick between a plain read and the clear was lost and cost the whole wait, 10 ms on the busy path below; one
+	 * after the exchange is seen by the check after assert_wait.
+	 */
+	bool said = __atomic_exchange_n(&link_kicked, false, __ATOMIC_SEQ_CST);
 
-	if (busy || link_kicked) {
-		link_kicked = false;
+	if (busy || said) {
 		*idle_us = 1000;
+		if (busy && !said && !link_poll && link_irq_attached && link_irq_glink != 0 && link_irq_misses < LINK_IRQ_MISSES_MAX) {
+			*idle_us = LINK_BUSY_BACKSTOP_US;       /* (the look drained the queue: the next batch comes with a doorbell) */
+		}
 	} else {
 		*idle_us = *idle_us * 2 > cap ? cap : *idle_us * 2;
 	}
