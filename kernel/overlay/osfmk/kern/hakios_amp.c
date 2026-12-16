@@ -1969,6 +1969,222 @@ rt_fix_window(void)
 	rt_cap_bind(bind, nbind, e_pset);
 }
 
+/*
+ * Boot-arg amp_launch_e_ms=N (default 0: off, nothing is looked for or bound): an app that comes to the front (its task's
+ * role becomes TASK_FOREGROUND_APPLICATION; not kernel_task, SpringBoard or backboardd, not any amp_ui_names process) has
+ * its main thread (the oldest of its threads, as mt_pick takes it) and its other threads in the FG or IN bucket that are
+ * not bound soft to the E cluster (thread_soft_bind_pset_id, as amp_rt_cap, amp_spin and amp_icons_e do) for N ms, so the
+ * UI's FIX and FG work keeps the A76s while the app's launch work runs on an A55. Let go at N ms, or at once when the task
+ * or a thread has ended (the references held are dropped; a thread that ended is not unbound). Found by a walk of the tasks
+ * every 25 ms (the amp thread, 10 ms wakes; the role is read under tasks_threads_lock as mt_look does), so the binding
+ * starts up to 25 ms after the role changes. Up to 4 apps at a time, 8 threads each; threads the app creates after the bind
+ * are not bound. A scan that finds no E cluster up does nothing. Lines (amp_say, at most 24): "amp: launch_e: NAME[PID]
+ * main tid T bound to E for N ms", and "amp: launch_e: NAME[PID] released after X ms (timeout | task ended)".
+ */
+uint32_t launch_e_ms;
+static bool launch_parsed;
+static uint64_t launch_scan_at, launch_scan_ticks;
+static uint32_t launch_lines, launch_total;
+#define LE_APPS         4
+#define LE_THR          8
+#define LE_FG_MAX       32
+#define LE_LINES        24
+#define LE_SCAN_MS      25
+static struct {
+	task_t task;                    /* held by a reference; TASK_NULL: free */
+	thread_t th[LE_THR];            /* held by references: the threads bound */
+	unsigned int nth;
+	uint64_t t0, until;             /* absolute times */
+	int pid;
+	char name[20];
+} le_app[LE_APPS];
+static task_t le_prev[LE_FG_MAX];   /* the foreground apps of the last scan, compared by pointer only, never followed */
+static unsigned int le_prev_n;
+
+static bool
+le_was_fg(task_t t)
+{
+	for (unsigned int i = 0; i < le_prev_n; i++) {
+		if (le_prev[i] == t) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+le_say(const char *line)
+{
+	if (launch_lines < LE_LINES) {
+		launch_lines++;
+		amp_say(line);
+	}
+}
+
+/* the app's threads: its main thread and those in FG or IN, unbound, held by references, bound to E; a line for the bind */
+static void
+launch_e_bind(task_t task, pset_id_t e_pset, uint64_t now)
+{
+	thread_t bind[LE_THR], th;
+	unsigned int nb = 0, nkept = 0, slot;
+	uint64_t main_tid = 0;
+	bool first = true, main_bound = false;
+	char name[20];
+
+	for (slot = 0; slot < LE_APPS && le_app[slot].task != TASK_NULL; slot++) {
+	}
+	if (slot == LE_APPS) {
+		task_deallocate(task);
+		return;
+	}
+	task_lock(task);
+	queue_iterate(&task->threads, th, thread_t, task_threads) {
+		if (first) {
+			main_tid = th->thread_id;
+		}
+		if ((first || th->th_sched_bucket == TH_BUCKET_SHARE_FG || th->th_sched_bucket == TH_BUCKET_SHARE_IN) && nb < LE_THR &&
+		    th->active && th->th_bound_pset_id == THREAD_BOUND_PSET_NONE && th->bound_processor == PROCESSOR_NULL) {
+			thread_reference(th);
+			bind[nb++] = th;
+		}
+		first = false;
+	}
+	bzero(name, sizeof(name));
+	strlcpy(name, task_best_name(task), sizeof(name));
+	task_unlock(task);
+
+	for (unsigned int k = 0; k < nb; k++) {
+		if (thread_soft_bind_pset_id(bind[k], e_pset, 0) == KERN_SUCCESS) {
+			le_app[slot].th[nkept++] = bind[k];
+			main_bound |= bind[k]->thread_id == main_tid;
+		} else {
+			thread_deallocate(bind[k]);
+		}
+	}
+	if (nkept == 0) {
+		task_deallocate(task);
+		return;
+	}
+	le_app[slot].task = task;
+	le_app[slot].nth = nkept;
+	le_app[slot].t0 = now;
+	nanoseconds_to_absolutetime((uint64_t)launch_e_ms * NSEC_PER_MSEC, &le_app[slot].until);
+	le_app[slot].until += now;
+	le_app[slot].pid = task_pid(task);
+	strlcpy(le_app[slot].name, name, sizeof(le_app[slot].name));
+	launch_total++;
+	{
+		char line[160];
+
+		if (main_bound) {
+			snprintf(line, sizeof(line), "amp: launch_e: %s[%d] main tid %llu bound to E for %u ms (%u threads)\n", name, task_pid(task),
+			    (unsigned long long)main_tid, launch_e_ms, nkept);
+		} else {
+			snprintf(line, sizeof(line), "amp: launch_e: %s[%d] main tid %llu not bound; %u threads bound to E for %u ms\n", name, task_pid(task),
+			    (unsigned long long)main_tid, nkept, launch_e_ms);
+		}
+		le_say(line);
+	}
+}
+
+/* the apps that came to the front since the last scan, found under tasks_threads_lock, bound after it (no lock held) */
+static void
+launch_e_scan(pset_id_t e_pset, uint64_t now)
+{
+	task_t cand[LE_APPS], fg[LE_FG_MAX], t;
+	unsigned int ncand = 0, nfg = 0;
+
+	lck_mtx_lock(&tasks_threads_lock);
+	queue_iterate(&tasks, t, task_t, tasks) {
+		const char *n = task_best_name(t);
+
+		if (n == NULL || t == kernel_task || ui_name_match(n) || strncmp(n, "SpringBoard", 16) == 0 || strncmp(n, "backboardd", 16) == 0 ||
+		    proc_get_effective_task_policy(t, TASK_POLICY_ROLE) != TASK_FOREGROUND_APPLICATION) {
+			continue;
+		}
+		if (nfg == LE_FG_MAX) {
+			break;
+		}
+		fg[nfg++] = t;
+		if (!le_was_fg(t) && ncand < LE_APPS) {
+			task_reference(t);
+			cand[ncand++] = t;
+		}
+	}
+	lck_mtx_unlock(&tasks_threads_lock);
+	for (unsigned int i = 0; i < nfg; i++) {
+		le_prev[i] = fg[i];
+	}
+	le_prev_n = nfg;
+	for (unsigned int i = 0; i < ncand; i++) {
+		launch_e_bind(cand[i], e_pset, now);
+	}
+}
+
+/* every amp thread wake: the bound apps' threads let go at the timeout, or when the task or the thread has ended; then the scan */
+static void
+launch_e_tick(void)
+{
+	pset_id_t e_pset, p_pset;
+	uint64_t now;
+
+	if (!launch_parsed) {
+		launch_parsed = true;
+		PE_parse_boot_argn("amp_launch_e_ms", &launch_e_ms, sizeof(launch_e_ms));
+		nanoseconds_to_absolutetime(LE_SCAN_MS * NSEC_PER_MSEC, &launch_scan_ticks);
+	}
+	if (launch_e_ms == 0 || !find_psets(&e_pset, &p_pset) || !pset_has_cpu_up(e_pset)) {
+		return;
+	}
+	now = mach_absolute_time();
+	for (unsigned int slot = 0; slot < LE_APPS; slot++) {
+		task_t task = le_app[slot].task;
+		bool timeout, ended;
+
+		if (task == TASK_NULL) {
+			continue;
+		}
+		timeout = now >= le_app[slot].until;
+		ended = !task->active;
+		for (unsigned int k = 0; k < le_app[slot].nth; k++) {
+			thread_t th = le_app[slot].th[k];
+
+			if (th == THREAD_NULL) {
+				continue;
+			}
+			if (!th->active) {
+				ended = true;
+			}
+		}
+		if (!timeout && !ended) {
+			continue;
+		}
+		for (unsigned int k = 0; k < le_app[slot].nth; k++) {
+			thread_t th = le_app[slot].th[k];
+
+			if (th->active && th->th_bound_pset_id == e_pset) {
+				(void)thread_soft_bind_pset_id(th, THREAD_BOUND_PSET_NONE, THREAD_UNBIND);
+			}
+			thread_deallocate(th);
+			le_app[slot].th[k] = THREAD_NULL;
+		}
+		{
+			char line[160];
+
+			snprintf(line, sizeof(line), "amp: launch_e: %s[%d] released after %llu ms (%s)\n", le_app[slot].name, le_app[slot].pid,
+			    (unsigned long long)to_ms(now - le_app[slot].t0), timeout ? "timeout" : "task ended");
+			le_say(line);
+		}
+		le_app[slot].nth = 0;
+		le_app[slot].task = TASK_NULL;
+		task_deallocate(task);
+	}
+	if (now - launch_scan_at >= launch_scan_ticks) {
+		launch_scan_at = now;
+		launch_e_scan(e_pset, now);
+	}
+}
+
 static void
 amp_thread(void *arg __unused, wait_result_t wr __unused)
 {
@@ -2007,6 +2223,7 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 				last_ui = now_ns;
 				ui_policy_apply();
 			}
+			launch_e_tick();        /* (amp_launch_e_ms: a no-op at 0) */
 		} while (now_ns < end_ns);
 		samp_unit_us = loops ? (uint64_t)AMP_PERIOD_MS * 1000 / loops : 0;
 		now = mach_absolute_time();
