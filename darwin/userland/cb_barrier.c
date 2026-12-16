@@ -95,8 +95,8 @@ cb_barrier_init(void)
 	char args[1024] = "";
 	size_t size = sizeof(args) - 1;
 
-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "cb_barrier=1") == NULL) {
-		return;     /* (off unless the boot-arg is given: the barrier is left as it is) */
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 || strstr(args, "cb_barrier=1") == NULL) {
+		return;     /* (off unless the boot-arg is given, or kern.bootargs cannot be read: the barrier is left as it is) */
 	}
 	cb_hook();
 	if (!atomic_load(&cb_hooked)) {
