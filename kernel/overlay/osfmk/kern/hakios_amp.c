@@ -1283,7 +1283,9 @@ ui_policy_apply(void)
  *
  *   amp: rt_cap: audiomxd[NNN] sticky: thread(s) 1234 5678 bound to E
  *
- * (the CAP_LINES budget). A task is looked at for the four passes once, while it lives.
+ * (the CAP_LINES budget). A task is looked at for the four passes once, while it lives. It leaves CAP_STICKY_KEEP slots of the
+ * table to the 5 s window. A bound thread that turns real-time later (a thread made first, then given the I/O policy) is let go
+ * at the next report (" (real-time now)"), from either kind of bind.
  * Why 20 and not more: the burn that this is for is 1.3-2.7 s of the 5 s (26-54% of a core), no other process that is not UI
  * has ever shown more than 110 ms of FIX in these logs (134554, 144237, 145752), and a bound thread only runs on an A55 instead.
  * Real-time threads (sched_mode TH_MODE_REALTIME, or demoted from it for now: saved_mode) are never bound: audiomxd's HAL I/O
@@ -1311,6 +1313,7 @@ static uint32_t rt_cap_sticky = 1;
 #define CAP_STICKY_NAMES 8      /* task names rt_cap has bound: a task of one of them is capped at once when it appears */
 #define CAP_STICKY_TASKS 8      /* tasks the sticky re-cap looks at, each for CAP_STICKY_PASSES 500 ms passes */
 #define CAP_STICKY_PASSES 4
+#define CAP_STICKY_KEEP 2       /* slots of cap_bound[] the sticky re-cap leaves free for the 5 s window */
 #define CAP_STICKY_BASE 80      /* a sticky bind takes FIX threads of base priority below this (the RT I/O threads are ~97) */
 static char cap_sticky_name[CAP_STICKY_NAMES][20];
 static uint32_t cap_sticky_nn;
@@ -1580,19 +1583,30 @@ rt_cap_release(pset_id_t e_pset, uint32_t limit_ms)
 	for (unsigned int i = 0; i < CAP_MAX; i++) {
 		thread_t th = cap_bound[i].th;
 		uint32_t used;
+		bool rt = false;
 
 		if (th == THREAD_NULL) {
 			continue;
 		}
 		used = th->active ? fixthr_ms_of(th->thread_id, -1) : 0;
 		cap_bound[i].calm = used * 2 < limit_ms ? cap_bound[i].calm + 1 : 0;
+		if (th->active) {
+			/* a thread that has turned real-time since its bind (an I/O thread made, then given its policy) is let go at once */
+			spl_t sp = splsched();
+
+			thread_lock(th);
+			rt = th->sched_mode == TH_MODE_REALTIME ||
+			    ((th->sched_flags & TH_SFLAG_DEMOTED_MASK) && th->saved_mode == TH_MODE_REALTIME);
+			thread_unlock(th);
+			splx(sp);
+		}
 		{
 			/* (the thread's reference holds its task's: get_threadtask() is safe while it is ours) */
 			task_t task = th->active ? get_threadtask(th) : TASK_NULL;
 			/* a task that has become UI since (the foreground app now) is let go at once: the cap never holds UI work */
 			bool ui = task != TASK_NULL && task_is_ui(task);
 
-			if (cap_bound[i].calm >= CAP_RELEASE || !th->active || ui) {
+			if (cap_bound[i].calm >= CAP_RELEASE || !th->active || ui || rt) {
 				char line[140];
 
 				if (th->active && th->th_bound_pset_id == e_pset) {
@@ -1600,7 +1614,7 @@ rt_cap_release(pset_id_t e_pset, uint32_t limit_ms)
 				}
 				if (cap_lines++ < CAP_LINES) {
 					snprintf(line, sizeof(line), "amp: rt_cap: released thread %llu of %s%s\n", (unsigned long long)th->thread_id,
-					    task != TASK_NULL ? task_best_name(task) : "(ended)", ui ? " (UI now)" : "");
+					    task != TASK_NULL ? task_best_name(task) : "(ended)", ui ? " (UI now)" : rt ? " (real-time now)" : "");
 					amp_say(line);
 				}
 				thread_deallocate(th);
@@ -1615,7 +1629,8 @@ static bool
 rt_cap_sticky_name(const char *n)
 {
 	for (unsigned int i = 0; i < cap_sticky_nn; i++) {
-		if (strncmp(n, cap_sticky_name[i], sizeof(cap_sticky_name[i])) == 0) {
+		/* (a name is kept to 19 bytes: a longer one matches by those, or it never would) */
+		if (strncmp(n, cap_sticky_name[i], sizeof(cap_sticky_name[i]) - 1) == 0) {
 			return true;
 		}
 	}
@@ -1633,7 +1648,7 @@ rt_cap_remember(const char *name)
 
 /*
  * Binds the threads of bind[] (a reference each, held) soft to the E pset as far as the cap's table has room; the rest are given
- * back. No lock held.
+ * back and their entries set to THREAD_NULL (so a caller says only what was bound). No lock held.
  */
 static void
 rt_cap_bind(thread_t *bind, unsigned int nbind, pset_id_t e_pset)
@@ -1648,6 +1663,7 @@ rt_cap_bind(thread_t *bind, unsigned int nbind, pset_id_t e_pset)
 		if (i == CAP_MAX || th->th_bound_pset_id != THREAD_BOUND_PSET_NONE ||
 		    thread_soft_bind_pset_id(th, e_pset, 0) != KERN_SUCCESS) {
 			thread_deallocate(th);
+			bind[k] = THREAD_NULL;
 			continue;
 		}
 		cap_bound[i].th = th;
@@ -1664,10 +1680,12 @@ rt_cap_bind(thread_t *bind, unsigned int nbind, pset_id_t e_pset)
 static void
 rt_cap_sticky_pass(void)
 {
-	struct { task_t task; char name[20]; int pid; uint64_t tids[CAP_MAX]; unsigned int nt; } sb[CAP_STICKY_TASKS];
+	struct { task_t task; char name[20]; int pid; unsigned int nt; } sb[CAP_STICKY_TASKS];
 	task_t gone[CAP_STICKY_TASKS];
 	thread_t bind[CAP_MAX];
-	unsigned int nsb = 0, ngone = 0, nbind = 0;
+	uint64_t bind_tid[CAP_MAX];
+	unsigned int bind_sb[CAP_MAX];
+	unsigned int nsb = 0, ngone = 0, nbind = 0, room = 0;
 	pset_id_t e_pset, p_pset;
 	task_t t;
 	thread_t th;
@@ -1675,6 +1693,11 @@ rt_cap_sticky_pass(void)
 	if (!find_psets(&e_pset, &p_pset)) {
 		return;
 	}
+	/* (the free slots of the cap's table, less CAP_STICKY_KEEP kept for the 5 s window's binds: no reference taken in vain) */
+	for (unsigned int i = 0; i < CAP_MAX; i++) {
+		room += cap_bound[i].th == THREAD_NULL;
+	}
+	room = room > CAP_STICKY_KEEP ? room - CAP_STICKY_KEEP : 0;
 	lck_mtx_lock(&tasks_threads_lock);
 	for (unsigned int i = 0; i < CAP_STICKY_TASKS; i++) {
 		if (cap_sticky_seen[i].task != TASK_NULL && !cap_sticky_seen[i].task->active) {
@@ -1700,7 +1723,7 @@ rt_cap_sticky_pass(void)
 			cap_sticky_seen[free_i].passes = 0;
 		}
 	}
-	for (unsigned int i = 0; i < CAP_STICKY_TASKS && nbind < CAP_MAX; i++) {
+	for (unsigned int i = 0; i < CAP_STICKY_TASKS && nbind < room; i++) {
 		const char *n;
 
 		t = cap_sticky_seen[i].task;
@@ -1721,7 +1744,7 @@ rt_cap_sticky_pass(void)
 			bool rt, take;
 			spl_t sp;
 
-			if (nbind == CAP_MAX || sb[nsb].nt == CAP_MAX) {
+			if (nbind == room) {
 				break;
 			}
 			sp = splsched();
@@ -1734,8 +1757,10 @@ rt_cap_sticky_pass(void)
 			splx(sp);
 			if (take) {
 				thread_reference(th);
+				bind_tid[nbind] = th->thread_id;
+				bind_sb[nbind] = nsb;
 				bind[nbind++] = th;
-				sb[nsb].tids[sb[nsb].nt++] = th->thread_id;
+				sb[nsb].nt++;
 			}
 		}
 		task_unlock(t);
@@ -1752,9 +1777,17 @@ rt_cap_sticky_pass(void)
 	for (unsigned int k = 0; k < nsb; k++) {
 		char line[200];
 		int at = snprintf(line, sizeof(line), "amp: rt_cap: %s[%d] sticky: thread(s)", sb[k].name, sb[k].pid);
+		unsigned int nb = 0;
 
-		for (unsigned int j = 0; j < sb[k].nt && at < (int)sizeof(line) - 32; j++) {
-			at += snprintf(line + at, sizeof(line) - at, " %llu", (unsigned long long)sb[k].tids[j]);
+		/* (only the threads rt_cap_bind bound: one may have bound itself since the walk) */
+		for (unsigned int j = 0; j < nbind && at < (int)sizeof(line) - 32; j++) {
+			if (bind_sb[j] == k && bind[j] != THREAD_NULL) {
+				at += snprintf(line + at, sizeof(line) - at, " %llu", (unsigned long long)bind_tid[j]);
+				nb++;
+			}
+		}
+		if (nb == 0) {
+			continue;
 		}
 		if (at > (int)sizeof(line) - 16) {
 			at = (int)sizeof(line) - 16;
