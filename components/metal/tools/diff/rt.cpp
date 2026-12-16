@@ -103,6 +103,14 @@ static void makeTexture(Texture* t, int w, int h, const std::string& fmt, const 
                     if (c >= ch) v = c == 3 ? 1.0f : 0.0f;
                     else if (pat == "rand") v = unit(hash32(seed, uint32_t(x), uint32_t(y), uint32_t(c * 16 + l)));
                     else if (pat == "ramp") v = (float(x) + 0.5f) / float(lw) * (c == 0) + (float(y) + 0.5f) / float(lh) * (c == 1) + 0.25f * (c >= 2) + 0.1f * float(l);
+                    else if (pat == "sdf") {   // glyph-like: signed distance of a disc (negative inside), c0 = d, c1 = -d, c2 = d/2 shifted, c3 = coverage
+                        float mn = float(lw < lh ? lw : lh);   // disc of 5 texels at 16 high, centred, in texel units
+                        float fx = (float(x) + 0.5f - 0.5f * float(lw)) / mn, fy = (float(y) + 0.5f - 0.5f * float(lh)) / mn;
+                        float d = (sqrtf(fx * fx + fy * fy) - 0.3f) * 4.0f;
+                        float cov = d < -0.05f ? 1.0f : d > 0.05f ? 0.0f : 0.5f - d * 10.0f;
+                        v = c == 0 ? d : c == 1 ? -d : c == 2 ? d * 0.5f + 0.25f : cov;
+                    }
+                    else if (pat == "signed") v = unit(hash32(seed, uint32_t(x), uint32_t(y), uint32_t(c * 16 + l))) * 2.0f - 1.0f;
                     else if (pat == "checker") v = ((x + y + l) & 1) ? 0.9f : 0.1f + 0.05f * float(c);
                     else v = 0.5f;
                     d[(size_t(y) * lw + x) * 4 + c] = quant(v, bits, isHalf);

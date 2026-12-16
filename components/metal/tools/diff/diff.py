@@ -199,6 +199,14 @@ def compare(ref, ours, rd, od, a, half_names):
             bad += 1; lines.append('pixel %d,%d %s: only in %s' % (k[0], k[1], k[2], 'reference' if k in ref else 'ours'))
             continue
         rv, ov = ref[k], ours[k]
+        # a colour output narrower than four components is padded to (0, 0, 0, 1) by the front end (store_output_var in
+        # air_to_nir.c: the RB reads all four): the padding must be exactly that, then the shader's own components compare
+        if k[2].startswith('rt') and len(rv) < len(ov) == 4:
+            pad = [0.0, 0.0, 0.0, 1.0][len(rv):]
+            if list(ov[len(rv):]) != pad:
+                bad += 1; lines.append('pixel %d,%d %s: padding %s, want %s' % (k[0], k[1], k[2], list(ov[len(rv):]), pad))
+                continue
+            ov = ov[:len(rv)]
         if len(rv) != len(ov):
             bad += 1; lines.append('pixel %d,%d %s: %d components vs %d' % (k[0], k[1], k[2], len(rv), len(ov)))
             continue

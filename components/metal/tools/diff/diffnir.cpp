@@ -279,8 +279,10 @@ void doIntrinsic(State& s, nir_intrinsic_instr* in) {
     case nir_intrinsic_ddx_fine: case nir_intrinsic_ddy_fine:
     case nir_intrinsic_ddx_coarse: case nir_intrinsic_ddy_coarse: {
         bool y = in->intrinsic == nir_intrinsic_ddy || in->intrinsic == nir_intrinsic_ddy_fine || in->intrinsic == nir_intrinsic_ddy_coarse;
+        // plain ddx/ddy is what ir3 emits as dsx/dsy, the COARSE form (ir3_compiler_nir.c: ddx and ddx_coarse share a case); only
+        // ddx_fine is the per-row one. Metal's derivative is the per-row one, so a front end that emits plain ddx must show as a DIFF.
         bool coarse = in->intrinsic == nir_intrinsic_ddx_coarse || in->intrinsic == nir_intrinsic_ddy_coarse ||
-                      ((in->intrinsic == nir_intrinsic_ddx || in->intrinsic == nir_intrinsic_ddy) && G->cs->coarse);
+                      in->intrinsic == nir_intrinsic_ddx || in->intrinsic == nir_intrinsic_ddy || G->cs->coarse;
         nir_const_value* v = srcv(s, in->src[0]);
         for (unsigned i = 0; i < n; i++) {
             // one exchange per component keeps every lane's sequence of exchanges equal whatever its control flow
