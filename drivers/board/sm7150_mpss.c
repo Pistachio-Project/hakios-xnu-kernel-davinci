@@ -3677,6 +3677,7 @@ extern void gic_v3_spi_mask(uint32_t intid);
 extern void gic_v3_spi_unmask(uint32_t intid);
 static uint32_t g_wlan_ce_wait = 1;     /* boot-arg wlan_ce_wait (0: the old 2 ms sleep) */
 static uint64_t wp_irq_t0, wp_irq_said;
+static unsigned wp_irq_missed;          /* timeouts that found frames waiting with no interrupt so far */
 static const unsigned wp_irq_ce[2] = { 1, 2 }, wp_irq_ring[2] = { 2, 3 };
 static int wp_irq_state;                /* 0 not tried, 1 attached, -1 not */
 static volatile uint64_t wp_irq_rings, wp_irq_timeouts;
@@ -3760,6 +3761,11 @@ wp_ce_wait(uint32_t ms, bool (*pending)(void))
 		clear_wait(current_thread(), THREAD_AWAKENED);
 	} else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
 		wp_irq_timeouts++;
+		if (wp_irq_rings == 0 && wp_irq_rings_waiting() && ++wp_irq_missed >= 4) {
+			wp_irq_state = -1;      /* (frames came and no interrupt did: the 2 ms sleep, not 100 ms waits for every frame) */
+			wp_irq_said = 1;
+			hakios_say("wlan: copy engine interrupts never fired while frames came: given up, the idle wait polls every 2 ms\n");
+		}
 	}
 	for (unsigned i = 0; i < 2; i++) {
 		gic_v3_spi_mask(WP_CE_SPI(wp_irq_ce[i]));
