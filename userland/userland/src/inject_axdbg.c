@@ -11,6 +11,8 @@
 #include <mach/mach_time.h>
 #include <stdarg.h>
 #include <fcntl.h>
+#include <stdlib.h>
+#include <sys/sysctl.h>
 
 static void
 say(const char *format, ...)
@@ -212,9 +214,82 @@ ax_debug_start(void)
 	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL, ax_poll);
 }
 
+/* ui_lite=N: Reduce the glass, blur and motion work of iOS 26/27, to see how much of the UI's stalls it is.
+ * 1 = Reduce Transparency (com.apple.Accessibility EnhancedBackgroundContrastEnabled), 2 = also Reduce Motion
+ * (ReduceMotionEnabled), 3 = also Increase Contrast (DarkenSystemColors). Without ui_lite= nothing is touched (and
+ * what an earlier run with ui_lite= wrote is taken away again, found by the HakiosUILite marker key). Written in
+ * backboardd, SpringBoard and Settings as they start, before any UI exists, through cfprefsd so every process reads
+ * it; then the com.apple.accessibility.cache.* notifications are posted. The getters are interposed above to read the
+ * preference, so the value read back is what libAccessibility answers. Look for "hakios26: ui_lite" lines. */
+static int
+ui_lite_level(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	const char *at = NULL, *p;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return 0;
+	}
+	p = strstr(args, "ui_lite=");
+	if (p != NULL && (p == args || p[-1] == ' ')) {
+		at = p;
+	}
+	return at != NULL ? atoi(at + 8) : 0;
+}
+
+static void
+ui_lite_set(CFStringRef key, const char *cache, int want, int *changed)
+{
+	CFStringRef domain = CFSTR("com.apple.Accessibility");
+
+	if (ax_pref_value(key, 0) == want) {
+		return;
+	}
+	CFPreferencesSetAppValue(key, want ? kCFBooleanTrue : NULL, domain);
+	*changed = 1;
+	if (cache != NULL) {
+		notify_post(cache);
+	}
+}
+
+static void
+ui_lite_apply(void)
+{
+	CFStringRef domain = CFSTR("com.apple.Accessibility");
+	CFStringRef marker = CFSTR("HakiosUILite");
+	int level = ui_lite_level(), changed = 0;
+	int marked = ax_pref_value(marker, 0);
+	Boolean (*contrast)(void);
+	Boolean (*motion)(void);
+
+	if (level <= 0 && !marked) {
+		return;
+	}
+	ui_lite_set(CFSTR("EnhancedBackgroundContrastEnabled"), ax_cache_names[0], level >= 1, &changed);
+	ui_lite_set(CFSTR("ReduceMotionEnabled"), ax_cache_names[1], level >= 2, &changed);
+	ui_lite_set(CFSTR("DarkenSystemColors"), "com.apple.accessibility.cache.darken.system.colors.enabled",
+	    level >= 3, &changed);
+	if (level > 0 != marked) {
+		CFPreferencesSetAppValue(marker, level > 0 ? kCFBooleanTrue : NULL, domain);
+		changed = 1;
+	}
+	if (changed) {
+		CFPreferencesAppSynchronize(domain);
+	}
+	contrast = (Boolean (*)(void))dlsym(RTLD_DEFAULT, "_AXSEnhanceBackgroundContrastEnabled");
+	motion = (Boolean (*)(void))dlsym(RTLD_DEFAULT, "_AXSReduceMotionEnabled");
+	say("hakios26: ui_lite[%s]: level %d, %s; read back: transparency pref=%d AXS=%d, motion pref=%d AXS=%d, "
+	    "increase contrast pref=%d\n", getprogname(), level, changed ? "written" : "already set",
+	    ax_pref_value(CFSTR("EnhancedBackgroundContrastEnabled"), 0), contrast ? (int)contrast() : -1,
+	    ax_pref_value(CFSTR("ReduceMotionEnabled"), 0), motion ? (int)motion() : -1,
+	    ax_pref_value(CFSTR("DarkenSystemColors"), 0));
+}
+
 __attribute__((constructor))
 static void
 axdbg_init(void)
 {
+	ui_lite_apply();
 	ax_debug_start();
 }
