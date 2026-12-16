@@ -553,27 +553,39 @@ diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
 diff --git a/osfmk/arm64/bsd_arm64.c b/osfmk/arm64/bsd_arm64.c
 --- a/osfmk/arm64/bsd_arm64.c
 +++ b/osfmk/arm64/bsd_arm64.c
-@@ -190,6 +190,10 @@ extern int debug_syscall_rejection_mode;
+@@ -190,6 +190,11 @@ extern int debug_syscall_rejection_mode;
  extern bool debug_syscall_rejection_handle(int syscall_mach_trap_number);
  #endif /* CONFIG_DEBUG_SYSCALL_REJECTION */
  
 +/* hakios: boot-arg sctrace=NAME (osfmk/kern/hakios_sctrace.c): the Mach traps of one process, counted once the arguments are in */
 +extern bool hakios_sctrace_on;
-+extern void hakios_sctrace_mach(thread_t, unsigned int, uint64_t, uint64_t, uint64_t, uint64_t);
++extern void hakios_sctrace_mach(thread_t, unsigned int, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
++extern void hakios_sctrace_mach_done(thread_t);
 +
  void
  mach_syscall(struct arm_saved_state *state)
  {
-@@ -249,6 +253,9 @@ mach_syscall(struct arm_saved_state *state)
+@@ -249,6 +254,9 @@ mach_syscall(struct arm_saved_state *state)
  		}
  	}
  
 +	if (__improbable(hakios_sctrace_on)) {
-+		hakios_sctrace_mach(current_thread(), (unsigned int)call_number, args.arg1, args.arg2, args.arg4, args.arg5);
++		hakios_sctrace_mach(current_thread(), (unsigned int)call_number, args.arg1, args.arg2, args.arg4, args.arg5, args.arg6);
 +	}
  	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_TRACE,
  	    MACHDBG_CODE(DBG_MACH_EXCP_SC, (call_number)) | DBG_FUNC_START,
  	    args.arg1, args.arg2, args.arg3, args.arg4, 0);
+@@ -302,6 +310,10 @@ skip_machcall:
+ 	DEBUG_KPRINT_SYSCALL_MACH("mach_syscall: retval=0x%x (pid %d, tid %lld)\n", retval,
+ 	    proc_pid(current_proc()), thread_tid(current_thread()));
+ 
++	if (__improbable(hakios_sctrace_on)) {
++		hakios_sctrace_mach_done(current_thread());
++	}
++
+ 	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_TRACE,
+ 	    MACHDBG_CODE(DBG_MACH_EXCP_SC, (call_number)) | DBG_FUNC_END,
+ 	    retval, 0, 0, 0, 0);
 diff --git a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
 --- a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
 +++ b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
@@ -1589,7 +1601,29 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  	}
  
  	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
-@@ -3236,12 +3263,23 @@ sleh_interrupt_handler_epilogue(void)
+@@ -3171,6 +3198,10 @@ mach_syscall_trace_exit(unsigned int retval,
+ 	    DBG_FUNC_END, retval, 0, 0, 0, 0);
+ }
+ 
++/* hakios: boot-arg sctrace=NAME (osfmk/kern/hakios_sctrace.c) */
++extern bool hakios_sctrace_on;
++extern void hakios_sctrace_mach_done(thread_t);
++
+ __attribute__((noreturn))
+ void
+ thread_syscall_return(kern_return_t error)
+@@ -3195,6 +3226,10 @@ thread_syscall_return(kern_return_t error)
+ 		mach_syscall_trace_exit(error, (-1) * get_saved_state_svc_number(state));
+ 	}
+ 
++	/* hakios: a mach_msg receive that blocked with a continuation returns here, not through mach_syscall */
++	if (__improbable(hakios_sctrace_on)) {
++		hakios_sctrace_mach_done(thread);
++	}
+ 	thread_exception_return();
+ }
+ 
+@@ -3236,12 +3271,23 @@ sleh_interrupt_handler_epilogue(void)
  	recount_leave_interrupt();
  }
  
