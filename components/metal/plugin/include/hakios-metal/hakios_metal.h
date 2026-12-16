@@ -146,6 +146,7 @@ int hakios_metal_kernel_log(const char *line, size_t length);
 typedef struct hakios_metal_constant {
     unsigned index;
     uint64_t bits;
+    uint64_t bits_hi;   /* bits 64..127 of a constant of up to 16 bytes (a uint4), else 0 */
 } hakios_metal_constant;
 hakios_metal_kernel *hakios_metal_kernel_compile_bitcode_constants(const void *bitcode, size_t size,
     const hakios_metal_constant *constants, unsigned count);

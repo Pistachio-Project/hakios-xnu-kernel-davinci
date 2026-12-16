@@ -5479,6 +5479,38 @@ TEST(a_draw_that_writes_only_color_1_leaves_attachment_0_unwritten) {
     CHECK_EQ(none.reg(REG_A6XX_SP_FS_RENDER_COMPONENTS), 0u);
 }
 
+// RenderBox's path coverage: a float2 into attachment 1, an RG32Float target, blended Add (One, One) or Max. The blend words
+// are attachment 1's own (moreBlend[0]), the colour write mask all four components (RB_RENDER_COMPONENTS names four for
+// a target the stage writes, whatever the format holds: the stage pads its float2, see the compiler test), and the other
+// attachment's slot stays unwritten and unblended.
+TEST(an_rg32float_attachment_1_takes_its_own_blend_words_and_four_components) {
+    using namespace a6xx;
+    Rig r;
+    auto t0 = target(r);
+    auto t1 = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRG32Float);
+    RenderPass pass;
+    pass.color0 = t0.get();
+    pass.more[0].texture = t1.get();
+    for (uint32_t op : {0u, 4u}) {   // MTLBlendOperationAdd, Max
+        Program p{kernels::tri_flat_vs_air, kernels::tri_mrt1_fs_air, Linkage{}, "tri_mrt1"};
+        p.moreBlend[0] = ColorBlend{true, op, op, 1, 1, 1, 1, 0xf};
+        Encoded e(r, p, pass, wholeDraw(6));
+        CHECK(e.ok);
+        if (!e.ok) { std::printf("       %s\n", e.error.c_str()); continue; }
+        const a3xx_rb_blend_opcode opcode = op == 0 ? BLEND_DST_PLUS_SRC : BLEND_MAX_DST_SRC;
+        CHECK_EQ(e.reg(regRbMrt(REG_A6XX_RB_MRT_CONTROL, 1)), uint32_t(rbMrtControl(0xf) | A6XX_RB_MRT_CONTROL_BLEND | A6XX_RB_MRT_CONTROL_BLEND2));
+        CHECK_EQ(e.reg(regRbMrt(REG_A6XX_RB_MRT_BLEND_CONTROL, 1)),
+                 uint32_t(A6XX_RB_MRT_BLEND_CONTROL_RGB_SRC_FACTOR(FACTOR_ONE) | A6XX_RB_MRT_BLEND_CONTROL_RGB_BLEND_OPCODE(opcode) |
+                          A6XX_RB_MRT_BLEND_CONTROL_RGB_DEST_FACTOR(FACTOR_ONE) | A6XX_RB_MRT_BLEND_CONTROL_ALPHA_SRC_FACTOR(FACTOR_ONE) |
+                          A6XX_RB_MRT_BLEND_CONTROL_ALPHA_BLEND_OPCODE(opcode) | A6XX_RB_MRT_BLEND_CONTROL_ALPHA_DEST_FACTOR(FACTOR_ONE)));
+        CHECK_EQ(e.reg(regRbMrt(REG_A6XX_RB_MRT_CONTROL, 0)), 0u);
+        CHECK_EQ(e.reg(regRbMrt(REG_A6XX_RB_MRT_BLEND_CONTROL, 0)), 0u);
+        CHECK_EQ(e.reg(REG_A6XX_RB_RENDER_COMPONENTS), 0xf0u);
+        CHECK_EQ(e.reg(REG_A6XX_SP_FS_RENDER_COMPONENTS), 0xf0u);
+        CHECK_EQ(e.reg(REG_A6XX_SP_BLEND_CNTL) & 0xffu, 0x2u);   // ENABLE_BLEND: attachment 1 only
+    }
+}
+
 // A stencil attachment: the S8 plane of a Depth32Float_Stencil8 texture after its depth plane, in RB_STENCIL_INFO's
 // six registers (SEPARATE_STENCIL, the plane's pitch and layer, its base); a stencil Clear is a TILE6_3 fill of the
 // plane (FMT6_8_UINT through R2D_INT8); a draw's stencil state in RB_STENCIL_CONTROL and the three mask registers.

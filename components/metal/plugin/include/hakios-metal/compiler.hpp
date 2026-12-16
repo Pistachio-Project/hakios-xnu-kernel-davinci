@@ -129,6 +129,7 @@ inline CompileStats& compileStats() {
 struct FunctionConstant {
     uint32_t index;
     uint64_t bits;
+    uint64_t bitsHi = 0;   // bits 64..127 of a value wider than a word (a uint4: RenderBox's _shader_state)
 };
 using FunctionConstants = std::vector<FunctionConstant>;
 

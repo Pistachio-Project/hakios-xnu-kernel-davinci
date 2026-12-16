@@ -524,6 +524,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         key = 0xcbf29ce484222325ull;
         for (size_t i = 0; i < size; i++) key = (key ^ static_cast<const uint8_t*>(bitcode)[i]) * 0x100000001b3ull;
         for (const FunctionConstant& f : supplied) key = (key ^ (uint64_t(f.index) * 0x9e3779b97f4a7c15ull ^ f.bits)) * 0x100000001b3ull;
+        for (const FunctionConstant& f : supplied) if (f.bitsHi != 0) key = (key ^ (uint64_t(f.index) * 0x9e3779b97f4a7c15ull ^ f.bitsHi)) * 0x100000001b3ull;
         for (const LinkedFunction& l : tLinked) {
             for (uint8_t b : l.bitcode) key = (key ^ b) * 0x100000001b3ull;
             for (char ch : l.name) key = (key ^ uint8_t(ch)) * 0x100000001b3ull;
@@ -542,6 +543,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
             for (unsigned i = 0; i < numConstants; i++) {
                 if (constants[i].index == f.index) {
                     constants[i].bits = f.bits;
+                    constants[i].bits_hi = f.bitsHi;
                     constants[i].supplied = true;
                 }
             }
@@ -553,6 +555,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         for (const LinkedFunction& l : tLinked) linked.push_back(air_stitch_function{l.name.c_str(), l.bitcode.data(), l.bitcode.size()});
         options.linked = linked.empty() ? nullptr : linked.data();
         options.num_linked = unsigned(linked.size());
+        options.unlinked_calls_undef = getenv("HAKIOS_METAL_UNLINKED_UNDEF") != nullptr;   // (host tools: tools/chain-spec.py)
         options.imageblock_no_zero = !imageblockZeroOn();
         options.imageblock_serial_slice = !imageblockParallelOn();
         const char* error = nullptr;
@@ -1625,7 +1628,7 @@ constexpr uint32_t kCacheMagic = 0x53434d48;   // "HMCS"
 // the window server paid its hundreds of compiles again. BUMP kCompilerVersion whenever the code a stage compiles to can
 // change: the AIR front end or ir3 options in this file, the stage/kernel layouts the cache file holds (their sizes are in
 // the key already), the encoding of a resource, the key's own inputs. Without the Mesa hash define: a build is its own.
-#define HM_COMPILER_VERSION "v9"   // v9: air.fast_sincos (a stage that was refused now compiles); v8: one inline sampler index per distinct state word (a stage's sampler numbering changes); v7: the slice loop carries (x, y) instead of dividing each iteration, the parallel form needs an unconditional way into the guard (a per-thread return keeps it serial), the zero pass is kept where a helper is called; v6: the imageblock slice write spread over the group where the AIR guards it by thread (0,0), and the zero pass skipped at run time where every element is overwritten (v5: an explicit imageblock has a spare element for out-of-tile coordinates and is zeroed at entry (v4: a fragment stage with images shifts its IBO slots, the table is sized by num_ssbos + num_images)
+#define HM_COMPILER_VERSION "v10"   // v10: dfdx/dfdy/fwidth fine (dsxpp), colour outputs narrower than four padded (0,0,0,1); v9: air.fast_sincos (a stage that was refused now compiles); v8: one inline sampler index per distinct state word (a stage's sampler numbering changes); v7: the slice loop carries (x, y) instead of dividing each iteration, the parallel form needs an unconditional way into the guard (a per-thread return keeps it serial), the zero pass is kept where a helper is called; v6: the imageblock slice write spread over the group where the AIR guards it by thread (0,0), and the zero pass skipped at run time where every element is overwritten (v5: an explicit imageblock has a spare element for out-of-tile coordinates and is zeroed at entry (v4: a fragment stage with images shifts its IBO slots, the table is sized by num_ssbos + num_images)
 #ifdef HAKIOS_METAL_CACHE_BUILD
 const char* const kCacheBuild = HM_COMPILER_VERSION " " HAKIOS_METAL_CACHE_BUILD;
 #else

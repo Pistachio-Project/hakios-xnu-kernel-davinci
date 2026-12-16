@@ -1011,6 +1011,53 @@ TEST(compiler_link_refuses_what_the_first_draw_does_not_serve) {
     expectRefusal(why, "tri_flat_vs writes no position: nothing to rasterize");
 }
 
+// Metal's dfdx/dfdy/fwidth are per-pair (fine) derivatives on Apple's GPU: the lane in the quad's second row takes its own row's
+// difference. NIR's plain ddx is the coarse one on Adreno (ir3 maps it to dsx, which gives every lane of the quad the top row's
+// difference); RenderBox's filter_distance divides by |dfdx|+|dfdy| of a fetched value, so coarse made its edge softening wrong by
+// the quad's other row. The stage must use the fine form (dsxpp/dsypp macros).
+TEST(derivatives_are_fine_like_metals) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("tri_fw_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto s = compileStage(bc.data(), bc.size(), &why);
+    CHECK(s != nullptr);
+    if (s == nullptr) { std::printf("       tri_fw_fs: %s\n", why.c_str()); return; }
+    CHECK(s->listing.find("dsxpp") != std::string::npos);
+    CHECK(s->listing.find("dsypp") != std::string::npos);
+    CHECK(s->listing.find("dsx ") == std::string::npos);
+    CHECK(s->listing.find("dsy ") == std::string::npos);
+    if (s->listing.find("dsxpp") == std::string::npos) std::printf("%s\n", s->listing.c_str());
+}
+
+// A float2 written to [[color(1)]] (RenderBox's path_interior / path_distance coverage: an RG32Float target blended ADD/MAX).
+// RB_RENDER_COMPONENTS (link.cpp, as turnip's tu6_emit_fs_outputs) names all four components of a target the stage writes, so
+// the RB reads the two registers after the shader's own pair: the stage must have written them (0, 1: Metal's default for
+// the components a narrower output does not carry), or a blend factor that names the source alpha, or any later change to the
+// write mask, reads whatever those registers held.
+TEST(a_float2_colour_output_defines_the_components_it_does_not_carry) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("tri_rg1_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto s = compileStage(bc.data(), bc.size(), &why);
+    CHECK(s != nullptr);
+    if (s == nullptr) { std::printf("       tri_rg1_fs: %s\n", why.c_str()); return; }
+    CHECK_EQ(s->stage.numColorOutputs, 2u);
+    CHECK(s->stage.colorRegid[0] == a6xx::kRegidNone);
+    CHECK(s->stage.colorRegid[1] != a6xx::kRegidNone);
+    const uint32_t r = s->stage.colorRegid[1] >> 2;   // the vec4 register holding the target's four components (regid is r*4+comp)
+    char z[32], w[32];
+    std::snprintf(z, sizeof z, "r%u.z", r);
+    std::snprintf(w, sizeof w, "r%u.w", r);
+    const bool zdef = s->listing.find(std::string(z)) != std::string::npos, wdef = s->listing.find(std::string(w)) != std::string::npos;
+    CHECK(zdef);
+    CHECK(wdef);
+    if (!zdef || !wdef) std::printf("%s\n", s->listing.c_str());
+}
+
 // The pipeline's function constants reach the module: tri_fc_fs's colour is four literals once they are folded, and
 // each set of constants gives its own (the .ll's table). "Supplied as zero" and "not supplied" must differ -- the
 // guarded constant's is_function_constant_defined says which -- and a constant the module does not declare is ignored.
