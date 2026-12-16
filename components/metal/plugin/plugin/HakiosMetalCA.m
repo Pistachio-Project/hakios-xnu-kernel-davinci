@@ -6747,10 +6747,12 @@ hm_pp_note(const struct hm_pp_desc *d, const struct fn_recipe *vsr, const struct
 static BOOL
 hm_pp_enter(MTLRenderPipelineDescriptor *descriptor, id *taken, struct hm_pp_desc *d, struct fn_recipe *vsr, struct fn_recipe *fsr, NSData **key)
 {
-	id vs = [descriptor vertexFunction], fs = [descriptor fragmentFunction];
+	id vs, fs;
 
 	*taken = nil;
 	if (!hm_pp_on() || descriptor == nil || ![descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]]) return NO;
+	vs = [descriptor vertexFunction];
+	fs = [descriptor fragmentFunction];
 	hm_pp_load();
 	if (hm_pp_list == NULL) return NO;
 	if (!hm_pp_fill(descriptor, d)) {
@@ -6768,7 +6770,7 @@ hm_pp_enter(MTLRenderPipelineDescriptor *descriptor, id *taken, struct hm_pp_des
 		NSMutableArray *a = [hm_pp_ready objectForKey:*key];
 
 		if ([a count] != 0) {
-			*taken = [[[a lastObject] retain] autorelease];
+			*taken = [[a lastObject] retain];   /* (+1: what a new... method returns; the table's reference goes below) */
 			[a removeLastObject];
 			hm_pp_hits++;
 		}
@@ -6789,11 +6791,15 @@ hm_pp_prelink(id library)
 	struct hm_pp_rec *list;
 	uint32_t n;
 	unsigned made = 0, skipped = 0, failed = 0, mine = 0;
-	unsigned long long t0 = hm_stitch_now_us();
-	double began = hm_fn_since();
-	id device = [library respondsToSelector:@selector(device)] ? [library device] : nil;
+	unsigned long long t0;
+	double began;
+	id device;
 
-	if (!hm_pp_on() || device == nil || ![device isKindOfClass:[HakiosMetalDevice class]]) return;
+	if (!hm_pp_on()) return;
+	t0 = hm_stitch_now_us();
+	began = hm_fn_since();
+	device = [library respondsToSelector:@selector(device)] ? [library device] : nil;
+	if (device == nil || ![device isKindOfClass:[HakiosMetalDevice class]]) return;
 	hm_pp_load();
 	if (hm_pp_list == NULL) return;
 	pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
@@ -6890,6 +6896,7 @@ hm_pp_prelink(id library)
 					[hm_pp_ready setObject:a forKey:key];
 				}
 				[a addObject:state];
+				[state release];   /* (made +1: the table holds it now) */
 				[hm_pp_have setObject:@(have + 1) forKey:key];
 			}
 			os_unfair_lock_unlock(&hm_fn_lock);
