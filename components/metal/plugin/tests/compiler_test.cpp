@@ -1011,6 +1011,26 @@ TEST(compiler_link_refuses_what_the_first_draw_does_not_serve) {
     expectRefusal(why, "tri_flat_vs writes no position: nothing to rasterize");
 }
 
+// Metal's dfdx/dfdy/fwidth are per-pair (fine) derivatives on Apple's GPU: the lane in the quad's second row takes its own row's
+// difference. NIR's plain ddx is the coarse one on Adreno (ir3 maps it to dsx, which gives every lane of the quad the top row's
+// difference); RenderBox's filter_distance divides by |dfdx|+|dfdy| of a fetched value, so coarse made its edge softening wrong by
+// the quad's other row. The stage must use the fine form (dsxpp/dsypp macros).
+TEST(derivatives_are_fine_like_metals) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("tri_fw_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto s = compileStage(bc.data(), bc.size(), &why);
+    CHECK(s != nullptr);
+    if (s == nullptr) { std::printf("       tri_fw_fs: %s\n", why.c_str()); return; }
+    CHECK(s->listing.find("dsxpp") != std::string::npos);
+    CHECK(s->listing.find("dsypp") != std::string::npos);
+    CHECK(s->listing.find("dsx ") == std::string::npos);
+    CHECK(s->listing.find("dsy ") == std::string::npos);
+    if (s->listing.find("dsxpp") == std::string::npos) std::printf("%s\n", s->listing.c_str());
+}
+
 // The pipeline's function constants reach the module: tri_fc_fs's colour is four literals once they are folded, and
 // each set of constants gives its own (the .ll's table). "Supplied as zero" and "not supplied" must differ -- the
 // guarded constant's is_function_constant_defined says which -- and a constant the module does not declare is ignored.
