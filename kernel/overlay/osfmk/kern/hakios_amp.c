@@ -24,7 +24,8 @@
 #include <kern/thread_group.h>
 #include <kern/turnstile.h>
 #include <kern/block_hint.h>
-#include <kern/kcdata.h>
+#include <ipc/ipc_port.h>
+#include <ipc/ipc_space.h>
 #include <kern/sched_clutch.h>
 #include <ipc/ipc_importance.h>
 #include <mach/task_policy.h>
@@ -1658,7 +1659,7 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
  * stretches of 3 ms and more, "+OFFSET_FROM_FRAME_START LENGTH STATE"; "from +N" when sampling began N ms into the frame:
  * it runs while a frame or a touch is under 700 ms old). At most 600 such lines a boot ("mt: line limit"). Sampling reads
  * each thread under its thread lock (a few hundred ns) and, for the holder of a wait, walks the turnstile as a stackshot does
- * (kdp_turnstile_fill_tsinfo, without the debugger's quiet kernel: a race can name a wrong holder, nothing is written).
+ * (every read of it checked by ml_nofault_copy, at most 6 hops: a race can name a wrong holder or none, nothing is written).
  *
  * Add 4 to mtstate to leave the turnstile walk out (no ">holder"). Cost: a wakeup every 2 ms and four locks of a thread while it is on; not for fps A/B runs.
  * mtms=N: the shortest frame said, in ms (default 45; at least 5).
@@ -1678,9 +1679,12 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 enum { MT_NONE, MT_RUN_P, MT_RUN_E, MT_RUNQ, MT_WAIT };
 #define MT_F_CONT       0x100           /* pc is the thread's continuation, not a return address */
 
+#define MT_NPC          4
+enum { MT_TS_NONE, MT_TS_THREAD, MT_TS_TASK, MT_TS_PID, MT_TS_WQ };
+
 struct mt_samp {
-	uint64_t pc;            /* blocked: the continuation, or the innermost return address of its kernel stack */
-	uint32_t ctx;           /* the holder: a pid or a thread id by tsf */
+	uint64_t pc[MT_NPC];    /* blocked: the continuation, or the return addresses above the switch of its kernel stack */
+	uint64_t ctx;           /* the holder by tsf: a thread id, a task (a pointer, named under the tasks lock), a pid */
 	uint8_t cls, hint, tsf, cont;
 };
 
@@ -1696,7 +1700,7 @@ static struct { uint64_t t0, t1; } mt_pend[MT_PEND];
 static _Atomic uint32_t mt_pend_w, mt_pend_r;
 static _Atomic uint64_t mt_last_frame;
 static _Atomic uint32_t mt_pend_lost;
-static uint32_t mt_lines;
+static uint32_t mt_lines, mt_track_lines;
 
 static const char *const mt_hint_name[] = {
 	"?", "mtx", "rcv", "pset", "snd", "sndt", "sem", "rwr", "rww", "rwu", "ulock", "pmtx", "prwr", "prww", "pcv", "pwq",
@@ -1733,6 +1737,93 @@ hakios_mtstate_frame(uint64_t prev, uint64_t now)
 	os_atomic_store(&mt_pend_w, w + 1, release);
 }
 
+/*
+ * (review 12-16) Reads of memory this thread holds no lock or reference on go through ml_nofault_copy (a translation check,
+ * then a physical copy): an object freed and unmapped under us gives a failed read, not a fault. kdp_turnstile_fill_tsinfo is
+ * not usable here: turnstile_is_send_turnstile() panics outside the debugger (not_in_kdp), and its walk recurses unbounded.
+ */
+static bool
+mt_rd(const void *src, void *dst, size_t n)
+{
+	return ml_nofault_copy((vm_offset_t)src, (vm_offset_t)dst, n) == n;
+}
+
+/* a blocked thread's kernel stack (thread locked: the stack stays): the saved frame pointer's chain. The saved lr itself is
+ * always the same place in machine_switch_context, and the next two return into thread_invoke and thread_block_reason; the
+ * MT_NPC after those are said, innermost first, "@a/b/c/d" (nm the unstripped kernel) */
+static void
+mt_stack(thread_t th, struct mt_samp *s)
+{
+	vm_offset_t lo = th->kernel_stack, hi = lo + kernel_stack_size;
+	uint64_t fp = ((thread_kernel_state_t)th->machine.kstackptr)->machine.ss.fp;
+
+	for (unsigned int k = 0; k < MT_NPC + 2; k++) {
+		uint64_t fr[2];
+
+		if (fp < lo || fp + sizeof(fr) > hi || (fp & 7) != 0 || !mt_rd((const void *)fp, fr, sizeof(fr))) {
+			return;
+		}
+		if (k >= 2) {
+			s->pc[k - 2] = (uint64_t)(uintptr_t)ptrauth_strip((void *)(uintptr_t)fr[1], ptrauth_key_return_address);
+		}
+		if (fr[0] <= fp) {
+			return;
+		}
+		fp = fr[0];
+	}
+}
+
+/* who holds what a thread waits on, by its turnstile's inheritor chain (at most 6 hops, every read checked) */
+static void
+mt_ts_walk(struct turnstile *ts, struct mt_samp *s)
+{
+	for (unsigned int hop = 0; hop < 6 && ts != TURNSTILE_NULL; hop++) {
+		struct turnstile c;
+		struct ipc_port p;
+		ipc_port_t port;
+
+		if (!mt_rd(ts, &c, sizeof(c))) {
+			return;
+		}
+		if (c.ts_inheritor_flags & TURNSTILE_INHERITOR_TURNSTILE) {
+			ts = (struct turnstile *)c.ts_inheritor;
+			continue;
+		}
+		if (c.ts_inheritor_flags & TURNSTILE_INHERITOR_THREAD) {
+			uint64_t tid;
+
+			if (c.ts_inheritor != NULL && mt_rd(&((thread_t)c.ts_inheritor)->thread_id, &tid, sizeof(tid))) {
+				s->tsf = MT_TS_THREAD;
+				s->ctx = tid;
+			}
+			return;
+		}
+		if (c.ts_inheritor_flags & TURNSTILE_INHERITOR_WORKQ) {
+			s->tsf = MT_TS_WQ;
+			return;
+		}
+		/* a mach_msg turnstile with no inheritor: the port's receiver (send turnstile), or the client of a special reply port */
+		port = (ipc_port_t)c.ts_proprietor;
+		if ((os_atomic_load(&c.ts_type_gencount, relaxed) & 0xff) != TURNSTILE_SYNC_IPC || port == IP_NULL ||
+		    !mt_rd(port, &p, sizeof(p)) || !ip_active(&p)) {
+			return;
+		}
+		if (p.ip_send_turnstile == ts && ip_in_a_space(&p) && p.ip_receiver_name != 0) {
+			struct ipc_space *sp = ptrauth_strip(*(struct ipc_space **)(void *)&p.ip_receiver, ptrauth_key_process_independent_data);
+			task_t t = TASK_NULL;
+
+			if (sp != NULL && mt_rd(&sp->is_task, &t, sizeof(t)) && (t = ptrauth_strip(t, ptrauth_key_process_independent_data)) != TASK_NULL) {
+				s->tsf = MT_TS_TASK;
+				s->ctx = (uint64_t)(uintptr_t)t;
+			}
+		} else if (p.ip_waitq.waitq_ts == ts && ip_is_special_reply_port(&p) && p.ip_pid > 0) {
+			s->tsf = MT_TS_PID;
+			s->ctx = (uint64_t)p.ip_pid;
+		}
+		return;
+	}
+}
+
 static void
 mt_classify(thread_t th, struct mt_samp *s)
 {
@@ -1756,19 +1847,13 @@ mt_classify(thread_t th, struct mt_samp *s)
 		s->cls = MT_WAIT;
 		s->hint = (uint8_t)th->block_hint;
 		if (th->continuation != NULL) {
-			s->pc = (uintptr_t)th->continuation;
+			s->pc[0] = (uintptr_t)th->continuation;
 			s->cont = 1;
 		} else if (th->kernel_stack != 0 && th->machine.kstackptr != NULL) {
-			s->pc = ((thread_kernel_state_t)th->machine.kstackptr)->machine.ss.lr;
+			mt_stack(th, s);
 		}
 		if (mt_ts_on && (ts = thread_get_waiting_turnstile(th)) != TURNSTILE_NULL) {
-			thread_turnstileinfo_v2_t ti;
-			struct ipc_service_port_label *ispl = NULL;
-
-			bzero(&ti, sizeof(ti));
-			kdp_turnstile_fill_tsinfo(ts, &ti, &ispl);
-			s->tsf = (uint8_t)ti.turnstile_flags;
-			s->ctx = (uint32_t)ti.turnstile_context;
+			mt_ts_walk(ts, s);
 		}
 	}
 	thread_unlock(th);
@@ -1806,7 +1891,7 @@ mt_track(unsigned int slot, thread_t th, task_t task)
 		thread_deallocate(mt_thr[slot]);
 	}
 	mt_thr[slot] = th;
-	if (th != THREAD_NULL) {
+	if (th != THREAD_NULL && mt_track_lines < 64) {
 		char line[160];
 
 		bzero(nm, sizeof(nm));
@@ -1816,6 +1901,9 @@ mt_track(unsigned int slot, thread_t th, task_t task)
 		snprintf(line, sizeof(line), "mt: %s is now tid %llu '%s' of %s (pid %d)\n", mt_label[slot],
 		    (unsigned long long)th->thread_id, nm, task != TASK_NULL ? task_best_name(task) : "?", task != TASK_NULL ? task_pid(task) : -1);
 		amp_say(line);
+		if (++mt_track_lines == 64) {
+			amp_say("mt: 64 thread changes said, no more\n");
+		}
 	}
 }
 
@@ -1899,32 +1987,37 @@ mt_look(void)
 	}
 }
 
-/* the name of the process of thread TID (tid_not_pid) or of process PID, for the line of a frame */
+/* the name (and pid) of the process of a holder by kind (MT_TS_THREAD: a thread id; MT_TS_TASK: a task pointer, only compared
+ * with the live tasks, never followed; MT_TS_PID: a pid), for the line of a frame */
 static void
-mt_who(bool tid_not_pid, uint32_t id, char *out, size_t len)
+mt_who(unsigned int kind, uint64_t id, char *out, size_t len, int *pid)
 {
 	task_t t;
 	bool found = false;
 
 	strlcpy(out, "?", len);
+	*pid = -1;
 	lck_mtx_lock(&tasks_threads_lock);
 	queue_iterate(&tasks, t, task_t, tasks) {
-		if (tid_not_pid) {
+		if (kind == MT_TS_THREAD) {
 			thread_t th;
 
 			task_lock(t);
 			queue_iterate(&t->threads, th, thread_t, task_threads) {
-				if ((uint32_t)th->thread_id == id) {
+				if (th->thread_id == id) {
 					found = true;
 					break;
 				}
 			}
 			task_unlock(t);
+		} else if (kind == MT_TS_TASK) {
+			found = (uint64_t)(uintptr_t)t == id;
 		} else {
 			found = task_pid(t) == (int)id;
 		}
 		if (found) {
 			strlcpy(out, task_best_name(t) ? task_best_name(t) : "?", len);
+			*pid = task_pid(t);
 			break;
 		}
 	}
@@ -1939,17 +2032,27 @@ mt_seg_text(char *buf, size_t len, const struct mt_samp *s, uint64_t off_ms, uin
 
 	if (s->cls == MT_WAIT) {
 		at += snprintf(buf + at, len - at, " %s", s->hint < sizeof(mt_hint_name) / sizeof(mt_hint_name[0]) ? mt_hint_name[s->hint] : "?");
-		if (s->tsf & (STACKSHOT_TURNSTILE_STATUS_THREAD | STACKSHOT_TURNSTILE_STATUS_BLOCKED_ON_TASK)) {
+		if (s->tsf == MT_TS_THREAD || s->tsf == MT_TS_TASK || s->tsf == MT_TS_PID) {
 			char who[20];
-			bool is_t = (s->tsf & STACKSHOT_TURNSTILE_STATUS_THREAD) != 0;
+			int pid;
 
-			mt_who(is_t, s->ctx, who, sizeof(who));
-			at += snprintf(buf + at, len - at, is_t ? ">%s/t%u" : ">%s(p%u)", who, s->ctx);
-		} else if (s->tsf & STACKSHOT_TURNSTILE_STATUS_WORKQUEUE) {
+			mt_who(s->tsf, s->ctx, who, sizeof(who), &pid);
+			if (s->tsf == MT_TS_THREAD) {
+				at += snprintf(buf + at, len - at, ">%s/t%llu", who, (unsigned long long)s->ctx);
+			} else {
+				at += snprintf(buf + at, len - at, ">%s(p%d)", who, pid);
+			}
+		} else if (s->tsf == MT_TS_WQ) {
 			at += snprintf(buf + at, len - at, ">wq");
 		}
-		if (s->hint == 0 && s->pc != 0) {
-			at += snprintf(buf + at, len - at, "@%llx%s", (unsigned long long)(s->pc - vm_kernel_slide), s->cont ? "c" : "");
+		if (s->hint == 0 && s->pc[0] != 0) {
+			at += snprintf(buf + at, len - at, "@");
+			for (unsigned int k = 0; k < MT_NPC && s->pc[k] != 0; k++) {
+				at += snprintf(buf + at, len - at, "%s%llx", k ? "/" : "", (unsigned long long)(s->pc[k] - vm_kernel_slide));
+			}
+			if (s->cont) {
+				at += snprintf(buf + at, len - at, "c");
+			}
 		}
 	}
 	return at;
@@ -1959,7 +2062,7 @@ static bool
 mt_same(const struct mt_samp *a, const struct mt_samp *b)
 {
 	return a->cls == b->cls && (a->cls != MT_WAIT || (a->hint == b->hint && a->tsf == b->tsf && a->ctx == b->ctx &&
-	       (a->hint != 0 || a->pc == b->pc)));
+	       (a->hint != 0 || memcmp(a->pc, b->pc, sizeof(a->pc)) == 0)));
 }
 
 /* one frame, [t0, t1]: a line a thread. The samples in the ring are in time order; sample k stands for [at k, at k+1). */
