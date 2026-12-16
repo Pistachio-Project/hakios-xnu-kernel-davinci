@@ -44,6 +44,8 @@ extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 extern "C" uint64_t hakios_touch_first_take(void);      /* board/input.c: the first finger sample since the last call (0: none) */
 extern "C" uint32_t hakios_touch_fingers(uint64_t * last);      /* board/input.c: the fingers down (a bit each), and when one last sent a sample */
 extern "C" void hakios_cpufreq_hint(void);      /* board/cpufreq.c: a frame shown (gov_thermal=1; else nothing) */
+extern "C" uint32_t hakios_mtstate_on;                 /* osfmk/kern/hakios_amp.c: boot-arg mtstate= */
+extern "C" void hakios_mtstate_frame(uint64_t prev, uint64_t now);      /* (the main threads' state in each slow frame) */
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
 #define IOLog(...) hakios_tl(__VA_ARGS__)
 
@@ -2938,6 +2940,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fFrameTimes[nanos < FRAME_TIMES ? nanos : FRAME_TIMES]++;
 			fFrameLongest = nanos > fFrameLongest ? (uint32_t) nanos : fFrameLongest;
 		}
+	}
+	if (hakios_mtstate_on) {
+		hakios_mtstate_frame(fLastFrame, began);        /* (atomics only: the sampler thread says the line) */
 	}
 	fLastFrame = began;
 	report = fSwapsShown < 8;

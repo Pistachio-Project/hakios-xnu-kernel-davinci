@@ -22,6 +22,10 @@
 #include <kern/locks.h>
 #include <kern/policy_internal.h>
 #include <kern/thread_group.h>
+#include <kern/turnstile.h>
+#include <kern/block_hint.h>
+#include <ipc/ipc_port.h>
+#include <ipc/ipc_space.h>
 #include <kern/sched_clutch.h>
 #include <ipc/ipc_importance.h>
 #include <mach/task_policy.h>
@@ -44,6 +48,7 @@ extern uint32_t hk_ui_critical;         /* boot-arg ui_critical (sched_clutch.c)
 extern _Atomic uint64_t hakios_amp_ui_displace, hakios_amp_ui_spill_n;
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 extern void loader_log_line(const char *line);
+extern uint32_t hakios_touch_fingers(uint64_t *last);   /* board/input.c */
 extern bool gic_v3_spi_info(unsigned int n, uint32_t *intid, uint64_t *count, uint32_t *aff0);
 #define GIC_SPI_REPORT  16
 void hakios_amp_start(void);
@@ -1627,12 +1632,609 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 	}
 }
 
+/*
+ * Boot-arg mtstate=N (0, the default: off; 1: on; 2: on only when the boot line has ui_bench; +4: no turnstile walk): what the
+ * main threads of the UI are doing, sampled every 2 ms, said for each slow frame. The 1% low of
+ * ui_bench is set by frames of 45 ms and more (lows-1216/PLAN.md: A0); the plug-in's waitstack sb and rt dumps need a userland image
+ * (WAITSTACK_SB=1) and say where a thread stands in its code, not why it is not running. This says which of three states
+ * the thread was in, from the scheduler's own fields, with no cooperation from the process:
+ *
+ *   P / E   on an A76 / an A55 core
+ *   Q       runnable, waiting for a core (its time on the run queue)
+ *   W       blocked: what it waits on (the block hint: rcv, pset, snd, mtx, sem, ulock, pmtx, pcv, pgbusy ... "?" for none),
+ *           and, where the thread sits on a turnstile (a mach_msg reply, a lock), the process or thread that holds what it
+ *           waits for (">configd(p57)", ">kernel_task/t1234"); "@ADDR" the continuation or the return address (minus the
+ *           slide) of its kernel stack, for a wait the hint does not name (a page-in, a file read): nm the unstripped kernel
+ *
+ * Four threads: SpringBoard's main thread (SB), the frontmost app's (APP: the foreground-role task that is not a UI process
+ * by name; boot-arg mtapp names one instead), backboardd's render thread (RT: the busiest of its threads named
+ * com.apple.coreanim*) and backboardd's main thread (BB). Looked for again every 250 ms; each is held by a reference.
+ *
+ * A frame is the time between two swaps of the display driver (MiniIOMobileFramebuffer.cpp calls hakios_mtstate_frame for
+ * each); one of mtms (default 45) to 1000 ms is said, one line a thread, after the frame ended (not in the swap path):
+ *
+ *   mt: frame 83 ms end 124.931 s SB P21 E0 Q12 W50 n38 | +0 21P +21 12Q +33 50W rcv>configd(p57)
+ *
+ * (LEN ms, END as in the "freeze:" lines and the HITCH tags, per thread: ms in each state and the samples n; then the
+ * stretches of 3 ms and more, "+OFFSET_FROM_FRAME_START LENGTH STATE"; "from +N" when sampling began N ms into the frame:
+ * it runs while a frame or a touch is under 700 ms old). At most 600 such lines a boot ("mt: line limit"). Sampling reads
+ * each thread under its thread lock (a few hundred ns) and, for the holder of a wait, walks the turnstile as a stackshot does
+ * (every read of it checked by ml_nofault_copy, at most 6 hops: a race can name a wrong holder or none, nothing is written).
+ *
+ * Add 4 to mtstate to leave the turnstile walk out (no ">holder"). Cost: a wakeup every 2 ms and four locks of a thread while it is on; not for fps A/B runs.
+ * mtms=N: the shortest frame said, in ms (default 45; at least 5).
+ * mtapp=NAME: the process whose main thread is APP, by name, instead of the foreground-role one (default: by role).
+ * Boot args are documented from these lines: after changing them run "python3 -I tools/bootargs.py --write", then "--check".
+ */
+#define MT_NSLOT        4
+#define MT_RING         1024            /* samples kept: 2 s at 2 ms */
+#define MT_PEND         16              /* frames waiting to be said */
+#define MT_FRAME_MAX_MS 1000
+#define MT_ACTIVE_MS    700             /* sampled while a frame or a touch is younger than this */
+#define MT_LINES        600
+#define MT_SEGS         24
+#define MT_SEG_MIN_MS   3
+#define MT_SEG_SAY      8
+
+enum { MT_NONE, MT_RUN_P, MT_RUN_E, MT_RUNQ, MT_WAIT };
+#define MT_F_CONT       0x100           /* pc is the thread's continuation, not a return address */
+
+#define MT_NPC          4
+enum { MT_TS_NONE, MT_TS_THREAD, MT_TS_TASK, MT_TS_PID, MT_TS_WQ };
+
+struct mt_samp {
+	uint64_t pc[MT_NPC];    /* blocked: the continuation, or the return addresses above the switch of its kernel stack */
+	uint64_t ctx;           /* the holder by tsf: a thread id, a task (a pointer, named under the tasks lock), a pid */
+	uint8_t cls, hint, tsf, cont;
+};
+
+uint32_t hakios_mtstate_on;     /* read by the display driver's swap, every frame */
+static uint32_t mt_ts_on = 1, mt_ms = 45, mt_ub;
+static char mt_app[20];
+static struct mt_samp mt_ring[MT_NSLOT][MT_RING];
+static uint64_t mt_at[MT_RING];
+static uint64_t mt_head;                /* samples written (only the sampler thread) */
+static thread_t mt_thr[MT_NSLOT];       /* held by a reference */
+static const char *const mt_label[MT_NSLOT] = { "SB", "APP", "RT", "BB" };
+static struct { uint64_t t0, t1; } mt_pend[MT_PEND];
+static _Atomic uint32_t mt_pend_w, mt_pend_r;
+static _Atomic uint64_t mt_last_frame;
+static _Atomic uint32_t mt_pend_lost;
+static uint32_t mt_lines, mt_track_lines;
+
+static const char *const mt_hint_name[] = {
+	"?", "mtx", "rcv", "pset", "snd", "sndt", "sem", "rwr", "rww", "rwu", "ulock", "pmtx", "prwr", "prww", "pcv", "pwq",
+	"wlsync", "wait4", "swi", "evl", "comp", "pwqb", "pgbusy", "plreq", "pgrdy", "pgact", "map", "mem", "pgprog", "pgthr",
+	"excl", "exk", "vmex", "vmsh", "vmku",
+};
+
+/* the display driver's swap (MiniIOMobileFramebuffer.cpp), once a frame, under the driver's lock: only atomics here */
+void hakios_mtstate_frame(uint64_t prev, uint64_t now);
+void
+hakios_mtstate_frame(uint64_t prev, uint64_t now)
+{
+	uint64_t ms;
+	uint32_t w;
+
+	if (!hakios_mtstate_on) {
+		return;
+	}
+	os_atomic_store(&mt_last_frame, now, relaxed);
+	if (prev == 0 || now <= prev) {
+		return;
+	}
+	ms = to_ms(now - prev);
+	if (ms < mt_ms || ms > MT_FRAME_MAX_MS) {
+		return;
+	}
+	w = os_atomic_load(&mt_pend_w, relaxed);
+	if (w - os_atomic_load(&mt_pend_r, acquire) >= MT_PEND) {
+		os_atomic_add(&mt_pend_lost, 1, relaxed);
+		return;
+	}
+	mt_pend[w % MT_PEND].t0 = prev;
+	mt_pend[w % MT_PEND].t1 = now;
+	os_atomic_store(&mt_pend_w, w + 1, release);
+}
+
+/*
+ * (review 12-16) Reads of memory this thread holds no lock or reference on go through ml_nofault_copy (a translation check,
+ * then a physical copy): an object freed and unmapped under us gives a failed read, not a fault. kdp_turnstile_fill_tsinfo is
+ * not usable here: turnstile_is_send_turnstile() panics outside the debugger (not_in_kdp), and its walk recurses unbounded.
+ */
+static bool
+mt_rd(const void *src, void *dst, size_t n)
+{
+	return ml_nofault_copy((vm_offset_t)src, (vm_offset_t)dst, n) == n;
+}
+
+/* a blocked thread's kernel stack (thread locked: the stack stays): the saved frame pointer's chain. The saved lr itself is
+ * always the same place in machine_switch_context, and the next two return into thread_invoke and thread_block_reason; the
+ * MT_NPC after those are said, innermost first, "@a/b/c/d" (nm the unstripped kernel) */
+static void
+mt_stack(thread_t th, struct mt_samp *s)
+{
+	vm_offset_t lo = th->kernel_stack, hi = lo + kernel_stack_size;
+	uint64_t fp = ((thread_kernel_state_t)th->machine.kstackptr)->machine.ss.fp;
+
+	for (unsigned int k = 0; k < MT_NPC + 2; k++) {
+		uint64_t fr[2];
+
+		if (fp < lo || fp + sizeof(fr) > hi || (fp & 7) != 0 || !mt_rd((const void *)fp, fr, sizeof(fr))) {
+			return;
+		}
+		if (k >= 2) {
+			s->pc[k - 2] = (uint64_t)(uintptr_t)ptrauth_strip((void *)(uintptr_t)fr[1], ptrauth_key_return_address);
+		}
+		if (fr[0] <= fp) {
+			return;
+		}
+		fp = fr[0];
+	}
+}
+
+/* who holds what a thread waits on, by its turnstile's inheritor chain (at most 6 hops, every read checked) */
+static void
+mt_ts_walk(struct turnstile *ts, struct mt_samp *s)
+{
+	for (unsigned int hop = 0; hop < 6 && ts != TURNSTILE_NULL; hop++) {
+		struct turnstile c;
+		struct ipc_port p;
+		ipc_port_t port;
+
+		if (!mt_rd(ts, &c, sizeof(c))) {
+			return;
+		}
+		if (c.ts_inheritor_flags & TURNSTILE_INHERITOR_TURNSTILE) {
+			ts = (struct turnstile *)c.ts_inheritor;
+			continue;
+		}
+		if (c.ts_inheritor_flags & TURNSTILE_INHERITOR_THREAD) {
+			uint64_t tid;
+
+			if (c.ts_inheritor != NULL && mt_rd(&((thread_t)c.ts_inheritor)->thread_id, &tid, sizeof(tid))) {
+				s->tsf = MT_TS_THREAD;
+				s->ctx = tid;
+			}
+			return;
+		}
+		if (c.ts_inheritor_flags & TURNSTILE_INHERITOR_WORKQ) {
+			s->tsf = MT_TS_WQ;
+			return;
+		}
+		/* a mach_msg turnstile with no inheritor: the port's receiver (send turnstile), or the client of a special reply port */
+		port = (ipc_port_t)c.ts_proprietor;
+		if ((os_atomic_load(&c.ts_type_gencount, relaxed) & 0xff) != TURNSTILE_SYNC_IPC || port == IP_NULL ||
+		    !mt_rd(port, &p, sizeof(p)) || !ip_active(&p)) {
+			return;
+		}
+		if (p.ip_send_turnstile == ts && ip_in_a_space(&p) && p.ip_receiver_name != 0) {
+			struct ipc_space *sp = ptrauth_strip(*(struct ipc_space **)(void *)&p.ip_receiver, ptrauth_key_process_independent_data);
+			task_t t = TASK_NULL;
+
+			if (sp != NULL && mt_rd(&sp->is_task, &t, sizeof(t)) && (t = ptrauth_strip(t, ptrauth_key_process_independent_data)) != TASK_NULL) {
+				s->tsf = MT_TS_TASK;
+				s->ctx = (uint64_t)(uintptr_t)t;
+			}
+		} else if (p.ip_waitq.waitq_ts == ts && ip_is_special_reply_port(&p) && p.ip_pid > 0) {
+			s->tsf = MT_TS_PID;
+			s->ctx = (uint64_t)p.ip_pid;
+		}
+		return;
+	}
+}
+
+static void
+mt_classify(thread_t th, struct mt_samp *s)
+{
+	spl_t sp = splsched();
+
+	bzero(s, sizeof(*s));
+	thread_lock(th);
+	if (th->state & TH_RUN) {
+		s->cls = MT_RUNQ;
+		for (int cpu = 0; cpu <= ml_get_max_cpu_number() && cpu < MAX_CPUS; cpu++) {
+			processor_t pr = processor_array[cpu];
+
+			if (pr != PROCESSOR_NULL && pr->processor_set != PROCESSOR_SET_NULL && pr->active_thread == th) {
+				s->cls = pr->processor_set->pset_type == PSET_AMP_E ? MT_RUN_E : MT_RUN_P;
+				break;
+			}
+		}
+	} else if (th->state & TH_WAIT) {
+		struct turnstile *ts;
+
+		s->cls = MT_WAIT;
+		s->hint = (uint8_t)th->block_hint;
+		if (th->continuation != NULL) {
+			s->pc[0] = (uintptr_t)th->continuation;
+			s->cont = 1;
+		} else if (th->kernel_stack != 0 && th->machine.kstackptr != NULL) {
+			mt_stack(th, s);
+		}
+		if (mt_ts_on && (ts = thread_get_waiting_turnstile(th)) != TURNSTILE_NULL) {
+			mt_ts_walk(ts, s);
+		}
+	}
+	thread_unlock(th);
+	splx(sp);
+}
+
+static void
+mt_sample(uint64_t now)
+{
+	unsigned int i = mt_head % MT_RING;
+
+	for (unsigned int k = 0; k < MT_NSLOT; k++) {
+		if (mt_thr[k] != THREAD_NULL) {
+			mt_classify(mt_thr[k], &mt_ring[k][i]);
+		} else {
+			bzero(&mt_ring[k][i], sizeof(mt_ring[k][i]));
+		}
+	}
+	mt_at[i] = now;
+	os_atomic_store(&mt_head, mt_head + 1, release);
+}
+
+static void
+mt_track(unsigned int slot, thread_t th, task_t task)
+{
+	char nm[MAXTHREADNAMESIZE];
+
+	if (th == mt_thr[slot]) {
+		if (th != THREAD_NULL) {
+			thread_deallocate(th);          /* (the look took another reference) */
+		}
+		return;
+	}
+	if (mt_thr[slot] != THREAD_NULL) {
+		thread_deallocate(mt_thr[slot]);
+	}
+	mt_thr[slot] = th;
+	if (th != THREAD_NULL && mt_track_lines < 64) {
+		char line[160];
+
+		bzero(nm, sizeof(nm));
+		if (get_bsdthread_info(th) != NULL) {
+			bsd_getthreadname(get_bsdthread_info(th), nm);
+		}
+		snprintf(line, sizeof(line), "mt: %s is now tid %llu '%s' of %s (pid %d)\n", mt_label[slot],
+		    (unsigned long long)th->thread_id, nm, task != TASK_NULL ? task_best_name(task) : "?", task != TASK_NULL ? task_pid(task) : -1);
+		amp_say(line);
+		if (++mt_track_lines == 64) {
+			amp_say("mt: 64 thread changes said, no more\n");
+		}
+	}
+}
+
+/* the first thread of a task, or backboardd's render thread (busiest of the com.apple.coreanim* ones), held by a reference */
+static thread_t
+mt_pick(task_t task, bool render)
+{
+	thread_t th, best = THREAD_NULL;
+	uint64_t best_t = 0;
+
+	task_lock(task);
+	queue_iterate(&task->threads, th, thread_t, task_threads) {
+		if (!render) {
+			best = th;
+			break;
+		}
+		char nm[MAXTHREADNAMESIZE];
+		uint64_t t = th->hk_cluster_time[0] + th->hk_cluster_time[1];
+
+		bzero(nm, sizeof(nm));
+		if (get_bsdthread_info(th) == NULL) {
+			continue;
+		}
+		bsd_getthreadname(get_bsdthread_info(th), nm);
+		if (strncmp(nm, "com.apple.coreanim", 18) == 0 && (best == THREAD_NULL || t > best_t)) {
+			best = th;
+			best_t = t;
+		}
+	}
+	if (best != THREAD_NULL) {
+		thread_reference(best);
+	}
+	task_unlock(task);
+	return best;
+}
+
+static void
+mt_look(void)
+{
+	task_t sb = TASK_NULL, bb = TASK_NULL, app = TASK_NULL, t;
+
+	lck_mtx_lock(&tasks_threads_lock);
+	queue_iterate(&tasks, t, task_t, tasks) {
+		const char *n = task_best_name(t);
+
+		if (n == NULL || t == kernel_task) {
+			continue;
+		}
+		if (strncmp(n, "SpringBoard", 16) == 0) {
+			sb = t;
+		} else if (strncmp(n, "backboardd", 16) == 0) {
+			bb = t;
+		} else if (mt_app[0] != 0 ? strncmp(n, mt_app, 16) == 0 :
+		    (!ui_name_match(n) && proc_get_effective_task_policy(t, TASK_POLICY_ROLE) == TASK_FOREGROUND_APPLICATION)) {
+			app = t;
+		}
+	}
+	/* (held by a reference each, for the walks below) */
+	if (sb != TASK_NULL) {
+		task_reference(sb);
+	}
+	if (bb != TASK_NULL) {
+		task_reference(bb);
+	}
+	if (app != TASK_NULL) {
+		task_reference(app);
+	}
+	lck_mtx_unlock(&tasks_threads_lock);
+	mt_track(0, sb != TASK_NULL ? mt_pick(sb, false) : THREAD_NULL, sb);
+	mt_track(1, app != TASK_NULL ? mt_pick(app, false) : THREAD_NULL, app);
+	mt_track(2, bb != TASK_NULL ? mt_pick(bb, true) : THREAD_NULL, bb);
+	mt_track(3, bb != TASK_NULL ? mt_pick(bb, false) : THREAD_NULL, bb);
+	if (sb != TASK_NULL) {
+		task_deallocate(sb);
+	}
+	if (bb != TASK_NULL) {
+		task_deallocate(bb);
+	}
+	if (app != TASK_NULL) {
+		task_deallocate(app);
+	}
+}
+
+/* the name (and pid) of the process of a holder by kind (MT_TS_THREAD: a thread id; MT_TS_TASK: a task pointer, only compared
+ * with the live tasks, never followed; MT_TS_PID: a pid), for the line of a frame */
+static void
+mt_who(unsigned int kind, uint64_t id, char *out, size_t len, int *pid)
+{
+	task_t t;
+	bool found = false;
+
+	strlcpy(out, "?", len);
+	*pid = -1;
+	lck_mtx_lock(&tasks_threads_lock);
+	queue_iterate(&tasks, t, task_t, tasks) {
+		if (kind == MT_TS_THREAD) {
+			thread_t th;
+
+			task_lock(t);
+			queue_iterate(&t->threads, th, thread_t, task_threads) {
+				if (th->thread_id == id) {
+					found = true;
+					break;
+				}
+			}
+			task_unlock(t);
+		} else if (kind == MT_TS_TASK) {
+			found = (uint64_t)(uintptr_t)t == id;
+		} else {
+			found = task_pid(t) == (int)id;
+		}
+		if (found) {
+			strlcpy(out, task_best_name(t) ? task_best_name(t) : "?", len);
+			*pid = task_pid(t);
+			break;
+		}
+	}
+	lck_mtx_unlock(&tasks_threads_lock);
+}
+
+static int
+mt_seg_text(char *buf, size_t len, const struct mt_samp *s, uint64_t off_ms, uint64_t ms)
+{
+	static const char cls_c[] = "?PEQW";
+	int at = snprintf(buf, len, " +%llu %llu%c", (unsigned long long)off_ms, (unsigned long long)ms, cls_c[s->cls]);
+
+	if (s->cls == MT_WAIT) {
+		at += snprintf(buf + at, len - at, " %s", s->hint < sizeof(mt_hint_name) / sizeof(mt_hint_name[0]) ? mt_hint_name[s->hint] : "?");
+		if (s->tsf == MT_TS_THREAD || s->tsf == MT_TS_TASK || s->tsf == MT_TS_PID) {
+			char who[20];
+			int pid;
+
+			mt_who(s->tsf, s->ctx, who, sizeof(who), &pid);
+			if (s->tsf == MT_TS_THREAD) {
+				at += snprintf(buf + at, len - at, ">%s/t%llu", who, (unsigned long long)s->ctx);
+			} else {
+				at += snprintf(buf + at, len - at, ">%s(p%d)", who, pid);
+			}
+		} else if (s->tsf == MT_TS_WQ) {
+			at += snprintf(buf + at, len - at, ">wq");
+		}
+		if (s->hint == 0 && s->pc[0] != 0) {
+			at += snprintf(buf + at, len - at, "@");
+			for (unsigned int k = 0; k < MT_NPC && s->pc[k] != 0; k++) {
+				at += snprintf(buf + at, len - at, "%s%llx", k ? "/" : "", (unsigned long long)(s->pc[k] - vm_kernel_slide));
+			}
+			if (s->cont) {
+				at += snprintf(buf + at, len - at, "c");
+			}
+		}
+	}
+	return at;
+}
+
+static bool
+mt_same(const struct mt_samp *a, const struct mt_samp *b)
+{
+	return a->cls == b->cls && (a->cls != MT_WAIT || (a->hint == b->hint && a->tsf == b->tsf && a->ctx == b->ctx &&
+	       (a->hint != 0 || memcmp(a->pc, b->pc, sizeof(a->pc)) == 0)));
+}
+
+/* one frame, [t0, t1]: a line a thread. The samples in the ring are in time order; sample k stands for [at k, at k+1). */
+static void
+mt_say_frame(uint64_t t0, uint64_t t1)
+{
+	uint64_t first = mt_head > MT_RING ? mt_head - MT_RING : 0, end_ns, len_ms = to_ms(t1 - t0);
+	char line[480];
+	uint64_t stand;
+
+	nanoseconds_to_absolutetime(25 * NSEC_PER_MSEC, &stand);
+	absolutetime_to_nanoseconds(t1, &end_ns);
+	for (unsigned int slot = 0; slot < MT_NSLOT; slot++) {
+		struct { uint64_t a, b; struct mt_samp s; } seg[MT_SEGS];
+		unsigned int nseg = 0, said = 0, big = 0;
+		uint64_t tot[5] = { 0 }, from = 0, n = 0;
+		int at;
+
+		for (uint64_t k = first; k < mt_head; k++) {
+			uint64_t a = mt_at[k % MT_RING], b = k + 1 < mt_head ? mt_at[(k + 1) % MT_RING] : t1;
+			const struct mt_samp *s = &mt_ring[slot][k % MT_RING];
+			bool next_in = k + 1 < mt_head && b > t0;
+
+			if (b - a > stand) {
+				b = a + stand;          /* (a sample before a pause does not stand for the pause) */
+			}
+
+			if (a < t0) {
+				a = t0;
+			}
+			if (b > t1) {
+				b = t1;
+			}
+			if (b <= a || (k + 1 < mt_head && !next_in)) {
+				continue;
+			}
+			if (n == 0) {
+				from = a - t0;
+			}
+			n++;
+			tot[s->cls] += b - a;
+			if (nseg > 0 && mt_same(&seg[nseg - 1].s, s)) {
+				seg[nseg - 1].b = b;
+			} else if (nseg < MT_SEGS) {
+				seg[nseg].a = a;
+				seg[nseg].b = b;
+				seg[nseg].s = *s;
+				nseg++;
+			}
+		}
+		if (n == 0 || mt_thr[slot] == THREAD_NULL) {
+			continue;
+		}
+		if (mt_lines >= MT_LINES) {
+			return;
+		}
+		at = snprintf(line, sizeof(line), "mt: frame %llu ms end %llu.%03llu s %s P%llu E%llu Q%llu W%llu n%llu", (unsigned long long)len_ms,
+		    (unsigned long long)(end_ns / NSEC_PER_SEC), (unsigned long long)(end_ns / NSEC_PER_MSEC % 1000), mt_label[slot],
+		    (unsigned long long)to_ms(tot[MT_RUN_P]), (unsigned long long)to_ms(tot[MT_RUN_E]), (unsigned long long)to_ms(tot[MT_RUNQ]),
+		    (unsigned long long)to_ms(tot[MT_WAIT]), (unsigned long long)n);
+		if (to_ms(from) > 8) {
+			at += snprintf(line + at, sizeof(line) - at, " from +%llu", (unsigned long long)to_ms(from));
+		}
+		at += snprintf(line + at, sizeof(line) - at, " |");
+		for (unsigned int j = 0; j < nseg; j++) {
+			uint64_t ms = to_ms(seg[j].b - seg[j].a);
+
+			if (ms < MT_SEG_MIN_MS) {
+				continue;
+			}
+			if (said >= MT_SEG_SAY || at > (int)sizeof(line) - 90) {
+				big++;
+				continue;
+			}
+			at += mt_seg_text(line + at, sizeof(line) - at, &seg[j].s, to_ms(seg[j].a - t0), ms);
+			said++;
+		}
+		if (big) {
+			at += snprintf(line + at, sizeof(line) - at, " +%u more", big);
+		}
+		snprintf(line + at, sizeof(line) - at, "\n");
+		amp_say(line);
+		mt_lines++;
+	}
+	if (mt_lines >= MT_LINES) {
+		amp_say("mt: line limit reached, no more frames said\n");
+		mt_lines++;
+	}
+}
+
+static void
+mt_thread(void *arg __unused, wait_result_t wr __unused)
+{
+	uint64_t last_look = 0, active_ticks, look_ticks;
+	bool idle = true;
+	uint32_t lost_said = 0;
+
+	nanoseconds_to_absolutetime((uint64_t)MT_ACTIVE_MS * NSEC_PER_MSEC, &active_ticks);
+	nanoseconds_to_absolutetime(250 * NSEC_PER_MSEC, &look_ticks);
+	for (;;) {
+		uint64_t now, touched, frame;
+		uint32_t fingers, r;
+
+		delay_for_interval(idle ? 20 : 2, NSEC_PER_MSEC);
+		now = mach_absolute_time();
+		if (now - last_look >= look_ticks) {
+			last_look = now;
+			mt_look();
+		}
+		frame = os_atomic_load(&mt_last_frame, relaxed);
+		fingers = hakios_touch_fingers(&touched);
+		idle = !(fingers != 0 || (frame != 0 && now - frame < active_ticks) || (touched != 0 && now - touched < active_ticks));
+		if (!idle) {
+			mt_sample(now);
+		}
+		/* a frame is said once the sampler has passed its end (or, if sampling stopped, 100 ms after it) */
+		while ((r = os_atomic_load(&mt_pend_r, relaxed)) != os_atomic_load(&mt_pend_w, acquire)) {
+			uint64_t t0 = mt_pend[r % MT_PEND].t0, t1 = mt_pend[r % MT_PEND].t1, grace;
+
+			nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &grace);
+			if (now < t1 + grace && (mt_head == 0 || mt_at[(mt_head - 1) % MT_RING] < t1)) {
+				break;
+			}
+			mt_say_frame(t0, t1);
+			os_atomic_store(&mt_pend_r, r + 1, release);
+		}
+		if (os_atomic_load(&mt_pend_lost, relaxed) != lost_said && mt_lines < MT_LINES) {
+			char line[80];
+
+			lost_said = os_atomic_load(&mt_pend_lost, relaxed);
+			snprintf(line, sizeof(line), "mt: %u frames not said (the queue was full)\n", lost_said);
+			amp_say(line);
+		}
+	}
+}
+
+/* from hakios_amp_start (it runs with amp=1 or not: this does not need the statistics) */
+static void
+mt_start(void)
+{
+	thread_t thread;
+	uint32_t mode = 0;
+	char line[160];
+
+	PE_parse_boot_argn("mtstate", &mode, sizeof(mode));
+	PE_parse_boot_argn("ui_bench", &mt_ub, sizeof(mt_ub));
+	PE_parse_boot_argn("mtms", &mt_ms, sizeof(mt_ms));
+	PE_parse_boot_argn("mtapp", mt_app, sizeof(mt_app));
+	mt_ts_on = !(mode & 4);
+	mode &= 3;
+	if (mode == 0 || (mode == 2 && mt_ub == 0)) {
+		return;
+	}
+	if (mt_ms < 5) {
+		mt_ms = 5;
+	}
+	hakios_mtstate_on = 1;
+	snprintf(line, sizeof(line), "mt: on (mtstate=%u, frames of %u..%u ms, turnstile walk %u, kernel slide %#lx)\n", mode, mt_ms, MT_FRAME_MAX_MS,
+	    mt_ts_on, (unsigned long)vm_kernel_slide);
+	amp_say(line);
+	if (kernel_thread_start(mt_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+}
+
 /* boot-arg amp=1 (osfmk/arm64/machine_routines.c): the statistics thread */
 void
 hakios_amp_start(void)
 {
 	thread_t thread;
 
+	mt_start();
 	if (!hakios_amp_enabled) {
 		return;
 	}
