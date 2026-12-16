@@ -212,6 +212,7 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `fb_beat` | fb_beat=0: at once): frames then follow each other at an even pace whatever each took to draw, as long as there is one for every beat. |
+| `fb_cpu_copy` | fb_scanout=1 or 2 (default 2 since 12-16; fb_cpu_copy=1 copies): the display block fetches the window server's surface itself instead of this driver copying it to the panel's memory (the 828 x 1792 surfaces are made of memory in one piece below 4 GB, MiniIOSurface.cpp; the pipe that the firmware has… |
 | `fb_diff` | fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) |
 | `fb_double` | fb_double=1: the frame is scaled into a copy in ordinary memory first and copied to the panel's memory afterwards. |
 | `fb_evwait` | fb_evwait=0: the polls as before. |
@@ -221,7 +222,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `fb_restore_late` | memory, and only then goes back to it (fb_restore_late=0: at once, as before). |
 | `fb_scan` | The panel's own refresh (boot-arg fb_scan, on by default; bsd/dev/board/adreno.c says where it is read from). |
 | `fb_scan_lead` | fb_scan_lead=US: the first lead from a frame's start to its target, 1000 to 8000 microseconds (default 2000) |
-| `fb_scanout` | fb_scanout=1 or 2 (default 0): the display block fetches the window server's surface itself instead of this driver copying it to the panel's memory (the 828 x 1792 surfaces are made of memory in one piece below 4 GB, MiniIOSurface.cpp; the pipe that the firmware has pointed at the loader's framebuff… |
+| `fb_scanout` | fb_scanout=1 or 2 (default 2 since 12-16; fb_cpu_copy=1 copies): the display block fetches the window server's surface itself instead of this driver copying it to the panel's memory (the 828 x 1792 surfaces are made of memory in one piece below 4 GB, MiniIOSurface.cpp; the pipe that the firmware has… |
 | `fb_scanout_async` | fb_scanout_async=0 (default 1): a flip is not waited for. |
 | `fb_scanout_clean` | fb_scanout_clean=0 (default 1; ring 2 / fb_scanout=2 without the ring): the 'dc cvac' clean of the whole surface that show() makes before the display fetches it used to be one loop on the presenter alone, while gScanoutLock was held (6 MB, the presenter's 6-7 ms of A55 time a frame). |
 | `fb_scanout_complete` | fb_scanout_complete=1 (default 0; ring 2): the swap completes when its flip is issued (as ring 0 does) and only the surface hold (use count, which the window server may or may not honour: logs/143902-run.log glitched without anything else) keeps it from the surface on the panel. |
