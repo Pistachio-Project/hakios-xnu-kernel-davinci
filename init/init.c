@@ -3333,13 +3333,15 @@ configure_inject(void)
 	char app[64] = "";
 
 	/*
-	 * boot-arg waitstack=app: libhakios goes into one application (Preferences, or waitstack_app=NAME) by the boot-arg
-	 * alone, so the image needs no WAITSTACK_APP=1 build. libhakios's constructor starts its window sampler there.
+	 * boot-arg waitstack=launch, waitstack=app or waitstack=appfull: libhakios goes into one application (Preferences, or
+	 * waitstack_app=NAME) by the boot-arg alone, so the image needs no WAITSTACK_APP=1 build; its constructor starts the
+	 * launch-window sampler or the run-loop turn sampler there (inject.c). Only the list handed to the kernel gets the
+	 * line: the file in the image is read, never written.
 	 */
 	{
 		const char *mode = boot_arg("waitstack");
 
-		if (mode != NULL && strcmp(mode, "app") == 0) {
+		if (mode != NULL && (strcmp(mode, "launch") == 0 || strcmp(mode, "app") == 0 || strcmp(mode, "appfull") == 0)) {
 			const char *name = boot_arg("waitstack_app");
 			size_t i = 0;
 
@@ -3362,13 +3364,13 @@ configure_inject(void)
 		/* (libmini has neither snprintf nor strstr: the line is built and looked for by hand) */
 		static const char lib[] = "/hakios/lib/libhakios.dylib ";
 		const size_t liblen = sizeof(lib) - 1, applen = strlen(app);
-		bool listed = false;
+		int listed = 0;
 
 		for (long i = 0; i + (long)liblen <= n && !listed; i++) {
 			if (memcmp(conf + i, lib, liblen) == 0 && (long)(i + liblen + applen) <= n &&
 			    memcmp(conf + i + liblen, app, applen) == 0 && (i + (long)liblen + (long)applen == n || conf[i + liblen + applen] == ' ' ||
 			    conf[i + liblen + applen] == '\n' || conf[i + liblen + applen] == ';')) {
-				listed = true;
+				listed = 1;
 			}
 		}
 		if (!listed && n + (long)liblen + (long)applen + 2 < (long)sizeof(conf)) {
@@ -3378,7 +3380,7 @@ configure_inject(void)
 			memcpy(conf + n, lib, liblen);
 			memcpy(conf + n + liblen, app, applen);
 			n += (long)(liblen + applen);
-			printf("init: waitstack=app: libhakios.dylib goes into %s\n", app);
+			printf("init: waitstack=%s: libhakios.dylib goes into %s\n", boot_arg("waitstack"), app);
 		}
 	}
 	if (n <= 0) {
