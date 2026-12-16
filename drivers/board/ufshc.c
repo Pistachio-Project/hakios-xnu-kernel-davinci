@@ -291,7 +291,11 @@ static bool hc_irq_disarmed_by_watch;           /* switched off to hand over to 
 static uint32_t hc_ie_save, hc_iacr_save;       /* UEFI's, while armed */
 static volatile uint32_t hc_outstanding;        /* bit i: slot i was rung and its waiter has not collected it (atomic ops only) */
 static volatile uint32_t hc_slot_gen[SLOTS];    /* bumped by the handler for each completion it sees: what a sleeper compares */
-static uint32_t hc_spin_irq_us = 50;            /* boot-arg ufs_native_spin_us (was 200 until 2026-12-12) */
+static uint32_t hc_spin_irq_us = 3;             /* boot-arg ufs_native_spin_us (was 200 until 2026-12-12, 50 until 2026-12-16) */
+static uint32_t hc_irq_e = 1;                   /* boot-arg irq_e_ufs: 1 (default) routes the SPI to an A55, 0 leaves it where it attached */
+static int hc_irq_cpu = -1;                     /* the CPU irq_e_ufs routed the SPI to, -1: none */
+extern int hakios_amp_irq_cpu(void) __attribute__((weak));
+extern bool gic_v3_spi_route_cpu(uint32_t intid, int cpu) __attribute__((weak));
 static uint64_t hc_irqs, hc_irq_spurious, hc_irq_wakes;
 static uint64_t hc_c_spin, hc_c_irq, hc_c_late, hc_c_poll;      /* completions seen: while spinning, by a wake from the interrupt, by the sleep's timeout, by the poller/polling path */
 static uint64_t hc_lat_n, hc_lat_ticks, hc_lat_max;             /* ring-to-done time of every command (ticks) */
@@ -2712,7 +2716,7 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	 * quiet; a wait then spins ufs_native_spin_us and sleeps until the completion wakes it. 0: every wait polls.
 	 */
 	PE_parse_boot_argn("ufs_native_irq", &hc_irq_want, sizeof(hc_irq_want));
-	/* ufs_native_spin_us=US: with the interrupt on (default), how long a waiter looks at its slot (a WFE between looks) before it sleeps, at most 5000 (default 50; was 200) */
+	/* ufs_native_spin_us=US: with the interrupt on (default), how long a waiter looks at its slot (a WFE between looks) before it sleeps, at most 5000 (default 3; was 50, 200) */
 	PE_parse_boot_argn("ufs_native_spin_us", &hc_spin_irq_us, sizeof(hc_spin_irq_us));
 	if (hc_spin_irq_us > 5000) {
 		hc_spin_irq_us = 5000;
@@ -2753,11 +2757,22 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 			if (kr == KERN_SUCCESS) {
 				gic_v3_spi_mask(UFS_SPI_INTID);         /* (on again only while this kernel's list is in: hc_irq_arm) */
 				hc_irq_attached = true;
+				/*
+				 * irq_e_ufs=0|1 (default 1): the completion interrupt goes to an A55 (hakios_amp_irq_cpu(); irq_e=0 says none),
+				 * off the two A76 the UI needs. The line stays masked (a route never enables it); waiters are woken by wakeup()
+				 * from the handler wherever it runs, and the doorbell bit alone says done, so ordering does not depend on the CPU.
+				 */
+				PE_parse_boot_argn("irq_e_ufs", &hc_irq_e, sizeof(hc_irq_e));
+				if (hc_irq_e != 0 && hakios_amp_irq_cpu != NULL && gic_v3_spi_route_cpu != NULL) {
+					int cpu = hakios_amp_irq_cpu();
+
+					hc_irq_cpu = cpu >= 0 && gic_v3_spi_route_cpu(UFS_SPI_INTID, cpu) ? cpu : -1;
+				}
 			}
 		}
-		hc_say("ufs: native: ufs_native_irq=1 (default): SPI 265 (GIC %u) %s (%d); waits spin %u us, then sleep\n", UFS_SPI_INTID,
+		hc_say("ufs: native: ufs_native_irq=1 (default): SPI 265 (GIC %u) %s (%d); waits spin %u us, then sleep; irq_e_ufs=%u routed to cpu %d (-1: where it attached)\n", UFS_SPI_INTID,
 		    hc_irq_attached ? "attached, on only while this kernel's list is in" : "NOT attached: every wait polls", (int)kr,
-		    hc_spin_irq_us);
+		    hc_spin_irq_us, hc_irq_e, hc_irq_cpu);
 	}
 	hc_nslots = slots;
 	hc_free = (uint32_t)(((1ULL << (slots + 1)) - 1) & ~1ULL);       /* slots 1..n */
