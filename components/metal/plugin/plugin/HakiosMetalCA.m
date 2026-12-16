@@ -9501,6 +9501,7 @@ HM_REFUSES_OUT_LOUD
 	/* (its GPU work is over now: the arenas may be written again) */
 	if (_arenas != nil) hm_arenas_give(_arenas);
 	[_arenas release];
+	[_glyphPasses release];   /* metal_glyphdump: its snapshots (the completed handler's block held the array until it ran) */
 	[_scheduled release];
 	[_completed release];
 	[_signals release];
