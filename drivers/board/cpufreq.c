@@ -1532,6 +1532,8 @@ hakios_cpufreq_init(void)
 
 	hakios_cpuload_start();
 	hakios_amp_start();             /* (boot-arg amp=1: osfmk/kern/hakios_amp.c) */
+	extern void hakios_sctrace_start(void);
+	hakios_sctrace_start();         /* (boot-arg sctrace=NAME: osfmk/kern/hakios_sctrace.c) */
 	hakios_pm_idle_init();          /* (boot-arg pm_idle=: the cores' idle states; arch/arm64/kernel/cpu_idle.c) */
 	PE_parse_boot_argn("pm_screen", &pm_screen_mode, sizeof(pm_screen_mode));
 	PE_parse_boot_argn("cpufreq", &enabled, sizeof(enabled));

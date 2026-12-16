@@ -114,7 +114,24 @@ diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
  #if CONFIG_DTRACE
  extern int32_t dtrace_systrace_syscall(struct proc *, void *, int *);
  extern void dtrace_systrace_syscall_return(unsigned short, int, int *);
-@@ -181,6 +267,10 @@ unix_syscall(
+@@ -50,6 +136,9 @@ static void     arm_prepare_u32_syscall_
+ static void     arm_prepare_syscall_return(const struct sysent *, struct arm_saved_state *, uthread_t, int);
+ static unsigned short arm_get_syscall_number(struct arm_saved_state *);
+ static void     arm_trace_unix_syscall(int, struct arm_saved_state *);
++/* hakios: boot-arg sctrace=NAME (osfmk/kern/hakios_sctrace.c): the calls of one process, counted on entry */
++extern bool hakios_sctrace_on;
++extern void hakios_sctrace_bsd(thread_t, unsigned int);
+ static void     arm_clear_syscall_error(struct arm_saved_state *);
+ #define save_r0         r[0]
+ #define save_r1         r[1]
+@@ -177,10 +266,17 @@ unix_syscall(
+ 	}
+ #endif /* CONFIG_DEBUG_SYSCALL_REJECTION */
+ 
++	if (__improbable(hakios_sctrace_on)) {
++		hakios_sctrace_bsd(thread_act, syscode);
++	}
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
  	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
  	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
  
