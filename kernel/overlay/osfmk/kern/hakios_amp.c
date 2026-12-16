@@ -50,6 +50,7 @@ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 extern void loader_log_line(const char *line);
 extern uint32_t hakios_touch_fingers(uint64_t *last);   /* board/input.c */
 extern bool gic_v3_spi_info(unsigned int n, uint32_t *intid, uint64_t *count, uint32_t *aff0);
+extern unsigned gic_v3_spi_reroute(int (*pick)(uint32_t intid), uint32_t *moved, int *to, unsigned max);
 #define GIC_SPI_REPORT  16
 void hakios_amp_start(void);
 
@@ -1248,7 +1249,8 @@ hakios_thread_prefer_e(unsigned int group, const char *what)
 /*
  * The A55 that device interrupts of no concern to the picture (the Wi-Fi radio's) are routed to (gic_v3_spi_route_cpu(); the
  * driver asks after attaching): the last A55 that is up, never CPU 2, where the presenter is bound. -1: none. Boot-arg
- * irq_e=0 leaves the Wi-Fi radio's interrupts on the processor that attached them (default on).
+ * irq_e=0 leaves the Wi-Fi radio's interrupts on the processor that attached them (default on; it also turns off
+ * hakios_amp_irq_pick() below, the spread of all the others).
  * An SPI otherwise goes to the processor that attached it, which is an A76 when the attaching thread ran there.
  */
 int hakios_amp_irq_cpu(void);
@@ -1275,6 +1277,95 @@ hakios_amp_irq_cpu(void)
 		}
 	}
 	return -1;
+}
+
+/*
+ * Where the device interrupts go (boot-arg irq_e, default on; irq_e=0: every SPI stays on the processor that attached it, which
+ * was an A76 whenever the attaching thread ran there: 153927 had cpu0 26 k and cpu1 19 k interrupts per 5 s, the UFS SPI 297
+ * alone 13 k, each one a preemption of a UI thread on one of the two cores the frames need). hakios_amp_irq_pick() is asked
+ * by gic_v3_spi_reroute() for every attached SPI that no driver pinned (lx.c and the broadcast timer route themselves):
+ *   display TE (SPI 83 = 115) and GPU (300 = 332): the first A55 that is up (CPU 2, where the presenter runs: the interrupt
+ *     wakes it from the same core, no P core involved);
+ *   UFS (265 = 297): the second A55 (CPU 3), its own core: the busiest line, so that it neither shares with TE/GPU nor the
+ *     presenter's core;
+ *   every other (touch, buttons, ADSP, modem, Bluetooth ...): stays where it is when that is an A55 other than CPU 2, else
+ *     CPU 3.. by number. With one A55 only, all of them on it.
+ * Only SPIs: the per-CPU timers and IPIs are PPIs/SGIs, not touched. amp_irq_move() runs on the amp thread every 500 ms
+ * (it needs amp=1, like ebind) and says each move once ("amp: irq_e: SPI N -> cpuC").
+ */
+#define IRQ_SPI_TE      115u
+#define IRQ_SPI_GPU     332u
+#define IRQ_SPI_UFS     297u
+
+static int
+hakios_amp_irq_pick(uint32_t intid)
+{
+	pset_id_t e_pset, p_pset;
+	int e[MAX_CPUS], n = 0, cur = -1;
+
+	if (!find_psets(&e_pset, &p_pset)) {
+		return -1;
+	}
+	for (int cpu = 0; cpu <= ml_get_max_cpu_number() && cpu < MAX_CPUS; cpu++) {
+		processor_t pr = processor_array[cpu];
+
+		if (pr != PROCESSOR_NULL && pr->processor_set == pset_array[e_pset] &&
+		    (pr->state == PROCESSOR_RUNNING || pr->state == PROCESSOR_IDLE)) {
+			e[n++] = cpu;
+		}
+	}
+	if (n == 0) {
+		return -1;
+	}
+	if (intid == IRQ_SPI_TE || intid == IRQ_SPI_GPU) {
+		return e[0];
+	}
+	if (intid == IRQ_SPI_UFS) {
+		return e[n > 1 ? 1 : 0];
+	}
+	{
+		extern bool gic_v3_spi_info(unsigned int n, uint32_t *intid, uint64_t *count, uint32_t *aff0);
+		uint32_t id, aff;
+		uint64_t cnt;
+
+		for (unsigned k = 0; gic_v3_spi_info(k, &id, &cnt, &aff); k++) {
+			if (id == intid) {
+				cur = (int)aff;
+				break;
+			}
+		}
+	}
+	for (int i = n > 1 ? 1 : 0; i < n; i++) {
+		if (e[i] == cur) {
+			return -1;      /* (on an A55 that is not the presenter's: stay) */
+		}
+	}
+	return e[(n > 1 ? 1 : 0) + (int)(intid % (uint32_t)(n > 1 ? n - 1 : 1))];
+}
+
+static void
+amp_irq_move(void)
+{
+	static uint32_t irq_e = 1;
+	static bool parsed;
+	uint32_t moved[8];
+	int to[8];
+	unsigned n;
+
+	if (!parsed) {
+		PE_parse_boot_argn("irq_e", &irq_e, sizeof(irq_e));
+		parsed = true;
+	}
+	if (irq_e == 0) {
+		return;
+	}
+	n = gic_v3_spi_reroute(hakios_amp_irq_pick, moved, to, 8);
+	for (unsigned i = 0; i < n; i++) {
+		char line[80];
+
+		snprintf(line, sizeof(line), "amp: irq_e: SPI %u -> cpu%d\n", moved[i], to[i]);
+		amp_say(line);
+	}
 }
 
 static void
@@ -1537,7 +1628,9 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 	uint64_t idle_before[MAX_CPUS] = { 0 }, then = mach_absolute_time();
 	uint64_t bucket_before[2][TH_BUCKET_SCHED_MAX] = { { 0 } }, ui_ticks;
 	uint64_t budget_before[6] = { 0 };
+	uint64_t last_irq = 0, irq_ticks;
 
+	nanoseconds_to_absolutetime(500 * NSEC_PER_MSEC, &irq_ticks);
 	nanoseconds_to_absolutetime((hakios_amp_ui_spill ? 250 : 500) * NSEC_PER_MSEC, &ui_ticks);
 
 	for (;;) {
@@ -1555,6 +1648,10 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 				sample_once();
 			}
 			now_ns = mach_absolute_time();
+			if (now_ns - last_irq >= irq_ticks) {
+				last_irq = now_ns;
+				amp_irq_move();
+			}
 			if ((ui_mode || look_on) && now_ns - last_ui >= ui_ticks) {
 				last_ui = now_ns;
 				ui_policy_apply();
