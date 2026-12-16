@@ -37,7 +37,7 @@
  *   thermal=1          (the default) looking only: a "tl: h" line a look, the hottest reading logged every
  *                      ten seconds, nothing written
  *   thermal=2          held back as above
- *   th_trip=N th_clear=N th_critical=N   in tenths of a degree (default 700, 620, 950)
+ *   th_trip=N th_clear=N th_critical=N   in tenths of a degree (default 800, 720, 950; was 700, 620 until 2026-12-16: the A76s sat at 70-73 C and were held to 1939 MHz all run, q69 A/B +2 fps 1% low, fewer stalls; the GPU keeps 700, 620)
  *   th_period_ms=N     how often it looks (default 1000)
  *
  * sysctl hw.thermal: hottest (tenths of a degree), step and most (how far held back, of how far it can
@@ -93,13 +93,13 @@ static const struct cpufreq_hw_layout *layout = &cpufreq_hw_layouts[HAKIOS_CPUFR
 
 static const struct hakios_board *this_board;      /* (hakios_board(), looked up once) */
 static uint32_t mode = 1;
-static struct th_policy policy = { 700, 620, 950 };
+static struct th_policy policy = { 800, 720, 950 };
 /*
  * The policy the thread holds to: the last one that was in order (clear < trip < critical). root may tune the three
  * in any order -- a trip lowered before its clear is, for a moment, under it -- and meanwhile the last good one
  * stays in force rather than a muddle of both.
  */
-static struct th_policy in_force = { 700, 620, 950 };
+static struct th_policy in_force = { 800, 720, 950 };
 /* No threshold above this, from a boot-arg or from root: the critical step is what keeps a phone that runs away
  * from cooking itself, and a critical of 150 C would be none (silicon's junction limit is about 125 C). */
 #define TH_THRESHOLD_MOST       1250

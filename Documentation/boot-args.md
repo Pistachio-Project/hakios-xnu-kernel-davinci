@@ -364,14 +364,14 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `th_clear` | th_trip=N th_clear=N th_critical=N in tenths of a degree (default 700, 620, 950) |
-| `th_critical` | th_trip=N th_clear=N th_critical=N in tenths of a degree (default 700, 620, 950) |
+| `th_clear` | th_trip=N th_clear=N th_critical=N in tenths of a degree (default 800, 720, 950; was 700, 620 until 2026-12-16: the A76s sat at 70-73 C and were held to 1939 MHz all run, q69 A/B +2 fps 1% low, fewer stalls; the GPU keeps 700, 620) |
+| `th_critical` | th_trip=N th_clear=N th_critical=N in tenths of a degree (default 800, 720, 950; was 700, 620 until 2026-12-16: the A76s sat at 70-73 C and were held to 1939 MHz all run, q69 A/B +2 fps 1% low, fewer stalls; the GPU keeps 700, 620) |
 | `th_dark_period_ms` | th_dark_period_ms: the look's period while the screen is dark (never below period_ms) |
 | `th_gpu_clear` | board or th_gpu_trip=N th_gpu_clear=N th_gpu_critical=N say). |
 | `th_gpu_critical` | board or th_gpu_trip=N th_gpu_clear=N th_gpu_critical=N say). |
 | `th_gpu_trip` | board or th_gpu_trip=N th_gpu_clear=N th_gpu_critical=N say). |
 | `th_period_ms` | th_period_ms=N how often it looks (default 1000) |
-| `th_trip` | th_trip=N th_clear=N th_critical=N in tenths of a degree (default 700, 620, 950) |
+| `th_trip` | th_trip=N th_clear=N th_critical=N in tenths of a degree (default 800, 720, 950; was 700, 620 until 2026-12-16: the A76s sat at 70-73 C and were held to 1939 MHz all run, q69 A/B +2 fps 1% low, fewer stalls; the GPU keeps 700, 620) |
 | `thermal` | thermal=1 (the default) looking only: a "tl: h" line a look, the hottest reading logged every ten seconds, nothing written |
 
 ### `iokit/Kernel/GenericARMPE.cpp`
