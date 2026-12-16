@@ -736,7 +736,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			if (dark || broken) {
 				assert_wait(&poke, THREAD_UNINT);
 			} else {
-				assert_wait_timeout_with_leeway(&poke, THREAD_UNINT, TIMEOUT_URGENCY_SYS_NORMAL, TICK_MS, hakios_kthr_leeway_ms(5), NSEC_PER_MSEC);
+				assert_wait_timeout_with_leeway(&poke, THREAD_UNINT, TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY, TICK_MS, hakios_kthr_leeway_ms(5), NSEC_PER_MSEC);
 			}
 			if (pokes != seen) {
 				clear_wait(current_thread(), THREAD_AWAKENED);  /* (as at the loop's end: poked since `power' was read) */
@@ -805,7 +805,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			assert_wait(&poke, THREAD_UNINT);
 		} else {
 			/* (automatic and settled: the light is looked at 4 times a second, not 20) */
-			assert_wait_timeout_with_leeway(&poke, THREAD_UNINT, TIMEOUT_URGENCY_SYS_NORMAL, (now == goal << 10 && !behind) ? 4 * TICK_MS : TICK_MS, hakios_kthr_leeway_ms(5), NSEC_PER_MSEC);
+			assert_wait_timeout_with_leeway(&poke, THREAD_UNINT, TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY, (now == goal << 10 && !behind) ? 4 * TICK_MS : TICK_MS, hakios_kthr_leeway_ms(5), NSEC_PER_MSEC);
 		}
 		/*
 		 * A poke that came after this turn read what it acted on and before the wait above was

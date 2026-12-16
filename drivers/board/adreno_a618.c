@@ -4141,7 +4141,7 @@ gpu_pm_thread(__unused void *arg, __unused wait_result_t result)
 		clock_interval_to_deadline(look_ms, NSEC_PER_MSEC, &deadline);
 		/* 2 ms of leeway (amp_kthr_e): the 10 ms looks of the quiet GPU coalesce with other timers; a submission wakes it at once (gpu_pm_event) and the up-ramp is not waited for here */
 		nanoseconds_to_absolutetime((uint64_t)hakios_kthr_leeway_ms(2) * NSEC_PER_MSEC, &leeway);
-		assert_wait_deadline_with_leeway((event_t)&gpu_pm_event, THREAD_UNINT, TIMEOUT_URGENCY_SYS_NORMAL, deadline, leeway);
+		assert_wait_deadline_with_leeway((event_t)&gpu_pm_event, THREAD_UNINT, TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY, deadline, leeway);
 		thread_block(THREAD_CONTINUE_NULL);
 		if (!gpu_kept) {
 			(void)thread_terminate(current_thread());

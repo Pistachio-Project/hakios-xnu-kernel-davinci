@@ -95,6 +95,12 @@ assert_wait_timeout(void *event, int interruptible __unused, uint32_t interval, 
 	pthread_mutex_unlock(&big);
 }
 
+void
+assert_wait_timeout_with_leeway(void *event, int interruptible, int urgency __unused, uint32_t interval, uint32_t leeway __unused, uint64_t scale)
+{
+	assert_wait_timeout(event, interruptible, interval, scale);
+}
+
 wait_result_t
 thread_block(thread_continue_t continuation __unused)
 {

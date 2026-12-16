@@ -139,10 +139,7 @@ samp_period_us(void)
 }
 
 /*
- * Boot-arg amp_kthr_e=0 turns this off (default on): the kernel's own threads are no longer treated as "the UI".
- *  - kernel_task is not exempt from the placement rules of task_is_ui(): its yield-loop threads are bound to E by
- *    amp_spin and, with amp_ui_spill, its FG/IN groups may spill (FIX stays on P: nothing kernel_task runs at fixed
- *    priority moves unless a driver asks for E below);
+ * Boot-arg amp_kthr_e=0 turns this off (default on):
  *  - the driver pollers that are not on the input -> render -> present path ask for the E cluster (HK_E_KPOLL of board.h,
  *    ebind bit 32: backlight, the GPU clock measurer, the Wi-Fi service thread via ebind bit 4) and sleep with 1-5 ms of timer leeway
  *    (hakios_kthr_leeway_ms() of board/time.h), so that their 8-100 ms wakeups coalesce instead of each pulling an A76 out of idle.
@@ -153,8 +150,14 @@ samp_period_us(void)
  * drivers are not named: amp_kthr_ms=N (default 0, opt-in) binds, every 5 s, up to 4 of the kernel threads that ran N ms or more
  * of P in the window and are neither bound, real-time nor one of those names -- the unnamed UFS waiters and tid 170 are
  * apfs/pager threads of the page-in path, so that is a measurement, not a default.
+ * Boot-arg amp_kthr_nonui=1 (opt-in, default 0; needs amp_kthr_e=1): kernel_task is no longer exempt from the placement
+ * rules of task_is_ui(). Not a default: with amp_ui=1 the kernel's thread group then has its DF bucket (and with amp_ui_spill,
+ * on in logs/153927-run.log, its FG and IN too, running threads migrated) preferred on E, and amp_spin binds its yield-loop
+ * threads there -- the timeshare kernel threads include the apfs/pager and UFS waiters of the UI's page-ins, which would
+ * then wait for an A55. A/B with the 1% low and the stall counts before it is made a default.
  */
 uint32_t hakios_kthr_e = 1;
+static uint32_t kthr_nonui;
 static bool kthr_parsed;
 static uint32_t kthr_ms;
 #define KTHR_BIND_MAX 32
@@ -167,6 +170,7 @@ kthr_parse(void)
 		kthr_parsed = true;
 		PE_parse_boot_argn("amp_kthr_e", &hakios_kthr_e, sizeof(hakios_kthr_e));
 		PE_parse_boot_argn("amp_kthr_ms", &kthr_ms, sizeof(kthr_ms));
+		PE_parse_boot_argn("amp_kthr_nonui", &kthr_nonui, sizeof(kthr_nonui));
 	}
 }
 
@@ -793,12 +797,12 @@ task_boosted_receiver(task_t t)
 static bool
 task_is_ui(task_t t)
 {
-	/* (kernel_task is UI only with amp_kthr_e=0, as before) */
+	/* (kernel_task is UI unless amp_kthr_nonui=1 with amp_kthr_e=1, see kthr_nonui) */
 	kthr_parse();
 	const char *n = task_best_name(t);
 	int role = proc_get_effective_task_policy(t, TASK_POLICY_ROLE);
 
-	if ((t == kernel_task && !hakios_kthr_e) || ui_name_match(n)) {
+	if ((t == kernel_task && !(hakios_kthr_e && kthr_nonui)) || ui_name_match(n)) {
 		return true;
 	}
 	if (role == TASK_FOREGROUND_APPLICATION || (hakios_amp_ui_spill && task_boosted_receiver(t))) {
@@ -2397,11 +2401,12 @@ hakios_amp_start(void)
 	PE_parse_boot_argn("amp_samp_jit", &samp_jit, sizeof(samp_jit));
 	kthr_parse();
 	{
-		char line[200];
+		char line[260];
 
 		/* the kernel-thread policy, once at boot (also in the loader's log) */
-		snprintf(line, sizeof(line), "amp: kthr: amp_kthr_e=%u: kernel_task %s the placement rules, pollers on E (ebind bit 32) with timer leeway; amp_kthr_ms=%u%s; amp_samp_jit=%u\n",
-		    hakios_kthr_e, hakios_kthr_e ? "under" : "exempt from", kthr_ms, kthr_ms ? " (kernel threads using that much P bound to E)" : " (off)", samp_jit);
+		snprintf(line, sizeof(line), "amp: kthr: amp_kthr_e=%u: pollers %s; amp_kthr_nonui=%u: kernel_task %s the placement rules; amp_kthr_ms=%u%s; amp_samp_jit=%u\n",
+		    hakios_kthr_e, hakios_kthr_e ? "on E (ebind bit 32) with timer leeway" : "where the scheduler puts them", kthr_nonui,
+		    hakios_kthr_e && kthr_nonui ? "under" : "exempt from", kthr_ms, kthr_ms ? " (kernel threads using that much P bound to E)" : " (off)", samp_jit);
 		amp_say(line);
 	}
 	PE_parse_boot_argn("amp_ksamp", &ksamp_on, sizeof(ksamp_on));

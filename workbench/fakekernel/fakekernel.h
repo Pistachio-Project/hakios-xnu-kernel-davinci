@@ -143,6 +143,9 @@ int suser(kauth_cred_t cred, unsigned short *acflag);   /* 0 for root, else EPER
 
 void assert_wait(void *event, int interruptible);
 void assert_wait_timeout(void *event, int interruptible, uint32_t interval, uint64_t scale);
+#define TIMEOUT_URGENCY_SYS_NORMAL      0x00
+#define TIMEOUT_URGENCY_LEEWAY          0x20
+void assert_wait_timeout_with_leeway(void *event, int interruptible, int urgency, uint32_t interval, uint32_t leeway, uint64_t scale);
 wait_result_t thread_block(thread_continue_t continuation);
 void thread_wakeup(void *event);
 kern_return_t kernel_thread_start(thread_continue_t fn, void *arg, thread_t *thread);
