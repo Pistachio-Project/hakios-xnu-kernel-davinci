@@ -850,6 +850,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
+| `ub_warm` | ub_warm=1: leave it running (the old bench). |
 | `ui_bench` | bench the scripted UI workload of boot-arg ui_bench=N (nothing without it): see bench() below clock how long short sleeps really take (a check of the kernel's timers) Positions are fractions of the screen: 0 0 is the top left corner, 1 1 the bottom right. |
 | `ui_bench_at` | ui_bench_at=S (default 90): uptime of the unlock swipe; the sequence starts 30 s later. |
 

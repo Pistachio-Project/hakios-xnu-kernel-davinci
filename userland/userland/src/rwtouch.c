@@ -31,6 +31,7 @@
 #include <mach/mach_time.h>
 #include <notify.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/qos.h>
 #include <sys/sysctl.h>
 #include <time.h>
@@ -220,13 +221,41 @@ mark(const char *what)
 	}
 }
 
+/* Round 2 of ui_bench=2 recorded no frame for the Settings scroll (steps 49-58 of every log, e.g. 154252): the tap
+ * reopens the Preferences left suspended by round 1, SpringBoard shows it Visible, but the drags reach it as no
+ * work at all (Preferences 0 ms of CPU, no frame, 1 s pauses), while round 1 starts it with an exec and works.
+ * So each round after the first starts from a cold Preferences: it is killed after the home swipe.
+ * ub_warm=1: leave it running (the old bench). */
+static void
+bench_kill(const char *name)
+{
+	int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL };
+	size_t size = 0;
+	struct kinfo_proc *procs;
+
+	if (sysctl(mib, 3, NULL, &size, NULL, 0) != 0 || size == 0 || (procs = malloc(size * 2)) == NULL) {
+		return;
+	}
+	size *= 2;
+	if (sysctl(mib, 3, procs, &size, NULL, 0) == 0) {
+		for (size_t i = 0; i < size / sizeof(procs[0]); i++) {
+			if (strcmp(procs[i].kp_proc.p_comm, name) == 0) {
+				printf("ui_bench: killing %s (pid %d) for a cold start\n", name, procs[i].kp_proc.p_pid);
+				kill(procs[i].kp_proc.p_pid, SIGKILL);
+			}
+		}
+	}
+	free(procs);
+	fflush(stdout);
+}
+
 static void
 bench(void)
 {
 	char args[1024] = "";
 	size_t size = sizeof(args) - 1;
 	const char *at;
-	int rounds, start = 90;
+	int rounds, start = 90, warm;
 
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 || (at = strstr(args, "ui_bench=")) == NULL ||
 	    (rounds = atoi(at + 9)) <= 0) {
@@ -235,6 +264,7 @@ bench(void)
 	if ((at = strstr(args, "ui_bench_at=")) != NULL && atoi(at + 12) > 0) {
 		start = atoi(at + 12);
 	}
+	warm = strstr(args, "ub_warm=1") != NULL;
 	printf("ui_bench: %d rounds, unlock at uptime %d s\n", rounds, start);
 	if (notify_register_check("com.hakios.ui_bench.step", &bench_step_token) != NOTIFY_STATUS_OK) {
 		bench_step_token = -1;
@@ -293,6 +323,10 @@ bench(void)
 		mark("home (swipe up from the bottom edge)");
 		drag(0.5, 0.995, 0.5, 0.4, 250, 0, 0);
 		usleep(3000000);
+		if (r < rounds && !warm) {
+			bench_kill("Preferences");
+			usleep(2000000);
+		}
 	}
 	mark("window end");
 	notify_post("com.hakios.ui_bench.end");
