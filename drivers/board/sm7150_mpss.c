@@ -3677,6 +3677,7 @@ extern void gic_v3_spi_mask(uint32_t intid);
 extern void gic_v3_spi_unmask(uint32_t intid);
 static uint32_t g_wlan_ce_wait = 1;     /* boot-arg wlan_ce_wait (0: the old 2 ms sleep) */
 static uint64_t wp_irq_t0, wp_irq_said;
+static uint64_t nt_us(void);   /* defined further down */
 static unsigned wp_irq_missed;          /* timeouts that found frames waiting with no interrupt so far */
 static const unsigned wp_irq_ce[2] = { 1, 2 }, wp_irq_ring[2] = { 2, 3 };
 static int wp_irq_state;                /* 0 not tried, 1 attached, -1 not */
