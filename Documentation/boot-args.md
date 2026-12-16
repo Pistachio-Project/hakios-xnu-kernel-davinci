@@ -563,7 +563,7 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `bt` | bt=-1: read and log only; bt=1: power, UART and HCI identification; bt=2: then the controller Darwin's (bluetoothd's); bt=0/absent: off. |
 | `bt_fw` | bt_fw=0: at bt=2, the controller handed over as its ROM runs, without the firmware bluetooth { } names |
-| `bt_irq` | bt_irq=1 (default 0: the FIFO is looked at every 100 us, about 1,300 wakes a second): once the controller is Darwin's, the receive waits on the serial engine's interrupt (board: bluetooth { interrupt }, GIC SPI) -- masked by its handler, unmasked only while the thread waits -- or on bt_host's kick (… |
+| `bt_irq` | bt_irq (default 1; bt_irq=0 looks at the FIFO every 100 us again, about 1,300 wakes a second): once the controller is Darwin's, the receive waits on the serial engine's interrupt (board: bluetooth { interrupt }, GIC SPI) -- masked by its handler, unmasked only while the thread waits -- or on bt_host… |
 
 ### `bsd/dev/board/net.c`
 
@@ -1257,7 +1257,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `wifi_ps` | wifi_ps=0: the station's power save stays off (as before 2026-11-20) |
 | `wifi_scanlog` | wifi_scanlog=1: what wifid asks of the radio and what it is given, a line for each scan request and for each reading of the results (at most one a second after the first 8 of each, which are said whatever the boot-arg): the request's shape as Apple80211's SCAN_REQ lays it out (scan type 1 asking, 2… |
 | `wlan_bdf` | wlan_bdf=NAME first; then the board's list, a %02x or %03x taking the chip's board id (bdwlan.b04, bdwlan.102) |
-| `wlan_ce_wait` | wlan_ce_wait=1 (default 0: the idle station loop sleeps 2 ms at a time, as before): the idle wait ends on the radio's copy engine interrupts (sm7150.dtsi wifi: CE n on GIC_SPI 414 + n, level; ath10k wcn3990_ce_regs HOST_IE at +0x2c, copy-complete bit 0, HOST_IS at +0x30 cleared by writing 0x1f): CE1… |
+| `wlan_ce_wait` | wlan_ce_wait (default 1; wlan_ce_wait=0 goes back to the 2 ms sleeps of the idle station loop): the idle wait ends on the radio's copy engine interrupts (sm7150.dtsi wifi: CE n on GIC_SPI 414 + n, level; ath10k wcn3990_ce_regs HOST_IE at +0x2c, copy-complete bit 0, HOST_IS at +0x30 cleared by writin… |
 | `wlan_dark_idle_ms` | wlan_dark_idle_ms (default 20; lit: 2) the longest wait of the station loop when no frame came (doubling from 2 ms) wlan_scan_dark_s (default 120; lit: 20) how old the scan cache may be before a scan request starts a real scan |
 | `wlan_dark_noscan` | wlan_dark_noscan=S (default 120; 0 off) dark and not joined: one scan a pass instead of four, then S seconds (e.g. 120) of wait instead of 5, polled every 200 ms instead of 10 ms; the wait ends early on a Settings join, a wifid scan request (one after wlan_dark_scan_min_s) or the screen lighting up |
 | `wlan_dark_scan_min_s` | wlan_dark_scan_min_s=S (default 60) with wlan_dark_noscan: a wifid scan request ends the dark wait only after S seconds of it dark_pm (default 0) bitmask shared by the drivers; bit 0x1 = radios: while dark the modem poll is at least 100 ms and the station loop wait at least 100 ms (mpss.c: link thre… |

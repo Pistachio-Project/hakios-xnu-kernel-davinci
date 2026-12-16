@@ -3663,7 +3663,7 @@ wp_desc(unsigned r, unsigned i)
 }
 
 /*
- * Boot-arg wlan_ce_wait=1 (default 0: the idle station loop sleeps 2 ms at a time, as before): the idle wait ends on the radio's copy
+ * Boot-arg wlan_ce_wait (default 1; wlan_ce_wait=0 goes back to the 2 ms sleeps of the idle station loop): the idle wait ends on the radio's copy
  * engine interrupts (sm7150.dtsi wifi: CE n on GIC_SPI 414 + n, level; ath10k wcn3990_ce_regs HOST_IE at +0x2c, copy-complete bit 0,
  * HOST_IS at +0x30 cleared by writing 0x1f): CE1 (HTT: frames, TX completions) and CE2 (WMI events). A frame queued for transmit also
  * wakes it (ew_net_transmit). The wait lasts at most 100 ms (the timeout is the fallback: the old looks still happen, just later); if
@@ -3675,7 +3675,9 @@ wp_desc(unsigned r, unsigned i)
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 extern void gic_v3_spi_mask(uint32_t intid);
 extern void gic_v3_spi_unmask(uint32_t intid);
-static uint32_t g_wlan_ce_wait;         /* boot-arg wlan_ce_wait */
+static uint32_t g_wlan_ce_wait = 1;     /* boot-arg wlan_ce_wait (0: the old 2 ms sleep) */
+static uint64_t wp_irq_t0, wp_irq_said;
+static unsigned wp_irq_missed;          /* timeouts that found frames waiting with no interrupt so far */
 static const unsigned wp_irq_ce[2] = { 1, 2 }, wp_irq_ring[2] = { 2, 3 };
 static int wp_irq_state;                /* 0 not tried, 1 attached, -1 not */
 static volatile uint64_t wp_irq_rings, wp_irq_timeouts;
@@ -3704,6 +3706,8 @@ wp_irq_setup(void)
 		wp_ce(wp_irq_ce[i])[0x2c / 4] |= 1u;    /* copy complete raises the CE's interrupt */
 	}
 	wp_irq_state = 1;
+	wp_irq_t0 = nt_us();
+	hakios_say("wlan: copy engine interrupts (SPI %u, %u) attached: the idle wait is interrupt-driven, poll fallback after %u ms\n", 414 + 1, 414 + 2, WP_CE_WAIT_MS);
 	ev("EW: copy engine interrupts CE1, CE2 (SPI %u, %u) attached: the idle wait lasts up to %u ms", 414 + 1, 414 + 2, WP_CE_WAIT_MS);
 }
 
@@ -3733,7 +3737,15 @@ wp_ce_wait(uint32_t ms, bool (*pending)(void))
 		wp_irq_setup();
 	}
 	if (wp_irq_state <= 0) {
+		if (wp_irq_state < 0 && wp_irq_said == 0) {
+			wp_irq_said = 1;
+			hakios_say("wlan: copy engine interrupts not available: the idle wait polls every 2 ms\n");
+		}
 		return false;
+	}
+	if (wp_irq_said == 0 && nt_us() - wp_irq_t0 >= 10000000) {
+		wp_irq_said = 1;
+		hakios_say("wlan: mode irq: %llu interrupts, %llu timeouts (poll fallback) in the first 10 s\n", wp_irq_rings, wp_irq_timeouts);
 	}
 	assert_wait_timeout((event_t)&wlan_kick_chan, THREAD_UNINT, ms * 1000u, NSEC_PER_USEC);
 	for (unsigned i = 0; i < 2; i++) {
@@ -3749,6 +3761,11 @@ wp_ce_wait(uint32_t ms, bool (*pending)(void))
 		clear_wait(current_thread(), THREAD_AWAKENED);
 	} else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
 		wp_irq_timeouts++;
+		if (wp_irq_rings == 0 && wp_irq_rings_waiting() && ++wp_irq_missed >= 4) {
+			wp_irq_state = -1;      /* (frames came and no interrupt did: the 2 ms sleep, not 100 ms waits for every frame) */
+			wp_irq_said = 1;
+			hakios_say("wlan: copy engine interrupts never fired while frames came: given up, the idle wait polls every 2 ms\n");
+		}
 	}
 	for (unsigned i = 0; i < 2; i++) {
 		gic_v3_spi_mask(WP_CE_SPI(wp_irq_ce[i]));

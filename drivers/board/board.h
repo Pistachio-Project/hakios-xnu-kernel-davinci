@@ -349,7 +349,7 @@ struct hakios_board {
 		uint32_t clocks[3], clock_source, vote_register;
 		uint8_t votes[5], uart_pins[4], uart_function, sw_ctrl;
 		uint16_t enable_ppid;
-		uint16_t interrupt;             /* the serial engine's GIC SPI (dt: GIC_SPI N); read only with boot-arg bt_irq=1 (bt_uart.c);
+		uint16_t interrupt;             /* the serial engine's GIC SPI (dt: GIC_SPI N); read unless boot-arg bt_irq=0 (bt_uart.c; 0 here: 604 on the Mi 9T engine 0x88c000);
 		                                 * 0: the receive polls the FIFO every 100 us */
 		uint8_t supply_count;
 		const char *supplies[8], *rf_clock;
