@@ -1286,8 +1286,8 @@ ui_policy_apply(void)
  * (the CAP_LINES budget). A task is looked at for the four passes once (the late check below goes on while it lives). It leaves CAP_STICKY_KEEP slots of the
  * table to the 5 s window. A bound thread that turns real-time later (a thread made first, then given the I/O policy) is let go
  * at the next report (" (real-time now)"), from either kind of bind.
- * Boot-arg amp_rt_cap_late=0 turns the late check off (default 1). Once a capped or remembered task's four passes are over, each
- * 500 ms pass also binds its FIX threads of base under 80, not real-time and not bound, that ran CAP_LATE_MS (100) or more on P
+ * Boot-arg amp_rt_cap_late=0 turns the late check off (default 1). Once a capped or remembered task's four passes are over (with
+ * amp_rt_cap_sticky=0 from the pass that first sees it; the threads are remembered by id, CAP_LATE_WATCH of them), each 500 ms pass also binds its FIX threads of base under 80, not real-time and not bound, that ran CAP_LATE_MS (100) or more on P
  * since the pass before (hk_cluster_time[0]; a thread made since then counts from zero). So a busy new thread of a capped task (audiomxd's
  * priority-60 one ran 0.75-1.9 s per 5 s on the A76) is bound within 0.5 s, not at the next 5 s window; an idle one is not bound. Said as
  *
@@ -1326,7 +1326,7 @@ static char cap_sticky_name[CAP_STICKY_NAMES][20];
 static uint32_t cap_sticky_nn;
 static struct { task_t task; uint32_t passes; } cap_sticky_seen[CAP_STICKY_TASKS];
 #define CAP_LATE_MS     100     /* a FIX thread of a watched task that ran this much on P since the last pass is bound (amp_rt_cap_late) */
-#define CAP_LATE_WATCH  128     /* threads of the watched tasks whose P time the late check remembers from one pass to the next */
+#define CAP_LATE_WATCH  256     /* threads of the watched tasks whose P time the late check remembers from one pass to the next */
 static uint32_t rt_cap_late = 1;
 static struct { uint64_t tid, p; } cap_p_old[CAP_LATE_WATCH], cap_p_new[CAP_LATE_WATCH];
 static uint32_t cap_p_nold, cap_p_nnew;
@@ -1753,12 +1753,13 @@ rt_cap_sticky_pass(void)
 			continue;
 		}
 		passes = cap_sticky_seen[i].passes;
-		early = passes < CAP_STICKY_PASSES;
+		early = rt_cap_sticky && passes < CAP_STICKY_PASSES;
 		if (!early && !rt_cap_late) {
 			continue;
 		}
 		seen_before = passes > 0;
-		if (early) {
+		/* (a sticky pass counts only when the table has room for its binds, as before the late check) */
+		if (passes < CAP_STICKY_PASSES && (!early || nbind < room)) {
 			cap_sticky_seen[i].passes++;
 		}
 		n = task_best_name(t);
@@ -1784,7 +1785,10 @@ rt_cap_sticky_pass(void)
 			splx(sp);
 
 			/* the late check: this thread's P time since the last pass (the table is the last pass's; it is rebuilt below) */
-			for (k = 0; k < cap_p_nold && cap_p_old[k].tid != th->thread_id; k++) {
+			k = cap_p_nnew;         /* (the threads keep their order: try the same place first) */
+			if (k >= cap_p_nold || cap_p_old[k].tid != th->thread_id) {
+				for (k = 0; k < cap_p_nold && cap_p_old[k].tid != th->thread_id; k++) {
+				}
 			}
 			if (k < cap_p_nold) {
 				last = cap_p_old[k].p;
@@ -2286,7 +2290,7 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 			if (now_ns - last_irq >= irq_ticks) {
 				last_irq = now_ns;
 				amp_irq_move();
-				if (rt_cap_on && rt_cap_sticky && cap_sticky_nn) {
+				if (rt_cap_on && (rt_cap_sticky || rt_cap_late) && cap_sticky_nn) {
 					rt_cap_sticky_pass();
 				}
 			}
