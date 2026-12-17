@@ -6016,6 +6016,24 @@ ew_a80211_chflags(uint16_t mhz)
 static int g_rssi_offset = 10;
 SYSCTL_INT(_kern, OID_AUTO, sweet_wlan_rssi_offset, CTLFLAG_RW | CTLFLAG_LOCKED, &g_rssi_offset, 0, "dB added to scanned networks' signal in Apple80211 results");
 
+/* true if an element list has a WPA (vendor 221, Microsoft OUI 00:50:f2, type 1) element */
+static bool
+ew_ie_has_wpa(const uint8_t *ies, size_t len)
+{
+	for (size_t o = 0; o + 2u <= len; ) {
+		uint8_t l = ies[o + 1];
+
+		if (o + 2u + l > len) {
+			break;
+		}
+		if (ies[o] == 221 && l >= 4 && memcmp(ies + o + 2, "\x00\x50\xf2\x01", 4) == 0) {
+			return true;
+		}
+		o += 2u + l;
+	}
+	return false;
+}
+
 /*
  * apple80211_scan_result, 1160 bytes (found from the loads in __addScanResultToList): version 0, channel {version, channel, flags}
  * at 4, noise/snr/rssi int16 at 0x12/0x14/0x16, beacon interval 0x18, capabilities 0x1a, BSSID 0x1c, rate count 0x22, SSID length
@@ -6071,6 +6089,42 @@ ew_a80211_scanrec(uint8_t out[1160], unsigned k)
 	memcpy(out + 0x8a, &u16, 2);
 	if (valid_out_ie > 0) {
 		memcpy(out + 0x8c, wp.bss[k].ie, valid_out_ie);
+	}
+	/*
+	 * 0a-1: wifid calls a network open unless the record carries an RSN (48) or WPA (221, 00:50:f2:01) element and the capability
+	 * privacy bit (0x10). A joined BSS whose beacon had no RSN element gets the RSN the join used (group cipher from the join, CCMP,
+	 * PSK), then the bit is set for every secured network.
+	 */
+	{
+		const uint8_t *rsn = swu_ie_find(out + 0x8c, valid_out_ie, 48);
+		bool wpa = ew_ie_has_wpa(out + 0x8c, valid_out_ie);
+		bool joined = jn.connected && memcmp(wp.bss[k].bssid, jn.bssid, 6) == 0;
+
+		if (!rsn && !wpa && joined && valid_out_ie + 24u <= 1160u - 0x8cu) {
+			uint8_t tmp[32];
+			size_t rl = swu_build_rsn(tmp, jn.group_type);
+
+			memcpy(out + 0x8c + valid_out_ie, tmp, rl);
+			valid_out_ie += (uint32_t)rl;
+			u16 = (uint16_t)valid_out_ie;
+			memcpy(out + 0x8a, &u16, 2);
+			rsn = out + 0x8c + valid_out_ie - rl;
+		}
+		if (rsn || wpa) {
+			memcpy(&u16, out + 0x1a, 2);
+			u16 |= 0x0010;                  /* privacy */
+			memcpy(out + 0x1a, &u16, 2);
+		}
+		{
+			static unsigned nsec;
+
+			if (nsec < 8 && joined) {
+				nsec++;
+				ev("A80211: rec joined %02x%02x%02x%02x%02x%02x rsn=%d wpa=%d privacy=%d ie=%u", wp.bss[k].bssid[0], wp.bss[k].bssid[1],
+				    wp.bss[k].bssid[2], wp.bss[k].bssid[3], wp.bss[k].bssid[4], wp.bss[k].bssid[5], rsn != NULL, wpa,
+				    (rsn || wpa) ? 1 : 0, valid_out_ie);
+			}
+		}
 	}
 }
 
