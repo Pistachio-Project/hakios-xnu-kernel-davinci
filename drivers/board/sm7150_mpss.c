@@ -155,6 +155,11 @@ static uint32_t g_ev_log;        /* boot-arg mpss_log=1: every event in the kern
 static uint32_t g_glink_trace;   /* boot-arg glink_trace=1: a line for every data packet of the modem's link and every QRTR packet in it (default: the first 16 packets, then a count) */
 static uint32_t g_glink_data_seen;
 static uint32_t g_wifi_ps = 1;   /* boot-arg wifi_ps=0: the station's power save stays off (as before 2026-11-20) */
+/*
+ * boot-arg wlan_autojoin=0: the network kern.sweet_wlan_known keeps (the last join that succeeded) is not joined at start-up
+ * (default 1: once init has loaded it from /private/var/hakios/wlan-known, the station joins it again, one time per boot)
+ */
+static uint32_t g_wlan_autojoin = 1;
 static uint32_t g_mpss_irq = 1;  /* boot-arg mpss_irq=0: the modem's GLINK (SPI 449) and SMP2P (SPI 451) interrupts do not wake the modem poll loop (default 1: they do; the old 5 ms look stays as the backstop until one has fired) */
 
 static void
@@ -4577,6 +4582,69 @@ static volatile uint32_t g_ujoin_pending, g_ujoin_valid;
 static volatile uint32_t g_join_result;
 static uint64_t g_join_t0;                     /* when the station loop took up a join Settings asked for (0: none; the log's timings) */
 
+/*
+ * kern.sweet_wlan_known: the last join that succeeded, kept for the next boot (root only; init keeps it in
+ * /private/var/hakios/wlan-known, mode 0600, loads it before wifid starts, and writes it again when it changes). 73 bytes:
+ * [0] version 1 (0: nothing kept), [1] SSID length, [2..33] SSID, [34..39] BSSID, [40] group cipher, [41..72] PMK.
+ * Written with 0 bytes it forgets the network. boot-arg wlan_autojoin (see g_wlan_autojoin) joins it at start-up.
+ */
+#define SWEET_WLAN_KNOWN_LEN    73
+static uint8_t g_known[SWEET_WLAN_KNOWN_LEN];
+static uint32_t g_autojoin_fired, g_autojoin_done;      /* this boot: the join started at start-up; its report said once */
+
+/* the join that just succeeded (g_ujoin, jn.bssid, jn.group_type) is what kern.sweet_wlan_known keeps; said only when it changes */
+static void
+wlan_known_keep(void)
+{
+	uint8_t b[SWEET_WLAN_KNOWN_LEN];
+
+	if (g_ujoin.ssid_len == 0 || g_ujoin.ssid_len > 32) {
+		return;
+	}
+	memset(b, 0, sizeof(b));
+	b[0] = 1;
+	b[1] = g_ujoin.ssid_len;
+	memcpy(b + 2, g_ujoin.ssid, 32);
+	memcpy(b + 34, jn.bssid, 6);
+	b[40] = (uint8_t)jn.group_type;
+	memcpy(b + 41, g_ujoin.pmk, 32);
+	if (memcmp(b, g_known, sizeof(b)) != 0) {
+		memcpy(g_known, b, sizeof(b));
+		hakios_say("wifi-known: kept the join of \"%.*s\" for the next boot\n", (int)g_ujoin.ssid_len, g_ujoin.ssid);
+	}
+}
+
+static int
+sysctl_wlan_known SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint8_t b[SWEET_WLAN_KNOWN_LEN];
+	int err;
+
+	if (suser(kauth_cred_get(), NULL) != 0) {
+		return EPERM;
+	}
+	err = SYSCTL_OUT(req, g_known, g_known[0] != 0 ? SWEET_WLAN_KNOWN_LEN : 0);
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		if (req->newlen == 0) {
+			memset(g_known, 0, sizeof(g_known));
+		} else if (req->newlen != SWEET_WLAN_KNOWN_LEN) {
+			return EINVAL;
+		} else {
+			err = SYSCTL_IN(req, b, SWEET_WLAN_KNOWN_LEN);
+			if (err == 0 && (b[0] != 1 || b[1] == 0 || b[1] > 32)) {
+				err = EINVAL;
+			}
+			if (err == 0) {
+				memcpy(g_known, b, sizeof(g_known));
+			}
+			memset(b, 0, sizeof(b));
+		}
+	}
+	return err;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_wlan_known, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_wlan_known, "-", "the last successful Wi-Fi join (root only)");
+
 /* PMK = PBKDF2-HMAC-SHA1(passphrase, ssid, 4096, 32) */
 static void
 ujoin_pmk(const uint8_t *pass, size_t plen, const uint8_t *ssid, size_t slen, uint8_t pmk[32])
@@ -7565,6 +7633,22 @@ wlan_station_loop(void)
 			return;
 		}
 		g_join_t0 = 0;
+		/*
+		 * wlan_autojoin (default 1): the network kern.sweet_wlan_known keeps is asked for once this boot, as a join Settings asked for
+		 * would be (the file may come from init after the station has started, so this is looked at each time round, until it fires)
+		 */
+		if (!g_autojoin_done && g_wlan_autojoin != 0 && g_known[0] == 1 && !g_ujoin_pending && !g_ujoin_valid) {
+			g_autojoin_done = 1;
+			g_autojoin_fired = 1;
+			memset(&g_ujoin_new, 0, sizeof(g_ujoin_new));
+			g_ujoin_new.ssid_len = g_known[1];
+			memcpy(g_ujoin_new.ssid, g_known + 2, 32);
+			memcpy(g_ujoin_new.pmk, g_known + 41, 32);
+			g_join_result = 0;
+			g_ujoin_pending = 1;
+			hakios_say("wifi-autojoin: t=%llu ms: joining \"%.*s\" kept from the last boot\n", nt_us() / 1000, (int)g_ujoin_new.ssid_len,
+			    g_ujoin_new.ssid);
+		}
 		if (g_ujoin_pending) {
 			g_ujoin_pending = 0;
 			g_ujoin = g_ujoin_new;
@@ -7616,6 +7700,7 @@ wlan_station_loop(void)
 			if (g_ujoin_valid) {
 				/* the join Settings asked for failed: forget it (the next try is the stored network) and tell wifid */
 				g_ujoin_valid = 0;
+				g_autojoin_fired = 0;
 				memset(&g_ujoin, 0, sizeof(g_ujoin));
 				g_join_result = found ? 21 : 2;
 				ew_a80211_assoc_done(g_join_result, NULL);
@@ -7689,6 +7774,12 @@ wlan_station_loop(void)
 		}
 		if (g_ujoin_valid && g_join_result == 0) {
 			g_join_result = 1;
+			wlan_known_keep();
+			if (g_autojoin_fired) {
+				g_autojoin_fired = 0;
+				hakios_say("wifi-autojoin: t=%llu ms: associated at start-up (keys set, the link comes up as for a Settings join)\n",
+				    nt_us() / 1000);
+			}
 		}
 		if (g_kdhcp) {
 			jn_net_test();                          /* DHCP in the kernel, then en0 gets the address */
@@ -9356,6 +9447,7 @@ hakios_mpss_sm7150_start(void)
 	}
 	PE_parse_boot_argn("glink_trace", &g_glink_trace, sizeof(g_glink_trace));
 	PE_parse_boot_argn("wifi_ps", &g_wifi_ps, sizeof(g_wifi_ps));
+	PE_parse_boot_argn("wlan_autojoin", &g_wlan_autojoin, sizeof(g_wlan_autojoin));
 	PE_parse_boot_argn("modem_lpm", &g_modem_lpm, sizeof(g_modem_lpm));
 	PE_parse_boot_argn("dms_lpm", &g_dms_lpm, sizeof(g_dms_lpm));
 	PE_parse_boot_argn("wlan_kdhcp", &g_kdhcp, sizeof(g_kdhcp));
