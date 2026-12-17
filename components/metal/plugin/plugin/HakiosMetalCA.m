@@ -14824,6 +14824,7 @@ hm_spec_queue(void)
 		[_vsTextures[i] release];
 	}
 	[_sdfTexture release];
+	[_sd3Input release];
 	for (unsigned i = 0; i < HM_MAX_SAMPLERS; i++) {
 		[_fsSamplers[i] release];
 		[_vsSamplers[i] release];
