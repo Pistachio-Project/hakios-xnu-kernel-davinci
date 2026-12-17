@@ -4643,7 +4643,7 @@ sysctl_wlan_known SYSCTL_HANDLER_ARGS
 	}
 	return err;
 }
-SYSCTL_PROC(_kern, OID_AUTO, sweet_wlan_known, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_wlan_known, "-", "the last successful Wi-Fi join (root only)");
+SYSCTL_PROC(_kern, OID_AUTO, sweet_wlan_known, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_MASKED | CTLFLAG_LOCKED, 0, 0, sysctl_wlan_known, "-", "the last successful Wi-Fi join (root only)");
 
 /* PMK = PBKDF2-HMAC-SHA1(passphrase, ssid, 4096, 32) */
 static void
@@ -7638,18 +7638,19 @@ wlan_station_loop(void)
 		 * would be (the file may come from init after the station has started, so this is looked at each time round, until it fires)
 		 */
 		if (!g_autojoin_done && g_wlan_autojoin != 0 && g_known[0] == 1 && !g_ujoin_pending && !g_ujoin_valid) {
+			/* (straight into g_ujoin, which only this loop touches: g_ujoin_new belongs to the ASSOCIATE ioctl, which may be filling it) */
 			g_autojoin_done = 1;
 			g_autojoin_fired = 1;
-			memset(&g_ujoin_new, 0, sizeof(g_ujoin_new));
-			g_ujoin_new.ssid_len = g_known[1];
-			memcpy(g_ujoin_new.ssid, g_known + 2, 32);
-			memcpy(g_ujoin_new.pmk, g_known + 41, 32);
+			memset(&g_ujoin, 0, sizeof(g_ujoin));
+			g_ujoin.ssid_len = g_known[1];
+			memcpy(g_ujoin.ssid, g_known + 2, 32);
+			memcpy(g_ujoin.pmk, g_known + 41, 32);
 			g_join_result = 0;
-			g_ujoin_pending = 1;
-			hakios_say("wifi-autojoin: t=%llu ms: joining \"%.*s\" kept from the last boot\n", nt_us() / 1000, (int)g_ujoin_new.ssid_len,
-			    g_ujoin_new.ssid);
-		}
-		if (g_ujoin_pending) {
+			g_ujoin_valid = 1;
+			g_join_t0 = nt_us();
+			hakios_say("wifi-autojoin: t=%llu ms: joining \"%.*s\" kept from the last boot\n", g_join_t0 / 1000, (int)g_ujoin.ssid_len,
+			    g_ujoin.ssid);
+		} else if (g_ujoin_pending) {
 			g_ujoin_pending = 0;
 			g_ujoin = g_ujoin_new;
 			g_ujoin_valid = 1;
@@ -7700,10 +7701,16 @@ wlan_station_loop(void)
 			if (g_ujoin_valid) {
 				/* the join Settings asked for failed: forget it (the next try is the stored network) and tell wifid */
 				g_ujoin_valid = 0;
-				g_autojoin_fired = 0;
 				memset(&g_ujoin, 0, sizeof(g_ujoin));
 				g_join_result = found ? 21 : 2;
-				ew_a80211_assoc_done(g_join_result, NULL);
+				if (g_autojoin_fired) {
+					/* wifid asked for nothing: no ASSOC_DONE for it, and the start-up join is not tried again this boot */
+					g_autojoin_fired = 0;
+					hakios_say("wifi-autojoin: t=%llu ms: FAILED (%s): not tried again this boot\n", nt_us() / 1000,
+					    found ? "the key or the join" : "network not found");
+				} else {
+					ew_a80211_assoc_done(g_join_result, NULL);
+				}
 			}
 			if (jn.active) {
 				jn_cleanup();

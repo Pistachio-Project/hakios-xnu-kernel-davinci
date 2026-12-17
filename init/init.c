@@ -1611,6 +1611,20 @@ wlan_known_save(void)
 	if (sysctlbyname("kern.sweet_wlan_known", b, &len, NULL, 0) != 0 || len != sizeof(b) || !wlan_known_valid(b)) {
 		return;
 	}
+	if (!wlan_known_have) {
+		/* (the syncer was forked before wlan_known_load ran: what the file already holds is not written again) */
+		unsigned char f[WLAN_KNOWN_LEN];
+		int rfd = open(WLAN_KNOWN_PATH, O_RDONLY | O_NOFOLLOW, 0);
+
+		if (rfd >= 0) {
+			if (read(rfd, f, sizeof(f)) == (ssize_t)sizeof(f)) {
+				memcpy(wlan_known_said, f, sizeof(f));
+				wlan_known_have = 1;
+			}
+			close(rfd);
+			memset(f, 0, sizeof(f));
+		}
+	}
 	if (wlan_known_have && memcmp(b, wlan_known_said, sizeof(b)) == 0) {
 		return;
 	}
