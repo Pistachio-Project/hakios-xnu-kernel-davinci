@@ -1635,6 +1635,7 @@ struct hm_sd3_pass {
 	HakiosMetalTexture *_sdfTexture;            /* metal_sdfdump: the glass SDF texture (fragment texture 4) a draw of this pass sampled, retained */
 	unsigned _sdfSerial;                        /* ...its claim (hm_sd_claim): 0 when this pass has none */
 	struct hm_sd3_pass _sd3;                    /* sdfdump 3: the chain's candidate draws of this pass (hm_sd3_note), zero when none */
+	HakiosMetalTexture *_sd3Input;              /* sdfdump 3: fragment texture 3 of the pass's first candidate draw, retained (read back for an SDF producer) */
 }
 - (instancetype)initWithHakiosCommandBuffer:(HakiosMetalCommandBuffer *)commandBuffer pass:(const struct hakios_metal_render_pass *)pass
 			       colorTexture:(HakiosMetalTexture *)texture;
@@ -9673,7 +9674,7 @@ hm_arenas_give(NSArray *arenas)
  * lines: format, size, pitch, the area drawn, a 48 x 12 grid, the per-column min/max over all rows of the first 200 columns, and the
  * count of columns that are constant over all rows). At most 8 passes a buffer and, over the whole boot, HM_GD_LINES lines.
  * --------------------------------------------------------------------------------------------------------------------------------- */
-#define HM_GD_LINES 1200         /* the log's budget for the boot, whatever N is */
+#define HM_GD_LINES 2048         /* the log's budget for the boot, whatever N is (sdfdump 3: 8 owner passes and 8 SDF producers, see HM_SD3_LINES) */
 #define HM_GD_PASSES 8           /* passes recorded of one command buffer */
 #define HM_GD_PLANES 9           /* 8 colour attachments and the stencil plane */
 
@@ -9966,10 +9967,17 @@ hm_sd_pass(HakiosMetalCommandBuffer *commandBuffer, unsigned serial, HakiosMetal
 #define HM_SD_CHAIN 3            /* metal_sdfdump's value that selects this record (the glass draws of =1 and =2 are not logged) */
 static _Atomic(void *) hm_sd3_owner;     /* the command buffer that owns the record: the first to draw a candidate; NULL before that */
 static _Atomic unsigned hm_sd3_claimed;  /* the passes of the owner claimed so far */
-#define HM_SD3_WRITES 4          /* passes that draw into the glass's SDF texture itself, read back whatever buffer they are in */
+#define HM_SD3_WRITES 8          /* SDF producers claimed: one per distinct (program, target size, scissor), see hm_sd3_claim_sdf */
 static _Atomic(void *) hm_sd3_sdf;       /* the texture the last glass_background_ draw sampled as fragment texture 4 (compared only) */
-static _Atomic unsigned hm_sd3_written;  /* the passes into that texture claimed so far */
 static _Atomic unsigned hm_sd3_seen;     /* "the glass samples" lines logged */
+struct hm_sd3_key {
+	char prog[96];
+	unsigned w, h;
+	struct hakios_metal_scissor sc;
+};
+static struct hm_sd3_key hm_sd3_keys[HM_SD3_WRITES];   /* the SDF producers claimed so far, in claim order */
+static unsigned hm_sd3_nkeys;                          /* ...and how many (under hm_sd3_lock) */
+static pthread_mutex_t hm_sd3_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static BOOL
 hm_sd3_candidate(const char *name)
@@ -9997,13 +10005,34 @@ hm_sd3_claim(void *cb)
 	return n < HM_SD3_PASSES ? n + 1 : 0;
 }
 
-/* the serial (HM_SD3_PASSES + 1 and up) of a pass that draws into the glass's SDF texture, or 0 when HM_SD3_WRITES are spent */
-static unsigned
-hm_sd3_claim_sdf(void)
+static BOOL
+hm_sd3_samekey(const struct hm_sd3_key *a, const struct hm_sd3_key *b)
 {
-	const unsigned n = atomic_fetch_add(&hm_sd3_written, 1);
+	return strcmp(a->prog, b->prog) == 0 && a->w == b->w && a->h == b->h && a->sc.x == b->sc.x && a->sc.y == b->sc.y &&
+	       a->sc.width == b->sc.width && a->sc.height == b->sc.height;
+}
 
-	return n < HM_SD3_WRITES ? HM_SD3_PASSES + 1 + n : 0;
+/* the serial (HM_SD3_PASSES + 1 and up) of a pass that draws into the glass's SDF texture: one per distinct (program, target size,
+ * scissor), as the SDF is drawn again and again with the same state; 0 for a key claimed already, or when HM_SD3_WRITES keys are */
+static unsigned
+hm_sd3_claim_sdf(const char *name, unsigned w, unsigned h, const struct hakios_metal_scissor *sc)
+{
+	struct hm_sd3_key k;
+	unsigned i, serial = 0;
+
+	memset(&k, 0, sizeof(k));
+	strlcpy(k.prog, name != NULL ? name : "?", sizeof(k.prog));
+	k.w = w, k.h = h, k.sc = *sc;
+	pthread_mutex_lock(&hm_sd3_lock);
+	for (i = 0; i < hm_sd3_nkeys; i++) {
+		if (hm_sd3_samekey(&hm_sd3_keys[i], &k)) break;
+	}
+	if (i == hm_sd3_nkeys && hm_sd3_nkeys < HM_SD3_WRITES) {
+		hm_sd3_keys[hm_sd3_nkeys++] = k;
+		serial = HM_SD3_PASSES + hm_sd3_nkeys;
+	}
+	pthread_mutex_unlock(&hm_sd3_lock);
+	return serial;
 }
 
 /* a glass_background_ draw sampled TEX as its SDF (fragment texture 4): later passes drawing into TEX are its producer */
@@ -10047,49 +10076,126 @@ hm_sd3_note(struct hm_sd3_pass *rec, const char *name, const struct hakios_metal
 	if (consts != NULL) memcpy(d->consts, consts, d->constLen);
 }
 
-/* the record of one pass, read back once the GPU has the target: REC is copied (the encoder's is cleared at its end) */
+/* the lines of one pass (hm_sd3_pass): its header, four per recorded draw, the target's digests and rows; with an input (an SDF
+ * producer's fragment texture 3), its header, digests and rows too */
+#define HM_SD3_LINES(recorded, input) \
+	(1u + 4u * (recorded) + 4u * (1u + GDUMP_ROWS + 2u + 1u) + 3u + ((input) ? 1u + 4u * (1u + GDUMP_ROWS + 2u + 1u) + 4u : 0u))
+#define HM_SD3_ROW 96            /* texels of a row dumped, one character each */
+
+/* the column of the area (X0, Y0, W x H) of P with the most texels over 0 in its alpha (the mask, the lit texels); the first on a tie */
+static unsigned
+hm_sd3_litcol(const struct gdump_plane *p, unsigned x0, unsigned y0, unsigned w, unsigned h)
+{
+	struct gdump_plane a = *p;
+	unsigned best = x0, bestN = 0;
+
+	a.channel = 3;
+	for (unsigned x = x0; x < x0 + w; x++) {
+		unsigned n = 0;
+
+		for (unsigned y = y0; y < y0 + h; y++) n += gdump_texel(&a, x, y) > 0;
+		if (n > bestN) best = x, bestN = n;
+	}
+	return best;
+}
+
+/* one row of P's channel (P->channel) through the area's row Y (the area is W wide from X0): HM_SD3_ROW texels at most, one character
+ * each, the window holding the lit column LIT, its range over the window. Logged as "gdump: sd3 p<serial> <what> ch<C> row ..." */
 static void
-hm_sd3_pass(HakiosMetalCommandBuffer *commandBuffer, const struct hm_sd3_pass *rec, hakios_metal_texture *from, unsigned level)
+hm_sd3_row(const struct gdump_plane *p, unsigned serial, const char *what, unsigned x0, unsigned w, unsigned y, unsigned lit)
+{
+	const unsigned n = w < HM_SD3_ROW ? w : HM_SD3_ROW;
+	unsigned from = lit >= x0 + n / 2 ? lit - n / 2 : x0;
+	float lo = INFINITY, hi = -INFINITY;
+	char cells[HM_SD3_ROW + 1], line[256];
+
+	if (from + n > x0 + w) from = x0 + w - n;
+	for (unsigned i = 0; i < n; i++) {
+		const float v = gdump_texel(p, from + i, y);
+
+		if (isnan(v)) continue;
+		if (v < lo) lo = v;
+		if (v > hi) hi = v;
+	}
+	if (lo > hi) lo = hi = 0;
+	for (unsigned i = 0; i < n; i++) cells[i] = gdump_glyph(gdump_texel(p, from + i, y), lo, hi, 0);
+	cells[n] = '\0';
+	snprintf(line, sizeof(line), "gdump: sd3 p%u %s ch%u row y%u x%u-%u range %g..%g: %s", serial, what, p->channel, y, from, from + n - 1,
+		 (double)lo, (double)hi, cells);
+	hm_gd_emit(NULL, line);
+}
+
+/* a linear copy of LEVEL of FROM (w x h), recorded into the command buffer after the pass: NULL when refused (the log says why) */
+static hakios_metal_texture *
+hm_sd3_copy(HakiosMetalCommandBuffer *commandBuffer, hakios_metal_texture *from, unsigned level, unsigned w, unsigned h, unsigned serial,
+	    const char *what)
+{
+	const unsigned format = hakios_metal_texture_format(from);
+	hakios_metal_cb *cb = [commandBuffer hakiosCommandBuffer];
+	hakios_metal_texture *snap;
+
+	hakios_metal_cb_skip_refused(cb, 1);
+	snap = hakios_metal_texture_new([(HakiosMetalDevice *)[(id<MTLCommandBuffer>)commandBuffer device] hakiosDevice], 2, format, w, h, 3);
+	if (snap == NULL) {
+		hm_print("metal_sdfdump: sd3 p%u %s no snapshot texture: %.60s\n", serial, what, hakios_metal_error());
+	} else if (hakios_metal_cb_blit(cb, from, level, 0, 0, w, h, snap, 0, 0, 0, w, h, 0) != 0) {
+		hm_print("metal_sdfdump: sd3 p%u %s copy refused: %.70s\n", serial, what, hakios_metal_error());
+		hakios_metal_texture_free(snap);
+		snap = NULL;
+	}
+	hakios_metal_cb_skip_refused(cb, !hm_strict());
+	return snap;
+}
+
+/* the record of one pass, read back once the GPU has the target: REC is copied (the encoder's is cleared at its end). INPUT is an SDF
+ * producer's fragment texture 3 (NULL for the other passes): its raw bytes (B G R A as stored, unorm) are read back as well */
+static void
+hm_sd3_pass(HakiosMetalCommandBuffer *commandBuffer, const struct hm_sd3_pass *rec, hakios_metal_texture *from, unsigned level,
+	    hakios_metal_texture *input)
 {
 	/* (the size of LEVEL, the one drawn into: the downsample chains draw into the smaller levels) */
 	const unsigned w = hakios_metal_texture_width(from) >> level ? hakios_metal_texture_width(from) >> level : 1;
 	const unsigned h = hakios_metal_texture_height(from) >> level ? hakios_metal_texture_height(from) >> level : 1;
 	const unsigned format = hakios_metal_texture_format(from), bpp = hakios_metal_texture_bytes_per_pixel(from);
-	hakios_metal_cb *cb = [commandBuffer hakiosCommandBuffer];
-	hakios_metal_texture *snap;
+	const unsigned iw = input != NULL ? hakios_metal_texture_width(input) : 0, ih = input != NULL ? hakios_metal_texture_height(input) : 0;
+	const unsigned ifmt = input != NULL ? hakios_metal_texture_format(input) : 0;
 	struct hm_sd3_pass copy = *rec;
+	hakios_metal_texture *snap, *snapIn = NULL;
 
 	if (w == 0 || h == 0 || bpp == 0 || bpp > 16 || hakios_metal_texture_is_memoryless(from) || hakios_metal_texture_type(from) != 2) {
 		hm_print("metal_sdfdump: sd3 p%u target not read (%ux%u f%u, type %u)\n", rec->serial, w, h, format, hakios_metal_texture_type(from));
 		return;
 	}
-	hakios_metal_cb_skip_refused(cb, 1);
-	snap = hakios_metal_texture_new([(HakiosMetalDevice *)[(id<MTLCommandBuffer>)commandBuffer device] hakiosDevice], 2, format, w, h, 3);
-	if (snap == NULL) {
-		hm_print("metal_sdfdump: sd3 p%u no snapshot texture: %.60s\n", rec->serial, hakios_metal_error());
-	} else if (hakios_metal_cb_blit(cb, from, level, 0, 0, w, h, snap, 0, 0, 0, w, h, 0) != 0) {
-		hm_print("metal_sdfdump: sd3 p%u copy refused: %.70s\n", rec->serial, hakios_metal_error());
-		hakios_metal_texture_free(snap);
-		snap = NULL;
+	if (input != NULL && (iw == 0 || ih == 0 || hakios_metal_texture_bytes_per_pixel(input) != 4 || hakios_metal_texture_is_memoryless(input) ||
+			      hakios_metal_texture_type(input) != 2)) {
+		hm_print("metal_sdfdump: sd3 p%u input not read (%ux%u f%u bpp %u)\n", rec->serial, iw, ih, ifmt,
+			 hakios_metal_texture_bytes_per_pixel(input));
+		input = NULL;
 	}
-	hakios_metal_cb_skip_refused(cb, !hm_strict());
+	snap = hm_sd3_copy(commandBuffer, from, level, w, h, rec->serial, "target");
 	if (snap == NULL) return;
-	[(id<MTLCommandBuffer>)commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> done) {   /* (the block owns SNAP) */
+	if (input != NULL) snapIn = hm_sd3_copy(commandBuffer, input, 0, iw, ih, rec->serial, "input");
+	[(id<MTLCommandBuffer>)commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> done) {   /* (the block owns SNAP and SNAPIN) */
 		(void)done;
 		const uint8_t *rows = hakios_metal_texture_contents(snap);
 		const uint64_t pitch = hakios_metal_texture_bytes_per_row(snap);
 		const uint64_t size = pitch * h;
 		uint8_t *bytes = rows != NULL && pitch >= (uint64_t)w * bpp ? malloc(size) : NULL;
 		const unsigned recorded = copy.matched < HM_SD3_DRAWS ? copy.matched : HM_SD3_DRAWS;
+		const uint8_t *inRows = snapIn != NULL ? hakios_metal_texture_contents(snapIn) : NULL;
+		const uint64_t inPitch = snapIn != NULL ? hakios_metal_texture_bytes_per_row(snapIn) : 0;
+		uint8_t *inBytes = inRows != NULL && inPitch >= (uint64_t)iw * 4 ? malloc(inPitch * ih) : NULL;
 
 		pthread_mutex_lock(&hm_gd_lock);
 		if (bytes == NULL) {
 			hm_print("metal_sdfdump: sd3 p%u snapshot not readable (rows %p pitch %llu)\n", copy.serial, (const void *)rows,
 				 (unsigned long long)pitch);
-		} else if (hm_gd_lines_used + 1 + 4 * recorded + 4 * (1 + GDUMP_ROWS + 2 + 1) > HM_GD_LINES) {
+		} else if (hm_gd_lines_used + HM_SD3_LINES(recorded, snapIn != NULL) > HM_GD_LINES) {
 			hm_print("metal_sdfdump: sd3 p%u not logged: the line budget is spent\n", copy.serial);
 		} else {
 			char line[512];
+			struct gdump_plane tp = {bytes, pitch, w, h, bpp, format, 3, 0};
+			unsigned ax0 = 0, ay0 = 0, aw = w, ah = h;
 
 			memcpy(bytes, rows, size);
 			hm_print("metal_sdfdump: sd3 p%u target c0 f%u %ux%u bpp %u pitch %llu level %u%s, %u draws matched, %u recorded\n", copy.serial,
@@ -10124,16 +10230,60 @@ hm_sd3_pass(HakiosMetalCommandBuffer *commandBuffer, const struct hm_sd3_pass *r
 				hm_gd_lines_used += 4;
 			}
 			for (unsigned c = 0; c < 4; c++) {
-				struct gdump_plane p = {bytes, pitch, w, h, bpp, format, c, 0};
 				char tag[32];
 
 				snprintf(tag, sizeof(tag), "sd3 p%u ch%u", copy.serial, c);
-				gdump_digest(&p, tag, hm_gd_emit, NULL);
+				tp.channel = c;
+				gdump_digest(&tp, tag, hm_gd_emit, NULL);
+			}
+			/* the rows through the middle of the target's area: the scissor of the first recorded draw, else the whole target */
+			if (recorded > 0 && copy.d[0].sc.width > 0 && copy.d[0].sc.height > 0 && copy.d[0].sc.x < w && copy.d[0].sc.y < h) {
+				ax0 = copy.d[0].sc.x, ay0 = copy.d[0].sc.y;
+				aw = copy.d[0].sc.width < w - ax0 ? copy.d[0].sc.width : w - ax0;
+				ah = copy.d[0].sc.height < h - ay0 ? copy.d[0].sc.height : h - ay0;
+			}
+			{
+				const unsigned lit = hm_sd3_litcol(&tp, ax0, ay0, aw, ah);
+
+				for (unsigned c = 0; c < 3; c++) {
+					struct gdump_plane q = tp;
+
+					q.channel = c;
+					hm_sd3_row(&q, copy.serial, "target", ax0, aw, ay0 + ah / 2, lit);
+				}
+			}
+			if (inBytes == NULL && snapIn != NULL) {
+				hm_print("metal_sdfdump: sd3 p%u input snapshot not readable (rows %p pitch %llu)\n", copy.serial, (const void *)inRows,
+					 (unsigned long long)inPitch);
+			} else if (inBytes != NULL) {
+				struct gdump_plane ip = {inBytes, inPitch, iw, ih, 4, 0, 3, 0};   /* format 0: the raw bytes, unorm, no channel order */
+				unsigned ilit;
+
+				memcpy(inBytes, inRows, inPitch * ih);
+				hm_print("metal_sdfdump: sd3 p%u input (fragment texture 3, raw bytes B G R A as stored, unorm) f%u %ux%u bpp 4 pitch %llu, "
+					 "channels 0..3 follow\n", copy.serial, ifmt, iw, ih, (unsigned long long)inPitch);
+				hm_gd_lines_used++;
+				for (unsigned c = 0; c < 4; c++) {
+					char tag[32];
+
+					ip.channel = c;
+					snprintf(tag, sizeof(tag), "sd3 p%u in ch%u", copy.serial, c);
+					gdump_digest(&ip, tag, hm_gd_emit, NULL);
+				}
+				ilit = hm_sd3_litcol(&ip, 0, 0, iw, ih);
+				for (unsigned c = 0; c < 4; c++) {
+					struct gdump_plane q = ip;
+
+					q.channel = c;
+					hm_sd3_row(&q, copy.serial, "input", 0, iw, ih / 2, ilit);
+				}
 			}
 		}
 		pthread_mutex_unlock(&hm_gd_lock);
 		free(bytes);
+		free(inBytes);
 		hakios_metal_texture_free(snap);
+		if (snapIn != NULL) hakios_metal_texture_free(snapIn);
 	}];
 }
 
@@ -15746,9 +15896,21 @@ hm_rbtrace_draw(const char *program, const struct hakios_metal_render_pass *pass
 		/* (sdfdump 3: a candidate draw, or any draw into the glass's SDF texture; the pass is claimed by its first one: a pass
 		 * into the SDF texture always (HM_SD3_WRITES of them), another one when its buffer owns the record) */
 		if (_sd3.serial == 0 && _sd3.matched == 0) {
-			_sd3.serial = _pass.color0 != NULL && (void *)_pass.color0 == atomic_load(&hm_sd3_sdf) ? hm_sd3_claim_sdf() : hm_sd3_claim(cb);
+			if (_pass.color0 != NULL && (void *)_pass.color0 == atomic_load(&hm_sd3_sdf)) {
+				struct hakios_metal_scissor sc = {0, 0, 0, 0};
+
+				if (_hasScissor) sc = _scissor;
+				_sd3.serial = hm_sd3_claim_sdf(hakios_metal_program_name([_pipeline hakiosProgram]), hakios_metal_texture_width(_pass.color0),
+							       hakios_metal_texture_height(_pass.color0), &sc);
+			} else {
+				_sd3.serial = hm_sd3_claim(cb);
+			}
 		}
 		if (_sd3.serial != 0) {
+			if (_sd3.matched == 0) {   /* (the first candidate's input: an SDF producer's fragment texture 3, read back at the pass's end) */
+				[_sd3Input release];
+				_sd3Input = [_fsTextures[3] retain];
+			}
 			const uint8_t *fc = NULL;
 			uint64_t fl = 0;
 
@@ -16083,9 +16245,11 @@ hm_rbtrace_draw(const char *program, const struct hakios_metal_render_pass *pass
 		unsigned level = _pass.color0_level;
 
 		if (_resolving[0] && _resolveTo[0] != nil) src = [_resolveTo[0] hakiosTexture], level = _resolveLevel[0];
-		if (src != NULL) hm_sd3_pass(_commandBuffer, &_sd3, src, level);
+		if (src != NULL) hm_sd3_pass(_commandBuffer, &_sd3, src, level, _sd3.serial > HM_SD3_PASSES ? [_sd3Input hakiosTexture] : NULL);
 		memset(&_sd3, 0, sizeof(_sd3));
 	}
+	[_sd3Input release];   /* (the input's retain: the copy recorded above holds it from here) */
+	_sd3Input = nil;
 	/* the bindings were handed to hakios-metal at each draw, which holds them until the GPU is done */
 	[_scratch release];
 	_scratch = nil;
