@@ -8044,7 +8044,9 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
  * BGRA8 view reads the ten-bit words as four bytes: the streaks of heroclock/PACKED-SDF.md. A BGRA8 view of such a
  * surface is therefore made as BGR10A2 over the same bytes (both four bytes a pixel). Risk, not guarded: a surface asked
  * for as 'l10r' but drawn by CoreAnimation's software renderer as real BGRA8 would read wrong; the kernel does not record
- * the format it was drawn at. Boot-arg surf_l10r=0: not done (as before).
+ * the format it was drawn at. The texture answers the format asked (hakiosSetReportedFormat), and a BGRA8 or BGRA8_sRGB
+ * view of it is BGR10A2 as well (-hakiosViewWithPixelFormat:). A copy from it into a texture that really is BGRA8 is
+ * converted by the 2D engine, not copied as bytes. Boot-arg surf_l10r=0: not done (as before).
  */
 static unsigned
 hm_l10r_format(IOSurfaceRef surface, NSUInteger plane, NSUInteger format)
@@ -8153,6 +8155,10 @@ hm_l10r_format(IOSurfaceRef surface, NSUInteger plane, NSUInteger format)
 			}
 		}
 	}
+	/* the format the core is given: the descriptor's, or BGR10A2 for a BGRA8 view of an 'l10r' surface (hm_l10r_format; one
+	 * look at the surface's values, not one per attempt below) */
+	const unsigned viewFormat = hm_l10r_format(surface, plane, [descriptor pixelFormat]);
+
 	if (([descriptor pixelFormat] == 500 || [descriptor pixelFormat] == 540) && IOSurfaceGetPlaneCount(surface) == 2 && plane == 0) {
 		/* the private two-plane formats a decoded picture is sampled through, read and never drawn into: 500,
 		 * CoreAnimation's for a photo, sampled as RGB; and 540 (MTLPixelFormatRGB8_420_2P by the descriptor's own
@@ -8188,7 +8194,7 @@ hm_l10r_format(IOSurfaceRef surface, NSUInteger plane, NSUInteger format)
 		 * one is added wherever the core takes it for the format, and the usage asked for is the fallback. */
 		texture = NULL;
 		if ((usage & MTLTextureUsageRenderTarget) == 0) {
-			texture = hakios_metal_texture_new_iosurface(_gpu, IOSurfaceGetID(surface), (unsigned)plane, hm_l10r_format(surface, plane, [descriptor pixelFormat]),
+			texture = hakios_metal_texture_new_iosurface(_gpu, IOSurfaceGetID(surface), (unsigned)plane, viewFormat,
 								     (unsigned)[descriptor width], (unsigned)[descriptor height],
 								     (unsigned)(usage | MTLTextureUsageRenderTarget));
 			if (texture != NULL) {
@@ -8196,7 +8202,7 @@ hm_l10r_format(IOSurfaceRef surface, NSUInteger plane, NSUInteger format)
 			}
 		}
 		if (texture == NULL) {
-			texture = hakios_metal_texture_new_iosurface(_gpu, IOSurfaceGetID(surface), (unsigned)plane, hm_l10r_format(surface, plane, [descriptor pixelFormat]),
+			texture = hakios_metal_texture_new_iosurface(_gpu, IOSurfaceGetID(surface), (unsigned)plane, viewFormat,
 								     (unsigned)[descriptor width], (unsigned)[descriptor height], (unsigned)usage);
 		}
 	}
@@ -8216,18 +8222,19 @@ hm_l10r_format(IOSurfaceRef surface, NSUInteger plane, NSUInteger format)
 		 * on the kernel's own word that it stores there: -hakiosKernelWritesShadow) */
 		const MTLTextureUsage writes = [descriptor usage] & MTLTextureUsageShaderWrite;
 		MTLTextureUsage copyUsage = MTLTextureUsageShaderRead | writes | MTLTextureUsageRenderTarget;
-		hakios_metal_texture *copy = hakios_metal_texture_new_levels(_gpu, 2, hm_l10r_format(surface, plane, [descriptor pixelFormat]), (unsigned)[descriptor width],
+		hakios_metal_texture *copy = hakios_metal_texture_new_levels(_gpu, 2, viewFormat, (unsigned)[descriptor width],
 									     (unsigned)[descriptor height], 1, (unsigned)copyUsage);
 
 		if (copy == NULL) {
 			copyUsage = MTLTextureUsageShaderRead | writes;
-			copy = hakios_metal_texture_new_levels(_gpu, 2, hm_l10r_format(surface, plane, [descriptor pixelFormat]), (unsigned)[descriptor width],
+			copy = hakios_metal_texture_new_levels(_gpu, 2, viewFormat, (unsigned)[descriptor width],
 							       (unsigned)[descriptor height], 1, (unsigned)copyUsage);
 		}
 		if (copy != NULL) {
 			HM_ONCE("a texture over an IOSurface of rows the GPU cannot take (%zu bytes) is a copy of them, made again when the "
 				"surface changes\n", IOSurfaceGetBytesPerRow(surface));
 			t = [[HakiosMetalTexture alloc] initWithHakiosDevice:self texture:copy descriptor:descriptor usage:copyUsage];
+			if (viewFormat != (unsigned)[descriptor pixelFormat]) [t hakiosSetReportedFormat:[descriptor pixelFormat]];
 			[t hakiosShadow:surface];
 			return t;
 		}
@@ -8299,6 +8306,8 @@ hm_l10r_format(IOSurfaceRef surface, NSUInteger plane, NSUInteger format)
 		}
 	}
 	t = [[HakiosMetalTexture alloc] initWithHakiosDevice:self texture:texture descriptor:descriptor usage:usage];
+	/* (an 'l10r' surface's texture answers the format asked, as Metal's does: CoreAnimation's own choices stay as they were) */
+	if (viewFormat != (unsigned)[descriptor pixelFormat]) [t hakiosSetReportedFormat:[descriptor pixelFormat]];
 	[t hakiosSetIOSurface:surface plane:plane];
 	return t;
 }
@@ -9042,6 +9051,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 {
 	HakiosMetalTexture *view;
 	hakios_metal_texture *own = NULL;
+	BOOL asReported = NO;
 	/* the texture's slices, as Metal counts a view's: a 2D array's layers, a cube's six faces, one for the rest */
 	const NSUInteger allSlices = [self textureType] == MTLTextureType2DArray || [self textureType] == MTLTextureType1DArray ? [self arrayLength] :
 				     [self textureType] == MTLTextureTypeCubeArray ? 6 * [self arrayLength] : [self textureType] == MTLTextureTypeCube ? 6 : 1;
@@ -9050,8 +9060,14 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	 * pixel -- MPS takes each level of a pyramid so) is the core's own view of the same memory */
 	if (pixelFormat != [self pixelFormat] || type != [self textureType] || levels.location != 0 ||
 	    levels.length != [self mipmapLevelCount] || slices.location != 0 || slices.length != allSlices) {
-		/* (an rt8 texture answers the format asked; the same format asked of its view is the 8-bit one the core holds) */
-		own = hakios_metal_texture_new_view(_texture, _reportedFormat != 0 && pixelFormat == _reportedFormat ? hakios_metal_texture_format(_texture) : (unsigned)pixelFormat, (unsigned)type, (unsigned)levels.location, (unsigned)levels.length,
+		/* (an rt8 texture answers the format asked; the same format asked of its view is the 8-bit one the core holds. An
+		 * 'l10r' surface's texture answers BGRA8 over BGR10A2: a BGRA8 view of it, sRGB or not, is BGR10A2 too) */
+		const unsigned held = hakios_metal_texture_format(_texture);
+		asReported = _reportedFormat != 0 &&
+			     (pixelFormat == _reportedFormat ||
+			      (held == MTLPixelFormatBGR10A2Unorm && (_reportedFormat == MTLPixelFormatBGRA8Unorm || _reportedFormat == MTLPixelFormatBGRA8Unorm_sRGB) &&
+			       (pixelFormat == MTLPixelFormatBGRA8Unorm || pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB)));
+		own = hakios_metal_texture_new_view(_texture, asReported ? held : (unsigned)pixelFormat, (unsigned)type, (unsigned)levels.location, (unsigned)levels.length,
 						    (unsigned)slices.location, (unsigned)slices.length);
 		if (own == NULL) {
 			hm_print("refused: -[%s %s] format %lu type %lu levels %lu+%lu slices %lu+%lu of a texture of format %lu type %lu "
@@ -9076,7 +9092,8 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	view->_parentSlice = slices.location;
 	view->_usage = _usage;
 	view->_askedOptions = _askedOptions;
-	view->_reportedFormat = _reportedFormat;
+	/* (the whole texture answers as it does; a view of another format held as the format asked answers that one, the rest their own) */
+	view->_reportedFormat = own == NULL ? _reportedFormat : asReported ? pixelFormat : 0;
 	view->_memoryless = _memoryless;
 	view->_allowGPUOptimizedContents = _allowGPUOptimizedContents;
 	view->_uniqueIdentifier = hm_next_resource_id();
