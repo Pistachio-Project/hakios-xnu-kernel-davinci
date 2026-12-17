@@ -285,6 +285,7 @@ void refusedThere(hakios_metal_cb* cb, int r) {
 
 namespace hakios::metal { extern std::atomic<uint64_t> gBuffersMadeTotal, gBytesMadeTotal, gRecycleMissesTotal; }
 namespace hakios::metal { extern std::atomic<uint32_t> gBuffersMade, gBuffersReused, gPoolGiven, gPoolShared, gPoolFull, gBigMade, gPrefilled, gRefilled; extern std::atomic<uint64_t> gBytesMade; }
+namespace hakios::metal { extern std::atomic<uint64_t> gPoolHits, gPoolMisses, gPoolEvicts; extern std::atomic<int64_t> gPoolKept; }
 extern "C" {
 void hakios_metal_buffer_counts(unsigned* made, unsigned* reused, unsigned long long* bytes) {
     *made = hakios::metal::gBuffersMade.exchange(0);
@@ -320,6 +321,15 @@ void hakios_metal_fresh_top(unsigned long long* sizes, unsigned long long* count
         sizes[i] = t.bytes[i];
         counts[i] = t.count[i];
     }
+}
+
+// the queue pools' window tally (command.cpp: poolClass): takeBuffer's hits and misses since the last call, the buffers the cap evicted, and the bytes kept now
+void hakios_metal_pool_class_counts(unsigned long long* hits, unsigned long long* misses, unsigned long long* evicted, unsigned long long* keptBytes) {
+    *hits = hakios::metal::gPoolHits.exchange(0);
+    *misses = hakios::metal::gPoolMisses.exchange(0);
+    *evicted = hakios::metal::gPoolEvicts.exchange(0);
+    const int64_t kept = hakios::metal::gPoolKept.load();
+    *keptBytes = kept < 0 ? 0 : uint64_t(kept);
 }
 
 void hakios_metal_pool_counts(unsigned* given, unsigned* shared, unsigned* full, unsigned* big, unsigned* prefilled, unsigned* refills) {

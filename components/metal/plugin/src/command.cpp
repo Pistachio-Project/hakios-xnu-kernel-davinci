@@ -69,6 +69,10 @@ std::atomic<uint64_t> gBytesMade{0};
 std::atomic<uint64_t> gBuffersMadeTotal{0}, gBytesMadeTotal{0};   // (never reset: the hitch lines' before and after)
 std::atomic<uint32_t> gPrefilled{0}, gRefilled{0};
 std::atomic<uint32_t> gPoolGiven{0}, gPoolShared{0}, gPoolFull{0}, gBigMade{0};
+// the queue pools' window tally (hakios_metal_pool_class_counts): takeBuffer served from a free list or made, given-back buffers evicted
+// to fit the cap, and the bytes kept in the free lists of every queue now (under each pool's poolLock_)
+std::atomic<uint64_t> gPoolHits{0}, gPoolMisses{0}, gPoolEvicts{0};
+std::atomic<int64_t> gPoolKept{0};
 
 std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, bool recycle) {
     if (!Gpu::prewarming()) {   // (memory made ahead, metal_prewarm, is not made inside a frame)
@@ -226,8 +230,24 @@ uint64_t sizeClass(uint64_t bytes) {
 }
 }  // namespace
 
+/* Boot-arg metal_pool_class=0 (default 1: on): the queue pools' buffers are in the size classes of newAppBuffer (16 KB steps up to 128 KB, then eighths of a power of two) instead of powers of two, so that a 5 MB piece finds the 5 MB buffer an earlier one gave back and does not take an 8 MB one; 0 keeps the powers of two from 4 KB. */
+uint64_t poolClass(uint64_t bytes) {
+    static const bool fine = boot_arg_number("metal_pool_class", 1) != 0;
+    if (!fine) return sizeClass(bytes);
+    uint64_t cls = std::max<uint64_t>(bytes, 1);
+    if (cls <= 4096) return 4096;
+    cls = (cls + 0x3fff) & ~uint64_t(0x3fff);
+    if (cls > (128u << 10)) {
+        uint64_t step = 1;
+        while ((step << 3) < cls) step <<= 1;   // (the power of two at or above cls/8)
+        step = std::max<uint64_t>(step >> 1, 0x4000);
+        cls = (cls + step - 1) & ~(step - 1);
+    }
+    return cls;
+}
+
 std::shared_ptr<Buffer> CommandQueue::takeBuffer(uint64_t bytes, std::string* why, bool zero, bool* fresh) {
-    const uint64_t size = sizeClass(bytes);
+    const uint64_t size = poolClass(bytes);
     std::shared_ptr<Buffer> b;
     bool low = false;
     {
@@ -237,6 +257,8 @@ std::shared_ptr<Buffer> CommandQueue::takeBuffer(uint64_t bytes, std::string* wh
             b = std::move(it->second.back());
             it->second.pop_back();
             freeBytes_ -= size;
+            gPoolKept -= int64_t(size);
+            gPoolHits++;
             low = size == kSlabBytes && it->second.size() < 64;
             // (made ahead lie first: this one was, when no more than that many were in the pool before it was taken)
             auto w = warmed_.find(size);
@@ -253,7 +275,10 @@ std::shared_ptr<Buffer> CommandQueue::takeBuffer(uint64_t bytes, std::string* wh
         wantSlabs(64);
     }
     if (fresh != nullptr) *fresh = b == nullptr;
-    if (b == nullptr) return newBuffer(gpu_, size, why);
+    if (b == nullptr) {
+        gPoolMisses++;
+        return newBuffer(gpu_, size, why);
+    }
     gBuffersReused++;
     if (zero) memset(b->contents(), 0, size);   // (as a new one comes from the kernel)
     return b;
@@ -278,6 +303,7 @@ void CommandQueue::dropWarmedLocked(std::vector<std::shared_ptr<Buffer>>& gone) 
         for (size_t i = 0; i < n; i++) gone.push_back(std::move(it->second[i]));
         it->second.erase(it->second.begin(), it->second.begin() + n);
         freeBytes_ -= n * w.first;
+        gPoolKept -= int64_t(n * w.first);
     }
     warmed_.clear();
     warmedAny_ = false;
@@ -291,23 +317,51 @@ void CommandQueue::releaseWarmedIfLow() {
 
 void CommandQueue::giveBuffer(std::shared_ptr<Buffer> b) {
     // (only one no one else holds, of a size takeBuffer makes: a piece's buffer kept elsewhere is still someone's)
-    if (b == nullptr || b->contents() == nullptr || b->length() != sizeClass(b->length())) return;
+    if (b == nullptr || b->contents() == nullptr || b->length() != poolClass(b->length())) return;
     if (b.use_count() != 1) {
         gPoolShared++;
         return;
     }
-    std::lock_guard<std::mutex> g(poolLock_);
-    if (!warmed_.empty() && memoryLowFor(kPrewarmKeepSeconds)) {   // (memory is short: what was made ahead and not used goes back to the system, by the pool's thread: each is a kernel call)
-        releaseAsked_ = true;
-        warmCv_.notify_one();
+    // (the buffers the cap pushes out are let go after the lock, as the warmed ones are: each is a kernel call)
+    std::vector<std::shared_ptr<Buffer>> gone;
+    {
+        std::lock_guard<std::mutex> g(poolLock_);
+        if (!warmed_.empty() && memoryLowFor(kPrewarmKeepSeconds)) {   // (memory is short: what was made ahead and not used goes back to the system, by the pool's thread: each is a kernel call)
+            releaseAsked_ = true;
+            warmCv_.notify_one();
+        }
+        const uint64_t len = b->length();
+        if (memoryLow() || len > poolCapBytes()) {
+            gPoolFull++;
+            return;
+        }
+        // (over the cap: the oldest buffer of the size class that keeps the most bytes goes instead, so that a buffer of this
+        // one's class is kept; the front of a class is its oldest, takeBuffer taking from the back)
+        while (freeBytes_ + len > poolCapBytes()) {
+            auto big = freeBuffers_.end();
+            for (auto it = freeBuffers_.begin(); it != freeBuffers_.end(); ++it) {
+                if (it->second.empty()) continue;
+                if (big == freeBuffers_.end() || it->first * it->second.size() > big->first * big->second.size()) big = it;
+            }
+            if (big == freeBuffers_.end()) break;
+            const uint64_t s = big->first;
+            gone.push_back(std::move(big->second.front()));
+            big->second.erase(big->second.begin());
+            freeBytes_ -= s;
+            gPoolKept -= int64_t(s);
+            gPoolEvicts++;
+            auto w = warmed_.find(s);
+            if (w != warmed_.end() && w->second != 0) {
+                if (--w->second == 0) warmed_.erase(w);
+                if (warmed_.empty()) warmedAny_ = false;
+            }
+        }
+        gPoolGiven++;
+        freeBytes_ += len;
+        gPoolKept += int64_t(len);
+        freeBuffers_[len].push_back(std::move(b));
     }
-    if (memoryLow() || freeBytes_ + b->length() > poolCapBytes()) {
-        gPoolFull++;
-        return;
-    }
-    gPoolGiven++;
-    freeBytes_ += b->length();
-    freeBuffers_[b->length()].push_back(std::move(b));
+    gone.clear();   // (let go here, after the lock)
 }
 
 std::shared_ptr<Buffer> CommandQueue::takeSlab(uint64_t bytes, std::string* why, bool* fresh) { return takeBuffer(bytes, why, false, fresh); }
@@ -1256,6 +1310,7 @@ void CommandQueue::warmer() {
             std::lock_guard<std::mutex> g(poolLock_);
             freeBuffers_[kSlabBytes].push_back(std::move(b));
             freeBytes_ += kSlabBytes;
+            gPoolKept += int64_t(kSlabBytes);
             gPrefilled++;
         }
         if (ahead != 0) prewarm(ahead);
@@ -1309,6 +1364,7 @@ void CommandQueue::prewarmWork(uint64_t ahead) {
                     warmed_[st.size]++;
                     warmedAny_ = true;
                     freeBytes_ += st.size;
+                    gPoolKept += int64_t(st.size);
                     kept = true;
                 }
             }

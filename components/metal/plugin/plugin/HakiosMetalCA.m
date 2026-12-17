@@ -11541,6 +11541,13 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 					 prefilled, refills, now - faults);
 				faults = now;
 			}
+			{
+				unsigned long long hits, misses, evicted, kept;
+
+				hakios_metal_pool_class_counts(&hits, &misses, &evicted, &kept);
+				hm_print("fps: ... buffer pool classes (metal_pool_class=0 for powers of two): %llu hits, %llu misses, %llu evicted to fit the cap, "
+					 "%.1f MB kept\n", hits, misses, evicted, kept / 1048576.0);
+			}
 			if (hm_prewarm_mb != 0) {
 				unsigned long long texServed, poolServed, servedKb, heldKb;
 

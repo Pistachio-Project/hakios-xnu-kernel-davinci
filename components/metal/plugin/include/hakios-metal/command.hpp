@@ -66,6 +66,8 @@ private:
     bool recyclable_ = false;
 };
 
+// the size a queue pool's buffer of BYTES is made at and kept under (metal_pool_class: newAppBuffer's classes, or powers of two)
+uint64_t poolClass(uint64_t bytes);
 std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, bool recycle = false);   // RECYCLE: a texture's memory, given back to its Gpu's cache (gpu.hpp: recycleBo) -- not zeroed when it comes again
 // the live Buffer whose memory holds GPU address ADDRESS, and *OFFSET its offset in it; nullptr when none does. An
 // argument buffer names a buffer member by the address it was encoded with (setBuffer:offset:atIndex:, or the

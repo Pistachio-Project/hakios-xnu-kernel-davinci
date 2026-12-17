@@ -110,6 +110,7 @@ void hakios_metal_twin_report(unsigned long long *copies_in, unsigned long long 
  * completion handlers): buffers, the sum and the worst, ns; counters only, any thread. Logged: "handler thread: on (...)" once */
 void hakios_metal_handler_report(unsigned long long *n, unsigned long long *total_ns, unsigned long long *max_ns);
 void hakios_metal_pool_counts(unsigned *given, unsigned *shared, unsigned *full, unsigned *big, unsigned *prefilled, unsigned *refills);
+void hakios_metal_pool_class_counts(unsigned long long *hits, unsigned long long *misses, unsigned long long *evicted, unsigned long long *keptBytes);
 /* the oldest stage-cache miss not yet told, into BUF (1 when there was one, 0 when none) */
 int hakios_metal_cache_note(char *buf, size_t size);
 /* stages written to the cache dir (and their bytes) and saves skipped for a full dir, since the process began */
