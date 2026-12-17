@@ -1541,6 +1541,103 @@ wifi_store_look(int first)
 	}
 }
 
+/*
+ * The last Wi-Fi join that succeeded, kept for the next boot. The kernel keeps 73 bytes of it in kern.sweet_wlan_known (root only; the
+ * layout is in drivers/board/sm7150_mpss.c, and the kernel joins it at start-up unless boot-arg wlan_autojoin=0). init reads
+ * /private/var/hakios/wlan-known (mode 0600) into the sysctl before the first job starts, so wifid's start finds the station already
+ * joining, and the syncer writes the file again each time the sysctl changes (through a temporary file and rename). It holds the
+ * network's PMK, as secret as the keychain's item: root only, on the data volume only. Nothing is written when the kernel keeps nothing.
+ */
+#define WLAN_KNOWN_PATH         "/private/var/hakios/wlan-known"
+#define WLAN_KNOWN_TMP          "/private/var/hakios/wlan-known.tmp"
+#define WLAN_KNOWN_LEN          73
+
+static unsigned char wlan_known_said[WLAN_KNOWN_LEN];
+static int wlan_known_have;
+
+static int
+wlan_known_valid(const unsigned char *b)
+{
+	return b[0] == 1 && b[1] >= 1 && b[1] <= 32;
+}
+
+/* the network's name as a C string (libmini's printf has no precision: the name is copied out first) */
+static const char *
+wlan_known_name(const unsigned char *b, char out[33])
+{
+	memcpy(out, b + 2, b[1]);
+	out[b[1]] = 0;
+	return out;
+}
+
+static void
+wlan_known_load(void)
+{
+	unsigned char b[WLAN_KNOWN_LEN];
+	char name[33];
+	struct stat st;
+	ssize_t n = -1;
+	int fd = open(WLAN_KNOWN_PATH, O_RDONLY | O_NOFOLLOW, 0);
+
+	if (fd >= 0) {
+		if (fstat(fd, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG) {
+			n = read(fd, b, sizeof(b));
+		}
+		close(fd);
+	}
+	if (n != WLAN_KNOWN_LEN || !wlan_known_valid(b)) {
+		printf("  wlan-known: no network kept from an earlier boot\n");
+		return;
+	}
+	if (sysctlbyname("kern.sweet_wlan_known", NULL, NULL, b, sizeof(b)) != 0) {
+		printf("  wlan-known: kern.sweet_wlan_known: %s\n", strerror(errno));
+		return;
+	}
+	memcpy(wlan_known_said, b, sizeof(b));
+	wlan_known_have = 1;
+	printf("  wlan-known: \"%s\" kept from an earlier boot, loaded into the kernel (joined at start-up unless wlan_autojoin=0)\n",
+	    wlan_known_name(b, name));
+}
+
+static void
+wlan_known_save(void)
+{
+	unsigned char b[WLAN_KNOWN_LEN];
+	char name[33];
+	size_t len = sizeof(b);
+	ssize_t n;
+	int fd;
+
+	if (sysctlbyname("kern.sweet_wlan_known", b, &len, NULL, 0) != 0 || len != sizeof(b) || !wlan_known_valid(b)) {
+		return;
+	}
+	if (wlan_known_have && memcmp(b, wlan_known_said, sizeof(b)) == 0) {
+		return;
+	}
+	if (mkdir("/private/var/hakios", 0700) != 0 && errno != EEXIST) {
+		printf("wlan-known: /private/var/hakios: %s: not saved\n", strerror(errno));
+		return;
+	}
+	/* (a leftover temporary file keeps its old mode: it goes first, and the new one is made 0600 from the start) */
+	unlink(WLAN_KNOWN_TMP);
+	fd = open(WLAN_KNOWN_TMP, O_WRONLY | O_CREAT | O_EXCL, 0600);
+	if (fd < 0) {
+		printf("wlan-known: %s: %s: not saved\n", WLAN_KNOWN_TMP, strerror(errno));
+		return;
+	}
+	n = write(fd, b, sizeof(b));
+	fsync(fd);
+	close(fd);
+	if (n != (ssize_t)sizeof(b) || rename(WLAN_KNOWN_TMP, WLAN_KNOWN_PATH) != 0) {
+		printf("wlan-known: writing %s: %s: not saved\n", WLAN_KNOWN_PATH, n != (ssize_t)sizeof(b) ? "short write" : strerror(errno));
+		unlink(WLAN_KNOWN_TMP);
+		return;
+	}
+	memcpy(wlan_known_said, b, sizeof(b));
+	wlan_known_have = 1;
+	printf("wlan-known: saved \"%s\" to %s (mode 0600)\n", wlan_known_name(b, name), WLAN_KNOWN_PATH);
+}
+
 static void
 start_hfs_syncer(void)
 {
@@ -1570,6 +1667,7 @@ start_hfs_syncer(void)
 				usleep(1000000);
 			}
 			(void)mini_syscall(36 /* SYS_sync: libmini has no sync() */, 0, 0, 0, 0, 0, 0);
+			wlan_known_save();
 			since += seconds;
 			if (look && since >= WIFI_STORE_EVERY) {
 				since = 0;
@@ -3486,6 +3584,7 @@ main(int argc, char **argv, char **envp)
 	chmod("/dev/console", 0666);
 	configure_inject();
 	configure_vnodes();
+	wlan_known_load();                      /* before /etc/rc execs launchd, which starts wifid */
 	run_rc(in_image("/etc/rc"));
 	printf("\n=== init: done ===\n");
 	reboot(RB_HALT);
