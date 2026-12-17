@@ -1100,6 +1100,45 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, hv_wdt_pet_init);
 
 void hk_crash_report(const char *name, int pid, int sig);
 
+/*
+ * hakios: the message of a user BRK trap. A log-and-abort helper (CoreFoundation, the Swift runtime,
+ * CoreMedia's XPC timeout) formats its text into a stack buffer at sp+0x18 and then traps, so the
+ * text is at that address. If its first byte is not printable, the pointer stored there is followed
+ * instead. Only the first byte has to be printable; any other non-printable byte is shown as '.'.
+ */
+static void
+hk_brk_message(struct arm_saved_state *ss)
+{
+	user_addr_t base = (user_addr_t)get_saved_state_sp(ss) + 0x18;
+	char text[241];
+	char line[280];
+	size_t got = 0;
+
+	memset(text, 0, sizeof(text));
+	(void)copyinstr(base, text, sizeof(text), &got);
+	text[sizeof(text) - 1] = '\0';
+	if (text[0] < 0x20 || text[0] > 0x7e) {
+		uint64_t ptr = 0;
+
+		memset(text, 0, sizeof(text));
+		if (copyin(base, &ptr, sizeof(ptr)) != 0 || HK_USER_ADDR(ptr) == 0) {
+			return;
+		}
+		(void)copyinstr((user_addr_t)HK_USER_ADDR(ptr), text, sizeof(text), &got);
+		text[sizeof(text) - 1] = '\0';
+		if (text[0] < 0x20 || text[0] > 0x7e) {
+			return;
+		}
+	}
+	for (size_t i = 0; text[i] != '\0'; i++) {
+		if (text[i] < 0x20 || text[i] > 0x7e) {
+			text[i] = '.';
+		}
+	}
+	snprintf(line, sizeof(line), "hakios:   brk message: %s\n", text);
+	loader_log_line(line);
+}
+
 void
 hk_crash_report(const char *name, int pid, int sig)
 {
@@ -1121,6 +1160,9 @@ hk_crash_report(const char *name, int pid, int sig)
 	    get_saved_state_reg(ss, 0), get_saved_state_reg(ss, 1), get_saved_state_reg(ss, 2),
 	    get_saved_state_reg(ss, 3), get_saved_state_reg(ss, 8), get_saved_state_reg(ss, 16));
 	loader_log_line(line);
+	if ((get_saved_state_esr(ss) >> 26) == 0x3c) {
+		hk_brk_message(ss);
+	}
 	fp = get_saved_state_fp(ss);
 	for (int i = 0; i < 24 && fp != 0 && (fp & 7) == 0; i++) {
 		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
