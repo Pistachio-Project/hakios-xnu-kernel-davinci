@@ -1106,12 +1106,12 @@ void hk_crash_report(const char *name, int pid, int sig);
  * text is at that address. If its first byte is not printable, the pointer stored there is followed
  * instead. Only the first byte has to be printable; any other non-printable byte is shown as '.'.
  */
-static void
+static void __attribute__((noinline))
 hk_brk_message(struct arm_saved_state *ss)
 {
 	user_addr_t base = (user_addr_t)get_saved_state_sp(ss) + 0x18;
-	char text[241];
-	char line[280];
+	char text[481];	/* the XPC timeout text names server, client, pid and opcode: often over 240 */
+	char line[512];
 	size_t got = 0;
 
 	memset(text, 0, sizeof(text));
