@@ -3965,6 +3965,74 @@ mxd_abort_patch(uintptr_t cache_slide)
 	au_say("mxd: xpc-timeout abort disabled\n");
 }
 
+/*
+ * Boot-arg airplay_ugl=0: off. airplayd (on demand, for com.apple.coremedia.endpointmanager.xpc and the other AirPlay names
+ * audiomxd's route discovery looks up) died with SIGSEGV every 5 s as it started (logs/235613-run.log, 52 times; the same pc in
+ * all 8 runs that started it): "pc 25b40563c lr 25b6ed440 far 18", unslid AirPlayReceiver+0x11263c (`ldr x0,[x0,#24]; ret`,
+ * the getter of the AirPlayReceiverServer's UGL port) called with x0 = 0 from AirPlaySender+0x1d02e4, APEndpointManager's start
+ * and stop of the UGL RC-server port ("<APUGLPort> Started/Stopping UGL-RCServer port"). The server is the manager's ivar +0x1b8,
+ * left NULL when AirPlayReceiverServerCreate fails (manager_createUGLRCServer logs it and goes on); every other reader of +0x1b8 in
+ * AirPlaySender tests it for NULL first (cbz), this function alone does not:
+ *     0x25526536c  ldr x20,[x19,#440]     start                0x255265434  ldr x20,[x19,#440]     stop
+ *     0x255265370  mov x0,x20             (aa1403e0)           0x255265438  mov x0,x20             (aa1403e0)
+ *     0x255265374  bl  getter stub        (94b99dff)           0x25526543c  bl  getter stub        (94b99dcd)
+ * (x20 stays the server: the outlined call after it reads it, `mov x0,x20`). Rewritten to the same two instructions with the
+ * getter inlined and a NULL test in front:
+ *     start: cbz x20, 0x2552654a4 (b40009b4; the function's own return, as when the manager is off); ldr x0,[x20,#24] (f9400e80)
+ *     stop:  cbz x20, 0x255265454 (b40000f4; past the port call, status x20 = 0 = noErr); ldr x0,[x20,#24] (f9400e80)
+ * With a server both are exactly what was there (the getter is that one load). Default on, in airplayd only (etc/inject.conf,
+ * root26-darwin.sh AIRPLAYD); all four words are compared before any is written (any other build is left alone). Lines:
+ *   airplayd: ugl port NULL checks in
+ *   airplayd: patch skipped (bytes at 0x...: XXXXXXXX, not XXXXXXXX): ...
+ */
+static const struct {
+	uintptr_t at;           /* unslid */
+	uint32_t original, patched;
+} airplay_ugl_words[] = {
+	{ 0x255265370UL, 0xaa1403e0, 0xb40009b4 },   /* mov x0,x20      -> cbz x20, 0x2552654a4 */
+	{ 0x255265374UL, 0x94b99dff, 0xf9400e80 },   /* bl getter       -> ldr x0,[x20,#24] */
+	{ 0x255265438UL, 0xaa1403e0, 0xb40000f4 },   /* mov x0,x20      -> cbz x20, 0x255265454 */
+	{ 0x25526543cUL, 0x94b99dcd, 0xf9400e80 },   /* bl getter       -> ldr x0,[x20,#24] */
+};
+
+static void
+airplay_ugl_patch(uintptr_t cache_slide)
+{
+	const size_t count = sizeof(airplay_ugl_words) / sizeof(airplay_ugl_words[0]);
+	const vm_address_t first = (vm_address_t)(airplay_ugl_words[0].at + cache_slide) & ~(vm_address_t)(vm_page_size - 1);
+	const vm_address_t end = ((vm_address_t)(airplay_ugl_words[count - 1].at + cache_slide) + vm_page_size) &
+	    ~(vm_address_t)(vm_page_size - 1);
+	kern_return_t kr;
+
+	au_console();
+	for (size_t i = 0; i < count; i++) {
+		const uint32_t *at = (const uint32_t *)(airplay_ugl_words[i].at + cache_slide);
+
+		if (*at != airplay_ugl_words[i].original) {
+			au_say("airplayd: patch skipped (bytes at %#lx: %08x, not %08x): the ugl port getter is left unguarded\n",
+			    (unsigned long)airplay_ugl_words[i].at, *at, airplay_ugl_words[i].original);
+			return;
+		}
+	}
+	kr = vm_protect(mach_task_self(), first, end - first, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+	if (kr != KERN_SUCCESS) {
+		au_say("airplayd: patch skipped (vm_protect rw- copy: %d): the ugl port getter is left unguarded\n", kr);
+		return;
+	}
+	for (size_t i = 0; i < count; i++) {
+		uint32_t *at = (uint32_t *)(airplay_ugl_words[i].at + cache_slide);
+
+		*at = airplay_ugl_words[i].patched;
+	}
+	sys_icache_invalidate((void *)first, end - first);
+	kr = vm_protect(mach_task_self(), first, end - first, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+	if (kr != KERN_SUCCESS) {
+		au_say("airplayd: vm_protect back to r-x: %d (%s): left readable and writable, not executable\n", kr, mach_error_string(kr));
+		return;
+	}
+	au_say("airplayd: ugl port NULL checks in\n");
+}
+
 /* waitstack=sb, waitstack=app: the main thread's long run-loop turns profiled (ws_turn_say) by waitstack=1's sampler (called
  * from the constructor, on the main thread) */
 static void
@@ -4026,6 +4094,17 @@ hakios_init(void)
 		    strstr(arguments, "mxd_abort=1") == NULL)) {
 			mxd_abort_patch(slide);
 		}
+	}
+	/* airplayd: the UGL port getter called without its NULL test (airplay_ugl_patch; airplay_ugl=0 leaves it as Apple wrote it);
+	 * nothing else of this library is wanted there */
+	if (strcmp(name, "airplayd") == 0) {
+		char arguments[1024] = "";
+		size_t size = sizeof(arguments) - 1;
+
+		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || strstr(arguments, "airplay_ugl=0") == NULL) {
+			airplay_ugl_patch(slide);
+		}
+		return;
 	}
 	/*
 	 * In Settings (or waitstack_app=NAME, wa_args): boot-arg waitstack=launch, its main thread sampled per launch window

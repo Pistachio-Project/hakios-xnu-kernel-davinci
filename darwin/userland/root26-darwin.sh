@@ -243,6 +243,10 @@ CONF
 # thread_info per thread every 5 s until a thread is that busy, then 2 s of sampling at most 6 times a boot. It is on by default
 # because the spin is intermittent and a run made without it would miss it; audiosample=0 in the boot-args stops it.
 [ "${WAITSTACK_AUDIO:-1}" = 0 ] || echo "/hakios/lib/libhakios.dylib audiomxd" >> "$T/etc/inject.conf"
+# airplayd (with its job, AIRPLAYD below, default on): libhakios.dylib for airplay_ugl_patch (inject.c), the NULL test its UGL
+# port start/stop lacks -- without it airplayd died with SIGSEGV (far 0x18) every 5 s once launchd started it. It does
+# nothing else there; boot-arg airplay_ugl=0 leaves airplayd as Apple wrote it.
+[ "${AIRPLAYD:-1}" != 1 ] || echo "/hakios/lib/libhakios.dylib airplayd" >> "$T/etc/inject.conf"
 # the phone's own firmware, where it was taken from that phone (firmware/BOARD/fw/: the GPU's, the Wi-Fi
 # DSP's, the network to join), uncompressed in the image: the drivers read it where it lies in memory
 PLAIN=()
@@ -407,7 +411,8 @@ PY
 # Jobs that cost the phone more than they give it: ScreenTimeAgent (Screen Time) keeps a core busy all the
 # time on Darwin 27 here (ustacks=top: ~90 % of a core, touched or not) while the window server draws in
 # software. Without the job its Mach services are unknown and their clients fail at once.
-# airplayd: the audio server starts it to look for AirPlay routes, and it dies at once (SIGSEGV), every 5 s.
+# airplayd: the audio server starts it to look for AirPlay routes; it died at once (SIGSEGV), every 5 s, until
+# inject.c airplay_ugl_patch (2026-12-17).
 # PerfPowerServices is refused by the kernel (its busy loop does not work here). Do not leave its
 # Mach services advertised: PLClientLogger's synchronous permission request otherwise waits forever.
 # airplayd is kept (AIRPLAYD=0 drops it): with no job holding com.apple.coremedia.endpointmanager.xpc, audiomxd's route
