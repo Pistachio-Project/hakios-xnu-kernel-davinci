@@ -270,7 +270,10 @@ DENY += ('fileindexerd', 'spotlightknowledged.updater', 'icloudmailagent')
 # photoanalysisd and CommCenter are in DENY already; callservicesd (SpringBoard's call UI) stays.
 DENY_DAVINCI = ('com.apple.sharingd', 'searchpartyd', 'findmydeviced', 'findmylocated', 'nearbyd', 'audioaccessoryd', 'carkitd',
                 'com.apple.voicemail.vmd', 'WirelessRadioManager', 'wirelessinsightsd',
-                'com.apple.mediaanalysisd', 'com.apple.SafariBookmarksSyncAgent')
+                'com.apple.mediaanalysisd', 'com.apple.SafariBookmarksSyncAgent',
+                # (not in system volume v7, whose boots draw; with the small image's 582-job cache on an HFS /private/var
+                # SpringBoard never presented (133838, 112604): kept out until an A/B says otherwise. ALLOW=... puts one back)
+                'duetexpertd', 'mobileassetd')
 if os.environ.get('BOARD') == 'davinci':
     DENY += DENY_DAVINCI
 
