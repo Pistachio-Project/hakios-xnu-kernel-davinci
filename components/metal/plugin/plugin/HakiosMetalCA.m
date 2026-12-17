@@ -9966,6 +9966,10 @@ hm_sd_pass(HakiosMetalCommandBuffer *commandBuffer, unsigned serial, HakiosMetal
 #define HM_SD_CHAIN 3            /* metal_sdfdump's value that selects this record (the glass draws of =1 and =2 are not logged) */
 static _Atomic(void *) hm_sd3_owner;     /* the command buffer that owns the record: the first to draw a candidate; NULL before that */
 static _Atomic unsigned hm_sd3_claimed;  /* the passes of the owner claimed so far */
+#define HM_SD3_WRITES 4          /* passes that draw into the glass's SDF texture itself, read back whatever buffer they are in */
+static _Atomic(void *) hm_sd3_sdf;       /* the texture the last glass_background_ draw sampled as fragment texture 4 (compared only) */
+static _Atomic unsigned hm_sd3_written;  /* the passes into that texture claimed so far */
+static _Atomic unsigned hm_sd3_seen;     /* "the glass samples" lines logged */
 
 static BOOL
 hm_sd3_candidate(const char *name)
@@ -9991,6 +9995,26 @@ hm_sd3_claim(void *cb)
 	if (atomic_load(&hm_sd3_claimed) >= HM_SD3_PASSES) return 0;
 	n = atomic_fetch_add(&hm_sd3_claimed, 1);
 	return n < HM_SD3_PASSES ? n + 1 : 0;
+}
+
+/* the serial (HM_SD3_PASSES + 1 and up) of a pass that draws into the glass's SDF texture, or 0 when HM_SD3_WRITES are spent */
+static unsigned
+hm_sd3_claim_sdf(void)
+{
+	const unsigned n = atomic_fetch_add(&hm_sd3_written, 1);
+
+	return n < HM_SD3_WRITES ? HM_SD3_PASSES + 1 + n : 0;
+}
+
+/* a glass_background_ draw sampled TEX as its SDF (fragment texture 4): later passes drawing into TEX are its producer */
+static void
+hm_sd3_glass(const char *name, hakios_metal_texture *tex)
+{
+	if (name == NULL || tex == NULL || strstr(name, "glass_background_") == NULL || strstr(name, "_sdf_") != NULL) return;
+	if (atomic_exchange(&hm_sd3_sdf, (void *)tex) != (void *)tex && atomic_fetch_add(&hm_sd3_seen, 1) < 8) {
+		hm_print("metal_sdfdump: sd3 the glass samples %p %ux%u f%u levels %u as its sdf (%s)\n", (void *)tex, hakios_metal_texture_width(tex),
+			 hakios_metal_texture_height(tex), hakios_metal_texture_format(tex), hakios_metal_texture_levels(tex), name);
+	}
 }
 
 /* a candidate draw of a claimed pass: its state now (the constants are copied now, the buffer is the CPU's to change later) */
@@ -10027,7 +10051,9 @@ hm_sd3_note(struct hm_sd3_pass *rec, const char *name, const struct hakios_metal
 static void
 hm_sd3_pass(HakiosMetalCommandBuffer *commandBuffer, const struct hm_sd3_pass *rec, hakios_metal_texture *from, unsigned level)
 {
-	const unsigned w = hakios_metal_texture_width(from), h = hakios_metal_texture_height(from);
+	/* (the size of LEVEL, the one drawn into: the downsample chains draw into the smaller levels) */
+	const unsigned w = hakios_metal_texture_width(from) >> level ? hakios_metal_texture_width(from) >> level : 1;
+	const unsigned h = hakios_metal_texture_height(from) >> level ? hakios_metal_texture_height(from) >> level : 1;
 	const unsigned format = hakios_metal_texture_format(from), bpp = hakios_metal_texture_bytes_per_pixel(from);
 	hakios_metal_cb *cb = [commandBuffer hakiosCommandBuffer];
 	hakios_metal_texture *snap;
@@ -10066,8 +10092,9 @@ hm_sd3_pass(HakiosMetalCommandBuffer *commandBuffer, const struct hm_sd3_pass *r
 			char line[512];
 
 			memcpy(bytes, rows, size);
-			hm_print("metal_sdfdump: sd3 p%u target c0 f%u %ux%u bpp %u pitch %llu level %u, %u draws matched, %u recorded\n", copy.serial,
-				 format, w, h, bpp, (unsigned long long)pitch, level, copy.matched, recorded);
+			hm_print("metal_sdfdump: sd3 p%u target c0 f%u %ux%u bpp %u pitch %llu level %u%s, %u draws matched, %u recorded\n", copy.serial,
+				 format, w, h, bpp, (unsigned long long)pitch, level, copy.serial > HM_SD3_PASSES ? " (the glass's sdf)" : "", copy.matched,
+				 recorded);
 			hm_gd_lines_used++;
 			for (unsigned i = 0; i < recorded; i++) {
 				const struct hm_sd3_draw *d = &copy.d[i];
@@ -15713,9 +15740,14 @@ hm_rbtrace_draw(const char *program, const struct hakios_metal_render_pass *pass
 		}
 		_glyphProgs |= bits;
 	}
-	if (hm_sd_budget() == HM_SD_CHAIN && _sub == NULL && hm_sd3_candidate(hakios_metal_program_name([_pipeline hakiosProgram]))) {
-		/* (metal_sdfdump=3: a candidate draw; the pass is claimed by its first one, when its buffer owns the record) */
-		if (_sd3.serial == 0 && _sd3.matched == 0) _sd3.serial = hm_sd3_claim(cb);
+	if (hm_sd_budget() == HM_SD_CHAIN && _fsTextures[4] != nil) hm_sd3_glass(hakios_metal_program_name([_pipeline hakiosProgram]), fsTex[4]);
+	if (hm_sd_budget() == HM_SD_CHAIN && _sub == NULL &&
+	    ((_pass.color0 != NULL && (void *)_pass.color0 == atomic_load(&hm_sd3_sdf)) || hm_sd3_candidate(hakios_metal_program_name([_pipeline hakiosProgram])))) {
+		/* (metal_sdfdump=3: a candidate draw, or any draw into the glass's SDF texture; the pass is claimed by its first one: a pass
+		 * into the SDF texture always (HM_SD3_WRITES of them), another one when its buffer owns the record) */
+		if (_sd3.serial == 0 && _sd3.matched == 0) {
+			_sd3.serial = _pass.color0 != NULL && (void *)_pass.color0 == atomic_load(&hm_sd3_sdf) ? hm_sd3_claim_sdf() : hm_sd3_claim(cb);
+		}
 		if (_sd3.serial != 0) {
 			const uint8_t *fc = NULL;
 			uint64_t fl = 0;
