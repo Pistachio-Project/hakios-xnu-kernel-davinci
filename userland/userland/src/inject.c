@@ -4033,6 +4033,49 @@ airplay_ugl_patch(uintptr_t cache_slide)
 	au_say("airplayd: ugl port NULL checks in\n");
 }
 
+/*
+ * Boot-arg airplay_hold=0: off. airplayd is started on demand (EnableTransactions, EnablePressuredExit, no KeepAlive) and,
+ * with the UGL patch in, it no longer crashes -- but it goes again within seconds of every start, with nothing on the console
+ * (logs/142656-run.log: 41 starts between 143 s and 367 s, about 10 s apart, no crash line, no signal, not in the ps listing).
+ * Most likely the clean idle exit of a daemon with no transaction open (memorystatus's ~10 s idle deferral, then the pressured
+ * exit), and the client's next look-up starts it again: the start-exit loop. One transaction held for the process's life
+ * keeps it up after its first start, as launchd's KeepAlive would without a job change (the job lives in the system volume).
+ * os_transaction_create (libxpc) when it is there, xpc_transaction_begin else. An exit() that airplayd makes itself is not
+ * stopped; the atexit line tells it apart from a kill (no line). Lines:
+ *   airplayd: transaction held (os_transaction_create|xpc_transaction_begin)
+ *   airplayd: exit() after N ms   -- airplayd left by itself; its os_log (OSLOG for the job) holds why
+ */
+static uint64_t airplay_started;
+
+static void
+airplay_exit_note(void)
+{
+	mach_timebase_info_data_t tb;
+
+	mach_timebase_info(&tb);
+	au_say("airplayd: exit() after %llu ms\n",
+	    (unsigned long long)((mach_absolute_time() - airplay_started) * tb.numer / tb.denom / 1000000));
+}
+
+static void
+airplay_hold(void)
+{
+	void *(*create)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "os_transaction_create");
+	void (*begin)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "xpc_transaction_begin");
+	static void *held;      /* never released */
+
+	airplay_started = mach_absolute_time();
+	atexit(airplay_exit_note);
+	if (create != NULL && (held = create("org.hakios.airplayd.hold")) != NULL) {
+		au_say("airplayd: transaction held (os_transaction_create)\n");
+	} else if (begin != NULL) {
+		begin();
+		au_say("airplayd: transaction held (xpc_transaction_begin)\n");
+	} else {
+		au_say("airplayd: no transaction call found: idle exits stay\n");
+	}
+}
+
 /* waitstack=sb, waitstack=app: the main thread's long run-loop turns profiled (ws_turn_say) by waitstack=1's sampler (called
  * from the constructor, on the main thread) */
 static void
@@ -4103,6 +4146,10 @@ hakios_init(void)
 
 		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || strstr(arguments, "airplay_ugl=0") == NULL) {
 			airplay_ugl_patch(slide);
+		}
+		/* held up after its first start (airplay_hold; airplay_hold=0: Apple's idle exit) */
+		if (strstr(arguments, "airplay_hold=0") == NULL) {
+			airplay_hold();
 		}
 		return;
 	}
