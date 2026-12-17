@@ -993,7 +993,7 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `metal_buf_recycle` | metal_buf_recycle=0 (default 1: on): an application's buffers (newBufferWithLength:, blit staging) are made from memory an earlier one gave back, cleared here; 0 asks the kernel for each, as before. |
 | `metal_fault_poll` | metal_fault_poll=1 (default 0: off): the GPU's reset count is asked of the kernel only after a long wait and now and then; 0 asks at every commit and completion, as before. |
-| `metal_pool_class` | metal_pool_class=0 (default 1: on): the queue pools' buffers are in the size classes of newAppBuffer (16 KB steps up to 128 KB, then eighths of a power of two) instead of powers of two, so that a 5 MB piece finds the 5 MB buffer an earlier one gave back and does not take an 8 MB one; 0 keeps the pow… |
+| `metal_pool_class` | metal_pool_class=0 (default 1: on): the queue pools' buffers are in the size classes of newAppBuffer (16 KB steps up to 128 KB, then eighths of a power of two) instead of powers of two, so that a 5 MB piece finds the 5 MB buffer an earlier one gave back and does not take an 8 MB one, and a buffer gi… |
 
 ### `components/metal/plugin/src/gpu.cpp`
 

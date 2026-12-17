@@ -230,10 +230,14 @@ uint64_t sizeClass(uint64_t bytes) {
 }
 }  // namespace
 
-/* Boot-arg metal_pool_class=0 (default 1: on): the queue pools' buffers are in the size classes of newAppBuffer (16 KB steps up to 128 KB, then eighths of a power of two) instead of powers of two, so that a 5 MB piece finds the 5 MB buffer an earlier one gave back and does not take an 8 MB one; 0 keeps the powers of two from 4 KB. */
+/* Boot-arg metal_pool_class=0 (default 1: on): the queue pools' buffers are in the size classes of newAppBuffer (16 KB steps up to 128 KB, then eighths of a power of two) instead of powers of two, so that a 5 MB piece finds the 5 MB buffer an earlier one gave back and does not take an 8 MB one, and a buffer given back over the cap evicts the oldest of the fullest class (never the 64 slabs the warmer keeps); 0 keeps the powers of two from 4 KB and lets the given buffer go, as before. */
+bool poolClassOn() {
+    static const bool on = boot_arg_number("metal_pool_class", 1) != 0;
+    return on;
+}
+
 uint64_t poolClass(uint64_t bytes) {
-    static const bool fine = boot_arg_number("metal_pool_class", 1) != 0;
-    if (!fine) return sizeClass(bytes);
+    if (!poolClassOn()) return sizeClass(bytes);
     uint64_t cls = std::max<uint64_t>(bytes, 1);
     if (cls <= 4096) return 4096;
     cls = (cls + 0x3fff) & ~uint64_t(0x3fff);
@@ -331,7 +335,13 @@ void CommandQueue::giveBuffer(std::shared_ptr<Buffer> b) {
             warmCv_.notify_one();
         }
         const uint64_t len = b->length();
-        if (memoryLow() || len > poolCapBytes()) {
+        // (the slabs the warmer keeps topped up, 64 of them (takeBuffer: wantSlabs), are not evicted: one evicted under that is
+        // made again by the warmer at once, a kernel call and 64 page faults, and the warmer fills to 128 MB whatever the cap)
+        const auto slabs = freeBuffers_.find(kSlabBytes);
+        const uint64_t keptSlabs = slabs == freeBuffers_.end() ? 0 : std::min<uint64_t>(slabs->second.size(), 64) * kSlabBytes;
+        // (metal_pool_class=0: no eviction either, a buffer over the cap is let go as before)
+        const uint64_t floor = poolClassOn() ? keptSlabs : freeBytes_;
+        if (memoryLow() || len > poolCapBytes() || floor + len > poolCapBytes()) {
             gPoolFull++;
             return;
         }
@@ -340,7 +350,7 @@ void CommandQueue::giveBuffer(std::shared_ptr<Buffer> b) {
         while (freeBytes_ + len > poolCapBytes()) {
             auto big = freeBuffers_.end();
             for (auto it = freeBuffers_.begin(); it != freeBuffers_.end(); ++it) {
-                if (it->second.empty()) continue;
+                if (it->second.empty() || (it->first == kSlabBytes && it->second.size() <= 64)) continue;
                 if (big == freeBuffers_.end() || it->first * it->second.size() > big->first * big->second.size()) big = it;
             }
             if (big == freeBuffers_.end()) break;

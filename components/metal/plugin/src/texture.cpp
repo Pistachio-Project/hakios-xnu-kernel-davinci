@@ -719,7 +719,7 @@ std::shared_ptr<Buffer> Texture::sink() const {
     std::shared_ptr<Buffer> cur = std::static_pointer_cast<Buffer>(gpu_->memorylessSink);
     if (cur == nullptr || cur->length() < bytes_) {
         std::string why;
-        std::shared_ptr<Buffer> b = newBuffer(*gpu_, poolClass(bytes_), &why, false);   // (in its class: a slightly larger texture next time finds it)
+        std::shared_ptr<Buffer> b = newBuffer(*gpu_, poolClassOn() ? poolClass(bytes_) : bytes_, &why, false);   // (in its class: a slightly larger texture next time finds it; metal_pool_class=0: the exact size, as before)
         if (b == nullptr) {
             std::fprintf(stderr, "hakios-metal: no sink for a memoryless texture of %llu bytes: %s\n", (unsigned long long)bytes_, why.c_str());
             std::abort();
