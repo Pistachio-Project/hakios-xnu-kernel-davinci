@@ -1152,7 +1152,7 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `bt_idle` | bt_idle=0 (default 1): the fixed 1 ms; bt_idle_ms=N (default 50): the dark cap. |
 | `bt_idle_ms` | the fixed 1 ms; bt_idle_ms=N (default 50): the dark cap. |
-| `bt_wcn` | bt_wcn=LEVEL: off when 0 or absent; -1 reads and logs the clock controller's registers of the UART's clock (and its DFS table), the UART's pins and the engine if its clocks happen to be on; 1 also votes the engine's clocks and reads the engine, with nothing powered; 2 also powers the chip, sets the… |
+| `bt_wcn` | bt_wcn=LEVEL (default 4 on the Mi 9T, 2026-12-17): off when 0; -1 reads and logs the clock controller's registers of the UART's clock (and its DFS table), the UART's pins and the engine if its clocks happen to be on; 1 also votes the engine's clocks and reads the engine, with nothing powered; 2 also… |
 | `bt_wcn_baud` | bt_wcn_baud=N the controller's baud at level 3, Linux's wcn399x order: after its version is known, before the firmware, the vendor command 0xfc48 with N's code at 115200, then the host's UART to N (the engine's clock moved to the entry of btw_source_at that makes N: 230400 the 7.3728 MHz it has, 460… |
 | `bt_wcn_irq` | The idle wait on the engine's interrupt (boot-arg bt_wcn_irq, default 1; 0 keeps the sleeps above). |
 | `bt_wcn_nvm` | bt_wcn_nvm=N how the chip's configuration file is treated at level 3: 0 (default) changes baud rate, in-band sleep and software flow control in a RAM copy for 115200 baud; 1 sends the file as it is (the chip may move to 3.2 Mbaud and go silent); 2 changes the baud rate and the sleep but keeps the so… |

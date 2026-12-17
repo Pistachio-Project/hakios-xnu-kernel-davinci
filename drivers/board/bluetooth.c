@@ -2366,7 +2366,7 @@ static void
 bt_thread(__unused void *arg, __unused wait_result_t result)
 {
 	const struct hakios_board *b = hakios_board();
-	int level = 0, scan = 0, nvm = 0, pulse = 0, mpss = 0, baud_arg = 0;
+	int level = 4, scan = 0, nvm = 0, pulse = 0, mpss = 0, baud_arg = 0;   /* bt_wcn default 4 (bluetoothd owns the chip) */
 	unsigned steps, target = BTW_BAUD_INIT;
 	bool looked = false;
 	char patch_name[16] = "crbtfw21.tlv", nvm_name[16] = "crnv21.bin";
@@ -2577,11 +2577,11 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 void
 hakios_bluetooth_init(void)
 {
-	int level = 0;
+	int level = 4;   /* default 4 on the Mi 9T (2026-12-17): Bluetooth is on; bt_wcn=0 turns it off */
 	thread_t thread;
 
 	/*
-	 * Boot-arg bt_wcn=LEVEL: off when 0 or absent; -1 reads and logs the clock controller's registers of the UART's clock (and its DFS
+	 * Boot-arg bt_wcn=LEVEL (default 4 on the Mi 9T, 2026-12-17): off when 0; -1 reads and logs the clock controller's registers of the UART's clock (and its DFS
 	 * table), the UART's pins and the engine if its clocks happen to be on; 1 also votes the engine's clocks and reads the engine, with
 	 * nothing powered; 2 also powers the chip, sets the UART up and asks the chip's ROM for HCI_Reset and its version; 3 also sends its
 	 * firmware (the configuration changed in RAM for 115200 baud) and writes its address. At levels up to 3 all is powered down and put
@@ -2612,7 +2612,8 @@ hakios_bluetooth_init(void)
 	 * 7.3728 MHz source reaches within 2 percent; the others are logged as not reachable).
 	 * mpss=N is Wi-Fi's (board/sm7150_mpss.c) and only read here: when it is on, the rails the chip's Wi-Fi side shares are left on at the end.
 	 */
-	if (!PE_parse_boot_argn("bt_wcn", &level, sizeof(level)) || btw_steps(level) == 0) {
+	PE_parse_boot_argn("bt_wcn", &level, sizeof(level));
+	if (btw_steps(level) == 0) {
 		return;
 	}
 	if (!hakios_board_has(HAKIOS_HAS_WIFI_WCN3990) || strcmp(hakios_board()->name, "davinci") != 0) {
