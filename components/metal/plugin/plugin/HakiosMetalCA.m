@@ -9656,7 +9656,8 @@ hm_arenas_give(NSArray *arenas)
 #define HM_GD_PLANES 9           /* 8 colour attachments and the stencil plane */
 
 static const char *const hm_gd_names[] = {"path_distance", "path_interior", "plane_color", "accumulator_color", "filter_distance", "filter_blur",
-					  "primitive_image", "uber_"};   /* (uber_: RenderBox's uber shader, the glyph chain's output into the layer; bit 7) */
+					  "primitive_image", "uber_"};   /* (uber_, bit 7: RenderBox's uber shader in a draw that samples a format 94
+										  * texture, i.e. the glyph chain's output drawn into the layer) */
 
 static unsigned
 hm_gd_budget(void)
@@ -9898,7 +9899,7 @@ hm_sd_pass(HakiosMetalCommandBuffer *commandBuffer, unsigned serial, HakiosMetal
 	}
 	hakios_metal_cb_skip_refused(cb, !hm_strict());
 	if (snap == NULL) return;
-	[commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> done) {   /* (the block owns SNAP) */
+	[(id<MTLCommandBuffer>)commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> done) {   /* (the block owns SNAP) */
 		(void)done;
 		const uint8_t *rows = hakios_metal_texture_contents(snap);
 		const uint64_t pitch = hakios_metal_texture_bytes_per_row(snap);
@@ -12535,9 +12536,9 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 	if (_glyphSerial == ~0u || hakios_metal_cb_error(_cb)[0] != '\0') return;
 	if (_glyphSerial == 0) {
 		/* only a pass past the path stage (accumulator, filters, primitive_image) claims a buffer: plane_color alone (every colour
-		 * clear, run 135318) and the path passes (clean in run 142046, five buffers of them spent the budget) do not, and an uber
-		 * pass alone (bit 7) does not either: it claims a buffer only with the chain's passes after the path stage */
-		if ((progs & 0x78u) == 0) return;
+		 * clear, run 135318) and the path passes (clean in run 142046, five buffers of them spent the budget) do not. An uber pass
+		 * (bit 7, only set when it samples a BGR10A2 texture: the glyph's composite) does, as it may be in a buffer of its own */
+		if ((progs & 0xf8u) == 0) return;
 		unsigned n = atomic_fetch_add(&hm_gd_buffers, 1);
 
 		if (n >= hm_gd_budget()) {
@@ -15520,8 +15521,20 @@ hm_rbtrace_draw(const char *program, const struct hakios_metal_render_pass *pass
 	hm_geom(hakios_metal_program_name(program), vs, _vsOffsets, _vsHighest, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, &_pass);
 	hm_rbtrace_draw(hakios_metal_program_name([_pipeline hakiosProgram]), &_pass, fsTex, _fsHighestTexture, (unsigned)primitive, (unsigned)start,
 			(unsigned)count, (unsigned)instances, (unsigned)baseInstance, indexBuffer != nil ? (int)indexType + 1 : 0);
-	if (hm_gd_budget() != 0) _glyphProgs |= hm_gd_chain_bits(hakios_metal_program_name([_pipeline hakiosProgram]));
-	if (hm_sd_budget() != 0 && _sdfSerial == 0 && _fsTextures[4] != nil) {
+	if (hm_gd_budget() != 0) {
+		unsigned bits = hm_gd_chain_bits(hakios_metal_program_name([_pipeline hakiosProgram]));
+
+		/* (uber_ counts only for a draw that samples a BGR10A2 (94) texture, the primitive_image output: RenderBox draws most of
+		 * SpringBoard with it, and those passes would fill the HM_GD_PASSES of a claimed buffer before the glyph's composite) */
+		if (bits & 0x80u) {
+			unsigned f94 = 0;
+
+			for (unsigned i = 0; i < _fsHighestTexture && !f94; i++) f94 = fsTex[i] != NULL && hakios_metal_texture_format(fsTex[i]) == 94;
+			if (!f94) bits &= ~0x80u;
+		}
+		_glyphProgs |= bits;
+	}
+	if (hm_sd_budget() != 0 && _sdfSerial == 0 && _sub == NULL && _fsTextures[4] != nil && atomic_load(&hm_sd_claimed) < hm_sd_budget()) {
 		const char *name = hakios_metal_program_name([_pipeline hakiosProgram]);
 
 		/* (a glass_background_* draw that samples the SDF image as fragment texture 4; the analytic _sdf_ variants have none) */
@@ -15820,11 +15833,21 @@ hm_rbtrace_draw(const char *program, const struct hakios_metal_render_pass *pass
 		}
 	}
 	if (_glyphProgs != 0 && _sub == NULL) {
-		[_commandBuffer hakiosGlyphPass:&_pass progs:_glyphProgs];   /* (metal_glyphdump: only ever set when it is on) */
+		/* (a multisample attachment (metal_msaa) is not readable: its resolveTexture, resolved above, is copied in its place) */
+		struct hakios_metal_render_pass shown = _pass;
+
+		for (unsigned i = 0; i < 8; i++) {
+			hakios_metal_texture *t = i == 0 ? shown.color0 : shown.more[i - 1].texture;
+
+			if (t == NULL || !_resolving[i] || _resolveTo[i] == nil || hakios_metal_texture_type(t) == 2) continue;
+			if (i == 0) shown.color0 = [_resolveTo[i] hakiosTexture], shown.color0_level = _resolveLevel[i];
+			else shown.more[i - 1].texture = [_resolveTo[i] hakiosTexture], shown.more[i - 1].level = _resolveLevel[i];
+		}
+		[_commandBuffer hakiosGlyphPass:&shown progs:_glyphProgs];   /* (metal_glyphdump: only ever set when it is on) */
 		_glyphProgs = 0;
 	}
 	if (_sdfSerial != 0) {   /* (metal_sdfdump: the SDF image as this pass left it; a parallel sub-encoder's pass is not read) */
-		if (_sub == NULL) hm_sd_pass(_commandBuffer, _sdfSerial, _sdfTexture);
+		hm_sd_pass(_commandBuffer, _sdfSerial, _sdfTexture);   /* (claimed only outside a parallel sub-encoder) */
 		[_sdfTexture release];
 		_sdfTexture = nil;
 		_sdfSerial = 0;
