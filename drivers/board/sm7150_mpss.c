@@ -162,13 +162,14 @@ static uint32_t g_wifi_ps = 1;   /* boot-arg wifi_ps=0: the station's power save
 static uint32_t g_wlan_autojoin = 1;
 /*
  * boot-arg awdl_tap=1: every AWDL action frame heard (802.11 management subtype 13, category 127, OUI 00:17:f2, OUI type 0x08; the
- * subtype 0 is PSF, 3 is MIF) gets one line, at most 20 a second, and totals every 5 s; it is logged before the frame filters
- * (default 0: off)
+ * subtype 0 is PSF, 3 is MIF) gets one line, at most 20 a second, and totals every 5 s; it is logged before the frame filters; the
+ * firmware's service map is logged once too (default 0: off)
  */
 static uint32_t g_awdl_tap;
 /*
  * boot-arg awdl_listen=CH: once the station is up and neither joined nor joining, a passive scan of channel CH (6, 44, 149 ...)
- * repeated for 60 s, 2000 ms a scan, each completion taken from the copy-engine interrupt (default 0: off)
+ * repeated for 60 s, 2000 ms a scan, each completion taken from the copy-engine interrupt; a join asked for, or the stored network's
+ * autojoin, stops it (default 0: off)
  */
 static uint32_t g_awdl_listen;
 static uint32_t g_mpss_irq = 1;  /* boot-arg mpss_irq=0: the modem's GLINK (SPI 449) and SMP2P (SPI 451) interrupts do not wake the modem poll loop (default 1: they do; the old 5 ms look stays as the backstop until one has fired) */
@@ -4003,10 +4004,11 @@ wp_service_ready(const uint8_t *t, uint32_t len)
 		static const char hx[] = "0123456789abcdef";
 		unsigned nb = MIN((unsigned)bmapl, (unsigned)sizeof(wp.svc));
 
-		if (!said) {
+		if (!said && g_awdl_tap != 0) {
+			/* (ath10k wmi-tlv.h enum wmi_tlv_service) */
 			static const struct { unsigned bit; const char *name; } sb[5] = {
-				{ 52, "not named in the driver" }, { 76, "management TX by WMI (jn.svc_mgmt_wmi)" }, { 106, "not named in the driver" },
-				{ 123, "not named in the driver" }, { 144, "not named in the driver" },
+				{ 52, "NAN" }, { 76, "MGMT_TX_WMI (jn.svc_mgmt_wmi)" }, { 106, "P2P_LISTEN_OFFLOAD" },
+				{ 123, "OFFCHAN_TX_WMI" }, { 144, "OFFCHAN_DATA_TID" },
 			};
 
 			said = true;
@@ -4023,15 +4025,17 @@ wp_service_ready(const uint8_t *t, uint32_t len)
 				hex[2 * m] = 0;
 				hakios_say("wlan: service map bytes %3u..%3u: %s\n", o, o + m - 1, hex);
 			}
+			/*
+			 * The firmware's map packs 4 services in each 32-bit word (WMI_SERVICE_ENABLE uses sizeof(A_UINT32), not 32): service id is
+			 * bit id % 4 of word id / 4, as wp_svc_on reads it. Ids 128 and up come in the SERVICE_AVAILABLE event, which is not read.
+			 */
 			for (unsigned i = 0; i < 5; i++) {
 				unsigned b = sb[i].bit;
 
-				if ((b >> 3) >= nb) {
-					hakios_say("wlan: service bit %u %s (beyond the %u-byte map): %s\n", b, sb[i].name, nb, "absent");
+				if (b >= 128 || b / 4 >= nb / 4) {
+					hakios_say("wlan: service %u %s: not in the SERVICE_READY map (%u bytes)\n", b, sb[i].name, nb);
 				} else {
-					bool on = (((const uint8_t *)wp.svc)[b >> 3] >> (b & 7)) & 1;
-
-					hakios_say("wlan: service bit %u %s: %s\n", b, sb[i].name, on ? "present" : "absent");
+					hakios_say("wlan: service %u %s: %s\n", b, sb[i].name, ((wp.svc[b / 4] >> (b % 4)) & 1) ? "present" : "absent");
 				}
 			}
 		}
@@ -4253,19 +4257,26 @@ wp_chan_mhz(uint32_t ch)
 	return ch <= 13 ? (uint16_t)(2407 + 5 * ch) : (uint16_t)(5000 + 5 * ch);
 }
 
+static unsigned g_awdl_frames;     /* AWDL action frames the tap has seen, this boot */
+
 /* boot-arg awdl_tap: the AWDL action frames (see g_awdl_tap), one line each within the rate limit, totals every 5 s */
 static void
 wp_awdl_tap(const uint8_t *fr, uint32_t frl, const uint32_t *hd)
 {
 	static uint64_t sec_t0, tot_t0;
 	static unsigned sec_n, tot_frames, tot_psf, tot_mif, tot_logged, tot_limited;
-	uint64_t now = nt_us();
+	uint64_t now;
 	unsigned sub;
 
-	if (g_awdl_tap == 0 || frl < 31 || (fr[0] & 0xfc) != 0xd0 || fr[24] != 127 || fr[25] != 0x00 || fr[26] != 0x17 ||
+	if (g_awdl_tap == 0) {
+		return;
+	}
+	if (frl < 31 || (fr[0] & 0xfc) != 0xd0 || fr[24] != 127 || fr[25] != 0x00 || fr[26] != 0x17 ||
 	    fr[27] != 0xf2 || fr[28] != 0x08) {
 		return;
 	}
+	now = nt_us();
+	g_awdl_frames++;
 	if (tot_t0 == 0) {
 		tot_t0 = now;
 	}
@@ -4680,41 +4691,6 @@ wp_scan(void)
 		    wp.bss[k].bssid[4], wp.bss[k].bssid[5], wp.bss[k].mhz, wp.bss[k].rssi, wp.bss[k].ssid);
 	}
 	ev("WMI: scan %s: %u BSS", wp.scan_done ? "done" : "TIMEOUT", wp.nbss);
-}
-
-/* boot-arg awdl_listen: a passive scan of one channel for 60 s, 2000 ms a scan, the next started when the last one is done */
-static bool g_awdl_listen_done;
-
-static void
-wlan_awdl_listen(uint32_t ch)
-{
-	uint32_t f[1];
-	uint64_t t0 = nt_us();
-	unsigned scans = 0;
-
-	f[0] = wp_chan_mhz(ch);
-	hakios_say("awdl: listening on channel %u (%u MHz): passive scans of 2000 ms for 60 s\n", ch, f[0]);
-	while (nt_us() - t0 < 60000000ull && !g_wlan_crashed && !g_modem_crashed && !g_ujoin_pending) {
-		uint64_t until;
-
-		if (!wp_scan_go(f, 1, 2000)) {
-			hakios_say("awdl: the scan did not start\n");
-			break;
-		}
-		scans++;
-		until = nt_us() + 2500000ull;
-		while (!wp.scan_done && nt_us() < until && !g_wlan_crashed && !g_modem_crashed) {
-			wp_poll();
-			if (!wp_ce_wait(WP_CE_WAIT_MS, wp_ce_tx_pending)) {
-				sleep_ms(10);
-			}
-		}
-		if (!wp.scan_done) {
-			hakios_say("awdl: scan %u did not complete\n", scans);
-			break;
-		}
-	}
-	hakios_say("awdl: %u scans on channel %u, %u beacons heard, %u BSS seen\n", scans, ch, wp.beacons, wp.nbss);
 }
 
 /* ---- joining a WPA2-PSK network (the fork's 1126/1127 order, with the handshake in sweet_wlan_util.c) ----
@@ -7774,6 +7750,52 @@ jn_cleanup(void)
 	ev("EW: station torn down%s", jn.stopped ? "" : " (no VDEV_STOPPED)");
 }
 
+/* boot-arg awdl_listen: a passive scan of one channel for 60 s, 2000 ms a scan, the next started when the last one is done */
+static bool g_awdl_listen_done;
+
+/* a join asked for, or the stored network's autojoin about to fire: the listen gives way */
+static bool
+wlan_awdl_yield(void)
+{
+	return g_wlan_crashed || g_modem_crashed || g_wlan_halt || g_ujoin_pending || g_ujoin_valid ||
+	       (!g_autojoin_done && g_wlan_autojoin != 0 && g_known[0] == 1);
+}
+
+static void
+wlan_awdl_listen(uint32_t ch)
+{
+	uint32_t f[1];
+	uint64_t t0 = nt_us();
+	unsigned scans = 0, b0 = wp.beacons, a0 = g_awdl_frames;
+
+	f[0] = wp_chan_mhz(ch);
+	hakios_say("awdl: listening on channel %u (%u MHz): passive scans of 2000 ms for 60 s\n", ch, f[0]);
+	while (nt_us() - t0 < 60000000ull && !wlan_awdl_yield()) {
+		uint64_t until;
+
+		if (!wp_scan_go(f, 1, 2000)) {
+			hakios_say("awdl: the scan did not start\n");
+			break;
+		}
+		scans++;
+		until = nt_us() + 2500000ull;
+		/* (the scan is let finish even when a join comes: a second START_SCAN on top of it would not be answered cleanly) */
+		while (!wp.scan_done && nt_us() < until && !g_wlan_crashed && !g_modem_crashed && !g_wlan_halt) {
+			wp_poll();
+			if (!wp.scan_done && !wp_ce_wait(WP_CE_WAIT_MS, wp_ce_tx_pending)) {
+				sleep_ms(10);
+			}
+		}
+		if (!wp.scan_done) {
+			hakios_say("awdl: scan %u did not complete\n", scans);
+			break;
+		}
+	}
+	hakios_say("awdl: %u scans on channel %u in %llu s: %u beacons heard, %u BSS seen, %u AWDL frames (tap %s)%s\n", scans, ch,
+	    (nt_us() - t0) / 1000000ull, wp.beacons - b0, wp.nbss, g_awdl_frames - a0, g_awdl_tap ? "on" : "off",
+	    wlan_awdl_yield() ? ", stopped early for a join or a restart" : "");
+}
+
 /* join, run, and join again when the link is lost: until the WLAN domain or the modem crashes */
 static void
 wlan_station_loop(void)
@@ -7820,7 +7842,7 @@ wlan_station_loop(void)
 			hakios_say("wifi-join: t=%llu ms: the station loop takes the join up\n", g_join_t0 / 1000);
 		}
 		/* awdl_listen: once, while the station is neither joined nor joining (a join it makes, or one asked for, comes first) */
-		if (g_awdl_listen != 0 && !g_awdl_listen_done && !jn.active && !g_ujoin_valid && !g_ujoin_pending) {
+		if (g_awdl_listen != 0 && !g_awdl_listen_done && !jn.active && !wlan_awdl_yield()) {
 			g_awdl_listen_done = true;
 			wlan_awdl_listen(g_awdl_listen);
 		}
