@@ -1157,8 +1157,10 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	 * through RGB10A2Unorm, whose two top bits are alpha, zero in every such pixel: its pictures came out transparent.
 	 * The FourCC asked for is kept in the values, where this port's Metal reads it (HakiosMetalCA.m: a ten-bit view of
 	 * such a surface reads alpha as one). Only with iOS 27's protocol (gSurfaceModern), whose Metal is the reader.
+	 * 'l10r' (ARGB2101010LE, BGR10A2 to Metal) is recorded the same way: SpringBoard's SDF pipelines are built for
+	 * BGR10A2, and the Metal view reads the surface as that (HakiosMetalCA.m, hm_l10r_format; surf_l10r=0 undoes).
 	 */
-	if (gSurfaceModern && asked != format && (asked == 'w30r' || asked == 'w30R') && s->values != NULL) {
+	if (gSurfaceModern && asked != format && (asked == 'w30r' || asked == 'w30R' || asked == 'l10r') && s->values != NULL) {
 		OSNumber * n = OSNumber::withNumber(asked, 32);
 
 		if (n != NULL) {

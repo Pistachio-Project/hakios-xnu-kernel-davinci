@@ -8038,6 +8038,44 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 	return made;
 }
 
+/*
+ * A surface asked for as 'l10r' (ARGB2101010LE) is made BGRA by the kernel (MiniIOSurface.cpp, :821) and marked with what
+ * was asked (HakiosAskedPixelFormat). Its maker, SpringBoard's SDF pipelines, was built for BGR10A2 (format 94), so a
+ * BGRA8 view reads the ten-bit words as four bytes: the streaks of heroclock/PACKED-SDF.md. A BGRA8 view of such a
+ * surface is therefore made as BGR10A2 over the same bytes (both four bytes a pixel). Risk, not guarded: a surface asked
+ * for as 'l10r' but drawn by CoreAnimation's software renderer as real BGRA8 would read wrong; the kernel does not record
+ * the format it was drawn at. Boot-arg surf_l10r=0: not done (as before).
+ */
+static unsigned
+hm_l10r_format(IOSurfaceRef surface, NSUInteger plane, NSUInteger format)
+{
+	static int l10r_view = -1;
+	CFTypeRef asked;
+	uint32_t four = 0;
+
+	if ((format != MTLPixelFormatBGRA8Unorm && format != MTLPixelFormatBGRA8Unorm_sRGB) || plane != 0 || surface == NULL) {
+		return (unsigned)format;
+	}
+	if (l10r_view < 0) {
+		l10r_view = hm_boot_arg_set("surf_l10r=0") ? 0 : 1;
+	}
+	if (!l10r_view) {
+		return (unsigned)format;
+	}
+	asked = IOSurfaceCopyValue(surface, CFSTR("HakiosAskedPixelFormat"));
+	if (asked != NULL && CFGetTypeID(asked) == CFNumberGetTypeID()) {
+		CFNumberGetValue((CFNumberRef)asked, kCFNumberSInt32Type, &four);
+	}
+	if (asked != NULL) {
+		CFRelease(asked);
+	}
+	if (four != 'l10r') {
+		return (unsigned)format;
+	}
+	HM_ONCE("surf: l10r surfaces read as BGR10A2 (surf_l10r=0 undoes)\n");
+	return (unsigned)MTLPixelFormatBGR10A2Unorm;
+}
+
 /* An IOSurface is the window server's memory, and what CAMetalLayer makes its drawables of: the texture is the
  * surface's own pixels (hakios-metal asks the kernel for the surface's memory as a GPU buffer), so drawing into it is
  * drawing into what the compositor reads. A refusal here is LOUD and named, never a quiet nil: the earlier plug-in's
@@ -8150,7 +8188,7 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 		 * one is added wherever the core takes it for the format, and the usage asked for is the fallback. */
 		texture = NULL;
 		if ((usage & MTLTextureUsageRenderTarget) == 0) {
-			texture = hakios_metal_texture_new_iosurface(_gpu, IOSurfaceGetID(surface), (unsigned)plane, (unsigned)[descriptor pixelFormat],
+			texture = hakios_metal_texture_new_iosurface(_gpu, IOSurfaceGetID(surface), (unsigned)plane, hm_l10r_format(surface, plane, [descriptor pixelFormat]),
 								     (unsigned)[descriptor width], (unsigned)[descriptor height],
 								     (unsigned)(usage | MTLTextureUsageRenderTarget));
 			if (texture != NULL) {
@@ -8158,7 +8196,7 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 			}
 		}
 		if (texture == NULL) {
-			texture = hakios_metal_texture_new_iosurface(_gpu, IOSurfaceGetID(surface), (unsigned)plane, (unsigned)[descriptor pixelFormat],
+			texture = hakios_metal_texture_new_iosurface(_gpu, IOSurfaceGetID(surface), (unsigned)plane, hm_l10r_format(surface, plane, [descriptor pixelFormat]),
 								     (unsigned)[descriptor width], (unsigned)[descriptor height], (unsigned)usage);
 		}
 	}
@@ -8178,12 +8216,12 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 		 * on the kernel's own word that it stores there: -hakiosKernelWritesShadow) */
 		const MTLTextureUsage writes = [descriptor usage] & MTLTextureUsageShaderWrite;
 		MTLTextureUsage copyUsage = MTLTextureUsageShaderRead | writes | MTLTextureUsageRenderTarget;
-		hakios_metal_texture *copy = hakios_metal_texture_new_levels(_gpu, 2, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
+		hakios_metal_texture *copy = hakios_metal_texture_new_levels(_gpu, 2, hm_l10r_format(surface, plane, [descriptor pixelFormat]), (unsigned)[descriptor width],
 									     (unsigned)[descriptor height], 1, (unsigned)copyUsage);
 
 		if (copy == NULL) {
 			copyUsage = MTLTextureUsageShaderRead | writes;
-			copy = hakios_metal_texture_new_levels(_gpu, 2, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
+			copy = hakios_metal_texture_new_levels(_gpu, 2, hm_l10r_format(surface, plane, [descriptor pixelFormat]), (unsigned)[descriptor width],
 							       (unsigned)[descriptor height], 1, (unsigned)copyUsage);
 		}
 		if (copy != NULL) {

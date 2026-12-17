@@ -20,6 +20,7 @@ metal_pipe_warm: Records the kernels in pipewarm-PROCESS.bin of the cache direct
 metal_prewarm: N / 2 MB texture cache, N / 4 to the buffer pools of the first two queues that present; 64 is the suggestion. Status: opt-in, no A/B figure.
 metal_sched_wait: Default 1. Without it CoreAnimation swapped a frame whose work was not in the kernel, the panel showed it at once and it was drawn into while shown (torn pictures, black bands in the app switcher and at app launch). Status: default.
 surf_w30r: Default 1. VideoToolbox pictures whose 2 padding bits are zero are not transparent. Status: default.
+surf_l10r: Default 1. A BGRA8 view of an 'l10r' surface (SpringBoard's SDF) reads as BGR10A2, so the hero clock's packed SDF is not streaked (heroclock/PACKED-SDF.md). Status: default, unmeasured on device.
 gpu_hwcg: davinci A/B: 51.5 fps (no change). Status: opt-in (power only).
 gpu_nap_ms: davinci A/B: =8 51.9 fps, wake 0.13-0.34 ms. Status: opt-in (power/heat).
 gpu_scanout_wait: =0|1|2, default 2 since run 152109: 2 waits for a submission drawing into the panel's own surface, 50 ms at most, until the next flip lets it go. Removed the black area and torn frames at app launch and in the app switcher (backboardd drawing into the on-panel surface 12 to 54 ms after its flip): 13 to 65 waits per 5 s, 3 to 6 ms each on average, 23 ms at most, none given up. Status: default.
