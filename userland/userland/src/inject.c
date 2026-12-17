@@ -4044,6 +4044,8 @@ airplay_ugl_patch(uintptr_t cache_slide)
  * stopped; the atexit line tells it apart from a kill (no line). Lines:
  *   airplayd: transaction held (os_transaction_create|xpc_transaction_begin)
  *   airplayd: exit() after N ms   -- airplayd left by itself; its os_log (OSLOG for the job) holds why
+ *   airplayd: exit(S) from IMAGE+0xOFF   -- every exit() call with its status and caller; main's return is libdyld/dyld
+ *   A timer on the main run loop keeps -[NSRunLoop run] in main from returning at once (exit(0) of an idle run loop).
  */
 static uint64_t airplay_started;
 
@@ -4058,6 +4060,30 @@ airplay_exit_note(void)
 }
 
 static void
+airplay_never(__unused CFRunLoopTimerRef timer, __unused void *info)
+{
+}
+
+/* every exit() in airplayd said with its status and caller (unslid image offset); other processes: straight through */
+static void
+airplay_exit(int status)
+{
+	Dl_info info;
+	void *from = __builtin_return_address(0);
+
+	if (airplay_started != 0) {
+		if (dladdr(from, &info) != 0 && info.dli_fname != NULL) {
+			au_say("airplayd: exit(%d) from %s+0x%lx\n", status, strrchr(info.dli_fname, '/') ?
+			    strrchr(info.dli_fname, '/') + 1 : info.dli_fname, (unsigned long)((uintptr_t)from - (uintptr_t)info.dli_fbase));
+		} else {
+			au_say("airplayd: exit(%d) from %p\n", status, from);
+		}
+	}
+	exit(status);
+}
+DC_INTERPOSE(airplay_exit, exit);
+
+static void
 airplay_hold(void)
 {
 	void *(*create)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "os_transaction_create");
@@ -4066,6 +4092,10 @@ airplay_hold(void)
 
 	airplay_started = mach_absolute_time();
 	atexit(airplay_exit_note);
+	/* airplayd's main ends in -[NSRunLoop run], which returns at once when the main run loop has no source (its services
+	 * are all on dispatch queues), and main's return is exit(0). A timer that never fires keeps run() running. */
+	CFRunLoopAddTimer(CFRunLoopGetMain(), CFRunLoopTimerCreate(NULL, 1e12, 1e12, 0, 0, airplay_never, NULL),
+	    kCFRunLoopDefaultMode);
 	if (create != NULL && (held = create("org.hakios.airplayd.hold")) != NULL) {
 		au_say("airplayd: transaction held (os_transaction_create)\n");
 	} else if (begin != NULL) {
