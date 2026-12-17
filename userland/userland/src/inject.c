@@ -3919,6 +3919,52 @@ audio_clock_patch(void)
 	    1e9 * (double)timebase.denom / (double)timebase.numer);
 }
 
+/*
+ * Boot-arg mxd_abort=1: off. audiomxd's route discoverer (com.apple.coremedia.routediscoverer.xpc, a FigXPC server) has a
+ * watchdog: a client operation that does not finish within the server's timeout calls CoreMedia's timeout handler (unslid
+ * 0x18f4123e8), which logs "Self-terminating due to XPC timeout" and traps (brk #1). The handler is called from 0x18f412540:
+ *     tbnz w23,#0,0x18f4126ec   (37000d77)
+ * where w23 is PROC_FLAG_TRACED from proc_pidinfo(PROC_PIDT_SHORTBSDINFO): a traced process does not abort, and goes on.
+ * So that word is rewritten to `b 0x18f4126ec` (1400006b, imm26 = (target - pc) / 4): the timeout is still reached and
+ * handled, but the process is not killed, as CoreMedia already does under a debugger. Default on, in audiomxd only. The
+ * original word is compared first (any other build is left alone). The page is opened rw- copy, written and put back r-x,
+ * as audio_clock_patch does. Lines (to /dev/console when the daemon may open it):
+ *   mxd: xpc-timeout abort disabled
+ *   mxd: patch skipped (bytes XXXXXXXX): ...
+ */
+#define MXD_ABORT_AT           0x18f412540UL   /* unslid: the tbnz */
+#define MXD_ABORT_TARGET       0x18f4126ecUL   /* unslid: where a traced process goes */
+
+static void
+mxd_abort_patch(uintptr_t cache_slide)
+{
+	const uint32_t original = 0x37000d77;   /* tbnz w23,#0,0x18f4126ec */
+	uint32_t *at = (uint32_t *)(MXD_ABORT_AT + cache_slide);
+	const int64_t delta = ((int64_t)MXD_ABORT_TARGET - (int64_t)MXD_ABORT_AT) / 4;
+	const uint32_t branch = 0x14000000u | ((uint32_t)delta & 0x03ffffffu);
+	const vm_address_t page = (vm_address_t)at & ~(vm_address_t)(vm_page_size - 1);
+	kern_return_t kr;
+
+	au_console();
+	if (*at != original) {
+		au_say("mxd: patch skipped (bytes %08x, not %08x): the timeout abort is left in place\n", *at, original);
+		return;
+	}
+	kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+	if (kr != KERN_SUCCESS) {
+		au_say("mxd: patch skipped (vm_protect rw- copy: %d): the timeout abort is left in place\n", kr);
+		return;
+	}
+	*at = branch;
+	sys_icache_invalidate(at, sizeof(*at));
+	kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+	if (kr != KERN_SUCCESS) {
+		au_say("mxd: vm_protect back to r-x: %d (%s): left readable and writable, not executable\n", kr, mach_error_string(kr));
+		return;
+	}
+	au_say("mxd: xpc-timeout abort disabled\n");
+}
+
 /* waitstack=sb, waitstack=app: the main thread's long run-loop turns profiled (ws_turn_say) by waitstack=1's sampler (called
  * from the constructor, on the main thread) */
 static void
@@ -3969,6 +4015,16 @@ hakios_init(void)
 
 		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || strstr(arguments, "cm_orient_fix=0") == NULL) {
 			coremotion_orientation_fix(slide, say);
+		}
+	}
+	{
+		/* audiomxd only: the route discoverer's FigXPC timeout does not kill it (mxd_abort_patch; mxd_abort=1 leaves it as Apple wrote it) */
+		char arguments[1024] = "";
+		size_t size = sizeof(arguments) - 1;
+
+		if (strcmp(name, "audiomxd") == 0 && (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 ||
+		    strstr(arguments, "mxd_abort=1") == NULL)) {
+			mxd_abort_patch(slide);
 		}
 	}
 	/*
