@@ -90,11 +90,11 @@ gdump_texel(const struct gdump_plane *p, unsigned x, unsigned y)
 		return f;
 	}
 	if (p->bpp == 4) {
-		if (p->format == 90 || p->format == 94 || p->format == 552 || p->format == 554) {   /* 10 10 10 2, red in the low bits */
+		if (p->format == 90 || p->format == 94 || p->format == 552 || p->format == 554) {   /* 10 10 10 2: red in the low bits, but 94 (BGR10A2) has blue there */
 			uint32_t w;
 
 			memcpy(&w, t, 4);
-			return c == 3 ? (float)(w >> 30) / 3.0f : (float)((w >> (10 * c)) & 1023) / 1023.0f;
+			return c == 3 ? (float)(w >> 30) / 3.0f : (float)((w >> (10 * (p->format == 94 ? 2 - c : c))) & 1023) / 1023.0f;
 		}
 		if (p->format == 80 || p->format == 81) return (float)t[c == 0 ? 2 : c == 2 ? 0 : c] / 255.0f;   /* BGRA8 */
 		return (float)t[c] / 255.0f;                                                                     /* RGBA8 (550 under xr10=1 too) */

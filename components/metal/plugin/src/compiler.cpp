@@ -1031,20 +1031,21 @@ std::string irMix(struct ir3* ir) {
 // boot-arg metal_f32=1 / 2 (HAKIOS_METAL_F32, set by the plug-in for SpringBoard or metal_f32_procs=; default unset: nothing here runs, the code
 // generated is what it always was). A bisect knob for the lock-screen hero clock's streaks: every 16-bit float and integer ARITHMETIC of a
 // graphics stage is done at 32 bits, so that a half-precision ir3 codegen bug cannot be the cause if the streaks stay. 1: every stage; 2: only a
-// stage whose function name starts with path_, filter_, accumulator_ or primitive_image. Memory, texture and render target FORMATS are not
+// stage whose function name starts with path_, filter_, accumulator_ or primitive_image; 4: the same, and uber_ (RenderBox's uber shaders
+// that draw the glyph chain's output into the layer). Memory, texture and render target FORMATS are not
 // touched (a 16-bit buffer load is still one, converted at once; a half colour output is stored as float and the format converts it), nor are
 // kernels. In the stage cache's key when on. Read at each compile (the tests compile with it on and off in one process).
 int f32Mode() {
     const char* e = getenv("HAKIOS_METAL_F32");
-    return e != nullptr && e[0] == '1' ? 1 : e != nullptr && e[0] == '2' ? 2 : 0;
+    return e != nullptr && e[0] == '1' ? 1 : e != nullptr && e[0] == '2' ? 2 : e != nullptr && e[0] == '4' ? 4 : 0;
 }
 
 bool f32Applies(int mode, const char* name) {
     if (mode == 1) return true;
-    if (mode != 2 || name == nullptr) return false;
-    static const char* const kPrefixes[] = {"path_", "filter_", "accumulator_", "primitive_image"};
-    for (const char* p : kPrefixes) {
-        if (strncmp(name, p, strlen(p)) == 0) return true;
+    if ((mode != 2 && mode != 4) || name == nullptr) return false;
+    static const char* const kPrefixes[] = {"path_", "filter_", "accumulator_", "primitive_image", "uber_"};
+    for (size_t i = 0; i < (mode == 4 ? 5u : 4u); i++) {
+        if (strncmp(name, kPrefixes[i], strlen(kPrefixes[i])) == 0) return true;
     }
     return false;
 }
@@ -2016,7 +2017,7 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
     const uint32_t layout[3] = {uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel)), iboBase};
     mix(kCacheBuild, strlen(kCacheBuild));
     mix(layout, sizeof(layout));
-    if (f32Mode() != 0) mix(f32Mode() == 1 ? "f32=1" : "f32=2", 6);   // (off: the old key, the old stages)
+    if (f32Mode() != 0) mix(f32Mode() == 1 ? "f32=1" : f32Mode() == 2 ? "f32=2" : "f32=4", 6);   // (off: the old key, the old stages)
     if (reorderLoadsOn()) mix("reorder-loads", 14);   // (off: the old key, the old stages)
     if (!imageblockZeroOn()) mix("ib-no-zero", 11);   // (on: the key without it)
     if (!imageblockParallelOn()) mix("ib-serial", 10);   // (on: the key without it)

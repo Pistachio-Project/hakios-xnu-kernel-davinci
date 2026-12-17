@@ -2877,6 +2877,9 @@ TEST(metal_f32_leaves_no_half_register_in_a_half_math_stage_and_off_changes_noth
     CHECK(off1.stage->words != on.stage->words);
     // mode 2: a stage whose name is not path_/filter_/accumulator_/primitive_image is untouched
     CHECK(named.stage->words == off1.stage->words);
+    // mode 4 (the same names and uber_): the same untouched stage for a name that is in neither list
+    F32Build named4 = buildWithF32(bc, "4", &why);
+    CHECK(named4.stage != nullptr && named4.stage->words == off1.stage->words);
     // the output was half, now float written, converted by the target's format
     CHECK_EQ(on.stage->stage.colorHalf[0], uint8_t(0));
     CHECK_EQ(off1.stage->stage.colorHalf[0], uint8_t(1));

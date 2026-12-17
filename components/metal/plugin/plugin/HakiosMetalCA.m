@@ -1611,6 +1611,8 @@ static BOOL hm_fnptr_render_on(void);
 	struct ca_paths_map _mask;                  /* CoreAnimation's path mask: each band's columns where it may not be 0 */
 	BOOL _inPathDraw;                           /* -hakiosPathDraw: is drawing (its draw is not judged again) */
 	unsigned _glyphProgs;                       /* metal_glyphdump: the glyph-chain pipelines this pass drew (hm_gd_chain_bits) */
+	HakiosMetalTexture *_sdfTexture;            /* metal_sdfdump: the glass SDF texture (fragment texture 4) a draw of this pass sampled, retained */
+	unsigned _sdfSerial;                        /* ...its claim (hm_sd_claim): 0 when this pass has none */
 }
 - (instancetype)initWithHakiosCommandBuffer:(HakiosMetalCommandBuffer *)commandBuffer pass:(const struct hakios_metal_render_pass *)pass
 			       colorTexture:(HakiosMetalTexture *)texture;
@@ -4834,10 +4836,11 @@ hm_own_cache_dir(const char *dir)
 		/* boot-arg metal_f32=1 (default unset: nothing changes; bisect knob for the hero clock's streaks): every 16-bit float and integer
 		 * arithmetic, phi, varying, texture result and colour output of a graphics stage is compiled at 32 bits (memory, texture and render target
 		 * formats unchanged), so a half-precision ir3 codegen bug cannot be the cause. metal_f32=2: only stages whose function name starts with
-		 * path_, filter_, accumulator_ or primitive_image. Only in SpringBoard, or the processes of metal_f32_procs=NAME,NAME. Part of the stage
+		 * path_, filter_, accumulator_ or primitive_image. metal_f32=4: the same list and uber_ (RenderBox's uber shaders, which draw the
+		 * glyph chain's output into the layer). Only in SpringBoard, or the processes of metal_f32_procs=NAME,NAME. Part of the stage
 		 * cache's key (compiler.cpp), so cached 16-bit stages are never used. */
 		{
-			const int f32 = hm_boot_arg_set("metal_f32=1") ? 1 : hm_boot_arg_set("metal_f32=2") ? 2 : 0;
+			const int f32 = hm_boot_arg_set("metal_f32=1") ? 1 : hm_boot_arg_set("metal_f32=2") ? 2 : hm_boot_arg_set("metal_f32=4") ? 4 : 0;
 
 			if (f32 != 0) {
 				const char *prog = getprogname();
@@ -4854,7 +4857,7 @@ hm_own_cache_dir(const char *dir)
 					}
 				}
 				if (mine) {
-					setenv("HAKIOS_METAL_F32", f32 == 1 ? "1" : "2", 1);
+					setenv("HAKIOS_METAL_F32", f32 == 1 ? "1" : f32 == 2 ? "2" : "4", 1);
 					hm_print("metal_f32=%d: 16-bit arithmetic compiled at 32 bits in %s\n", f32, prog);
 				}
 			}
@@ -9653,7 +9656,7 @@ hm_arenas_give(NSArray *arenas)
 #define HM_GD_PLANES 9           /* 8 colour attachments and the stencil plane */
 
 static const char *const hm_gd_names[] = {"path_distance", "path_interior", "plane_color", "accumulator_color", "filter_distance", "filter_blur",
-					  "primitive_image"};
+					  "primitive_image", "uber_"};   /* (uber_: RenderBox's uber shader, the glyph chain's output into the layer; bit 7) */
 
 static unsigned
 hm_gd_budget(void)
@@ -9837,6 +9840,95 @@ hm_gd_report(NSArray *passes, unsigned serial)
 }
 
 static _Atomic unsigned hm_gd_buffers;   /* command buffers claimed by metal_glyphdump so far */
+
+/* ---------------------------------------------------------------------------------------------------------------------------------
+ * boot-arg metal_sdfdump=N (default 0: nothing is copied or logged): a bisect for the hero clock's streaks, in backboardd. The first N
+ * passes of the render server that draw a glass_background_* program (not its _sdf_ analytic variant) are read back: the fragment
+ * texture 4 (the SDF image the client made: distance in R, gradient in G and B, mask in A) is copied at the end of the pass by the 2D
+ * engine and digested per channel (plugin/glyph_dump.h, "gdump: sd<N> ..." lines). The lines compare with metal_glyphdump's digests of
+ * the same image in SpringBoard: the same pixels means the streaks come from the glass shader, different ones from the hand-off.
+ * --------------------------------------------------------------------------------------------------------------------------------- */
+static _Atomic unsigned hm_sd_claimed;   /* the passes claimed by metal_sdfdump so far */
+
+static unsigned
+hm_sd_budget(void)
+{
+	static unsigned n;
+	static int known;
+
+	if (!known) {
+		n = strcmp(getprogname(), "backboardd") == 0 ? hm_boot_arg_uint("metal_sdfdump=") : 0;
+		known = 1;
+	}
+	return n;
+}
+
+/* a pass of this encoder claims one of the budget's passes: its serial (1 and up), or 0 when the budget is spent */
+static unsigned
+hm_sd_claim(void)
+{
+	const unsigned n = atomic_fetch_add(&hm_sd_claimed, 1);
+
+	return n < hm_sd_budget() ? n + 1 : 0;
+}
+
+/* the texture is copied out (2D engine, after the pass) and its digest logged once the GPU has it: TEX is the SDF image as the pass
+ * sampled it (retained by the caller until this returns) */
+static void
+hm_sd_pass(HakiosMetalCommandBuffer *commandBuffer, unsigned serial, HakiosMetalTexture *tex)
+{
+	hakios_metal_texture *from = [tex hakiosTexture];
+	const unsigned w = hakios_metal_texture_width(from), h = hakios_metal_texture_height(from);
+	const unsigned format = hakios_metal_texture_format(from), bpp = hakios_metal_texture_bytes_per_pixel(from);
+	hakios_metal_cb *cb = [commandBuffer hakiosCommandBuffer];
+	hakios_metal_texture *snap;
+
+	if (w == 0 || h == 0 || bpp == 0 || bpp > 16 || hakios_metal_texture_is_memoryless(from) || hakios_metal_texture_type(from) != 2) {
+		hm_print("metal_sdfdump: sd%u sdf texture not read (%ux%u f%u, type %u)\n", serial, w, h, format, hakios_metal_texture_type(from));
+		return;
+	}
+	hakios_metal_cb_skip_refused(cb, 1);
+	snap = hakios_metal_texture_new([(HakiosMetalDevice *)[(id<MTLCommandBuffer>)commandBuffer device] hakiosDevice], 2, format, w, h, 3);
+	if (snap == NULL) {
+		hm_print("metal_sdfdump: sd%u no snapshot texture: %.60s\n", serial, hakios_metal_error());
+	} else if (hakios_metal_cb_blit(cb, from, 0, 0, 0, w, h, snap, 0, 0, 0, w, h, 0) != 0) {
+		hm_print("metal_sdfdump: sd%u copy refused: %.70s\n", serial, hakios_metal_error());
+		hakios_metal_texture_free(snap);
+		snap = NULL;
+	}
+	hakios_metal_cb_skip_refused(cb, !hm_strict());
+	if (snap == NULL) return;
+	[commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> done) {   /* (the block owns SNAP) */
+		(void)done;
+		const uint8_t *rows = hakios_metal_texture_contents(snap);
+		const uint64_t pitch = hakios_metal_texture_bytes_per_row(snap);
+		const uint64_t size = pitch * h;
+		uint8_t *copy = rows != NULL && pitch >= (uint64_t)w * bpp ? malloc(size) : NULL;
+
+		pthread_mutex_lock(&hm_gd_lock);
+		if (copy == NULL) {
+			hm_print("metal_sdfdump: sd%u snapshot not readable (rows %p pitch %llu)\n", serial, (const void *)rows, (unsigned long long)pitch);
+		} else if (hm_gd_lines_used + 4 * (1 + GDUMP_ROWS + 2 + 1) > HM_GD_LINES) {
+			hm_print("metal_sdfdump: sd%u not logged: the line budget is spent\n", serial);
+		} else {
+			char tag[32];
+
+			memcpy(copy, rows, size);
+			hm_print("metal_sdfdump: sd%u sdf texture %ux%u f%u bpp %u pitch %llu, channels 0..3 follow\n", serial, w, h, format, bpp,
+				 (unsigned long long)pitch);
+			hm_gd_lines_used++;
+			for (unsigned c = 0; c < 4; c++) {
+				struct gdump_plane p = {copy, pitch, w, h, bpp, format, c, 0};
+
+				snprintf(tag, sizeof(tag), "sd%u ch%u", serial, c);
+				gdump_digest(&p, tag, hm_gd_emit, NULL);
+			}
+		}
+		pthread_mutex_unlock(&hm_gd_lock);
+		free(copy);
+		hakios_metal_texture_free(snap);
+	}];
+}
 
 @implementation HakiosMetalCommandBuffer
 
@@ -12443,8 +12535,9 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 	if (_glyphSerial == ~0u || hakios_metal_cb_error(_cb)[0] != '\0') return;
 	if (_glyphSerial == 0) {
 		/* only a pass past the path stage (accumulator, filters, primitive_image) claims a buffer: plane_color alone (every colour
-		 * clear, run 135318) and the path passes (clean in run 142046, five buffers of them spent the budget) do not */
-		if ((progs & ~7u) == 0) return;
+		 * clear, run 135318) and the path passes (clean in run 142046, five buffers of them spent the budget) do not, and an uber
+		 * pass alone (bit 7) does not either: it claims a buffer only with the chain's passes after the path stage */
+		if ((progs & 0x78u) == 0) return;
 		unsigned n = atomic_fetch_add(&hm_gd_buffers, 1);
 
 		if (n >= hm_gd_budget()) {
@@ -14373,6 +14466,7 @@ hm_spec_queue(void)
 		[_fsTextures[i] release];
 		[_vsTextures[i] release];
 	}
+	[_sdfTexture release];
 	for (unsigned i = 0; i < HM_MAX_SAMPLERS; i++) {
 		[_fsSamplers[i] release];
 		[_vsSamplers[i] release];
@@ -15427,6 +15521,14 @@ hm_rbtrace_draw(const char *program, const struct hakios_metal_render_pass *pass
 	hm_rbtrace_draw(hakios_metal_program_name([_pipeline hakiosProgram]), &_pass, fsTex, _fsHighestTexture, (unsigned)primitive, (unsigned)start,
 			(unsigned)count, (unsigned)instances, (unsigned)baseInstance, indexBuffer != nil ? (int)indexType + 1 : 0);
 	if (hm_gd_budget() != 0) _glyphProgs |= hm_gd_chain_bits(hakios_metal_program_name([_pipeline hakiosProgram]));
+	if (hm_sd_budget() != 0 && _sdfSerial == 0 && _fsTextures[4] != nil) {
+		const char *name = hakios_metal_program_name([_pipeline hakiosProgram]);
+
+		/* (a glass_background_* draw that samples the SDF image as fragment texture 4; the analytic _sdf_ variants have none) */
+		if (name != NULL && strstr(name, "glass_background_") != NULL && strstr(name, "_sdf_") == NULL && (_sdfSerial = hm_sd_claim()) != 0) {
+			_sdfTexture = [_fsTextures[4] retain];
+		}
+	}
 	if (hm_trace_draw([_pipeline hakiosProgram], hakios_metal_program_name([_pipeline hakiosProgram]), &_pass, fsTex, _fsHighestTexture, (unsigned)primitive, 0)) {
 		return;
 	}
@@ -15720,6 +15822,12 @@ hm_rbtrace_draw(const char *program, const struct hakios_metal_render_pass *pass
 	if (_glyphProgs != 0 && _sub == NULL) {
 		[_commandBuffer hakiosGlyphPass:&_pass progs:_glyphProgs];   /* (metal_glyphdump: only ever set when it is on) */
 		_glyphProgs = 0;
+	}
+	if (_sdfSerial != 0) {   /* (metal_sdfdump: the SDF image as this pass left it; a parallel sub-encoder's pass is not read) */
+		if (_sub == NULL) hm_sd_pass(_commandBuffer, _sdfSerial, _sdfTexture);
+		[_sdfTexture release];
+		_sdfTexture = nil;
+		_sdfSerial = 0;
 	}
 	/* the bindings were handed to hakios-metal at each draw, which holds them until the GPU is done */
 	[_scratch release];
