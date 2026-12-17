@@ -1572,7 +1572,7 @@ static BOOL hm_fnptr_render_on(void);
 - (instancetype)initWithHakiosCommandBuffer:(HakiosMetalCommandBuffer *)commandBuffer;
 @end
 
-/* metal_sdfdump=3's record of a pass (hm_sd3_note): its draws that matched the SDF chain's candidates, the first HM_SD3_DRAWS kept */
+/* sdfdump 3's record of a pass (hm_sd3_note): its draws that matched the SDF chain's candidates, the first HM_SD3_DRAWS kept */
 #define HM_SD3_PASSES 8          /* passes of the owning command buffer read back */
 #define HM_SD3_DRAWS 4           /* draws of a pass recorded (matched counts all of them) */
 #define HM_SD3_TEXS 8            /* fragment texture slots of a draw recorded */
@@ -1634,7 +1634,7 @@ struct hm_sd3_pass {
 	unsigned _glyphProgs;                       /* metal_glyphdump: the glyph-chain pipelines this pass drew (hm_gd_chain_bits) */
 	HakiosMetalTexture *_sdfTexture;            /* metal_sdfdump: the glass SDF texture (fragment texture 4) a draw of this pass sampled, retained */
 	unsigned _sdfSerial;                        /* ...its claim (hm_sd_claim): 0 when this pass has none */
-	struct hm_sd3_pass _sd3;                    /* metal_sdfdump=3: the chain's candidate draws of this pass (hm_sd3_note), zero when none */
+	struct hm_sd3_pass _sd3;                    /* sdfdump 3: the chain's candidate draws of this pass (hm_sd3_note), zero when none */
 }
 - (instancetype)initWithHakiosCommandBuffer:(HakiosMetalCommandBuffer *)commandBuffer pass:(const struct hakios_metal_render_pass *)pass
 			       colorTexture:(HakiosMetalTexture *)texture;
@@ -9870,7 +9870,7 @@ static _Atomic unsigned hm_gd_buffers;   /* command buffers claimed by metal_gly
  * texture 4 (the SDF image the client made: distance in R, gradient in G and B, mask in A) is copied at the end of the pass by the 2D
  * engine and digested per channel (plugin/glyph_dump.h, "gdump: sd<N> ..." lines). The lines compare with metal_glyphdump's digests of
  * the same image in SpringBoard: the same pixels means the streaks come from the glass shader, different ones from the hand-off.
- * metal_sdfdump=3 is not that bisect: it is the SDF's own chain (hm_sd3_pass below), and the glass draws are not read.
+ * The value 3 (HM_SD_CHAIN) is not that bisect: it is the SDF's own chain (hm_sd3_pass below), and the glass draws are not read.
  * --------------------------------------------------------------------------------------------------------------------------------- */
 static _Atomic unsigned hm_sd_claimed;   /* the passes claimed by metal_sdfdump so far */
 
@@ -9955,7 +9955,7 @@ hm_sd_pass(HakiosMetalCommandBuffer *commandBuffer, unsigned serial, HakiosMetal
 }
 
 /* ---------------------------------------------------------------------------------------------------------------------------------
- * boot-arg metal_sdfdump=3 (the SDF chain, in backboardd): the first command buffer that draws a candidate pipeline owns the record.
+ * metal_sdfdump, value 3 (the SDF chain, in backboardd): the first command buffer that draws a candidate pipeline owns the record.
  * A candidate is a program whose name has _sdf_ or one of the blur or downsample passes that write the 832x1248 f115 SDF image in
  * the log (downsample_blur_vert, downsample_8/4, variable_blur_, single_pass_blur, narrow_blur). Its first HM_SD3_PASSES passes that
  * draw a candidate are read back at their end: colour attachment 0 (resolved first when it resolves), digested per channel with the
@@ -15743,7 +15743,7 @@ hm_rbtrace_draw(const char *program, const struct hakios_metal_render_pass *pass
 	if (hm_sd_budget() == HM_SD_CHAIN && _fsTextures[4] != nil) hm_sd3_glass(hakios_metal_program_name([_pipeline hakiosProgram]), fsTex[4]);
 	if (hm_sd_budget() == HM_SD_CHAIN && _sub == NULL &&
 	    ((_pass.color0 != NULL && (void *)_pass.color0 == atomic_load(&hm_sd3_sdf)) || hm_sd3_candidate(hakios_metal_program_name([_pipeline hakiosProgram])))) {
-		/* (metal_sdfdump=3: a candidate draw, or any draw into the glass's SDF texture; the pass is claimed by its first one: a pass
+		/* (sdfdump 3: a candidate draw, or any draw into the glass's SDF texture; the pass is claimed by its first one: a pass
 		 * into the SDF texture always (HM_SD3_WRITES of them), another one when its buffer owns the record) */
 		if (_sd3.serial == 0 && _sd3.matched == 0) {
 			_sd3.serial = _pass.color0 != NULL && (void *)_pass.color0 == atomic_load(&hm_sd3_sdf) ? hm_sd3_claim_sdf() : hm_sd3_claim(cb);
@@ -16078,7 +16078,7 @@ hm_rbtrace_draw(const char *program, const struct hakios_metal_render_pass *pass
 		_sdfTexture = nil;
 		_sdfSerial = 0;
 	}
-	if (_sd3.serial != 0) {   /* (metal_sdfdump=3: colour attachment 0 as the pass left it, its resolve when it resolves; a sub-encoder's pass has none) */
+	if (_sd3.serial != 0) {   /* (sdfdump 3: colour attachment 0 as the pass left it, its resolve when it resolves; a sub-encoder's pass has none) */
 		hakios_metal_texture *src = _pass.color0;
 		unsigned level = _pass.color0_level;
 
