@@ -226,15 +226,17 @@ mark(const char *what)
  * work at all (Preferences 0 ms of CPU, no frame, 1 s pauses), while round 1 starts it with an exec and works.
  * So each round after the first starts from a cold Preferences: it is killed after the home swipe.
  * ub_warm=1: leave it running (the old bench). */
-static void
+static int
 bench_kill(const char *name)
 {
+	int killed = 0;
+
 	int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL };
 	size_t size = 0;
 	struct kinfo_proc *procs;
 
 	if (sysctl(mib, 3, NULL, &size, NULL, 0) != 0 || size == 0 || (procs = malloc(size * 2)) == NULL) {
-		return;
+		return 0;
 	}
 	size *= 2;
 	if (sysctl(mib, 3, procs, &size, NULL, 0) == 0) {
@@ -242,11 +244,13 @@ bench_kill(const char *name)
 			if (strcmp(procs[i].kp_proc.p_comm, name) == 0) {
 				printf("ui_bench: killing %s (pid %d) for a cold start\n", name, procs[i].kp_proc.p_pid);
 				kill(procs[i].kp_proc.p_pid, SIGKILL);
+				killed++;
 			}
 		}
 	}
 	free(procs);
 	fflush(stdout);
+	return killed;
 }
 
 static void
@@ -312,6 +316,17 @@ bench(void)
 		usleep(100000);
 		post(HAKIOS_TOUCH_UP, 0.16, 0.685);
 		usleep(4000000);
+		/* round 1's tap can land before the first page's widgets have moved Settings to that place: Maps is
+		 * there then (every v8 boot, logs/142656..232017), and the round measured a map instead of Settings */
+		for (int t = 0; t < 2 && bench_kill("Maps") > 0; t++) {
+			printf("ui_bench: the tap opened Maps, not Settings: tapped again\n");
+			button(HAKIOS_BUTTON_HOME, 100);
+			usleep(2000000);
+			post(HAKIOS_TOUCH_DOWN, 0.16, 0.685);
+			usleep(100000);
+			post(HAKIOS_TOUCH_UP, 0.16, 0.685);
+			usleep(4000000);
+		}
 		for (int k = 0; k < 5; k++) {
 			mark("Settings list scrolled down");
 			drag(0.5, 0.8, 0.5, 0.3, 250, 0, 0);
