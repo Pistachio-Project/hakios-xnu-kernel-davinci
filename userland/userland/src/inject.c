@@ -4071,6 +4071,79 @@ airplay_exit_note(void)
 	}
 }
 
+/*
+ * airplayd's os_log copied to the console: its main returns about 30 ms after start (exit stack: dyld's start, logs/232017-run.log),
+ * after AirPlayXPCServicesStart's error path logs why ("Error encountered on launch"), and only os_log has that. The format and
+ * its arguments (os_log's buffer: summary, count, then descriptor, size, data per argument; the descriptor's high nibble is
+ * the type: 0 scalar, 2 string, 4 object). Other processes: straight through.
+ */
+static void
+airplay_log_say(const char *format, const uint8_t *buf, uint32_t size)
+{
+	char line[600];
+	int at = snprintf(line, sizeof(line), "airplayd: log: %s |", format);
+	uint32_t i = 2;
+
+	for (unsigned n = 0; size >= 2 && n < buf[1] && i + 2 <= size && at < (int)sizeof(line) - 2; n++) {
+		const unsigned type = buf[i] >> 4, len = buf[i + 1];
+		const uint8_t *data = buf + i + 2;
+		int64_t v = 0;
+
+		if (i + 2 + len > size) {
+			break;
+		}
+		if (type == 0 && (len == 1 || len == 2 || len == 4 || len == 8)) {
+			memcpy(&v, data, len);
+			if (len == 4) {
+				v = (int32_t)v;
+			}
+			at += snprintf(line + at, sizeof(line) - at, " %lld", (long long)v);
+		} else if ((type == 2 || type == 4) && len == 8) {
+			const void *ptr;
+
+			memcpy(&ptr, data, 8);
+			if (ptr == NULL) {
+				at += snprintf(line + at, sizeof(line) - at, " (null)");
+			} else if (type == 2) {
+				at += snprintf(line + at, sizeof(line) - at, " \"%.200s\"", (const char *)ptr);
+			} else {
+				CFStringRef d = CFCopyDescription((CFTypeRef)ptr);
+				char text[200] = "?";
+
+				if (d != NULL) {
+					CFStringGetCString(d, text, sizeof(text), kCFStringEncodingUTF8);
+					CFRelease(d);
+				}
+				at += snprintf(line + at, sizeof(line) - at, " <%s>", text);
+			}
+		} else {
+			at += snprintf(line + at, sizeof(line) - at, " [t%u/%u]", type, len);
+		}
+		i += 2 + len;
+	}
+	au_say("%s\n", line);
+}
+
+static void
+airplay_os_log(void *dso, os_log_t log, os_log_type_t type, const char *format, uint8_t *buf, uint32_t size)
+{
+	if (airplay_started != 0) {
+		airplay_log_say(format, buf, size);
+	}
+	_os_log_impl(dso, log, type, format, buf, size);
+}
+DC_INTERPOSE(airplay_os_log, _os_log_impl);
+
+static void
+airplay_os_log_error(void *dso, os_log_t log, os_log_type_t type, const char *format, uint8_t *buf, uint32_t size)
+{
+	if (airplay_started != 0) {
+		airplay_log_say(format, buf, size);
+	}
+	_os_log_error_impl(dso, log, type, format, buf, size);
+}
+DC_INTERPOSE(airplay_os_log_error, _os_log_error_impl);
+
 static void
 airplay_hold(void)
 {
