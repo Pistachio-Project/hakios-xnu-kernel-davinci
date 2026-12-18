@@ -121,6 +121,46 @@ orientation_kernel_number(const char *name)
 	return value;
 }
 
+/*
+ * The kernel's sequence numbers a thread blocks on instead of polling (hw.sensors.wait; drivers/board/imu.c and
+ * adsp.c). The numbers are the kernel's HAKIOS_SENSE_* (include/board/motion.h): change both together.
+ */
+enum {
+	HAKIOS_SENSE_ORIENTATION,
+	HAKIOS_SENSE_MOTION,
+	HAKIOS_SENSE_GYRO,
+	HAKIOS_SENSE_PROX,
+	HAKIOS_SENSE_MAG,
+};
+
+/*
+ * Blocks until the kernel's sequence number of SENSOR is not SEEN, which then takes the new one: what a thread that looks at
+ * a sensor waits with, instead of usleep(LOOK_MS * 1000); the kernel returns the seen number after sense_wait_ms (1 s) without a
+ * bump, so the loop still makes a pass now and then. A kernel without hw.sensors.wait, or an error from it, gives that
+ * usleep for this call. Boot-arg sensors_poll=1 (read once, at the first call) keeps the polling of before for every thread;
+ * the kernel's own sense_wait=0 does the same from its side.
+ */
+static inline void
+sensors_wait(uint32_t sensor, uint32_t *seen, unsigned look_ms)
+{
+	static int polling = -1;        /* (the first thread to ask may read it twice: the answer is the same) */
+	struct { uint32_t sensor, seen; } ask = { sensor, *seen };
+	uint32_t now = 0;
+	size_t size = sizeof(now);
+
+	if (polling < 0) {
+		char arguments[512] = { 0 };
+		size_t length = sizeof(arguments) - 1;
+
+		polling = sysctlbyname("kern.bootargs", arguments, &length, NULL, 0) == 0 && strstr(arguments, "sensors_poll=1") != NULL;
+	}
+	if (!polling && sysctlbyname("hw.sensors.wait", &now, &size, &ask, sizeof(ask)) == 0 && size == sizeof(now)) {
+		*seen = now;
+		return;
+	}
+	usleep(look_ms * 1000);
+}
+
 /* Milliseconds of mach_absolute_time. */
 static uint64_t
 orientation_now_ms(void)
@@ -213,6 +253,7 @@ orientation_thread(void *client)
 	static struct rotate_state rotate;
 	IOHIDServiceClientRef service;
 	int waited = 0;
+	uint32_t wait_seen = 0;
 
 	pthread_setname_np("hakios orientation");
 	while (orientation_kernel_number("hw.sensors.hid") != 1) {
@@ -231,7 +272,7 @@ orientation_thread(void *client)
 
 		orientation_look(service, &feed, kernel, orientation_now_ms());
 		rotate_look(&rotate, kernel, orientation_kernel_number("hw.sensors.direct"));
-		usleep(ORIENTATION_LOOK_MS * 1000);
+		sensors_wait(HAKIOS_SENSE_ORIENTATION, &wait_seen, ORIENTATION_LOOK_MS);
 	}
 	say("hakios: orientation: the kernel no longer follows the orientation: what was said last stands\n");
 	return NULL;

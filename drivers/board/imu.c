@@ -128,6 +128,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -828,6 +829,90 @@ static volatile int32_t direct_for_darwin;
 SYSCTL_INT(_hw_sensors, OID_AUTO, direct, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &direct_for_darwin), 0,
     "1 while backboardd's library is to put the orientation straight into backboardd's orientation manager (adsp_see_hid=2)");
 
+/*
+ * Each sensor's sequence number: it goes up when a sample of that sensor is put out (hakios_sense_bump, from the producers
+ * above and in adsp.c), and on every change of the flags a thread looks at (hakios_sense_kick). The wait below blocks on it,
+ * so backboardd's threads sleep until the kernel has something new instead of polling every 50 ms (userland/userland/src/
+ * hid_orientation.h, sensors_wait).
+ */
+static uint32_t sense_seq[HAKIOS_SENSE_COUNT];
+/* boot-arg sense_wait=0 (read in hakios_imu_init): hw.sensors.wait says ENOTSUP and backboardd's threads poll as before */
+static uint32_t sense_wait_on = 1;
+/*
+ * boot-arg sense_wait_ms=N (default 1000; 0: no cap): the longest one hw.sensors.wait blocks; it then answers the seen number
+ * and the thread makes one pass as when it polled. The cap is the recheck for what wakes nobody: the orientation said again
+ * every ORIENTATION_AGAIN_MS and the orientation manager looked for again (hid_orientation.h, hid_rotate.h), locationd's
+ * asked interval, a sample motion_feed_take let go of as too soon. Five threads at 1 s each instead of 10-20 polls a second.
+ */
+static uint32_t sense_wait_ms = 1000;
+
+void
+hakios_sense_bump(enum hakios_sense sensor)
+{
+	if ((unsigned)sensor >= HAKIOS_SENSE_COUNT) {
+		return;
+	}
+	__atomic_add_fetch(&sense_seq[sensor], 1, __ATOMIC_SEQ_CST);
+	thread_wakeup((event_t)&sense_seq[sensor]);
+}
+
+void
+hakios_sense_kick(void)
+{
+	for (unsigned i = 0; i < HAKIOS_SENSE_COUNT; i++) {
+		hakios_sense_bump((enum hakios_sense)i);
+	}
+}
+
+/*
+ * hw.sensors.wait: the caller writes {sensor, seen} and reads back the sensor's sequence number. A number that is not seen
+ * comes back at once; otherwise this blocks (interruptibly, at most sense_wait_ms) until hakios_sense_bump says a new one. The
+ * number is looked at again after the assert_wait, so a bump between the first look and the block is not lost: the thread
+ * wakes itself, as in adsp.c's link_kick_event. Not under the sysctl lock (CTLFLAG_LOCKED), and no spin lock is held here.
+ */
+static int
+sysctl_sense_wait SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t ask[2], seq;
+	uint32_t *cell;
+	int error;
+
+	if (!sense_wait_on) {
+		return ENOTSUP;
+	}
+	if (req->newlen != sizeof(ask)) {
+		return EINVAL;
+	}
+	error = SYSCTL_IN(req, ask, sizeof(ask));
+	if (error != 0) {
+		return error;
+	}
+	if (ask[0] >= HAKIOS_SENSE_COUNT) {
+		return EINVAL;
+	}
+	cell = &sense_seq[ask[0]];
+	if (__atomic_load_n(cell, __ATOMIC_SEQ_CST) == ask[1]) {
+		if (sense_wait_ms != 0) {
+			assert_wait_timeout((event_t)cell, THREAD_INTERRUPTIBLE, sense_wait_ms, NSEC_PER_MSEC);
+		} else {
+			assert_wait((event_t)cell, THREAD_INTERRUPTIBLE);
+		}
+		if (__atomic_load_n(cell, __ATOMIC_SEQ_CST) != ask[1]) {
+			thread_wakeup((event_t)cell);   /* (a bump between the look and the wait: wake ourselves) */
+		}
+		if (thread_block(THREAD_CONTINUE_NULL) == THREAD_INTERRUPTED) {
+			return EINTR;
+		}
+	}
+	seq = __atomic_load_n(cell, __ATOMIC_SEQ_CST);
+	return SYSCTL_OUT(req, &seq, sizeof(seq));
+}
+
+SYSCTL_PROC(_hw_sensors, OID_AUTO, wait, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_sense_wait, "I", "write {sensor, seen}, read the sensor's sequence number back; blocks while it is still seen "
+    "(0 orientation, 1 motion, 2 gyro, 3 proximity, 4 magnetometer; boot-arg sense_wait=0: never)");
+
 /* The bus is the thread's from here until it calls done(); false when the run's end has it already. */
 static bool
 begin(void)
@@ -866,6 +951,7 @@ gyro_taken(const int16_t raw[3])
 	if (gyro_same + 1 >= GYRO_STUCK) {     /* (the first of them and the GYRO_STUCK - 1 after it that said the same) */
 		gyro_stuck = true;
 		__atomic_store_n(&gyro_for_darwin, 0, __ATOMIC_SEQ_CST);
+		hakios_sense_kick();
 		say("imu: the gyroscope has read %d %d %d (counts) %u times in a row: %s; it is powered down (%s%s)\n", raw[0],
 		    raw[1], raw[2], gyro_same + 1, gyro_live ? "stuck, its rates NOT GIVEN ANY MORE" :
 		    "it does not answer, its rates NOT GIVEN", chip->gyro_off_is, chip->gyro_off() ? "" : chip->off_failed);
@@ -884,7 +970,7 @@ sample(void)
 	uint8_t out[OUTPUT_BYTES];
 	struct imu_counts raw;
 	struct sensor_sample mg, rate = { { 0, 0, 0 } };
-	bool rated;
+	bool rated, turned;
 	int now;
 
 	if (!regs_read(chip->output_reg, out, sizeof(out))) {
@@ -893,6 +979,7 @@ sample(void)
 		lck_spin_lock(&shown_lock);
 		shown_orientation = ORIENT_UNKNOWN;
 		lck_spin_unlock(&shown_lock);
+		hakios_sense_bump(HAKIOS_SENSE_ORIENTATION);
 		return false;
 	}
 	chip->decode(out, &raw);
@@ -902,7 +989,8 @@ sample(void)
 		rate = sensor_to_darwin(&gyro_mount, &gyro_scale, (struct sensor_sample){ { raw.gyro[0], raw.gyro[1], raw.gyro[2] } });
 	}
 	now = sensors_accel_raw(&accel, raw.accel[0], raw.accel[1], raw.accel[2]);
-	if (now != shown_orientation) {
+	turned = now != shown_orientation;
+	if (turned) {
 		changes++;
 		say("imu: %s (%d %d %d milli-g; the chip's %d %d %d)\n", orientation_names[now], mg.v[0], mg.v[1], mg.v[2],
 		    raw.accel[0], raw.accel[1], raw.accel[2]);
@@ -917,11 +1005,20 @@ sample(void)
 	shown_time = mach_absolute_time();
 	shown_number = ++samples;
 	lck_spin_unlock(&shown_lock);
+	/* the wakeups after the unlock: every sample is put out on this path (hw.sensors.sample), and the rates with it when it has them */
+	if (turned) {
+		hakios_sense_bump(HAKIOS_SENSE_ORIENTATION);
+	}
+	hakios_sense_bump(HAKIOS_SENSE_MOTION);
+	if (rated) {
+		hakios_sense_bump(HAKIOS_SENSE_GYRO);
+	}
 	if (rated && !__atomic_load_n(&gyro_for_darwin, __ATOMIC_SEQ_CST) && !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
 		/* (once: only stuck takes it back, for good) */
 		say("imu: the gyroscope answers at its read %u (%d %d %d milli-rad/s; the chip's %d %d %d): its rates are given to Darwin's "
 		    "motion stack (hw.sensors.gyro 1)\n", gyro_reads, rate.v[0], rate.v[1], rate.v[2], raw.gyro[0], raw.gyro[1], raw.gyro[2]);
 		__atomic_store_n(&gyro_for_darwin, 1, __ATOMIC_SEQ_CST);
+		hakios_sense_kick();    /* (the flag changed: the motion and gyroscope threads look again) */
 	}
 	return true;
 }
@@ -948,6 +1045,7 @@ imu_thread(__unused void *parameter, __unused wait_result_t result)
 			/* (the motion first: the library looks at it once hw.sensors.hid says 1) */
 			__atomic_store_n(&motion_for_darwin, give_darwin && give_motion ? 1 : 0, __ATOMIC_SEQ_CST);
 			__atomic_store_n(&followed_for_darwin, give_darwin ? 1 : 0, __ATOMIC_SEQ_CST);
+			hakios_sense_kick();
 			while (begin()) {
 				bool read = sample();
 
@@ -961,6 +1059,7 @@ imu_thread(__unused void *parameter, __unused wait_result_t result)
 			__atomic_store_n(&gyro_for_darwin, 0, __ATOMIC_SEQ_CST);
 			__atomic_store_n(&followed_for_darwin, 0, __ATOMIC_SEQ_CST);
 			__atomic_store_n(&motion_for_darwin, 0, __ATOMIC_SEQ_CST);
+			hakios_sense_kick();
 		}
 	}
 	say("imu: done\n");
@@ -1057,12 +1156,14 @@ ext_flags(bool on)
 		__atomic_store_n(&motion_for_darwin, give_motion ? 1 : 0, __ATOMIC_SEQ_CST);
 		__atomic_store_n(&followed_for_darwin, 1, __ATOMIC_SEQ_CST);
 		__atomic_store_n(&direct_for_darwin, ext_level >= 2 ? 1 : 0, __ATOMIC_SEQ_CST);
+		hakios_sense_kick();
 	} else {
 		/* (as the chip's thread lets go of them: the gyroscope's first, the motion's last) */
 		__atomic_store_n(&gyro_for_darwin, 0, __ATOMIC_SEQ_CST);
 		__atomic_store_n(&direct_for_darwin, 0, __ATOMIC_SEQ_CST);
 		__atomic_store_n(&followed_for_darwin, 0, __ATOMIC_SEQ_CST);
 		__atomic_store_n(&motion_for_darwin, 0, __ATOMIC_SEQ_CST);
+		hakios_sense_kick();
 	}
 }
 
@@ -1144,14 +1245,23 @@ hakios_motion_push(const int32_t mg[3], const int32_t rate[3], bool publish)
 		ext_published++;
 	}
 	lck_spin_unlock(&shown_lock);
+	/* the wakeups after the unlock, and only for what was put out: a sample not put out wakes nobody */
 	if (now != before) {
 		changes++;
+		hakios_sense_bump(HAKIOS_SENSE_ORIENTATION);
 		say("imu: %s (%d %d %d milli-g, from the DSP's sensors)\n", orientation_names[now], mg[0], mg[1], mg[2]);
+	}
+	if (publish) {
+		hakios_sense_bump(HAKIOS_SENSE_MOTION);
+	}
+	if (rates_given) {
+		hakios_sense_bump(HAKIOS_SENSE_GYRO);
 	}
 	if (rates_given && !__atomic_load_n(&gyro_for_darwin, __ATOMIC_SEQ_CST) && __atomic_load_n(&ext_is_open, __ATOMIC_SEQ_CST)) {
 		say("imu: the DSP's gyroscope answers (%d %d %d milli-rad/s): its rates are given to Darwin's motion stack (hw.sensors.gyro 1)\n",
 		    rate[0], rate[1], rate[2]);
 		__atomic_store_n(&gyro_for_darwin, 1, __ATOMIC_SEQ_CST);
+		hakios_sense_kick();
 	}
 }
 
@@ -1170,6 +1280,8 @@ hakios_motion_close(void)
 void
 hakios_imu_init(void)
 {
+	PE_parse_boot_argn("sense_wait", &sense_wait_on, sizeof(sense_wait_on));
+	PE_parse_boot_argn("sense_wait_ms", &sense_wait_ms, sizeof(sense_wait_ms));
 	imu_chip_init();
 	motion_source_init();
 }
@@ -1192,6 +1304,7 @@ hakios_imu_quiesce(void)
 	__atomic_store_n(&gyro_for_darwin, 0, __ATOMIC_SEQ_CST);      /* (whether its thread gets that far or not) */
 	__atomic_store_n(&followed_for_darwin, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&motion_for_darwin, 0, __ATOMIC_SEQ_CST);
+	hakios_sense_kick();
 	for (unsigned i = 0; i < 100 && __atomic_load_n(&busy, __ATOMIC_SEQ_CST); i++) {
 		wait_ms(1);             /* (the thread finishing what it reads: 100 ms at most, a stopped core's never ends) */
 	}

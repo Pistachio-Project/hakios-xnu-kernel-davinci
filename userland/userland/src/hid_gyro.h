@@ -119,6 +119,7 @@ gyro_thread(void *client)
 	unsigned sent = 0;
 	bool failed = false;
 	int waited = 0;
+	uint32_t wait_seen = 0;
 
 	pthread_setname_np("hakios gyro");
 	mach_timebase_info(&base);
@@ -176,7 +177,7 @@ gyro_thread(void *client)
 				failed = true;
 			}
 		}
-		usleep(MOTION_LOOK_MS * 1000);
+		sensors_wait(HAKIOS_SENSE_GYRO, &wait_seen, MOTION_LOOK_MS);
 	}
 	say("hakios: gyro: the kernel no longer gives the gyroscope's rates (%u sent): the service falls silent\n", sent);
 	return NULL;
