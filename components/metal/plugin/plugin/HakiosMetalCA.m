@@ -4907,6 +4907,7 @@ hm_own_cache_dir(const char *dir)
 		if ((at = strstr(args, "metal_split_draws=")) != NULL && !hm_window_server()) setenv("HAKIOS_METAL_SPLIT_DRAWS", at + strlen("metal_split_draws="), 1);
 	}
 	if (hm_boot_arg_set("metal_tex_pool=0")) setenv("HAKIOS_METAL_TEXPOOL_MB", "0", 1);
+	if (hm_boot_arg_set("metal_tex_big=0")) setenv("HAKIOS_METAL_TEXPOOL_BIG_SECONDS", "0", 1);
 	/* (on unless boot-arg metal_pool_prefill=0. It was off for one run, after a panic in vm_purgeable_object_remove that the pool
 	 * was suspected of; the modem's RMTFS buffer DMAing into kernel RAM (09576816) explains it. Heavy windows of the run before
 	 * made 100 to 335 buffers each -- 20 to 100 MB of fresh write-combined memory in draw calls -- and the core's time in

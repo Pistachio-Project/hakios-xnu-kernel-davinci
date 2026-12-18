@@ -394,6 +394,24 @@ std::chrono::seconds poolSeconds() {
     }();
     return std::chrono::seconds(v);
 }
+// Big textures (a blur or backdrop of Control Center, >= 1 MB) are kept longer, up to a few MB in all, in the window server only
+// (HAKIOS_METAL_TEXPOOL_BIG_SECONDS 90, _BIG_MB 64; seconds 0: off, metal_tex_big=0). Control Center opens ~every minute and
+// its 35 MB were made afresh each time (the 4 s keep), a 160-195 ms frame; 30 s for everything (2026-12-11) killed widget extensions.
+std::chrono::seconds poolBigSeconds() {
+    static const long v = [] {
+        const char* e = getenv("HAKIOS_METAL_TEXPOOL_BIG_SECONDS");
+        return e != nullptr && e[0] != 0 ? strtol(e, nullptr, 0) : (windowServerProcess() ? 90L : 0L);
+    }();
+    return std::chrono::seconds(v);
+}
+uint64_t poolBigBytes() {
+    static const uint64_t v = [] {
+        const char* e = getenv("HAKIOS_METAL_TEXPOOL_BIG_MB");
+        const long mb = e != nullptr && e[0] != 0 ? strtol(e, nullptr, 0) : 64L;
+        return uint64_t(mb < 0 ? 0 : mb) << 20;
+    }();
+    return v;
+}
 }  // namespace
 
 std::atomic<uint64_t> gPrewarmServed{0}, gPrewarmServedBytes{0}, gPrewarmPoolServed{0}, gPrewarmPoolServedBytes{0}, gPrewarmHeld{0};
@@ -684,10 +702,16 @@ void Gpu::releasePrewarmedIfLow() {
 // until ROOM more bytes fit under the cap, made ahead last. The Bos freed go to GONE: the caller closes them (a kernel call
 // each) after it has let go of the lock
 void Gpu::trimLocked(std::chrono::steady_clock::time_point now, uint64_t room, std::vector<std::unique_ptr<Bo>>& gone) {
+    uint64_t bigKept = 0;   // (bytes of big ones given the long keep so far in this pass)
     for (auto it = cache_.begin(); it != cache_.end();) {
         auto& v = it->second;
         for (size_t i = 0; i < v.size();) {
-            if (!v[i].prewarmed && now - v[i].since > poolSeconds()) eraseCached(v, i, gone);
+            auto keep = poolSeconds();
+            if (poolBigSeconds().count() > 0 && it->first.first >= (1u << 20) && bigKept + it->first.first <= poolBigBytes()) {
+                keep = poolBigSeconds();
+                bigKept += it->first.first;
+            }
+            if (!v[i].prewarmed && now - v[i].since > keep) { if (keep != poolSeconds()) bigKept -= it->first.first; eraseCached(v, i, gone); }
             else i++;
         }
         it = v.empty() ? cache_.erase(it) : std::next(it);
