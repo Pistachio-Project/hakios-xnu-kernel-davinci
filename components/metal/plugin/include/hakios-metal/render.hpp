@@ -396,6 +396,7 @@ inline bool on = false;
 inline uint64_t ticks[kCount];
 inline uint64_t draws;
 inline uint64_t slowReads, slowReadBytes;   // reads of write-combined memory by the encoder (placeCopies' fallback, a range past its pages)
+inline uint64_t groupAsks, groupHits;       // GroupCache::need calls, and those the cache already knew (the "groups" part's hit rate)
 #if defined(__aarch64__)
 inline uint64_t now() { uint64_t v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v; }
 inline uint64_t frequency() { uint64_t v; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v)); return v; }

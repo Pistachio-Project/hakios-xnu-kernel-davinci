@@ -154,12 +154,18 @@ int main() {
     }
     if (render::phase::draws != 0) {
         static const char* const names[] = {"pre", "plan", "begin", "groups", "stage", "ranges", "descriptors", "check", "table", "emit", "dual", "open", "dedupe", "tail"};
-        // (rdtsc ticks: read as ticks a draw; scaled by the best draw's ns over their sum)
-        uint64_t sum = 0;
-        for (uint64_t t : render::phase::ticks) sum += t;
-        std::printf("bench_draw[%s]: phases, share of the counted time:", mode);
-        for (uint32_t i = 0; i < render::phase::kCount; i++) std::printf(" %s %.1f%%", names[i], 100.0 * double(render::phase::ticks[i]) / double(sum));
+        // (counter ticks: each phase's share of the counted ticks, times the average draw's us, measured over the timed rounds)
+        uint64_t ticksSum = 0;
+        for (uint64_t t : render::phase::ticks) ticksSum += t;
+        const double avgUs = sum / rounds;
+        std::printf("bench_draw[%s]: phases, share of the counted time (~us a draw):", mode);
+        for (uint32_t i = 0; i < render::phase::kCount; i++) {
+            const double share = double(render::phase::ticks[i]) / double(ticksSum);
+            std::printf(" %s %.1f%% (~%.2f us)", names[i], 100.0 * share, share * avgUs);
+        }
         std::printf("\n");
+        std::printf("bench_draw[%s]: GroupCache asks %llu, hits %.1f%%\n", mode, (unsigned long long)render::phase::groupAsks,
+                    render::phase::groupAsks ? 100.0 * double(render::phase::groupHits) / double(render::phase::groupAsks) : 0.0);
     }
     std::printf("bench_draw[%s]: %.0f ns a draw at best, %.0f on average (%d draws a buffer, %d rounds)\n", mode, best * 1e3, sum * 1e3 / rounds, draws, rounds);
     return 0;

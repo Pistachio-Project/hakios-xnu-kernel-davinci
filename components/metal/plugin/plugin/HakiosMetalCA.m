@@ -11367,6 +11367,35 @@ static struct {
 	uint64_t on[8], onNs[8];
 } hm_draw_atomic;
 
+/* boot-arg metal_draw_timers=1 (default OFF; the "metal: draw parts" line of the metal_fps window): mach ticks of the plug-in's
+ * part of a draw, summed per part -- entry (hakiosDrawOnce's checks), key (the program lookup), bind (the buffers, textures and
+ * samplers it hands the core). One predictable branch a draw when off. Relaxed atomics: draws may come from several threads. */
+enum { hm_dt_entry, hm_dt_key, hm_dt_bind, hm_dt_parts };
+static uint64_t hm_dt_ticks[hm_dt_parts];
+static int hm_dt_flag = -1;
+
+static BOOL
+hm_draw_timers(void)
+{
+	if (hm_dt_flag < 0) {
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+
+		hm_dt_flag = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_draw_timers=1") != NULL;
+	}
+	return hm_dt_flag == 1;
+}
+
+/* the part since LAST (mach ticks, moved to now) goes to SLOT */
+static inline void
+hm_dt_add(uint64_t *last, int slot)
+{
+	const uint64_t now = mach_absolute_time();
+
+	__atomic_fetch_add(&hm_dt_ticks[slot], now - *last, __ATOMIC_RELAXED);
+	*last = now;
+}
+
 static bool
 hm_fps_lockfree(void)
 {
@@ -12144,6 +12173,26 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 					hm_print("fps: ... draw cpu (us a draw, of %llu draws counted):%s core %.1f, plugin outside the core %.1f; %llu reads of "
 						 "write-combined memory by the encoder (%llu bytes)\n", ph[n], line, sum * per1,
 						 hm_fps.drawCpu * 1e6 / hm_fps.drawCalls - hm_fps.coreCpu * 1e6 / hm_fps.drawCalls, ph[n + 1], ph[n + 2]);
+				}
+				/* metal_draw_timers=1: the draw's parts, us a draw, of the same read (the core's phases grouped by what they do:
+				 * key = kGroups, groups = kStage (the GroupCache asks; their emit is in emit), bind = kPre + kDesc, consts = kRanges,
+				 * emit = kEmit + kDedupe; other = the rest of the core and the plug-in outside the core). Needs metal_phases on for the core's part */
+				if (hm_draw_timers() && n != 0 && n + 5 <= 32 && freq != 0 && hm_fps.drawCalls != 0) {
+					static mach_timebase_info_data_t tb;
+					uint64_t dt[hm_dt_parts];
+					const double calls = hm_fps.drawCalls;
+					double core[32], objc[hm_dt_parts], coreRest = 0, outside;
+
+					if (tb.denom == 0) mach_timebase_info(&tb);
+					for (int i = 0; i < hm_dt_parts; i++) dt[i] = __atomic_exchange_n(&hm_dt_ticks[i], 0, __ATOMIC_RELAXED);
+					for (int i = 0; i < hm_dt_parts; i++) objc[i] = (double)dt[i] * tb.numer / tb.denom / 1e3 / calls;
+					for (unsigned i = 0; i < n; i++) core[i] = (double)ph[i] * 1e6 / (double)freq / calls;
+					for (unsigned i = 0; i < n; i++) if (i != 0 && i != 3 && i != 4 && i != 5 && i != 6 && i != 9 && i != 12) coreRest += core[i];
+					outside = hm_fps.drawCpu * 1e6 / calls - hm_fps.coreCpu * 1e6 / calls;
+					hm_print("metal: draw parts (us/draw, %.0f draws): entry %.1f key %.1f bind %.1f groups %.1f (hit %.0f%%) consts %.1f emit %.1f "
+						 "other %.1f\n", calls, objc[hm_dt_entry], objc[hm_dt_key] + core[3], objc[hm_dt_bind] + core[0] + core[6],
+						 core[4], ph[n + 3] != 0 ? 100.0 * (double)ph[n + 4] / (double)ph[n + 3] : 0.0, core[5], core[9] + core[12],
+						 outside - objc[hm_dt_entry] - objc[hm_dt_key] - objc[hm_dt_bind] + coreRest);
 				}
 			}
 			memset(hm_fps.drawsOn, 0, sizeof(hm_fps.drawsOn));
@@ -15962,6 +16011,9 @@ hm_rbtrace_draw(const char *program, const struct hakios_metal_render_pass *pass
 	   indexBuffer:(id)indexBuffer indexType:(MTLIndexType)indexType indexOffset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex
 	  baseInstance:(NSUInteger)baseInstance
 {
+	const BOOL dt = hm_draw_timers() && hm_fps_on();   /* (only the windows that report them count: the draws they divide by are the window's) */
+	uint64_t dtLast = dt ? mach_absolute_time() : 0;
+
 	if (_mask.bands != 0 && !_inPathDraw && _pipeline != nil && indexBuffer == nil && _indirectArgs == nil && _refused[0] == '\0' &&
 	    [self hakiosPathDraw:primitive vertexStart:start vertexCount:count instanceCount:instances baseInstance:baseInstance]) {
 		return;
@@ -16002,6 +16054,7 @@ hm_rbtrace_draw(const char *program, const struct hakios_metal_render_pass *pass
 		hakios_metal_cb_refuse(cb, _refused);
 		return;
 	}
+	if (dt) hm_dt_add(&dtLast, hm_dt_entry);
 	for (unsigned i = 0; i < _vsHighest; i++) {
 		vs[i] = _vsBuffers[i] != nil ? [_vsBuffers[i] hakiosBuffer] : NULL;
 	}
@@ -16044,6 +16097,7 @@ hm_rbtrace_draw(const char *program, const struct hakios_metal_render_pass *pass
 		hakios_metal_cb_set_vertex_textures(cb, vsTex, _vsHighestTexture, vsSamp, _vsHighestSampler);
 		_vsTexDirty = NO;
 	}
+	if (dt) hm_dt_add(&dtLast, hm_dt_bind);
 	hakios_metal_program *program = [_pipeline hakiosProgramFor:fs offsets:_fsOffsets count:_fsHighest];
 
 	if ([_pipeline hakiosCanSpecialise]) {
@@ -16052,6 +16106,7 @@ hm_rbtrace_draw(const char *program, const struct hakios_metal_render_pass *pass
 		else __atomic_fetch_add(&hm_spec_fallback, 1, __ATOMIC_RELAXED);
 	}
 
+	if (dt) hm_dt_add(&dtLast, hm_dt_key);
 	hm_dump_config(hakios_metal_program_name(program), fs, _fsOffsets, _fsHighest);
 	hm_geom(hakios_metal_program_name(program), vs, _vsOffsets, _vsHighest, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, &_pass);
 	hm_rbtrace_draw(hakios_metal_program_name([_pipeline hakiosProgram]), &_pass, fsTex, _fsHighestTexture, (unsigned)primitive, (unsigned)start,

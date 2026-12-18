@@ -2546,14 +2546,18 @@ bool GroupCache::need(uint32_t g, bool withProgram, const void* extra, size_t n)
     G& grp = g_[g];
     const int program = withProgram ? programId_ : -1;
     auto equal = [&](const Entry& e) { return e.program == program && e.key.size() == n && (n == 0 || memcmp(e.key.data(), extra, n) == 0); };
+    // (phase counters, off with the rest of the phases: an ask, and a hit when the cache already holds the group's words)
+    if (phase::on) phase::groupAsks++;
     if (grp.last >= 0 && size_t(grp.last) < grp.count && equal(grp.entries[size_t(grp.last)])) {
         pending_[g] = kSame;
+        if (phase::on) phase::groupHits++;
         return false;
     }
     const uint64_t h = hashBytes(extra, n, 0x9e3779b97f4a7c15ull + uint64_t(program + 1));
     for (size_t i = 0; i < grp.count; i++) {
         if (grp.entries[i].hash == h && equal(grp.entries[i])) {
             pending_[g] = int(i);
+            if (phase::on) phase::groupHits++;
             return false;
         }
     }

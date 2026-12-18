@@ -1641,12 +1641,13 @@ void hakios_metal_draw_phases_enable(int on) { render::phase::on = on != 0; }
 
 unsigned hakios_metal_draw_phases(unsigned long long* out, unsigned n, unsigned long long* freq) {
     using namespace render::phase;
-    uint64_t all[kCount + 3];
+    uint64_t all[kCount + 5];
     memcpy(all, ticks, sizeof ticks);
     all[kCount] = draws, all[kCount + 1] = slowReads, all[kCount + 2] = slowReadBytes;
+    all[kCount + 3] = groupAsks, all[kCount + 4] = groupHits;
     memset(ticks, 0, sizeof ticks);
-    draws = slowReads = slowReadBytes = 0;
-    for (unsigned i = 0; i < n && i < kCount + 3; i++) out[i] = all[i];
+    draws = slowReads = slowReadBytes = groupAsks = groupHits = 0;
+    for (unsigned i = 0; i < n && i < kCount + 5; i++) out[i] = all[i];
     if (freq) *freq = frequency();
     return kCount;
 }
