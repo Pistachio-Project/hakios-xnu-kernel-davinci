@@ -2020,8 +2020,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     const bool gProgVs = ask(kGroupProgVs, true, kvs, sizeof kvs);
     const bool gProgFs = ask(kGroupProgFs, true, kfs, sizeof kfs);
     // (metal_prog_sticky, render.hpp sw::progSticky: the stages hold what the last draw of this stream loaded, the same program. Read
-    // before done() marks a group the same. Not where tiles may skip draws by visibility: a skipped draw's loads would be missing)
-    const bool sticky = sw::progSticky && !o.visCullUse && tracked(kGroupConfig) && tracked(kGroupProgVs) && tracked(kGroupProgFs) &&
+    // before done() marks a group the same. Not where tiles may skip draws by visibility, nor under the binning bisect's stages 3 and up,
+    // whose CP may skip a body IB2 in a tile: a skipped draw's loads would be missing)
+    const bool sticky = sw::progSticky && !o.visCullUse && !(o.gmemBinning && o.gmemBinningStage >= 3) && tracked(kGroupConfig) && tracked(kGroupProgVs) && tracked(kGroupProgFs) &&
                         grp->sameAsLast(kGroupConfig) && grp->sameAsLast(kGroupProgVs) && grp->sameAsLast(kGroupProgFs);
     if (o.programConfig) {
         if (!sticky) reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD,
@@ -2718,6 +2719,8 @@ void GroupCache::emitOne(uint32_t g, pm4::Stream& to) {
 
 void GroupCache::forget() {
     for (G& g : g_) g.last = -1;
+    // (metal_key_fast: a refused draw's Program is not kept by the command buffer, so its address may come back as another's)
+    for (size_t i = 0; i < programCount_; i++) programs_[i].owner = nullptr;
 }
 
 void GroupCache::reset() {

@@ -92,7 +92,7 @@ struct Run {
     uint32_t draws = 0;
 };
 
-Run encode(const char* mode, bool syn, int repeat = 1, bool binning = true, std::vector<FakeGpu::Draw>* log = nullptr) {
+Run encode(const char* mode, bool syn, int repeat = 1, bool binning = true, std::vector<FakeGpu::Draw>* log = nullptr, bool data = false) {
     auto h = std::make_unique<HashingGpu>();
     HashingGpu* hg = h.get();
     hg->fake()->drawLog = log;
@@ -117,6 +117,13 @@ Run encode(const char* mode, bool syn, int repeat = 1, bool binning = true, std:
     auto ub = newBuffer(gpu, 1 << 16, &why);
     auto sb = newBuffer(gpu, 4096, &why);   // (a range 64 bytes long at its last 48: the slow path's)
     if (!vb || !ub || !sb) return run;
+    if (data) {
+        // (DATA: every buffer word its own value, so a draw that kept another draw's constants loads different words)
+        for (const auto& b : {vb, ub, sb}) {
+            uint32_t* w = static_cast<uint32_t*>(b->contents());
+            for (uint64_t i = 0; i < b->length() / 4; i++) w[i] = uint32_t(i * 2654435761u) ^ uint32_t(b->length());
+        }
+    }
 
     Program flat{kernels::tri_flat_vs_air, kernels::tri_flat_fs_air, Linkage{}, "tri_flat"};
     Program tx{kernels::tri_color_vs_air, kernels::tri_tex_fs_air, Linkage{}, "tri_tex"};
@@ -126,13 +133,15 @@ Run encode(const char* mode, bool syn, int repeat = 1, bool binning = true, std:
     attr.vertexDescriptor.layouts[0] = VertexLayout{12, VertexStep::kPerVertex, 1};
     Program txBlend = tx;
     txBlend.blend = ColorBlend{true, 0, 0, 1, 7, 1, 7, 0xf};
-    static uint32_t imm[128];
+    static uint32_t imm[128], immOwn[8][128];
     for (uint32_t i = 0; i < 128; i++) imm[i] = 0x3f800000u + i;
+    for (uint32_t j = 0; j < 8; j++) for (uint32_t i = 0; i < 128; i++) immOwn[j][i] = 0x40000000u + (j << 12) + i;   // (DATA: each stage its own)
     if (syn) {
+        uint32_t own = 0;
         for (Program* p : {&flat, &tx, &attr, &txBlend}) {
             for (Stage* s : {&p->vs, &p->fs}) {
                 Kernel& k = s->k;
-                k.immediates = imm;
+                k.immediates = data ? immOwn[own++] : imm;
                 k.numImmediates = 128;
                 k.immediatesOffsetVec4 = 0;
                 k.constlen = std::max<uint32_t>(k.constlen, 64);
@@ -308,9 +317,9 @@ TEST(alloc_sticky_program_loads_leave_every_draw_the_same_state) {
                 for (bool binning : {true, false}) {
                     std::vector<FakeGpu::Draw> offLog, onLog;
                     sw::progSticky = false;
-                    const Run off = encode(mode, syn, repeat, binning, &offLog);
+                    const Run off = encode(mode, syn, repeat, binning, &offLog, true);
                     sw::progSticky = true;
-                    const Run on = encode(mode, syn, repeat, binning, &onLog);
+                    const Run on = encode(mode, syn, repeat, binning, &onLog, true);
                     CHECK(off.words != 0);
                     CHECK(on.words != 0);
                     CHECK_EQ(onLog.size(), offLog.size());
@@ -333,6 +342,8 @@ TEST(alloc_sticky_program_loads_leave_every_draw_the_same_state) {
                                 binning ? " binned" : "", (unsigned long long)off.words, (unsigned long long)on.words, onLog.size(), bad);
                     CHECK_EQ(bad, size_t(0));
                     CHECK(on.words <= off.words);
+                    // (programs repeated and no binning in sys and gmem passes: the skip must happen; dual passes here are all GMEM-first)
+                    if (repeat == 3 && !binning && std::strcmp(mode, "dual") != 0) CHECK(on.words < off.words);
                     if (repeat == 1 && binning) CHECK_EQ(on.hash, off.hash);   // (no program twice in a row: nothing to leave out)
                 }
             }
