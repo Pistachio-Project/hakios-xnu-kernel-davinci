@@ -2114,6 +2114,7 @@ static long pod_slot_cells[LIB_GATE_SLOTS];
 static unsigned pod_slot_order[LIB_GATE_SLOTS];
 static bool pod_slot_used[LIB_GATE_SLOTS];
 static unsigned lib_kept;                       /* slots in use: the scroll trigger is one compare when 0 */
+static bool lib_slot_keep = true;               /* sb_lib_slot=0: a deferred list is re-registered weakly on every update */
 static unsigned pod_order, lib_deferred, lib_replayed, lib_said_deferred;
 static uint64_t lib_next_say;
 static char lib_seen_key;
@@ -2209,10 +2210,19 @@ lib_defer(id list, long cells, id visible, id prefetched)
 	if (free_slot < 0) {
 		return false;
 	}
-	lib_clear_slot(free_slot);          /* (also lets go of the index sets a dead list left in it) */
-	pod_slot_used[free_slot] = true;
-	lib_kept++;
-	objc_storeWeak(&pod_slot_list[free_slot], list);
+	/* sb_lib_slot=0 turns this off. A list that is already in its slot (the usual case: the same pod is updated again
+	 * while off screen) keeps its weak reference; the old code took it out and put it back on every update, which is
+	 * a weak-table insert and remove per update, and each weak reference gives the list a side table. */
+	if (lib_slot_keep && pod_slot_list[free_slot] == list) {
+		lib_release(pod_slot_visible[free_slot]);
+		lib_release(pod_slot_prefetched[free_slot]);
+		pod_slot_visible[free_slot] = pod_slot_prefetched[free_slot] = nil;
+	} else {
+		lib_clear_slot(free_slot);          /* (also lets go of the index sets a dead list left in it) */
+		pod_slot_used[free_slot] = true;
+		lib_kept++;
+		objc_storeWeak(&pod_slot_list[free_slot], list);
+	}
 	pod_slot_cells[free_slot] = cells;
 	pod_slot_visible[free_slot] = lib_retain(visible);
 	pod_slot_prefetched[free_slot] = lib_retain(prefetched);
@@ -2337,6 +2347,7 @@ library_pods_gate(void)
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || boot_arg(arguments, "sb_lib_gate=0")) {
 		return;
 	}
+	lib_slot_keep = !boot_arg(arguments, "sb_lib_slot=0");
 	pod_cells_sel = sel_registerName("setCellVisibility:visibleGridCellIndexes:prefetchedGridCellIndexes:");
 	cells = pod ? class_getInstanceMethod(pod, pod_cells_sel) : NULL;
 	window = view ? class_getInstanceMethod(view, sel_registerName("window")) : NULL;
@@ -2663,6 +2674,9 @@ static char ccbg_key;
 static Class ccbg_window_class;
 static unsigned ccbg_skipped, ccbg_ran, ccbg_registry, ccbg_visibility, ccbg_other, ccbg_logged, ccbg_calls;
 static unsigned ccbg_logged_interesting, ccbg_soft;
+/* (resolved once in cc_background_skip: the hook runs for every background invalidation, and sel_registerName on each call
+ * interns the string again) */
+static SEL ccbg_sel_window, ccbg_sel_is_kind, ccbg_sel_hidden, ccbg_sel_traits, ccbg_sel_equal;
 /* (mode 3: the calls of one burst -- the ones less than CCBG_BURST_GAP s apart -- counted, to tell the steps apart) */
 static unsigned ccbg_bursts, ccbg_b_calls, ccbg_b_skipped, ccbg_b_registry, ccbg_b_visibility, ccbg_b_other, ccbg_b_hidden,
     ccbg_b_soft;
@@ -2818,9 +2832,9 @@ ccbg_invalidate_background(id self, SEL selector)
 		return;
 	}
 	site = ((uintptr_t)__builtin_return_address(0) & 0x7fffffffffUL) - slide;
-	window = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("window"));
+	window = ((id (*)(id, SEL))objc_msgSend)(self, ccbg_sel_window);
 	stored = objc_getAssociatedObject(self, &ccbg_key);
-	if (window != NULL && !((BOOL (*)(id, SEL, Class))objc_msgSend)(window, sel_registerName("isKindOfClass:"), ccbg_window_class)) {
+	if (window != NULL && !((BOOL (*)(id, SEL, Class))objc_msgSend)(window, ccbg_sel_is_kind, ccbg_window_class)) {
 		/* (not Control Center's: a view that was in it built its material for another window now; it starts afresh) */
 		original_invalidate_background(self, selector);
 		if (stored != NULL) {
@@ -2832,15 +2846,15 @@ ccbg_invalidate_background(id self, SEL selector)
 		original_invalidate_background(self, selector);
 		return;
 	}
-	hidden = window == NULL || ((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isHidden"));
+	hidden = window == NULL || ((BOOL (*)(id, SEL))objc_msgSend)(window, ccbg_sel_hidden);
 	/* (held across the original call: the store is made after it, and the view's collection may be replaced meanwhile) */
-	tc = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("traitCollection"));
+	tc = ((id (*)(id, SEL))objc_msgSend)(self, ccbg_sel_traits);
 	if (tc != NULL) {
 		CFRetain((CFTypeRef)tc);
 	}
 	changed[0] = 0;
 	if (tc != NULL && stored != NULL) {
-		strict = equal = ((BOOL (*)(id, SEL, id))objc_msgSend)(tc, sel_registerName("isEqual:"), stored);
+		strict = equal = ((BOOL (*)(id, SEL, id))objc_msgSend)(tc, ccbg_sel_equal, stored);
 		if (!strict && ccbg_mode != 2 && site == CCBG_SITE_REGISTRY) {
 			/* (=3, and =1 to tell what =3 would do: isEqual: is false for collections that print alike -- run 220249 calls 7
 			 * and 56 -- through a trait the description omits. Equal as printed counts, except when the omitted trait is
@@ -2972,6 +2986,11 @@ cc_background_skip(void)
 		say("hakios: sb_ccbg: SBControlCenterWindow not found; left alone\n");
 		return;
 	}
+	ccbg_sel_window = sel_registerName("window");
+	ccbg_sel_is_kind = sel_registerName("isKindOfClass:");
+	ccbg_sel_hidden = sel_registerName("isHidden");
+	ccbg_sel_traits = sel_registerName("traitCollection");
+	ccbg_sel_equal = sel_registerName("isEqual:");
 #if defined(HAKIOS_IOS27)
 	if (replace_method("UIView", "_invalidateBackground", 0x184804170UL, (IMP)ccbg_invalidate_background,
 	    (IMP *)&original_invalidate_background)) {

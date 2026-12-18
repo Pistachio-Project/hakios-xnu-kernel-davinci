@@ -378,6 +378,20 @@ def quiet_fairplayd(label, job):
         job['ThrottleInterval'] = FAIRPLAYD_THROTTLE
 
 
+# airplayd (com.apple.airplayd, on demand, 16 AirPlay names): its main returns 30-240 ms after each start, clean
+# (exit stack: dyld's start; logs/232017-run.log, no crash line). audiomxd's route discovery looks its
+# names up every 4-10 s, and each lookup starts it again (ThrottleInterval 5 in Apple's job). The held transaction
+# (airplay_hold, inject.c) does not keep main from returning. The backstop is launchd's own throttle, as fairplayd's
+# above, but it is OFF by default: a message to a name is expected to wait out the throttle (not measured), and audiomxd's FigXPC calls would
+# time out in the waiting (the self-terminating XPC timeout, hitches/audiomxd-1217/VERDICT.md). AIRPLAYD_THROTTLE=N
+# at build time sets ThrottleInterval=N seconds for this job, to measure it. The job's Mach names stay.
+def quiet_airplayd(label, job):
+    """com.apple.airplayd's restart throttle, only when AIRPLAYD_THROTTLE is set at build time (see above)."""
+    if label == 'com.apple.airplayd' and os.environ.get('AIRPLAYD_THROTTLE'):
+        job['KeepAlive'] = False
+        job['ThrottleInterval'] = int(os.environ['AIRPLAYD_THROTTLE'])
+
+
 angels = f'{src_root}/System/Library/LaunchAngels'
 os.makedirs(dest, exist_ok=True)
 for label in labels:
@@ -417,6 +431,7 @@ for label in labels:
     if 'all' in oslog or label in oslog:
         job.setdefault('EnvironmentVariables', {}).update(oslog_env(label))
     quiet_fairplayd(label, job)
+    quiet_airplayd(label, job)
     quiet_background(label, job)
     with open(f'{dest}/{label}.plist', 'wb') as f:
         plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
@@ -457,6 +472,7 @@ if rest:
         if label in oslog:
             job.setdefault('EnvironmentVariables', {}).update(oslog_env(label))
         quiet_fairplayd(label, job)
+        quiet_airplayd(label, job)
         quiet_background(label, job)
         with open(f'{dest}/{name}', 'wb') as f:
             plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)

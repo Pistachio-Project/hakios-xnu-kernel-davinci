@@ -74,16 +74,26 @@ std::atomic<uint32_t> gPoolGiven{0}, gPoolShared{0}, gPoolFull{0}, gBigMade{0};
 std::atomic<uint64_t> gPoolHits{0}, gPoolMisses{0}, gPoolEvicts{0};
 std::atomic<int64_t> gPoolKept{0};
 
+extern thread_local bool tRecycleHit;   // (gpu.cpp: the last newBoRecycled on this thread came from the cache)
+
 std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, bool recycle) {
-    if (!Gpu::prewarming()) {   // (memory made ahead, metal_prewarm, is not made inside a frame)
-        gBuffersMade++;
-        gBytesMade += length;
-        gBuffersMadeTotal++;
-        gBytesMadeTotal += length;
-        if (length >= (1u << 20)) gBigMade++;
-    }
     int error = 0;
     std::unique_ptr<Bo> bo = recycle ? gpu.newBoRecycled(length, kBoWriteCombined, &error) : gpu.newBo(length, kBoWriteCombined, &error);
+    // (the buffers line's "made" is what went to the kernel: a texture's memory that came back from the Gpu's cache is "taken again", as
+    // newAppBuffer counts its own. It used to be counted "made" before the allocation, so every recycled texture hit was a "made" too.
+    // Counter only, no behaviour: no boot-arg; the hitch lines' totals now match the kernel calls they name)
+    const bool hit = recycle && tRecycleHit;
+    if (!Gpu::prewarming()) {   // (memory made ahead, metal_prewarm, is not made inside a frame)
+        if (hit) {
+            gBuffersReused++;
+        } else {
+            gBuffersMade++;
+            gBytesMade += length;
+            gBuffersMadeTotal++;
+            gBytesMadeTotal += length;
+            if (length >= (1u << 20)) gBigMade++;
+        }
+    }
     if (bo == nullptr) {
         *why = "the driver gave no buffer of " + std::to_string(length) + " bytes: " + strerror(error);
         return nullptr;
@@ -93,7 +103,6 @@ std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, b
     return addressed(raw);
 }
 
-extern thread_local bool tRecycleHit;   // (gpu.cpp: the last newBoRecycled on this thread came from the cache)
 long boot_arg_number(const char* name, long dflt);   // (gpu.cpp)
 
 // A buffer an application asked for (MTLDevice newBufferWithLength: and the blit staging buffers): the memory of one given back by an earlier
