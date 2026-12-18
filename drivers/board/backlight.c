@@ -60,6 +60,9 @@
  *   als_hold_up_ms=N   als_smooth: how long a brighter light must hold beyond that (default 1500)
  *   als_hold_down_ms=N als_smooth: how long a dimmer light must hold (default 4000)
  *   als_log_ms=N       als_smooth: while the light changes, a line "backlight: als raw .. filtered .. reported .." at most this often (default 3000; 0 none)
+ *   backlight_tick=1   the old clock of this thread: it looks at the light every 200 ms while settled and every 50 ms otherwise.
+ *                      default 0: it sleeps until a reading or a change pokes it (the light sensor reports on change, as Android's
+ *                      sensor events do) with a 1 s safety wake; a 50 ms timer runs only during a ramp or a retried send, and a held als_smooth step wakes it when its hold is due
  *
  * Screen off (hw.backlight.power 0), each piece with its own boot-arg (and pm_screen_cpu / _ddr / _gpu, pm_e_dark, pm_dark_look_ms in
  * cpufreq.c, th_dark_period_ms in thermal.c):
@@ -222,6 +225,7 @@ static TUNABLE(uint32_t, als_hyst, "als_hyst", 80);
 static TUNABLE(uint32_t, als_hold_up_ms, "als_hold_up_ms", 1500);
 static TUNABLE(uint32_t, als_hold_down_ms, "als_hold_down_ms", 4000);
 static TUNABLE(uint32_t, als_log_ms, "als_log_ms", 3000);
+static TUNABLE(uint32_t, backlight_tick, "backlight_tick", 0);  /* 1: the old 50 ms / 200 ms clock (see the header) */
 static uint64_t als_last_ns;                            /* the last reading's time */
 static volatile bool als_fresh;
 static bool als_have;                                   /* a reading was filtered already */
@@ -683,6 +687,11 @@ apply_dark(void)
 #define BL_DIMMED_MAX   150
 
 #define TICK_MS         50
+/*
+ * The longest the thread sleeps with nothing to do: a recheck only, since the readings and the changes poke it. Android's
+ * way is the same: the light sensor's event wakes the brightness controller, and nothing polls while the light is steady.
+ */
+#define BL_SAFETY_MS    1000
 
 /* the light the thread works from: the filtered one (als_smooth) or the last reading as it came */
 static uint32_t
@@ -698,6 +707,33 @@ als_off_reference(uint32_t millilux, uint32_t reference_millilux)
 	uint32_t a = bl_log2_lux_q8(millilux), b = bl_log2_lux_q8(reference_millilux);
 
 	return (a > b ? a - b : b - a) > als_hyst;
+}
+
+/*
+ * How long the thread sleeps when nothing pokes it (the wait's timeout). Settled and automatic: the light is only looked at
+ * when a reading comes (bl_poke), so the timer is the safety recheck. A ramp, or a send that failed and is tried again, is
+ * animated at the pace of bl_step() (TICK_MS). A step of the light waiting for its hold (als_smooth) wakes when the hold is
+ * due: a reading may not come again to say so. backlight_tick=1 gives the old 200 ms / 50 ms clock.
+ */
+static uint32_t
+bl_wait_ms(bool settled, uint64_t moved_since, int moved_dir)
+{
+	uint64_t ns, due;
+	uint32_t ms;
+
+	if (backlight_tick) {
+		return settled ? 4 * TICK_MS : TICK_MS;
+	}
+	if (!settled) {
+		return TICK_MS;
+	}
+	if (moved_since == 0) {
+		return BL_SAFETY_MS;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	due = moved_since + (uint64_t)(moved_dir > 0 ? als_hold_up_ms : als_hold_down_ms) * 1000000ull;
+	ms = ns >= due ? 0 : (uint32_t)((due - ns) / 1000000ull) + 1;
+	return ms < 5 ? 5 : ms;         /* (5 ms: the leeway's own size; no busier than that) */
 }
 
 static void
@@ -804,8 +840,9 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		if (now == goal << 10 && by_hand && (!behind || broken)) {
 			assert_wait(&poke, THREAD_UNINT);
 		} else {
-			/* (automatic and settled: the light is looked at 4 times a second, not 20) */
-			assert_wait_timeout_with_leeway(&poke, THREAD_UNINT, TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY, (now == goal << 10 && !behind) ? 4 * TICK_MS : TICK_MS, hakios_kthr_leeway_ms(5), NSEC_PER_MSEC);
+			/* (automatic and settled: the light's readings poke the thread; see bl_wait_ms) */
+			assert_wait_timeout_with_leeway(&poke, THREAD_UNINT, TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY,
+			    bl_wait_ms(now == goal << 10 && !behind, moved_since, moved_dir), hakios_kthr_leeway_ms(5), NSEC_PER_MSEC);
 		}
 		/*
 		 * A poke that came after this turn read what it acted on and before the wait above was

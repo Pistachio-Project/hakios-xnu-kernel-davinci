@@ -235,11 +235,16 @@ static uint32_t hc_hipa;                        /* ufs_native_hipa=1: the test o
 static bool hc_hipa_done;
 static uint32_t hc_watch_ms = 10;               /* ufs_native_watch_ms: how often take_back is looked at during a handover; 0 = never */
 /*
- * ufs_take_back_ms=N (default 100; 10 = the old fixed look): how often take_back is looked at while no handover is pending.
- * take_back is a word the loader writes in the shared page, with no interrupt, so nothing can wake the watcher; the
- * loader waits 3 s for quiet, so 100 ms costs nothing. (savings-1218 REPORT item 14, polling.md: 100 wakes/s lit.)
+ * ufs_take_back_ms=N (default 1000; 10 = the old fixed look): how often take_back is looked at while no handover is pending.
+ * Android has no such watcher (one OS owns the controller; completions are interrupts only). Here the loader and this kernel
+ * share the controller, and the loader sets take_back from its own core with no doorbell into this kernel (no SGI in the
+ * loader). The only loader path that sets it while this kernel runs is the loader's hang or did-not-start check (run.c),
+ * where this kernel is hung or never began and nothing kernel-side can wake the watcher first. Every kernel-initiated
+ * return (oem stop, loader_return_after, a panic) puts UEFI's list back itself (hakios_ufs_quiesce) and the loader then
+ * sees UEFI's list in the controller and does not set take_back at all. So the look is a safety bound only: 1 s, and the
+ * loader's 3 s wait for quiet covers it. 10 ms was 100 wakes/s lit; 100 ms was 10/s (savings-1218 REPORT item 14).
  */
-static uint32_t hc_take_back_idle_ms = 100;
+static uint32_t hc_take_back_idle_ms = 1000;
 static volatile bool hc_quiet_said;
 static uint64_t hc_wr_requests, hc_wr_blocks, hc_wr_errors, hc_wr_syncs, hc_wr_refused;
 static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
@@ -1982,7 +1987,7 @@ hc_irq_rearm_after_handover(void)
 }
 
 /*
- * Every hc_take_back_idle_ms (ufs_take_back_ms, default 100), or every hc_watch_ms (ufs_native_watch_ms, default 10; 0: never)
+ * Every hc_take_back_idle_ms (ufs_take_back_ms, default 1000: a safety bound, see there), or every hc_watch_ms (ufs_native_watch_ms, default 10; 0: never)
  * while a handover is pending (see hc_watcher), the loader's take_back is looked at.
  * Seen: nothing more is rung (hc_ring), what is in flight is waited for (1 s at most), the cache
  * synchronized if anything was written since the last time, and then quiet = 1 in the shared page
@@ -2049,9 +2054,13 @@ hc_watch_once(void)
 	hc_say("ufs: native: take_back seen: nothing in flight, cache %s: quiet\n", hc_wr_syncs != 0 ? "synchronized" : "(nothing was written)");
 }
 
-/* boot-arg ufs_native_watch_dark_ms=N (default 100; 0: no change): the look while the screen is dark (backlight.c); the loader waits 3 s for the answer */
+/*
+ * boot-arg ufs_native_watch_dark_ms=N (default 1000; 100 = the old look; 0: no change): the look while the screen is dark
+ * (backlight.c). Same reasoning as ufs_take_back_ms: the loader's take_back is never set by a kernel-side event, and the
+ * loader waits 3 s for the answer, so the dark look is a 1 s safety bound too (100 ms was 10 wakes/s while dark).
+ */
 extern volatile uint32_t hakios_screen_dark;
-static uint32_t hc_watch_dark_ms = 100;
+static uint32_t hc_watch_dark_ms = 1000;
 
 /*
  * boot-arg dark_pm (bit 0x8 = peripherals; default 0, all off; one mask shared by every driver's dark-screen power savings):
