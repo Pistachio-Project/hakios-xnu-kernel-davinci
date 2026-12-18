@@ -4035,6 +4035,130 @@ airplay_ugl_patch(uintptr_t cache_slide)
 }
 
 /*
+ * Boot-arg airplay_errlog=0: off. airplayd's main returns 1 when AirPlayXPCServicesStart fails, and the reason (which service
+ * start) goes only to os_log, which the console never shows. Every such failure calls APSLogErrorAt in CoreUtils, at unslid
+ * 0x2299e9d64 (AirPlaySupport reaches it through the island 0x2580b9bc0: AirPlayXPCServicesStart's cold.1-8 and 13-14 directly,
+ * cold.10-12 by the tail 0x255096a78; cold.9 and 15-18 only use LogPrintF and are not seen):
+ *     void APSLogErrorAt(OSStatus status, const char *function, int line, Boolean got)
+ * It only logs ("%s:%d: %s error %#m", set or got; status 0 is "false condition"), writes nothing but its own stack, and every
+ * caller ignores it (void), so a replacement loses nothing a caller relies on. The first four words (checked first) are
+ * replaced by "ldr x16, #8; br x16; .quad airplay_aplog_hook" (x16 is the IP0 scratch register, free at a call). The hook
+ * prints the call (40 per process; its own level gate is not applied) with the call site and three more frames from the
+ * frame pointer chain, then returns to the caller. Default on, in airplayd only, the same vm_protect copy-on-write as
+ * airplay_ugl_patch. Lines:
+ *   airplayd: APSLogErrorAt hooked (at 0x...)
+ *   airplayd: APSLogErrorAt status S (0xH) at FUNCTION:LINE set|got [(false condition)]
+ *   airplayd:   frame N IMAGE+0xOFF SYMBOL   -- N 0 is the return address, 1-3 from the frame pointer chain
+ *   airplayd: APSLogErrorAt calls past 40: not said
+ *   airplayd: APSLogErrorAt not hooked (bytes at 0x...: XXXXXXXX, not XXXXXXXX): ...
+ */
+static const uintptr_t airplay_errlog_at = 0x2299e9d64UL;
+static const uint32_t airplay_errlog_words[4] = { 0xd503237f, 0xd10143ff, 0xa90257f6, 0xa9034ff4 };   /* pacibsp; sub sp,#0x50; stp x22,x21; stp x20,x19 */
+static int airplay_errlog_count;
+
+static void
+airplay_errlog_str(const char *p, char *out, size_t n)
+{
+	char buf[64];
+	vm_size_t got = 0;
+
+	if (p == NULL || (uintptr_t)p < 4096) {
+		strlcpy(out, "(null)", n);
+		return;
+	}
+	if (vm_read_overwrite(mach_task_self(), (vm_address_t)p, sizeof(buf), (vm_address_t)buf, &got) != KERN_SUCCESS) {
+		snprintf(out, n, "?%p", (void *)p);     /* (a pointer that is not a string here, or near an unmapped page) */
+		return;
+	}
+	buf[sizeof(buf) - 1] = '\0';
+	strlcpy(out, buf, n);
+}
+
+static void
+airplay_errlog_frame(int index, uintptr_t pc)
+{
+	Dl_info info;
+
+	if (dladdr((void *)pc, &info) != 0 && info.dli_fname != NULL) {
+		const char *base = strrchr(info.dli_fname, '/');
+
+		au_say("airplayd:   frame %d %s+0x%lx %s\n", index, base != NULL ? base + 1 : info.dli_fname,
+		    (unsigned long)(pc - (uintptr_t)info.dli_fbase), info.dli_sname ? info.dli_sname : "");
+	} else {
+		au_say("airplayd:   frame %d %#lx\n", index, (unsigned long)pc);
+	}
+}
+
+/* (arm64, not arm64e: the caller's saved return addresses carry PAC bits, which the 48-bit mask drops) */
+__attribute__((noinline))
+static void
+airplay_aplog_hook(int32_t status, const char *function, int line, unsigned char got)
+{
+	const uintptr_t hi = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+	const uintptr_t lo = hi - pthread_get_stacksize_np(pthread_self());
+	uintptr_t *fp = (uintptr_t *)__builtin_frame_address(0);
+	uintptr_t pc = (uintptr_t)__builtin_return_address(0) & 0x0000ffffffffffffUL;
+	char name[80];
+
+	if (++airplay_errlog_count > 40) {
+		if (airplay_errlog_count == 41) {
+			au_say("airplayd: APSLogErrorAt calls past 40: not said\n");
+		}
+		return;
+	}
+	airplay_errlog_str(function, name, sizeof(name));
+	au_say("airplayd: APSLogErrorAt status %d (%#x) at %s:%d %s%s\n", (int)status, (unsigned)status, name, line,
+	    got ? "got" : "set", status == 0 ? " (false condition)" : "");
+	airplay_errlog_frame(0, pc);
+	fp = (uintptr_t *)fp[0];        /* the caller's frame record: its saved return address is frame 1 */
+	for (int n = 1; n <= 3; n++) {
+		if ((uintptr_t)fp < lo || (uintptr_t)fp + 16 > hi || ((uintptr_t)fp & 7) != 0) {
+			break;
+		}
+		pc = fp[1] & 0x0000ffffffffffffUL;
+		airplay_errlog_frame(n, pc);
+		fp = (uintptr_t *)(fp[0] & 0x0000ffffffffffffUL);
+	}
+}
+
+static void
+airplay_errlog_patch(uintptr_t cache_slide)
+{
+	uint32_t *at = (uint32_t *)(airplay_errlog_at + cache_slide);
+	const vm_address_t page = (vm_address_t)at & ~(vm_address_t)(vm_page_size - 1);
+	const uint64_t target = (uint64_t)(uintptr_t)airplay_aplog_hook;
+	kern_return_t kr;
+
+	au_console();
+	if (((uintptr_t)at & (vm_page_size - 1)) > vm_page_size - 16) {
+		au_say("airplayd: APSLogErrorAt not hooked (its 16 bytes cross a page): the error log stays in os_log\n");
+		return;
+	}
+	for (size_t i = 0; i < 4; i++) {
+		if (at[i] != airplay_errlog_words[i]) {
+			au_say("airplayd: APSLogErrorAt not hooked (bytes at %#lx: %08x, not %08x): the error log stays in os_log\n",
+			    (unsigned long)(airplay_errlog_at + 4 * i), at[i], airplay_errlog_words[i]);
+			return;
+		}
+	}
+	kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+	if (kr != KERN_SUCCESS) {
+		au_say("airplayd: APSLogErrorAt not hooked (vm_protect rw- copy: %d): the error log stays in os_log\n", kr);
+		return;
+	}
+	at[0] = 0x58000050u;    /* ldr x16, #8 */
+	at[1] = 0xd61f0200u;    /* br x16 */
+	memcpy(&at[2], &target, sizeof(target));
+	sys_icache_invalidate(at, 16);
+	kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+	if (kr != KERN_SUCCESS) {
+		au_say("airplayd: vm_protect back to r-x: %d (%s): left readable and writable, not executable\n", kr, mach_error_string(kr));
+		return;
+	}
+	au_say("airplayd: APSLogErrorAt hooked (at %#lx)\n", (unsigned long)(uintptr_t)at);
+}
+
+/*
  * Boot-arg airplay_hold=0: off. airplayd is started on demand (EnableTransactions, EnablePressuredExit, no KeepAlive) and,
  * with the UGL patch in, it no longer crashes -- but it goes again within seconds of every start, with nothing on the console
  * (logs/142656-run.log: 41 starts between 143 s and 367 s, about 10 s apart, no crash line, no signal, not in the ps listing).
@@ -4233,6 +4357,10 @@ hakios_init(void)
 
 		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || strstr(arguments, "airplay_ugl=0") == NULL) {
 			airplay_ugl_patch(slide);
+		}
+		/* the reason of a failed start (airplay_errlog_patch; airplay_errlog=0 leaves APSLogErrorAt to os_log) */
+		if (strstr(arguments, "airplay_errlog=0") == NULL) {
+			airplay_errlog_patch(slide);
 		}
 		/* held up after its first start (airplay_hold; airplay_hold=0: Apple's idle exit) */
 		if (strstr(arguments, "airplay_hold=0") == NULL) {
