@@ -554,7 +554,7 @@ static bool park_wanted;
  * Every 5 s a line "tl: gov_thermal" tells each group's row and MHz now, its mean and lowest, its mean while the
  * interface moved and while it did not, the ceiling thermal gave it, and how many hints came.
  *
- * gov_hint_kick=1 (boot-arg, with gov_thermal=1; default 0): a hint that comes after a quiet period (none for GOV_KICK_QUIET_MS, 100 ms)
+ * gov_hint_kick (boot-arg, with gov_thermal=1; default 1 since 2026-12-18: q105 3 boots l1t 14.2 n100 8 vs 13.9 / 11.3, gov_hint_kick=0 turns it off): a hint that comes after a quiet period (none for GOV_KICK_QUIET_MS, 100 ms)
  * or finds a governed group below its hint floor (gov_hint_pct, or thermal's ceiling if lower) wakes the governor thread at once, which raises
  * the groups to the floor then, instead of at its next look up to PARK_MS (8 ms) later. The hint caller (the touch post, the frame present;
  * never an interrupt) only sets a flag and wakes the thread; it never blocks. Every 5 s, while non-zero, a line "tl: gov_kick" tells the
@@ -610,7 +610,7 @@ static uint64_t gov_hints;                      /* hints since the last "tl: gov
 static uint32_t gov_looks_moving, gov_looks_all;        /* ... and the looks under one, of all looks */
 /* gov_hint_kick=1: see above */
 #define GOV_KICK_QUIET_MS       100
-static uint32_t gov_hint_kick;                  /* boot-arg gov_hint_kick (with gov_thermal=1; default 0) */
+static uint32_t gov_hint_kick = 1;              /* boot-arg gov_hint_kick (with gov_thermal=1; default 1, 12-18 q105) */
 static uint64_t gov_kick_quiet;                 /* GOV_KICK_QUIET_MS in absolute time */
 static uint32_t gov_calm_ms = PARK_MS;          /* boot-arg gov_calm_ms: see above */
 static uint32_t gov_look_units = 1;             /* the PARK_MS units the look just made covers (more than 1 after a calm wait) */
