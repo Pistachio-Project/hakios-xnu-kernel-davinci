@@ -154,9 +154,19 @@ sensors_wait(uint32_t sensor, uint32_t *seen, unsigned look_ms)
 
 		polling = sysctlbyname("kern.bootargs", arguments, &length, NULL, 0) == 0 && strstr(arguments, "sensors_poll=1") != NULL;
 	}
+	static int said;                /* (once: which way the threads wait, for the log) */
+
 	if (!polling && sysctlbyname("hw.sensors.wait", &now, &size, &ask, sizeof(ask)) == 0 && size == sizeof(now)) {
+		if (!said) {
+			said = 1;
+			say("hakios: sensors: threads wait on hw.sensors.wait (event-driven)\n");
+		}
 		*seen = now;
 		return;
+	}
+	if (!said) {
+		said = 1;
+		say("hakios: sensors: threads poll every %u ms (%s)\n", look_ms, polling ? "sensors_poll=1" : strerror(errno));
 	}
 	usleep(look_ms * 1000);
 }
