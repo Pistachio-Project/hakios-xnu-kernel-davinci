@@ -111,6 +111,17 @@ class Pruned(unittest.TestCase):
             self.assertFalse(mkimage26.pruned(rel), rel)
 
 
+class AppleHal(unittest.TestCase):
+    """select-system keeps AirPlayHalogen (airplayd's CFPlugInCreate) and no other Apple HAL bundle."""
+    def test_only_airplay_halogen(self):
+        sel = load('select-system')
+        hal = 'System/Library/Audio/Plug-Ins/HAL/'
+        self.assertTrue(sel.wanted_file(hal + 'AirPlayHalogen.driver/AirPlayHalogen', 1000))
+        self.assertTrue(sel.wanted_file(hal + 'AirPlayHalogen.driver/_CodeSignature/CodeResources', 10))
+        self.assertFalse(sel.wanted_file(hal + 'BuiltinAudioPlugin.driver/BuiltinAudioPlugin', 1000))
+        self.assertFalse(sel.wanted_file(hal + 'AppleAOPAudioPlugin.driver/Info.plist', 10))
+
+
 class Loctable(unittest.TestCase):
     def test_only_english_base_and_the_loc_keys_stay(self):
         d = Path(tempfile.mkdtemp())

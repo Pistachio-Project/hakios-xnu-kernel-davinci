@@ -98,8 +98,11 @@ BIG_PROGRAM = 10 << 20           # daemons bigger than this (locationd, lskdd, .
 # its own): its VAD strips name the haptic chain n104_actuator_general and its Haptics/ the engine's
 # hapticengineconfig.plist. Without them audiomxd played nothing on the actuator ("Cannot find strips file
 # N104/VAD/n104_actuator_general") and CoreHaptics made no engine.
+# Apple's AirPlay HAL bundle: airplayd CFPlugInCreate()s it (manager_createAirPlayHALDriver) and exits without it.
+# Only this one: every bundle in Plug-Ins/HAL is also loaded into audiomxd, and Apple's hardware ones
+# (BuiltinAudioPlugin, AppleAOPAudioPlugin, BasebandVoice, ...) would sit beside HakiosAudio's "Speaker".
 AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/',
-         'System/Library/Audio/UISounds/')
+         'System/Library/Audio/UISounds/', 'System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver/')
 SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
 KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
 
