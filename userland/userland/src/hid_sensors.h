@@ -74,7 +74,7 @@ prox_thread(void *client)
 	prox_event_fn make = (prox_event_fn)dlsym(RTLD_DEFAULT, "IOHIDEventCreateProximtyEvent");
 	generic_event_fn generic = (generic_event_fn)dlsym(RTLD_DEFAULT, "IOHIDEventCreate");
 	IOHIDServiceClientRef service;
-	uint32_t number = 0, seen = 0, sent = 0;
+	uint32_t number = 0, seen = 0, sent = 0, wait_seen = 0;
 	uint64_t time;
 	long long near;
 	int waited = 0;
@@ -117,7 +117,7 @@ prox_thread(void *client)
 				say("hakios: prox: %s sent (change %u, %u so far)\n", near ? "NEAR" : "FAR", number, ++sent);
 			}
 		}
-		usleep(MOTION_LOOK_MS * 1000);
+		sensors_wait(HAKIOS_SENSE_PROX, &wait_seen, MOTION_LOOK_MS);
 	}
 	say("hakios: prox: the kernel no longer has the proximity sensor (%u sent): the service falls silent\n", sent);
 	return NULL;
@@ -139,6 +139,7 @@ compass_thread(void *client)
 	uint64_t time;
 	unsigned sent = 0;
 	int waited = 0;
+	uint32_t wait_seen = 0;
 
 	pthread_setname_np("hakios compass");
 	mach_timebase_info(&base);
@@ -184,7 +185,7 @@ compass_thread(void *client)
 				}
 			}
 		}
-		usleep(MOTION_LOOK_MS * 1000);
+		sensors_wait(HAKIOS_SENSE_MAG, &wait_seen, MOTION_LOOK_MS);
 	}
 	say("hakios: compass: the kernel no longer has the magnetometer (%u sent): the service falls silent\n", sent);
 	return NULL;

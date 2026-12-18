@@ -26,4 +26,23 @@ uint32_t hakios_adsp_see_default(void);
 /* The run's end: nothing more is given to Darwin (the hw.sensors.* flags go back to 0). Said once. */
 void hakios_motion_close(void);
 
+/*
+ * The sensors whose sequence numbers hw.sensors.wait (drivers/board/imu.c) lets backboardd's threads block on. The numbers
+ * are the same in userland/userland/src/hid_orientation.h (HAKIOS_SENSE_*): change both together.
+ */
+enum hakios_sense {
+	HAKIOS_SENSE_ORIENTATION,
+	HAKIOS_SENSE_MOTION,
+	HAKIOS_SENSE_GYRO,
+	HAKIOS_SENSE_PROX,
+	HAKIOS_SENSE_MAG,
+	HAKIOS_SENSE_COUNT,
+};
+
+/* One sample of SENSOR was put out (or it changed): the number goes up and whoever waits for it is woken. Never from an interrupt. */
+void hakios_sense_bump(enum hakios_sense sensor);
+
+/* A subscription or enable state changed: every sensor's number goes up, so the waiting threads look again. */
+void hakios_sense_kick(void);
+
 #endif /* _SYS_BOARD_MOTION_H */

@@ -172,6 +172,7 @@ motion_thread(void *client)
 	unsigned sent = 0;
 	bool failed = false;
 	int waited = 0;
+	uint32_t wait_seen = 0;
 
 	pthread_setname_np("hakios motion");
 	mach_timebase_info(&base);
@@ -222,7 +223,7 @@ motion_thread(void *client)
 				failed = true;
 			}
 		}
-		usleep(MOTION_LOOK_MS * 1000);
+		sensors_wait(HAKIOS_SENSE_MOTION, &wait_seen, MOTION_LOOK_MS);
 	}
 	say("hakios: motion: the kernel no longer gives the samples (%u sent): the service falls silent\n", sent);
 	return NULL;

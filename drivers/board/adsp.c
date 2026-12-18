@@ -2992,6 +2992,7 @@ env_prox(__unused void *context, bool near, bool first)
 	env_prox_near = near;
 	env_prox_time = mach_absolute_time();
 	printf("adsp: see: PROXIMITY %s%s (change #%u)\n", near ? "NEAR" : "FAR", first ? " (the first reading)" : "", env_prox_n);
+	hakios_sense_bump(HAKIOS_SENSE_PROX);   /* (called on a change only: sensors_see_hid.h) */
 }
 
 static void
@@ -3005,6 +3006,7 @@ env_mag(__unused void *context, const int32_t nano_tesla[3])
 	if (env_mag_n <= 3 || env_mag_n == 100) {
 		printf("adsp: see: MAGNETOMETER #%u: %d %d %d nT on Darwin's axes\n", env_mag_n, nano_tesla[0], nano_tesla[1], nano_tesla[2]);
 	}
+	hakios_sense_bump(HAKIOS_SENSE_MAG);    /* (the put-out one: sensors_see_hid.h calls this every adsp_see_hid_ms at most) */
 }
 
 /* hw.sensors.als "N TIME MILLILUX", .prox "N TIME NEAR", .mag "N TIME X Y Z" (nano-tesla): one reading each, whole */
@@ -3027,18 +3029,48 @@ sysctl_env_text SYSCTL_HANDLER_ARGS
 	return SYSCTL_OUT(req, text, strlen(text) + 1);
 }
 
+/* hw.sensors.prox_hid and .mag_hid as bits (SEE_ENV_PROX, SEE_ENV_MAG): wanted by adsp_see_env, and the DSP's service is up (see_lock held) */
+static uint32_t
+see_flags_now(void)
+{
+	uint32_t flags = 0;
+
+	if (see.state == SEE_RUNNING) {
+		if (see.slot[4].configured) {
+			flags |= fix.see_env & SEE_ENV_PROX;
+		}
+		if (see.slot[2].configured) {
+			flags |= fix.see_env & SEE_ENV_MAG;
+		}
+	}
+	return flags;
+}
+
 /* hw.sensors.prox_hid and .mag_hid: 1 while that sensor is asked for, wanted by adsp_see_env, and the DSP's service is up */
 static int
 sysctl_env_flag SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1)
 	int on;
-	unsigned slot = arg2 == SEE_ENV_PROX ? 4 : 2;
 
 	lck_mtx_lock(&see_lock);
-	on = (fix.see_env & (uint32_t)arg2) != 0 && see.state == SEE_RUNNING && see.slot[slot].configured;
+	on = (see_flags_now() & (uint32_t)arg2) != 0;
 	lck_mtx_unlock(&see_lock);
 	return SYSCTL_OUT(req, &on, sizeof(on));
+}
+
+/* The flags as the threads look at them: where the DSP's service comes or goes, or answers, a change is said (see_lock held). */
+static uint32_t see_flags_said;
+
+static void
+see_flags_check(void)
+{
+	uint32_t now = see_flags_now();
+
+	if (now != see_flags_said) {
+		see_flags_said = now;
+		hakios_sense_kick();
+	}
 }
 
 SYSCTL_DECL(_hw_sensors);
@@ -3122,6 +3154,7 @@ adsp_see_service(uint32_t node, uint32_t port, bool up)
 	} else if (see.state == SEE_RUNNING && node == see.node && (port == 0 || port == see.port)) {     /* (port 0: the node's BYE) */
 		see_server_down(&see);
 	}
+	see_flags_check();
 	lck_mtx_unlock(&see_lock);
 }
 
@@ -3141,6 +3174,7 @@ adsp_see_datagram(const struct qrtr_header *header, const uint8_t *data, uint32_
 		printf("adsp: see: that datagram is not from the service's node (%u): from node %u port %u, let go of\n", see.node,
 		    header->from_node, header->from_port);
 	}
+	see_flags_check();
 	lck_mtx_unlock(&see_lock);
 }
 
@@ -3161,6 +3195,7 @@ adsp_see_end(bool tell_dsp)
 	lck_mtx_lock(&see_lock);
 	node = see.node;
 	streaming = see_stop(&see);
+	see_flags_check();
 	if (fix.see_hid != 0 && see_hid.accel_events != 0) {
 		printf("adsp: see: for Darwin: %u accelerometer events, %u put out (%u with the gyroscope's rates), %u gyroscope events, %u "
 		    "refused as absurd\n", see_hid.accel_events, see_hid.put_out, see_hid.rates_attached, see_hid.gyro_events, see_hid.rejected);
