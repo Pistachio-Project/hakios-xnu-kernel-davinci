@@ -745,10 +745,19 @@ static bool powered;                    /* bring-up has begun to change things: 
  * and a core kept out of its idle state; 100 ms is 10 wakes a second. The periodic jobs (the watchdog every 5 s, the once a
  * second latch-less look, the minute's line) go by the clock (crossed()), not by the number of wakes. While the interrupt is in
  * doubt (a latched edge with no interrupt seen, irq_doubt) the 8 ms sleep is kept, so that giving the interrupt up costs no
- * latency. With a finger down (2026-12-13) the same switch makes the sleep between reports POLL_MS (8 ms) instead of FAST_POLL_US
- * (2 ms): each report is an interrupt that wakes the thread at once, the sleep is only the backstop (2 ms again while in doubt).
+ * latency. With a finger down the sleep is IRQ_FINGER_SAFETY_MS (500 ms, 2026-12-18; it was POLL_MS, 8 ms, from 2026-12-13,
+ * and touch_poll=1 restores that): see the finger-down branch of the thread.
  */
 #define IRQ_SAFETY_MS           100
+/*
+ * Finger down (2026-12-18, the vendor way): the chip raises INT for every report, the finger-up included, and
+ * goodix_driver_gt9886/goodix_ts_core.c:926 and gt9896/goodix_ts_core.c:1303 take it as a threaded IRQ with IRQF_ONESHOT
+ * and no timer at all. So with the interrupt working the thread sleeps IRQ_FINGER_SAFETY_MS between reports and is woken
+ * by each report at once (irq_handler -> irq_sleep); the sleep only recovers a lost finger-up. Boot-arg touch_poll=1
+ * restores the old 8 ms look while a finger is down (POLL_MS, 125 wakes a second).
+ */
+#define IRQ_FINGER_SAFETY_MS    500
+static uint32_t touch_poll;             /* boot-arg touch_poll: 1 = look every POLL_MS while a finger is down, as before 2026-12-18 */
 static volatile bool dark_slow;         /* hakios_gt9889_dark(): the screen is dark (backlight.c, dark_wakers=1): a finger down is still polled fast */
 
 void hakios_gt9889_dark(bool dark);
@@ -1656,14 +1665,26 @@ gt9889_thread(__unused void *parameter, __unused wait_result_t result)
 			if (fingers_down() != 0 && !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
 				want_us = FAST_POLL_US;
 				if (irq_mode) {
-					/* each report is an interrupt: the 8 ms look is only the backstop (the wake is at once) */
-					want_us = irq_slow_want == 1 && !__atomic_load_n(&irq_doubt, __ATOMIC_SEQ_CST) ? POLL_MS * 1000 : FAST_POLL_US;
+					/*
+					 * Each report is an interrupt that wakes us at once, so the timer is only the backstop. Vendor way:
+					 * no timer while the finger is down, IRQ_FINGER_SAFETY_MS only for a lost finger-up. In doubt (a
+					 * latched edge with no interrupt seen: irq_doubt) the 8 ms look is kept until it is explained, so
+					 * a lost interrupt costs 8 ms of latency, not 500. touch_irq_slow=0 keeps the 2 ms look.
+					 */
+					if (irq_slow_want != 1) {
+						want_us = FAST_POLL_US;
+					} else if (touch_poll || __atomic_load_n(&irq_doubt, __ATOMIC_SEQ_CST)) {
+						want_us = POLL_MS * 1000;
+					} else {
+						want_us = IRQ_FINGER_SAFETY_MS * 1000;
+					}
 					irq_sleep((uint32_t)want_us);
 				} else {
 					sleep_us(FAST_POLL_US);
 				}
+				/* (a long sleep counts its 8 ms ticks, so the periodic jobs keep their clock; as the idle branch does) */
 				if (now_us() - tick_us >= POLL_MS * 1000) {
-					tick++;
+					tick += (unsigned)((now_us() - tick_us) / (POLL_MS * 1000));
 					tick_us = now_us();
 				}
 			} else {
@@ -1748,6 +1769,7 @@ hakios_gt9889_init(void)
 	PE_parse_boot_argn("touch_lat", &lat_on, sizeof(lat_on));
 	PE_parse_boot_argn("touch_irq", &irq_want, sizeof(irq_want));
 	PE_parse_boot_argn("touch_irq_slow", &irq_slow_want, sizeof(irq_slow_want));
+	PE_parse_boot_argn("touch_poll", &touch_poll, sizeof(touch_poll));
 	if (steps == 0) {
 		say("gt9889: gt9889_steps=0: nothing is done\n");
 		return;

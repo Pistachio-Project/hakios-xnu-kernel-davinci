@@ -542,9 +542,10 @@ static uint32_t bt_idle_on = 1, bt_idle_dark_ms = 50;
  * DT's qupv3_se3_4uart: interrupts-extended = <&pdc GIC_SPI 604 0>, the second entry TLMM 41 its RX wake) is attached at the handover. It is
  * enabled (S_IRQ_EN: RX_FIFO_LAST, which the stale timer raises after the last byte of a burst, and RX_FIFO_WATERMARK) only while
  * a first-byte wait sleeps; the handler switches it off again and wakes the waiter, so the level line never storms. The status is cleared before
- * the enable and the FIFO looked at after the wait is set up: no byte is lost between. The wait's end is the caller's deadline (5 ms
- * while the link is busy; board/bt_host.c asks for bt_host_idle_ms, 100, after some 200 ms of quiet) and the backstop: an interrupt that
- * never comes leaves a 100 ms poll. bt_host's kick (a packet of bluetoothd's to send) ends it as well.
+ * the enable and the FIFO looked at after the wait is set up: no byte is lost between. The wait ends on the interrupt, on bt_host's kick
+ * (a packet of bluetoothd's to send), or at RX_SAFETY_US (1 s): the caller's short deadline (5 ms while busy, board/bt_host.c) no longer
+ * cuts it short, since each such wakeup found nothing. The Linux way: qcom_geni_serial's RX handler wakes the reader, and the
+ * reader sleeps with no timer of its own. bt_rx_poll=1 restores the caller-deadline end.
  */
 #define BT_IRQ_SPI              604u            /* GIC SPI (intid 636) */
 #define BT_IRQ_BITS             ((1u << 26) | (1u << 27))
@@ -564,6 +565,20 @@ static bool irq_on, irq_wait;                   /* attached; the first-byte wait
 static uint32_t irq_hits, irq_waits, irq_timeouts, irq_kicks;
 static uint64_t irq_said_us;
 static int irq_event;
+/*
+ * Boot-arg bt_rx_poll=1 (default 0) keeps the interrupt wait as it was before 2026-12-18: ended by the caller's deadline as well (5 ms
+ * while the link is busy, 100 ms idle, from board/bt_host.c), 200 or 10 wakes a second that mostly find nothing. Default: only the
+ * interrupt, a kick or RX_SAFETY_US end it. (bt_wcn_irq=0 is the older poll without the interrupt.)
+ */
+static uint32_t bt_rx_poll;
+/*
+ * The interrupt path's backstop. The wait ends on the UART's interrupt (a byte in the FIFO, or the stale timer after the last byte
+ * of a burst), on bt_host's kick (a packet of bluetoothd's to send), or here, at one second, whichever comes first. The caller's
+ * own deadline (bt_host asks for 5 ms while busy, 100 ms when idle) no longer ends the wait early: a deadline shorter than this is a
+ * wakeup that finds nothing, which is what the interrupt replaces. A lost interrupt is found within a second, not a poll interval.
+ */
+#define RX_SAFETY_US            1000000ull
+
 
 static void
 rx_irq_handler(__unused void *context, __unused uint32_t intid)
@@ -589,10 +604,13 @@ rx_irq_block(uint64_t deadline)
 	if (now >= deadline) {
 		return;
 	}
+	/* (the later of the caller's deadline and the safety backstop: see RX_SAFETY_US) */
+	uint64_t until = bt_rx_poll != 0 || deadline > now + RX_SAFETY_US ? deadline : now + RX_SAFETY_US;
+
 	irq_waits++;
 	wr(SE(0xe1c), BT_IRQ_ROUTE_S);
 	wr(SE(0x648), BT_IRQ_BITS);
-	assert_wait_timeout((event_t)&irq_event, THREAD_UNINT, (uint32_t)(deadline - now), NSEC_PER_USEC);
+	assert_wait_timeout((event_t)&irq_event, THREAD_UNINT, (uint32_t)(until - now), NSEC_PER_USEC);
 	wr(SE(0x644), BT_IRQ_BITS);
 	if ((rd(SE(0x804)) & 0x1ffffff) || bt_host_kicked) {
 		wr(SE(0x644), 0);
@@ -2221,6 +2239,7 @@ handover(void)
 		uint32_t want = 1;
 
 		PE_parse_boot_argn("bt_wcn_irq", &want, sizeof(want));
+		PE_parse_boot_argn("bt_rx_poll", &bt_rx_poll, sizeof(bt_rx_poll));
 		if (want != 0) {
 			wr(SE(0x644), 0);
 			wr(SE(0xe1c), BT_IRQ_ROUTE_S);
@@ -2228,8 +2247,8 @@ handover(void)
 				irq_on = true;
 				bt_host_kick = rx_kick;
 				bt_host_idle_ms = 100;
-				hakios_say("bt-wcn: irq: the UART's SPI %u (intid %u) wakes the receive wait; backstop 5 ms busy, %u ms idle\n", BT_IRQ_SPI,
-				    BT_IRQ_SPI + 32, bt_host_idle_ms);
+				hakios_say("bt-wcn: irq: the UART's SPI %u (intid %u) wakes the receive wait; backstop %llu ms%s\n", BT_IRQ_SPI,
+				    BT_IRQ_SPI + 32, (unsigned long long)(RX_SAFETY_US / 1000), bt_rx_poll ? " (bt_rx_poll=1: the caller's 5 ms busy / 100 ms idle deadline instead)" : "");
 			} else {
 				hakios_say("bt-wcn: irq: SPI %u could not be attached: the receive wait stays a poll\n", BT_IRQ_SPI);
 			}
@@ -2588,7 +2607,7 @@ hakios_bluetooth_init(void)
 	 * back before the run ends; 4 does what 3 does and then hands the controller, left powered, to Darwin's bluetoothd (board/bt_host.c:
 	 * the service "bluetooth" with the address the chip has, the kernel control com.apple.uart.sk.bluetooth, a Skywalk channel). The Mi 9T's WCN3990 only.
 	 * bt_wcn_irq=0 (default 1): after the handover the idle wait for the controller's first byte sleeps on the UART engine's interrupt (SPI 604)
-	 * in place of the 1 ms to 50 ms polling sleeps, with a 5 ms (busy) or 100 ms (idle) backstop; "bt-wcn: irq:" lines every 5 s say how many interrupts came.
+	 * in place of the 1 ms to 50 ms polling sleeps, with a 1 s backstop (bt_rx_poll=1: the old 5 ms busy / 100 ms idle end); "bt-wcn: irq:" lines every 5 s say how many interrupts came.
 	 * bt_wcn_scan=SECONDS at level 2, 3 or 4, after the chip's ROM or firmware answered: listen that long (30 at most) to LE advertisements
 	 * and then to a classic inquiry, and log the addresses and signal strengths heard (default 0: no scan).
 	 * bt_wcn_nvm=N how the chip's configuration file is treated at level 3: 0 (default) changes baud rate, in-band sleep and software

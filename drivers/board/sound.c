@@ -1305,6 +1305,7 @@ static volatile bool feeder_runs, watcher_runs;
 static uint64_t fed_frames, silent_frames, darwin_frames, dropped_frames;
 static volatile bool cut_off;                   /* the amplifiers given up on: none of Darwin's sound goes to the DSP */
 static volatile uint32_t darwin_peak;              /* the largest sample since the amplifiers last started */
+static volatile bool guard_on;                  /* the amplifiers are on: what the guard lets through is heard (declared here for darwin_sink) */
 
 /* From the writer's thread, under board/audio.c's lock: never waits. */
 static uint32_t
@@ -1349,13 +1350,18 @@ darwin_sink(const int16_t *frames, uint32_t count)
 	darwin_frames += taken;
 	if (sound) {
 		last_sound_us = now_us();
-		thread_wakeup((event_t)&watch_event);
+		/*
+		 * Woken only while the amplifiers are off: the watcher is then asleep on watch_event and must start them. While they
+		 * are on it sleeps to a deadline (the silence check, the 200 ms look), and a write needs no wake-up for that.
+		 */
+		if (!guard_on) {
+			thread_wakeup((event_t)&watch_event);
+		}
 	}
 	return taken;
 }
 
 static uint32_t guard_periods;                  /* periods through the guard */
-static volatile bool guard_on;                  /* the amplifiers are on: what the guard lets through is heard */
 
 /* tenths of a dB as text: "-5.7" */
 static const char *
@@ -1714,8 +1720,10 @@ watch(void)
 	uint32_t starts = 0, changes = 0, generation = 0, extra = 0, monitor = 0, monitor_looks = 0;
 
 	uint32_t watch_rest = 1;                /* boot-arg sound_watch_rest=0 (default 1): look every 5 ms for ever, as before */
+	uint32_t amp_watch_poll = 0;            /* boot-arg amp_watch_poll=1: the 5 ms look while the amplifiers are on, as before */
 
 	PE_parse_boot_argn("sound_watch_rest", &watch_rest, sizeof(watch_rest));
+	PE_parse_boot_argn("amp_watch_poll", &amp_watch_poll, sizeof(amp_watch_poll));
 	guard_level(below);                     /* (from the first sample on: see guard_off()) */
 
 	while (!stopping) {
@@ -1823,8 +1831,35 @@ watch(void)
 				thread_wakeup((event_t)&watch_event);
 			}
 			thread_block(THREAD_CONTINUE_NULL);
-		} else {
+		} else if (amp_watch_poll != 0) {
 			sleep_ms(5);
+		} else {
+			/*
+			 * Event-driven, as the vendor stacks are (the Awinic/TFA drivers and the q6 period events): nothing is looked at
+			 * every 5 ms. The watcher sleeps to the next thing that has to be looked at: the 200 ms status look of the
+			 * amplifiers (their fault check, kept exactly as it was), the silence that stops them three seconds after the
+			 * latest sound, or the 100 ms backstop, which catches a Darwin volume change (that one is not signalled). The
+			 * first sound while they are off wakes it at once (darwin_sink()); the check after the wait closes the race.
+			 */
+			uint64_t t = now_us(), next = t + 100000;
+
+			if (on) {
+				if (last_look + 200000 < next) {
+					next = last_look + 200000;
+				}
+				if (sounded + QUIET_BEFORE_OFF_US + 1000 < next) {
+					next = sounded + QUIET_BEFORE_OFF_US + 1000;   /* (1 ms past it: the silence test is `>') */
+				}
+			} else if (given_up && last_look + 200000 < next) {
+				next = last_look + 200000;                         /* (the power-down retry) */
+			}
+			if (next > t) {
+				assert_wait_timeout((event_t)&watch_event, THREAD_UNINT, (uint32_t)((next - t + 999) / 1000), NSEC_PER_MSEC);
+				if (stopping || (!on && last_sound_us != sounded)) {
+					thread_wakeup((event_t)&watch_event);      /* (sound that came before the wait: not slept through) */
+				}
+				thread_block(THREAD_CONTINUE_NULL);
+			}
 		}
 	}
 	guard_off(true);
@@ -1841,6 +1876,7 @@ static void
 take_down(void)
 {
 	stopping = true;
+	thread_wakeup((event_t)&watch_event);   /* (the watcher may be asleep to a deadline: it looks at `stopping' now, not in 100 ms) */
 	if (level >= 4) {
 		hakios_audio_set_sink("nothing", NULL);
 	}
