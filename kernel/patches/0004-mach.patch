@@ -2160,6 +2160,33 @@ diff --git a/osfmk/kern/thread_group.h b/osfmk/kern/thread_group.h
  void            thread_group_flags_update_lock(void);
  void            thread_group_flags_update_unlock(void);
  void            thread_group_set_flags(struct thread_group *tg, uint32_t flags);
+diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
+--- a/osfmk/kern/thread_policy.c
++++ b/osfmk/kern/thread_policy.c
+@@ -50,6 +50,8 @@ static KALLOC_TYPE_DEFINE(thread_qos_override_zone,
+ extern int      proc_selfpid(void);
+ extern char *   proc_name_address(void *p);
+ extern void     rethrottle_thread(void * uthread);
++extern _Atomic(thread_t) hakios_amp_floor_thread;       /* osfmk/kern/hakios_amp.c: amp_sbmain_pri's thread and its floor */
++extern uint32_t hakios_amp_floor_pri;
+ #endif /* MACH_BSD */
+ 
+ #define QOS_EXTRACT(q)        ((q) & 0xff)
+@@ -1156,6 +1158,14 @@ thread_recompute_priority(
+ 		priority = DEPRESSPRI;
+ 	}
+ 
++	/*
++	 * hakios, amp_sbmain_pri=N: SpringBoard's main thread keeps a base priority floor (hakios_amp.c, sbmain_floor_apply()).
++	 * After the failsafe demotion, so the floor wins over it, and before the terminated clamp.
++	 */
++	if (thread == os_atomic_load(&hakios_amp_floor_thread, relaxed)) {
++		priority = MAX(priority, (integer_t)hakios_amp_floor_pri);
++	}
++
+ 	if (thread->effective_policy.thep_terminated == TRUE) {
+ 		/*
+ 		 * We temporarily want to override the expected priority to
 diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
 --- a/osfmk/kern/work_interval.c
 +++ b/osfmk/kern/work_interval.c

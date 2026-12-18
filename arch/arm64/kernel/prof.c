@@ -1025,11 +1025,15 @@ wp_find(const char *name)
 	return found;
 }
 
+extern void hakios_thread_prefer_e(unsigned int group, const char *what);       /* osfmk/kern/hakios_amp.c */
+
 static void
 waitprof_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	uint64_t last_ns = 0, report_ns = 0, find_ns = 0;
 
+	/* the 2 ms sampler is a kernel thread on P (logs/000542: tid 194, P 8602 ms, E 0): E with the other pollers (amp_kthr_e=0 off) */
+	hakios_thread_prefer_e(32 /* HK_E_KPOLL */, "waitprof");
 	for (;;) {
 		uint64_t abs = mach_absolute_time(), now, dt_ms;
 

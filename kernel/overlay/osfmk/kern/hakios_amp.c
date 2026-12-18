@@ -144,6 +144,10 @@ samp_period_us(void)
  *  - the driver pollers that are not on the input -> render -> present path ask for the E cluster (HK_E_KPOLL of board.h,
  *    ebind bit 32: backlight, the GPU clock measurer, the Wi-Fi service thread via ebind bit 4) and sleep with 1-5 ms of timer leeway
  *    (hakios_kthr_leeway_ms() of board/time.h), so that their 8-100 ms wakeups coalesce instead of each pulling an A76 out of idle.
+ *  - our own sampler and policy threads bind to E at their start (hakios_thread_prefer_e(HK_E_KPOLL), one "amp: ebind:" line each):
+ *    waitprof (arch/arm64/kernel/prof.c: BASEPRI_KERNEL every 2 ms; logs/000542 kernel tid 194 had P 8602 ms and E 0 over 64
+ *    reports), the mtstate sampler (mt_thread) and amp_thread. Their 2 ms and 10 ms wakeups are the same P-cluster
+ *    pulls as the pollers above; none of them is on the frame path.
  * Not moved, by evidence (logs/153927-run.log ktop, kernel P use 0.1-0.8 s a 5 s): 'frames to the panel' (the presenter, E already,
  * bound by its driver), 'thread call high' #1/#2 (0.7-1.0 s of P a 5 s: the presenter's tick, gTeTickCall, and every IOKit
  * timer of FIX priority run there; the frame's deadline passes through them), the touch threads, the cpufreq governor (it
@@ -2260,6 +2264,96 @@ launch_e_tick(void)
 	}
 }
 
+/*
+ * boot-arg amp_sbmain_pri=N (48..63; absent or 0: off, the default): SpringBoard's main thread (mt_pick's: the oldest of its
+ * threads) never has a base priority below N. Evidence (logs/000542, the sched-core review): its main thread is FIX at 47, the
+ * lowest FIX priority, and 83% of its time (12.5 s of 15) is runnable-not-running behind work at 47+16; the floor lifts it
+ * above the FG buckets that tie it. It is a floor, not a placement: thread_recompute_priority() (osfmk/kern/thread_policy.c,
+ * patch 0004) takes MAX(priority, hakios_amp_floor_pri) for this one thread. A/B with the 1% low and the stall counts.
+ * The thread is held by a reference and the look (every policy pass, amp_thread) moves the floor when SpringBoard's main
+ * thread changes; the old thread is recomputed without it. Logs "amp: sbmain floor tid T base B sched S".
+ */
+static uint32_t sbmain_pri;
+_Atomic(thread_t) hakios_amp_floor_thread;      /* the thread with the floor; read by thread_recompute_priority() under its lock */
+uint32_t hakios_amp_floor_pri;
+static thread_t mt_pick(task_t task, bool render);      /* (below: the sampler's pick, a reference) */
+
+static void
+sbmain_recompute(thread_t th, int *base, int *sched)
+{
+	spl_t s;
+
+	thread_mtx_lock(th);
+	s = splsched();
+	thread_lock(th);
+	thread_recompute_priority(th);
+	*base = th->base_pri;
+	*sched = th->sched_pri;
+	thread_unlock(th);
+	splx(s);
+	thread_mtx_unlock(th);
+}
+
+static void
+sbmain_parse(void)
+{
+	PE_parse_boot_argn("amp_sbmain_pri", &sbmain_pri, sizeof(sbmain_pri));
+	if (sbmain_pri != 0 && (sbmain_pri < 48 || sbmain_pri > 63)) {
+		amp_say("amp: amp_sbmain_pri outside 48..63: off\n");
+		sbmain_pri = 0;
+	}
+}
+
+static void
+sbmain_floor_apply(void)
+{
+	task_t t, sb = TASK_NULL;
+	thread_t th, old;
+	int base = 0, sched = 0;
+
+	lck_mtx_lock(&tasks_threads_lock);
+	queue_iterate(&tasks, t, task_t, tasks) {
+		const char *n = task_best_name(t);
+
+		if (n != NULL && t != kernel_task && strncmp(n, "SpringBoard", 16) == 0) {
+			sb = t;         /* (the last one, as mt_look takes it) */
+		}
+	}
+	if (sb != TASK_NULL) {
+		task_reference(sb);
+	}
+	lck_mtx_unlock(&tasks_threads_lock);
+	if (sb == TASK_NULL) {
+		old = os_atomic_xchg(&hakios_amp_floor_thread, THREAD_NULL, relaxed);
+		if (old != THREAD_NULL) {
+			sbmain_recompute(old, &base, &sched);
+			thread_deallocate(old);
+		}
+		return;
+	}
+	th = mt_pick(sb, false);        /* (a reference) */
+	task_deallocate(sb);
+	hakios_amp_floor_pri = sbmain_pri;
+	old = os_atomic_xchg(&hakios_amp_floor_thread, th, relaxed);
+	if (old == th) {
+		if (th != THREAD_NULL) {
+			thread_deallocate(th);  /* (the floor's own reference is the one kept) */
+		}
+		return;
+	}
+	if (th != THREAD_NULL) {
+		char line[120];
+
+		sbmain_recompute(th, &base, &sched);
+		snprintf(line, sizeof(line), "amp: sbmain floor tid %llu base %d sched %d\n", (unsigned long long)th->thread_id, base, sched);
+		amp_say(line);
+	}
+	if (old != THREAD_NULL) {
+		sbmain_recompute(old, &base, &sched);
+		thread_deallocate(old);
+	}
+}
+
 static void
 amp_thread(void *arg __unused, wait_result_t wr __unused)
 {
@@ -2269,6 +2363,8 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 	uint64_t budget_before[6] = { 0 };
 	uint64_t last_irq = 0, irq_ticks;
 
+	hakios_thread_prefer_e(32 /* HK_E_KPOLL */, "amp");     /* (amp_kthr_e=0 leaves it where the scheduler puts it) */
+	sbmain_parse();
 	nanoseconds_to_absolutetime(500 * NSEC_PER_MSEC, &irq_ticks);
 	nanoseconds_to_absolutetime((hakios_amp_ui_spill ? 250 : 500) * NSEC_PER_MSEC, &ui_ticks);
 
@@ -2294,9 +2390,14 @@ amp_thread(void *arg __unused, wait_result_t wr __unused)
 					rt_cap_sticky_pass();
 				}
 			}
-			if ((ui_mode || look_on) && now_ns - last_ui >= ui_ticks) {
+			if ((ui_mode || look_on || sbmain_pri) && now_ns - last_ui >= ui_ticks) {
 				last_ui = now_ns;
-				ui_policy_apply();
+				if (ui_mode || look_on) {
+					ui_policy_apply();
+				}
+				if (sbmain_pri) {
+					sbmain_floor_apply();   /* (amp_sbmain_pri=N: off unless set; ui_mode/look_on alone must not walk the tasks for it) */
+				}
 			}
 			launch_e_tick();        /* (amp_launch_e_ms: a no-op at 0) */
 		} while (now_ns < end_ns);
@@ -2632,14 +2733,18 @@ mt_track(unsigned int slot, thread_t th, task_t task)
 	}
 	mt_thr[slot] = th;
 	if (th != THREAD_NULL && mt_track_lines < 64) {
-		char line[160];
+		char line[200];
+		/* (base, sched and mode are read without the thread lock: a line said, not a decision) */
+		const char *mode = th->sched_mode == TH_MODE_FIXED ? "fixed" : th->sched_mode == TH_MODE_TIMESHARE ? "timeshare" :
+		    th->sched_mode == TH_MODE_REALTIME ? "realtime" : "?";
 
 		bzero(nm, sizeof(nm));
 		if (get_bsdthread_info(th) != NULL) {
 			bsd_getthreadname(get_bsdthread_info(th), nm);
 		}
-		snprintf(line, sizeof(line), "mt: %s is now tid %llu '%s' of %s (pid %d)\n", mt_label[slot],
-		    (unsigned long long)th->thread_id, nm, task != TASK_NULL ? task_best_name(task) : "?", task != TASK_NULL ? task_pid(task) : -1);
+		snprintf(line, sizeof(line), "mt: %s is now tid %llu '%s' of %s (pid %d) base %d sched %d mode %s\n", mt_label[slot],
+		    (unsigned long long)th->thread_id, nm, task != TASK_NULL ? task_best_name(task) : "?", task != TASK_NULL ? task_pid(task) : -1,
+		    th->base_pri, th->sched_pri, mode);
 		amp_say(line);
 		if (++mt_track_lines == 64) {
 			amp_say("mt: 64 thread changes said, no more\n");
@@ -2900,6 +3005,7 @@ mt_thread(void *arg __unused, wait_result_t wr __unused)
 	bool idle = true;
 	uint32_t lost_said = 0;
 
+	hakios_thread_prefer_e(32 /* HK_E_KPOLL */, "mtstate sampler");        /* (amp_kthr_e=0: where the scheduler puts it) */
 	nanoseconds_to_absolutetime((uint64_t)MT_ACTIVE_MS * NSEC_PER_MSEC, &active_ticks);
 	nanoseconds_to_absolutetime(250 * NSEC_PER_MSEC, &look_ticks);
 	for (;;) {
