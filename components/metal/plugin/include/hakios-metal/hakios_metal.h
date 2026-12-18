@@ -653,8 +653,8 @@ void hakios_metal_cb_gmem_bytes(hakios_metal_cb *cb, unsigned long long *load, u
 int hakios_metal_cb_draw_time(hakios_metal_cb *cb, unsigned i, const char **name, double *us);
 /* where a draw's CPU time goes (metal_fps's "draw cpu:" line): ON counts the encoder's phases from now with cheap counter reads;
  * hakios_metal_draw_phases then gives each phase's counter ticks since the last call (OUT[0..N), N <= the returned count of phases),
- * then the draws counted, the reads of write-combined memory the encoder made, and their bytes (the next three slots), and
- * resets them; *FREQ is the counter's ticks a second. hakios_metal_draw_phase_name: phase I's name, NULL past them */
+ * then the draws counted, the reads of write-combined memory the encoder made, and their bytes (the next three slots), then
+ * the GroupCache asks and hits (the next two), and resets them; *FREQ is the counter's ticks a second. hakios_metal_draw_phase_name: phase I's name, NULL past them */
 void hakios_metal_draw_phases_enable(int on);
 unsigned hakios_metal_draw_phases(unsigned long long *out, unsigned n, unsigned long long *freq);
 const char *hakios_metal_draw_phase_name(unsigned i);
