@@ -135,6 +135,8 @@ public:
         uint32_t prefetchCount = 0, prefetchCmd[4] = {};  // SP_FS_PREFETCH_CNTL.COUNT, SP_FS_PREFETCH_CMD[i]
         uint32_t depthCntl = 0;                           // RB_DEPTH_CNTL
         uint32_t vsUbos = 0, fsUbos = 0;                  // the UBO descriptors each stage loaded
+        std::vector<uint64_t> vsUboWords, fsUboWords;     // ...each as its base and its size in vec4, in that order
+        std::vector<uint32_t> fsTexWords, vsTexWords;     // the texture descriptors' words where SP_xS_TEX_CONST points, at the draw
         uint32_t gfxIbos = 0;                             // SP_IBO_COUNT: the 3D IBO table's size
         uint64_t depthBase = 0;                           // RB_DEPTH_BUFFER_BASE when a depth buffer is bound
         uint32_t windowScissor[4] = {};             // GRAS_SC_WINDOW_SCISSOR TL x, y, BR x, y (BR inclusive)
@@ -148,6 +150,8 @@ public:
         uint32_t spFsOutputReg0 = 0;                // SP_FS_OUTPUT_REG[0]
         bool ccuFlushed = false, cacheFlushed = false;   // a 4-word PC_CCU_FLUSH_COLOR_TS / CACHE_FLUSH_TS followed it (set at the submission's end)
     };
+    // (a test's: when set, every draw's record is appended here as well as kept as Stats::lastDraw)
+    std::vector<Draw>* drawLog = nullptr;
     struct Stats {
         uint32_t submits = 0;
         uint32_t packets = 0;

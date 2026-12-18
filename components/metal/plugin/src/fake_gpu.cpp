@@ -1844,6 +1844,12 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
                        &d.vsSamplerCount, &d.vsTexConst)) {
         return false;
     }
+    // (the descriptors' words as the draw reads them, for a test to compare draws whose tables sit elsewhere)
+    for (const auto& [n, from, out] : {std::tuple<uint32_t, uint64_t, std::vector<uint32_t>*>{d.fsTextureCount, d.fsTexConst, &d.fsTexWords},
+                                       {d.vsTextureCount, d.vsTexConst, &d.vsTexWords}}) {
+        const uint32_t* w = n != 0 ? reinterpret_cast<const uint32_t*>(at(from, 64ull * n)) : nullptr;
+        if (w != nullptr) out->assign(w, w + 16 * n);
+    }
     // in a tile, no texture over a target's memory: what the draws before it wrote is in GMEM, and memory holds the
     // target as it was before the pass (a framebuffer fetch reads GMEM there, TILE6_2)
     for (uint32_t i = 0; inTile_ && i < d.fsTextureCount; i++) {
@@ -1931,6 +1937,8 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     }
     d.vsUbos = uint32_t(vs_.ubos.size());
     d.fsUbos = uint32_t(fs_.ubos.size());
+    for (const UboDescriptor& u : vs_.ubos) d.vsUboWords.insert(d.vsUboWords.end(), {u.base, u.vec4s});
+    for (const UboDescriptor& u : fs_.ubos) d.fsUboWords.insert(d.fsUboWords.end(), {u.base, u.vec4s});
     // the depth: none, or a DEPTH6_32 buffer laid out as texture.cpp lays a Depth32Float texture (TILE6_3: 4096-aligned,
     // the pitch a multiple of 256 bytes holding the window's width, the window's rows counted to 16 inside a buffer),
     // the format the same in GRAS_SU_DEPTH_BUFFER_INFO, the depth registers written in this submission (context state),
@@ -2187,11 +2195,9 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     d.vsConsts = vs_.consts;
     d.fsConsts = fs_.consts;
     stats_.lastDraw = d;
-    // (each draw loads its stages' constants itself -- CP_LOAD_STATE6 is a command, never left out as a register write
-    // the register already holds may be: what one draw loaded is not the next one's, and a tile's replay of a draw
-    // without constants after one with them is not a load past its constlen)
-    vs_.consts.clear();
-    fs_.consts.clear();
+    if (drawLog != nullptr) drawLog->push_back(d);
+    // (the constants stay loaded until HLSQ_INVALIDATE_CMD drops them, or the submission ends: the encoder invalidates at every program
+    // change, so a draw never runs on constants of another program; a tile's replay begins at the pass's first draw, which loads them)
     return true;
 }
 
@@ -2229,6 +2235,12 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
             for (uint32_t j = 0; j < h.count; j++) {
                 regs_[h.reg + j] = p[j];   // kept as written; a dispatch or a draw is checked against them
                 written_.insert(h.reg + j);
+                if (h.reg + j == REG_A6XX_HLSQ_INVALIDATE_CMD) {
+                    // (modelled as dropping everything the stage loaded: its program, constants, textures and UBOs must be loaded again
+                    // before its next draw. What a draw loaded stays for the next draw that does not invalidate -- metal_prog_sticky)
+                    if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_VS_STATE) vs_ = StageLoads{};
+                    if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_FS_STATE) fs_ = StageLoads{};
+                }
                 if (h.reg + j == REG_A6XX_RB_CCU_CNTL) {
                     // "isn't pipelined" (tu_cmd_buffer.cc:373-377): both witnesses write it right after a CP_WAIT_FOR_IDLE
                     ccuCntlWritten_ = true;

@@ -4854,6 +4854,11 @@ hm_own_cache_dir(const char *dir)
 		if (hm_boot_arg_set("metal_delta_memo=0")) setenv("HAKIOS_METAL_DELTA_MEMO", "0", 1);
 		if (hm_boot_arg_set("metal_bulk_append=0")) setenv("HAKIOS_METAL_BULK_APPEND", "0", 1);
 		if (hm_boot_arg_set("metal_bind_scratch=0")) setenv("HAKIOS_METAL_BIND_SCRATCH", "0", 1);
+		/* metal_key_fast=0 (DRAW-PLAN step 1): the program key hashed and both stages compared every draw, not skipped for the last draw's Program */
+		if (hm_boot_arg_set("metal_key_fast=0")) setenv("HAKIOS_METAL_KEY_FAST", "0", 1);
+		/* metal_prog_sticky=0 (DRAW-PLAN step 2): every draw invalidates the stages and loads its program, immediates and UBO descriptors again,
+		 * not only when its program differs from the last draw's in the same stream (tests/alloc_test.cpp: alloc_sticky_program_loads_...) */
+		if (hm_boot_arg_set("metal_prog_sticky=0")) setenv("HAKIOS_METAL_PROG_STICKY", "0", 1);
 		/* boot-arg metal_costfloor=0 / metal_spareuses=0 (default 1: on): the pass-cost floor, the buffer-use lists kept (command.cpp) */
 		if (hm_boot_arg_set("metal_costfloor=0")) setenv("HAKIOS_METAL_COSTFLOOR", "0", 1);
 		/* boot-arg metal_f32=1 (default unset: nothing changes; bisect knob for the hero clock's streaks): every 16-bit float and integer
@@ -12173,6 +12178,13 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 					hm_print("fps: ... draw cpu (us a draw, of %llu draws counted):%s core %.1f, plugin outside the core %.1f; %llu reads of "
 						 "write-combined memory by the encoder (%llu bytes)\n", ph[n], line, sum * per1,
 						 hm_fps.drawCpu * 1e6 / hm_fps.drawCalls - hm_fps.coreCpu * 1e6 / hm_fps.drawCalls, ph[n + 1], ph[n + 2]);
+					/* DRAW-PLAN step 0 (a core of 16 phases or more): register words into the pass dedupe and kept, the program loads' words,
+					 * stages (2 a draw) whose program group was the last draw's, CP-copied constant ranges; all per draw */
+					if (n >= 16 && n + 10 <= 32)
+						hm_print("fps: ... draw words (a draw, of %llu): reg in %.1f kept %.1f (%.0f%% dropped), program loads %.1f, same program "
+							 "%.0f%% of stages, copied ranges %.2f\n", ph[n], (double)ph[n + 5] / (double)ph[n], (double)ph[n + 6] / (double)ph[n],
+							 ph[n + 5] != 0 ? 100.0 - 100.0 * (double)ph[n + 6] / (double)ph[n + 5] : 0.0, (double)ph[n + 7] / (double)ph[n],
+							 50.0 * (double)ph[n + 8] / (double)ph[n], (double)ph[n + 9] / (double)ph[n]);
 				}
 				/* metal_draw_timers=1: the draw's parts, us a draw, of the same read (the core's phases grouped by what they do:
 				 * key = kGroups, groups = kStage (the GroupCache asks; their emit is in emit), bind = kPre + kDesc, consts = kRanges,
@@ -12187,10 +12199,10 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 					for (int i = 0; i < hm_dt_parts; i++) dt[i] = __atomic_exchange_n(&hm_dt_ticks[i], 0, __ATOMIC_RELAXED);
 					for (int i = 0; i < hm_dt_parts; i++) objc[i] = (double)dt[i] * tb.numer / tb.denom / 1e3 / calls;
 					for (unsigned i = 0; i < n; i++) core[i] = (double)ph[i] * 1e6 / (double)freq / calls;
-					for (unsigned i = 0; i < n; i++) if (i != 0 && i != 3 && i != 4 && i != 5 && i != 6 && i != 9 && i != 12) coreRest += core[i];
+					for (unsigned i = 0; i < n; i++) if (i != 0 && i != 3 && i != 4 && i != 5 && i != 6 && i != 9 && i != 12 && i != 15) coreRest += core[i];   /* (15 piece: once in pre) */
 					outside = hm_fps.drawCpu * 1e6 / calls - hm_fps.coreCpu * 1e6 / calls;
 					hm_print("metal: draw parts (us/draw, %.0f draws): entry %.1f key %.1f bind %.1f groups %.1f (hit %.0f%%) consts %.1f emit %.1f "
-						 "other %.1f\n", calls, objc[hm_dt_entry], objc[hm_dt_key] + core[3], objc[hm_dt_bind] + core[0] + core[6],
+						 "other %.1f\n", calls, objc[hm_dt_entry], objc[hm_dt_key] + core[3], objc[hm_dt_bind] + core[0] + core[6] + (n > 15 ? core[15] : 0),
 						 core[4], ph[n + 3] != 0 ? 100.0 * (double)ph[n + 4] / (double)ph[n + 3] : 0.0, core[5], core[9] + core[12],
 						 outside - objc[hm_dt_entry] - objc[hm_dt_key] - objc[hm_dt_bind] + coreRest);
 				}

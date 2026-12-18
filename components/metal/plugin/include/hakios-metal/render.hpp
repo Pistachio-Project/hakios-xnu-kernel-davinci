@@ -390,6 +390,9 @@ enum Slot : uint32_t {
     kOpen,      // a pass's bookkeeping (takePass, attachments, areas, per-draw listing)
     kDedupe,    // appendDeduped: the draw's words onto the pass's stream, register by register
     kTail,      // the buffers a draw uses and keeps
+    // (appended, not inserted: the plug-in's "draw parts" line reads the phases above by number)
+    kClose,     // drawWith: closePass of the pass before (its bodies into write-combined memory, the bins, the queue's notes)
+    kPiece,     // drawWith: the programs' addresses and the draw's table piece (once part of kPre)
     kCount
 };
 inline bool on = false;
@@ -397,6 +400,9 @@ inline uint64_t ticks[kCount];
 inline uint64_t draws;
 inline uint64_t slowReads, slowReadBytes;   // reads of write-combined memory by the encoder (placeCopies' fallback, a range past its pages)
 inline uint64_t groupAsks, groupHits;       // GroupCache::need calls, and those the cache already knew (the "groups" part's hit rate)
+// DRAW-PLAN step 0: register words into appendDeduped and those it kept; the program loads' words (ST6_SHADER preload,
+// immediates, UBO descriptors); stages whose program group was the last draw's (kSame); pushed ranges copied by the CP
+inline uint64_t regWordsIn, regWordsOut, loadWords, sameProgStages, copiedRanges;
 #if defined(__aarch64__)
 inline uint64_t now() { uint64_t v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v; }
 inline uint64_t frequency() { uint64_t v; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v)); return v; }
@@ -431,6 +437,12 @@ namespace sw {
 inline bool bulkAppend = true;
 inline bool bindScratch = true;
 inline bool deltaMemo = true;
+inline bool keyFast = true;
+// metal_prog_sticky=0 (DRAW-PLAN step 2): every draw invalidates the stages' state and loads its program, immediates and UBO descriptors
+// again. On: a draw whose program groups (config, VS, FS) are the last draw's in the same stream sends none of them (Mesa: the PROG state
+// object, invalidate and preloads, re-emitted only when the program changes -- fd6_emit_3d_state, tu6_emit_xs), and its UBO descriptors
+// only when they differ; pushed constants, driver params, textures and IBOs stay per draw
+inline bool progSticky = true;      // metal_key_fast=0: the program key hashed and the stages compared on every draw, as before
 void readSwitches();   // (render.cpp; the first call reads the environment, later ones do nothing)
 }  // namespace sw
 
@@ -736,7 +748,9 @@ public:
     // draw); the cache numbers the keys it has seen, so that a group's key is that number and its own extra bytes
     // The numbered key also holds a copy of the two stages (STAGES: VS then FS, STAGE_BYTES each), compared whole: a kernel's address
     // that another program has come to hold is another program.
-    void setProgramKey(const void* key, size_t n, const void* vs, const void* fs, size_t stageBytes);
+    // OWNER (the Program, or null): with metal_key_fast on, a draw of the same Program with the same KEY bytes as the last is the
+    // last program without hashing or comparing the stages (a linked Program's stages never change, and the command buffer holds it)
+    void setProgramKey(const void* key, size_t n, const void* vs, const void* fs, size_t stageBytes, const void* owner = nullptr);
     // whether group G must be encoded into out[G] for a draw with this key (the program key's number and EXTRA if
     // WITH_PROGRAM); false: the cache knows its words
     bool need(uint32_t g, bool withProgram, const void* extra, size_t n);
@@ -751,6 +765,9 @@ public:
     void reset();
     void swap(GroupCache& o);
     size_t entries(uint32_t g) const { return g_[g].count; }
+    // the last need(G) found the last draw's words: the registers of G are as the draw before left them
+    bool sameAsLast(uint32_t g) const { return pending_[g] == kSame; }
+    std::vector<uint32_t> lastUbos[2];   // (metal_prog_sticky: the UBO descriptors each stage, VS and FS, loaded last in this stream)
 private:
     // (the entries, the deltas and the program keys are slots kept across reset() and reused with the memory of their vectors:
     // a new pass's first draws made every one of them anew, an allocation or four each -- COUNT of them are live)
@@ -770,7 +787,7 @@ private:
         size_t count = 0;
         int last = -1;
     };
-    struct ProgramKey { uint64_t hash = 0; std::vector<uint8_t> bytes, stages; };
+    struct ProgramKey { uint64_t hash = 0; std::vector<uint8_t> bytes, stages; const void* owner = nullptr; };
     static constexpr int kSame = -1, kNew = -2;
     static constexpr size_t kMaxEntries = 96, kMaxPrograms = 256;
     G g_[kGroupCount];

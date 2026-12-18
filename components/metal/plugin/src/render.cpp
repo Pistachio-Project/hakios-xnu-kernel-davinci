@@ -2019,8 +2019,12 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     stageKey(fs, fsBindings, fsProgram, kfs);
     const bool gProgVs = ask(kGroupProgVs, true, kvs, sizeof kvs);
     const bool gProgFs = ask(kGroupProgFs, true, kfs, sizeof kfs);
+    // (metal_prog_sticky, render.hpp sw::progSticky: the stages hold what the last draw of this stream loaded, the same program. Read
+    // before done() marks a group the same. Not where tiles may skip draws by visibility: a skipped draw's loads would be missing)
+    const bool sticky = sw::progSticky && !o.visCullUse && tracked(kGroupConfig) && tracked(kGroupProgVs) && tracked(kGroupProgFs) &&
+                        grp->sameAsLast(kGroupConfig) && grp->sameAsLast(kGroupProgVs) && grp->sameAsLast(kGroupProgFs);
     if (o.programConfig) {
-        reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD,
+        if (!sticky) reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD,
             A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
                 A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO);
         if (gConfig) reg(pc, REG_A6XX_SP_VS_CONFIG, spXsConfig(vs.k.numSamp, vs.k.numSamp, vs.k.numIbos));
@@ -2065,14 +2069,18 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
              {0, uint32_t(address), uint32_t(address >> 32), A6XX_SP_CS_PVT_MEM_PARAM_MEMSIZEPERITEM(pm.perFiber), uint32_t(pm.address),
               uint32_t(pm.address >> 32), A6XX_SP_CS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(pm.perSp) | (pm.perWave ? A6XX_SP_CS_PVT_MEM_SIZE_PERWAVEMEMLAYOUT : 0u)});
         if (genc) reg(rs, regHwStackOffset, A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET_OFFSET(pm.perSp));
+        if (phase::on && tracked(group) && grp->sameAsLast(group)) phase::sameProgStages++;
         done(group);
-        loadIndirect(stream, s, ST6_SHADER, 0, std::min(s.k.instrlen, kInstrCacheSize), address);
-        if (s.k.numImmediates != 0) {
+        size_t loadFrom = stream.words().size();
+        if (!sticky) loadIndirect(stream, s, ST6_SHADER, 0, std::min(s.k.instrlen, kInstrCacheSize), address);
+        if (s.k.numImmediates != 0 && !sticky) {
             const uint32_t padded = (s.k.numImmediates + 3) & ~3u;   // (whole vec4: the tail zeros)
             loadDirect(stream, s, ST6_CONSTANTS, s.k.immediatesOffsetVec4, padded / 4, s.k.immediates, s.k.numImmediates, padded);
         }
+        if (phase::on) phase::loadWords += stream.words().size() - loadFrom;
         for (const PushedRange& r : ranges) {
             if (r.copy) {
+                if (phase::on) phase::copiedRanges++;
                 // (the copy landed before the load reads it: CP_WAIT_MEM_WRITES, then the micro engine caught up, as
                 // turnip waits after its own CP_MEM_TO_MEM)
                 stream.memcpy(table + r.copyAt, r.from, r.units * 4);
@@ -2087,9 +2095,13 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         }
         // the UBO descriptors from the packet, before the constants in Gallium's order (fd6_emit_user_consts :332-337;
         // the two loads do not overlap, so the order is the witness's and nothing more)
-        if (!ubos.empty()) {
+        std::vector<uint32_t>* lastUbos = tracked(group) ? &grp->lastUbos[group == kGroupProgVs ? 0 : 1] : nullptr;
+        if (!ubos.empty() && !(sticky && lastUbos != nullptr && *lastUbos == ubos)) {
+            loadFrom = stream.words().size();
             loadDirect(stream, s, ST6_UBO, 0, uint32_t(ubos.size() / 2), ubos.data(), uint32_t(ubos.size()));
+            if (phase::on) phase::loadWords += stream.words().size() - loadFrom;
         }
+        if (lastUbos != nullptr) *lastUbos = ubos;
     };
     if (o.programVs) {
         programOf(gProgVs, kGroupProgVs, vs, vsBindings, vsRanges, vsUbos, vsProgram, spVsCtrlReg0(uint32_t(vs.k.maxReg + 1), uint32_t(vs.k.maxHalfReg + 1), vs.k.branchstackHw, vs.k.mergedRegs, vs.k.earlyPreamble),
@@ -2518,16 +2530,26 @@ void GroupCache::begin() {
     for (int& p : pending_) p = kSame;
 }
 
-void GroupCache::setProgramKey(const void* key, size_t n, const void* vs, const void* fs, size_t stageBytes) {
+void GroupCache::setProgramKey(const void* key, size_t n, const void* vs, const void* fs, size_t stageBytes, const void* owner) {
+    // (fd6_draw.cc draw_vbos: the program state is looked up again only when PROG_KEY is dirty. Here: the same Program as the
+    // last draw's and the same key bytes -- the kernels' words, the blending, the samples, the options -- is the same program)
+    if (owner != nullptr && sw::keyFast && programId_ < int(programCount_)) {
+        const ProgramKey& k = programs_[size_t(programId_)];
+        if (k.owner == owner && k.bytes.size() == n && memcmp(k.bytes.data(), key, n) == 0) return;
+    }
     const uint64_t h = hashBytes(key, n);
     auto same = [&](const ProgramKey& k) {
         return k.hash == h && k.bytes.size() == n && memcmp(k.bytes.data(), key, n) == 0 && k.stages.size() == 2 * stageBytes &&
                memcmp(k.stages.data(), vs, stageBytes) == 0 && memcmp(k.stages.data() + stageBytes, fs, stageBytes) == 0;
     };
-    if (programId_ < int(programCount_) && same(programs_[size_t(programId_)])) return;   // (the last draw's program, most often)
+    if (programId_ < int(programCount_) && same(programs_[size_t(programId_)])) {   // (the last draw's program, most often)
+        programs_[size_t(programId_)].owner = owner;
+        return;
+    }
     for (size_t i = 0; i < programCount_; i++) {
         if (same(programs_[i])) {
             programId_ = int(i);
+            programs_[i].owner = owner;
             return;
         }
     }
@@ -2539,6 +2561,7 @@ void GroupCache::setProgramKey(const void* key, size_t n, const void* vs, const 
     k.stages.resize(2 * stageBytes);
     memcpy(k.stages.data(), vs, stageBytes);
     memcpy(k.stages.data() + stageBytes, fs, stageBytes);
+    k.owner = owner;
     programId_ = int(programCount_++);
 }
 
@@ -3584,6 +3607,8 @@ void readSwitches() {
         if (off("HAKIOS_METAL_BULK_APPEND")) bulkAppend = false;
         if (off("HAKIOS_METAL_BIND_SCRATCH")) bindScratch = false;
         if (off("HAKIOS_METAL_DELTA_MEMO")) deltaMemo = false;
+        if (off("HAKIOS_METAL_KEY_FAST")) keyFast = false;
+        if (off("HAKIOS_METAL_PROG_STICKY")) progSticky = false;
         return true;
     }();
     (void)once;
@@ -3657,6 +3682,7 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
             for (uint32_t k = 0; k < h.count; k++) {
                 const uint32_t reg = h.reg + k, value = w[i + 1 + k];
                 const bool same = regs.hold(reg, value) && reg != REG_A6XX_HLSQ_INVALIDATE_CMD;
+                if (!same && render::phase::on) render::phase::regWordsOut++;
                 if (!same) {
                     if (runLen == 0) runStart = k;
                     runLen++;
@@ -3666,6 +3692,7 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
                 }
             }
             if (runLen != 0) to.registers(h.reg + runStart, &w[i + 1 + runStart], runLen);
+            if (render::phase::on) render::phase::regWordsIn += h.count;
         } else {
             switch (h.opcode) {
             case pm4::kNop: case CP_WAIT_MEM_GTE: case CP_SKIP_IB2_ENABLE_GLOBAL: case CP_WAIT_FOR_IDLE: case CP_LOAD_STATE6_GEOM:
@@ -3775,6 +3802,7 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
     }
     // the two programs' words, once per command buffer, and the draw's table, in pieces (command.hpp: Piece): a piece is
     // 256-byte aligned, so SP_xS_OBJ_START is 128-byte aligned as the ST6_SHADER preload wants it (tu_shader.cc:1313-1316)
+    clk.mark(render::phase::kPre);
     const uint64_t vsProgram = programAddress(program.vs.k, &why);
     if (vsProgram == 0) {
         return fail(std::string("no memory for the vertex program: ") + why);
@@ -3788,7 +3816,7 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
     if (!piece(render::kTableBytes, &table, &why, false)) {
         return fail(std::string("no memory for the draw's table: ") + why);
     }
-    clk.mark(render::phase::kPre);
+    clk.mark(render::phase::kPiece);
     // A draw into the open pass's attachments joins it: no batch start, no pass begin and no tail of its own, which a
     // pass per draw spent on every draw (the CCU flush and the cache flush waited for, each time). It joins when the
     // attachments are the same textures, it asks for no Clear (a Clear begins a pass), and the options are the same.
@@ -3883,7 +3911,9 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         }
     }
     if (!joins) {
+        clk.mark(render::phase::kPlan);
         closePass();
+        clk.mark(render::phase::kClose);
     }
     // (attachments the pass just closed left uncleared -- deferred fills, below -- that the next one loads: the same textures, a Load; it
     // fills them in its head. After closePass: a dual pass it turned sysmem did them all and dropped them. A draw that joins never needs one: a draw into an attachment the plan has no bin for ends the pass)
@@ -4118,10 +4148,10 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
         const bool binned = gmem && (options.gmemBinning || gmemBinning_) && queue_.binningOk() && options.gmemBinningStage < 3;
         groupsBody->mask = binned && !(dirtyGroups_ & render::kTrackBinned) ? 0u : dirtyGroups_ & render::kAllGroups;
         groupsSys->mask = dirtyGroups_ & render::kAllGroups;
-        groupsBody->setProgramKey(key, keyBytes, &program.vs, &program.fs, sizeof(Stage));
+        groupsBody->setProgramKey(key, keyBytes, &program.vs, &program.fs, sizeof(Stage), &program);
         if (dual || (joins && open_->dual)) {
             groupsSys->begin();
-            groupsSys->setProgramKey(key, keyBytes, &program.vs, &program.fs, sizeof(Stage));
+            groupsSys->setProgramKey(key, keyBytes, &program.vs, &program.fs, sizeof(Stage), &program);
         }
     }
     clk.mark(render::phase::kGroups);
@@ -4139,6 +4169,8 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
     if (!render::encodeInPass(body, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, table.gpuAddress(), table.contents(), &why, encodeOptions,
                               gmem ? &plan : nullptr, afterFetch, groupsBody)) {
         gmemClears_ = 0;
+        // (the groups took this draw's keys, but its words are dropped: the next draw must not take them as loaded -- metal_prog_sticky)
+        if (render::sw::progSticky && groupsBody != nullptr) groupsBody->forget();
         return refuseWork(why);
     }
     clk.skip();   // (encodeDraw counts its own phases)
@@ -4161,6 +4193,7 @@ bool CommandBuffer::drawWith(const Program& program, const RenderPass& pass, con
                                   sysOptions, nullptr, joins && open_->lastFetched, groupsSys)) {
             gmemClears_ = 0;
             if (groupsBody != nullptr) groupsBody->forget();   // (the body's groups were written into a stream that is dropped)
+            if (render::sw::progSticky && groupsSys != nullptr) groupsSys->forget();
             return refuseWork(why);
         }
     }

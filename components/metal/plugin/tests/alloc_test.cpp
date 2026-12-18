@@ -5,7 +5,9 @@
 //     reused across draws, passes and buffers (reusing memory must not change a byte of what the GPU is told);
 //   - the global operator new is counted (this test binary only: the replacement below), per draw in a steady state.
 // SPDX-License-Identifier: MIT
+#include <array>
 #include <atomic>
+#include <map>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -90,9 +92,10 @@ struct Run {
     uint32_t draws = 0;
 };
 
-Run encode(const char* mode, bool syn) {
+Run encode(const char* mode, bool syn, int repeat = 1, bool binning = true, std::vector<FakeGpu::Draw>* log = nullptr) {
     auto h = std::make_unique<HashingGpu>();
     HashingGpu* hg = h.get();
+    hg->fake()->drawLog = log;
     Gpu gpu(std::move(h));
     std::string why;
     auto queue = CommandQueue::make(gpu, &why);
@@ -151,14 +154,14 @@ Run encode(const char* mode, bool syn) {
 
     render::Options o;
     o.gmem = std::strcmp(mode, "sys") != 0;
-    o.gmemBinning = true;
+    o.gmemBinning = binning;
     const int kBuffers = 5, kPasses = 3, kDraws = 30;
     uint64_t before = 0;
     for (int round = 0; round < kBuffers; round++) {
         auto cb = queue->commandBuffer();
         cb->setGmem(o.gmem);
         cb->setGmemMinDraws(std::strcmp(mode, "dual") == 0 ? 14 : 0);
-        cb->setGmemBinning(true);
+        cb->setGmemBinning(binning);
         cb->setGmemTuned(true);
         // (the draws' own arguments built first: only what CommandBuffer::draw allocates is counted)
         struct Args { Program* p; Draw d; Bindings vsb, fsb; int pass; };
@@ -166,7 +169,7 @@ Run encode(const char* mode, bool syn) {
         for (int ps = 0; ps < kPasses; ps++) {
             for (int i = 0; i < kDraws; i++) {
                 const int k = i + ps * 7;
-                Program& p = *progs[k % 4];
+                Program& p = *progs[(k / repeat) % 4];
                 Args a{&p, Draw{}, Bindings{}, Bindings{}, ps};
                 a.d.vertexCount = 6;
                 a.d.viewport = Viewport{0, 0, 828, 1792, 0, 1};
@@ -245,8 +248,10 @@ TEST(alloc_the_command_stream_of_a_pass_sequence_is_unchanged) {
 TEST(alloc_each_encoder_cpu_switch_leaves_the_command_stream_unchanged) {
     namespace sw = hakios::metal::render::sw;
     struct Flag { const char* name; bool* flag; };
-    const Flag flags[] = {{"bulk_append", &sw::bulkAppend}, {"bind_scratch", &sw::bindScratch}, {"delta_memo", &sw::deltaMemo}};
-    const bool was[3] = {sw::bulkAppend, sw::bindScratch, sw::deltaMemo};
+    const Flag flags[] = {{"bulk_append", &sw::bulkAppend}, {"bind_scratch", &sw::bindScratch}, {"delta_memo", &sw::deltaMemo}, {"key_fast", &sw::keyFast}};
+    constexpr int kFlags = int(sizeof flags / sizeof flags[0]);
+    bool was[kFlags];
+    for (int i = 0; i < kFlags; i++) was[i] = *flags[i].flag;
     for (const char* mode : {"gmem", "sys", "dual"}) {
         for (bool syn : {false, true}) {
             for (const Flag& f : flags) *f.flag = true;
@@ -267,5 +272,71 @@ TEST(alloc_each_encoder_cpu_switch_leaves_the_command_stream_unchanged) {
             CHECK_EQ(none.words, on.words);
         }
     }
-    for (int i = 0; i < 3; i++) *flags[i].flag = was[i];
+    for (int i = 0; i < kFlags; i++) *flags[i].flag = was[i];
+}
+
+namespace {
+// what a stage's constant memory holds after its loads, by vec4 (later loads over earlier ones; loads whose words were not read are left out)
+std::map<uint32_t, std::array<uint32_t, 4>> constMemory(const std::vector<FakeGpu::ConstLoad>& loads) {
+    std::map<uint32_t, std::array<uint32_t, 4>> m;
+    for (const FakeGpu::ConstLoad& c : loads) {
+        for (uint32_t u = 0; u < c.units && 4 * u + 3 < c.words.size(); u++) m[c.dstOffVec4 + u] = {c.words[4 * u], c.words[4 * u + 1], c.words[4 * u + 2], c.words[4 * u + 3]};
+    }
+    return m;
+}
+// every vec4 the draw loaded with the switch off holds the same words with it on (on may hold more: what the last draw of the program left)
+bool sameConstants(const std::vector<FakeGpu::ConstLoad>& off, const std::vector<FakeGpu::ConstLoad>& on) {
+    const auto a = constMemory(off), b = constMemory(on);
+    for (const auto& [at, v] : a) {
+        auto it = b.find(at);
+        if (it == b.end() || it->second != v) return false;
+    }
+    return true;
+}
+}  // namespace
+
+// DRAW-PLAN step 2 (metal_prog_sticky): a draw whose program is the last draw's in the same stream sends no invalidate, preload, immediates or
+// unchanged UBO descriptors. The fake GPU keeps what a stage loaded until HLSQ_INVALIDATE_CMD drops it, so each draw must see the same
+// program, constants, UBOs and textures as with the switch off, with no fault, in fewer words. Programs repeat 1 to 3 draws in a row, with
+// and without binning (a binned pass keeps every draw whole), all three pass kinds, plain and synthetic (immediates, UBO ranges).
+TEST(alloc_sticky_program_loads_leave_every_draw_the_same_state) {
+    namespace sw = hakios::metal::render::sw;
+    const bool was = sw::progSticky;
+    for (const char* mode : {"gmem", "sys", "dual"}) {
+        for (bool syn : {false, true}) {
+            for (int repeat : {1, 3}) {
+                for (bool binning : {true, false}) {
+                    std::vector<FakeGpu::Draw> offLog, onLog;
+                    sw::progSticky = false;
+                    const Run off = encode(mode, syn, repeat, binning, &offLog);
+                    sw::progSticky = true;
+                    const Run on = encode(mode, syn, repeat, binning, &onLog);
+                    CHECK(off.words != 0);
+                    CHECK(on.words != 0);
+                    CHECK_EQ(onLog.size(), offLog.size());
+                    size_t bad = 0;
+                    for (size_t i = 0; i < onLog.size() && i < offLog.size(); i++) {
+                        const FakeGpu::Draw &a = offLog[i], &b = onLog[i];
+                        const bool same = a.vsProgram == b.vsProgram && a.fsProgram == b.fsProgram && a.vsInstrlen == b.vsInstrlen && a.fsInstrlen == b.fsInstrlen &&
+                                          a.vsConstlen == b.vsConstlen && a.fsConstlen == b.fsConstlen && a.vsUboWords == b.vsUboWords && a.fsUboWords == b.fsUboWords &&
+                                          a.fsTextureCount == b.fsTextureCount && a.fsSamplerCount == b.fsSamplerCount && a.fsTexWords == b.fsTexWords &&
+                                          a.vsTexWords == b.vsTexWords && a.gfxIbos == b.gfxIbos && sameConstants(a.vsConsts, b.vsConsts) && sameConstants(a.fsConsts, b.fsConsts);
+                        if (!same && bad++ < 3) {
+                            std::printf("         draw %zu: prog %d instr %d constlen %d ubos %d/%d tex %d vsC %d fsC %d ibo %d | offC %zu onC %zu\n", i,
+                                        a.vsProgram == b.vsProgram && a.fsProgram == b.fsProgram, a.vsInstrlen == b.vsInstrlen && a.fsInstrlen == b.fsInstrlen,
+                                        a.vsConstlen == b.vsConstlen && a.fsConstlen == b.fsConstlen, a.vsUboWords == b.vsUboWords, a.fsUboWords == b.fsUboWords,
+                                        a.fsTexWords == b.fsTexWords && a.fsTextureCount == b.fsTextureCount, sameConstants(a.vsConsts, b.vsConsts),
+                                        sameConstants(a.fsConsts, b.fsConsts), a.gfxIbos == b.gfxIbos, a.fsConsts.size(), b.fsConsts.size());
+                        }
+                    }
+                    std::printf("       %s%s repeat %d%s: %llu words with metal_prog_sticky=0, %llu with it on; %zu draws, %zu differ\n", mode, syn ? "+syn" : "", repeat,
+                                binning ? " binned" : "", (unsigned long long)off.words, (unsigned long long)on.words, onLog.size(), bad);
+                    CHECK_EQ(bad, size_t(0));
+                    CHECK(on.words <= off.words);
+                    if (repeat == 1 && binning) CHECK_EQ(on.hash, off.hash);   // (no program twice in a row: nothing to leave out)
+                }
+            }
+        }
+    }
+    sw::progSticky = was;
 }
