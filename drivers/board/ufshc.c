@@ -233,7 +233,13 @@ static uint32_t hc_gpt_only;                    /* ufs_native_gpt=1: the GPT che
 static volatile uint32_t hc_dirty;              /* a write was rung or finished since the last SYNCHRONIZE CACHE */
 static uint32_t hc_hipa;                        /* ufs_native_hipa=1: the test of a buffer above 4 GiB */
 static bool hc_hipa_done;
-static uint32_t hc_watch_ms = 10;               /* ufs_native_watch_ms: how often take_back is looked at; 0 = never */
+static uint32_t hc_watch_ms = 10;               /* ufs_native_watch_ms: how often take_back is looked at during a handover; 0 = never */
+/*
+ * ufs_take_back_ms=N (default 100; 10 = the old fixed look): how often take_back is looked at while no handover is pending.
+ * take_back is a word the loader writes in the shared page, with no interrupt, so nothing can wake the watcher; the
+ * loader waits 3 s for quiet, so 100 ms costs nothing. (savings-1218 REPORT item 14, polling.md: 100 wakes/s lit.)
+ */
+static uint32_t hc_take_back_idle_ms = 100;
 static volatile bool hc_quiet_said;
 static uint64_t hc_wr_requests, hc_wr_blocks, hc_wr_errors, hc_wr_syncs, hc_wr_refused;
 static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
@@ -1976,7 +1982,8 @@ hc_irq_rearm_after_handover(void)
 }
 
 /*
- * Every hc_watch_ms (ufs_native_watch_ms, default 10; 0: never) the loader's take_back is looked at.
+ * Every hc_take_back_idle_ms (ufs_take_back_ms, default 100), or every hc_watch_ms (ufs_native_watch_ms, default 10; 0: never)
+ * while a handover is pending (see hc_watcher), the loader's take_back is looked at.
  * Seen: nothing more is rung (hc_ring), what is in flight is waited for (1 s at most), the cache
  * synchronized if anything was written since the last time, and then quiet = 1 in the shared page
  * (the loader waits 3 s for it), the line cleaned out of this kernel's cache. Not said if what is in
@@ -2109,12 +2116,26 @@ static void
 hc_watcher(__unused void *arg, __unused wait_result_t wr)
 {
 	PE_parse_boot_argn("ufs_native_watch_dark_ms", &hc_watch_dark_ms, sizeof(hc_watch_dark_ms));
+	PE_parse_boot_argn("ufs_take_back_ms", &hc_take_back_idle_ms, sizeof(hc_take_back_idle_ms));
 	PE_parse_boot_argn("dark_pm", &hc_dark_pm, sizeof(hc_dark_pm));
 	if (hc_watch_dark_ms > 1000) {
 		hc_watch_dark_ms = 1000;
 	}
+	if (hc_take_back_idle_ms > 1000) {
+		hc_take_back_idle_ms = 1000;
+	}
+	if (hc_take_back_idle_ms == 0) {
+		hc_take_back_idle_ms = 1;       /* (IOSleep(0) would spin) */
+	}
 	for (;;) {
-		IOSleep(hakios_screen_dark != 0 && hc_watch_dark_ms > hc_watch_ms ? hc_watch_dark_ms : hc_watch_ms);
+		/* the 10 ms look only while a handover is pending: take_back set, or the interrupt not yet armed again after one */
+		uint32_t period = (hc_loader.take_back != NULL && *hc_loader.take_back != 0) || hc_irq_disarmed_by_watch ?
+		    hc_watch_ms : hc_take_back_idle_ms;
+
+		if (hakios_screen_dark != 0 && hc_watch_dark_ms > period) {
+			period = hc_watch_dark_ms;
+		}
+		IOSleep(period);
 		if ((hc_dark_pm & DARK_PM_PERIPH) != 0) {
 			/* (the loader asking for the controller back counts as lit: it gets the firmware's AHIT first) */
 			hc_dark_pm_edge(hakios_screen_dark != 0 && !(hc_loader.take_back != NULL && *hc_loader.take_back != 0));
@@ -2560,7 +2581,8 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	 * (darwin's blocks 3145728.. of the partition, up to the scratch: 3129339 blocks; the scratch itself is gate 1's only). Takes effect only once the GPT has been checked
 	 * through this driver (the first switch-in); a failed self-test (above) has already shut it.
 	 * ufs_native_hipa=1: the test of a buffer above 4 GiB. ufs_native_watch_ms=N: how often the
-	 * loader's take_back is looked at (default 10, 0 never; the watcher runs only with writes asked).
+	 * loader's take_back is looked at during a handover (default 10, 0 never; the watcher runs only with writes asked).
+	 * ufs_take_back_ms=N: the look while no handover is pending (default 100; 10 = the old fixed period).
 	 */
 	{
 		uint32_t asked = 2;                     /* (the default: the data volume; the gate still waits for the GPT check) */

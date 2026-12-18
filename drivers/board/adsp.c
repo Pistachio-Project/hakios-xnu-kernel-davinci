@@ -3514,12 +3514,13 @@ rpc_marshal(uint8_t *memory, uint64_t dsp, uint32_t capacity, const struct rpc_a
  * next2). The memory of the call is rpc.memory, read again for the out arguments after the answer.
  */
 /*
- * boot-arg fastrpc_wake=0 (default 1): the listener polls every 2 ms as before. 1: it waits on rpc_event, 10 ms at most while lit and
- * fastrpc_dark_ms (default 50) while dark; the answer wakes it at once.
+ * boot-arg fastrpc_wake=0 (default 1): the listener polls every 2 ms as before. 1: it waits on rpc_event, fastrpc_poll_ms (default 1000)
+ * at most while lit and fastrpc_dark_ms (default 50) while dark; the DSP's request or answer (fastrpc_input), a stop and a link
+ * change wake it at once. The lit 10 ms poll was a 100 wakes/s idle tick (savings-1218 polling.md, REPORT.md #15); 10 restores it.
  */
 extern volatile uint32_t hakios_screen_dark;    /* backlight.c */
 static char rpc_event;
-static uint32_t rpc_wake_on = 1, rpc_dark_ms = 50;
+static uint32_t rpc_wake_on = 1, rpc_dark_ms = 50, rpc_lit_ms = 1000;
 /*
  * boot-arg dark_pm (bit 0x2 = dsps; default 0, all off; one mask shared by every driver's dark-screen power savings): with the bit set,
  * while dark only, the FastRPC listener waits 250 ms instead of fastrpc_dark_ms, the GLINK thread naps up to 200 ms instead of
@@ -3597,8 +3598,8 @@ rpc_invoke(uint32_t handle, uint32_t sc, uint32_t pid, uint32_t tid, const struc
 		}
 		if (wait_ms == 0 && rpc_wake_on != 0) {
 			/* the listener's next2, waiting for the DSP's request: not every 2 ms; the answer wakes it (fastrpc_input) */
-			assert_wait_timeout((event_t)&rpc_event, THREAD_UNINT, hakios_screen_dark != 0 ? (dark_pm_dsps_on ? DARK_PM_RPC_MS : rpc_dark_ms) : 10, NSEC_PER_MSEC);
-			if (__atomic_load_n(&rpc.answered, __ATOMIC_ACQUIRE) || !rpc.wanted) {
+			assert_wait_timeout((event_t)&rpc_event, THREAD_UNINT, hakios_screen_dark != 0 ? (dark_pm_dsps_on ? DARK_PM_RPC_MS : rpc_dark_ms) : rpc_lit_ms, NSEC_PER_MSEC);
+			if (__atomic_load_n(&rpc.answered, __ATOMIC_ACQUIRE) || !rpc.wanted || !glink.up || glink.broken || glink.given_up) {
 				thread_wakeup((event_t)&rpc_event);
 			}
 			thread_block(THREAD_CONTINUE_NULL);
@@ -4526,6 +4527,7 @@ fastrpc_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	PE_parse_boot_argn("fastrpc_wake", &rpc_wake_on, sizeof(rpc_wake_on));
 	PE_parse_boot_argn("fastrpc_dark_ms", &rpc_dark_ms, sizeof(rpc_dark_ms));
+	PE_parse_boot_argn("fastrpc_poll_ms", &rpc_lit_ms, sizeof(rpc_lit_ms));
 	hakios_thread_prefer_e(HK_E_ADSP, "adsp fastrpc");
 	uint32_t offsets[4], tgid = RPC_PID;
 	int32_t retval = 0;

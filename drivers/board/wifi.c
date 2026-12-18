@@ -2785,16 +2785,21 @@ static volatile bool link_wanted, link_runs;
 
 /*
  * The link thread's idle backoff. Nothing interrupts it (the doorbells' interrupt is not taken), so it looked every millisecond for ever.
- * Now each look that finds nothing doubles the wait to a cap -- 8 ms while lit, 50 ms while dark -- and any traffic (or a send or a
- * lookup from another thread, which kicks it awake) puts it back to 1 ms at once.
+ * Now each look that finds nothing doubles the wait to a cap, and any traffic (or a send or a lookup from another thread, which kicks
+ * it awake) puts it back to 1 ms at once. The cap is 8 ms while traffic was seen in the last 200 ms, else 100 ms: a quiet link costs
+ * ~10 wakeups/s, not ~125 (the 12-18 savings sweep, /home/emurat/Projects/ios/davinci-data/work/savings-1218/REPORT.md, row 13). The
+ * 100 ms is the safety wait until the radio's interrupt is attached; a packet that arrives on a quiet link waits up to that long.
  *   boot-arg link_idle=0 (default 1)     the old fixed millisecond
- *   boot-arg link_idle_ms=N (default 50) the longest wait while dark; link_idle_lit_ms=N (default 8) while lit
+ *   boot-arg wifi_link_poll=1 (default 0) the old caps exactly: 8 ms while lit, 50 ms while dark (hakios_screen_dark), no quiet cap
+ *   boot-arg link_idle_lit_ms=N (default 8)     the cap while traffic was seen in the last 200 ms
+ *   boot-arg wifi_link_quiet_ms=N (default 100) the cap otherwise (link_idle_ms=N, default 50, is the dark cap of wifi_link_poll=1)
  */
 extern volatile uint32_t hakios_screen_dark;    /* backlight.c: hakios_dark_wakers() */
-static uint32_t link_idle_on = 1, link_idle_dark_ms = 50, link_idle_lit_ms = 8;
+static uint32_t link_idle_on = 1, link_idle_dark_ms = 50, link_idle_lit_ms = 8, link_idle_quiet_ms = 100, link_poll_old;
 static char link_kick_event;
 static volatile bool link_kicked;
 static thread_t link_self;
+static uint64_t link_busy_us;           /* when traffic (or a kick) was last seen */
 
 static void
 link_kick(void)
@@ -2808,7 +2813,18 @@ link_kick(void)
 static void
 link_nap(uint32_t *idle_us, bool busy)
 {
-	uint32_t cap = (hakios_screen_dark != 0 ? link_idle_dark_ms : link_idle_lit_ms) * 1000;
+	uint64_t now = now_us();
+	bool recent = now - link_busy_us < 200000;     /* traffic seen in the last 200 ms, before this look */
+	uint32_t cap;
+
+	if (busy || link_kicked) {
+		link_busy_us = now;
+	}
+	if (link_poll_old != 0) {
+		cap = (hakios_screen_dark != 0 ? link_idle_dark_ms : link_idle_lit_ms) * 1000;
+	} else {
+		cap = (recent ? link_idle_lit_ms : link_idle_quiet_ms) * 1000;
+	}
 
 	if (link_idle_on == 0 || cap <= 1000) {
 		sleep_us(1000);
@@ -2833,6 +2849,8 @@ link_idle_args(void)
 	PE_parse_boot_argn("link_idle", &link_idle_on, sizeof(link_idle_on));
 	PE_parse_boot_argn("link_idle_ms", &link_idle_dark_ms, sizeof(link_idle_dark_ms));
 	PE_parse_boot_argn("link_idle_lit_ms", &link_idle_lit_ms, sizeof(link_idle_lit_ms));
+	PE_parse_boot_argn("wifi_link_quiet_ms", &link_idle_quiet_ms, sizeof(link_idle_quiet_ms));
+	PE_parse_boot_argn("wifi_link_poll", &link_poll_old, sizeof(link_poll_old));
 }
 
 /* Everything the DSP says once it runs: its SMP2P item, its queue, and from that the datagrams, handed on from here. */

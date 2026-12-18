@@ -2147,7 +2147,12 @@ static volatile bool gpu_screen_dark;           /* the screen is dark (a618_gpu_
  */
 static TUNABLE(uint32_t, gpu_nap_dark_ms, "gpu_nap_dark_ms", 500);   /* the nap thread's look while the screen is dark; 0: as lit */
 static TUNABLE(uint32_t, gpu_nap_ms, "gpu_nap_ms", 8);   /* default 8 since 2026-12-09 (davinci A/B: no fps cost; gpu_nap_ms=0 turns it off) */
+/* gpu_nap_poll=0 (default): the nap thread sleeps until it has work (a submission while parked, the fence's retire interrupt while it
+ * waits for one, the end of one idle countdown): see gpu_nap_event_wait. gpu_nap_poll=1: the old look every gpu_nap_ms/2 ms. The
+ * 4 ms poll woke ~250 times a second with nothing to do (savings-1218 REPORT.md item 3, polling.md). */
+static TUNABLE(uint32_t, gpu_nap_poll, "gpu_nap_poll", 0);
 static volatile bool gpu_nap_low;
+static volatile bool gpu_nap_parked, gpu_nap_fence_wait;    /* parked untimed (a submission must wake it); parked for a fence's retire (the IRQ must) */
 static uint32_t gpu_nap_event;
 static struct {
 	uint64_t wakes, wake_total_ns, wake_max_ns, naps, fails;
@@ -3338,6 +3343,9 @@ gpu_irq_handler(__unused void *context, uint32_t intid)
 			gpu_irq_marked = f;
 		}
 		hakios_gpu_irq_wake();
+		if (gpu_nap_fence_wait) {
+			thread_wakeup((event_t)&gpu_nap_event);     /* (the nap thread waits for this retire; interrupt context: no lock) */
+		}
 	} else {
 		/* not ours (the line is level: left alone it would be taken again at once): given up, the waits poll */
 		gpu_irq_spurious++;
@@ -4238,6 +4246,10 @@ gpu_nap_wake(void)
 
 	lck_mtx_lock(&gpu_dcvs_lock);
 	gpu_submitted_at = mach_absolute_time();        /* (under the lock: the nap thread's check of it cannot be stale) */
+	if (gpu_nap_parked) {
+		gpu_nap_parked = false;
+		thread_wakeup((event_t)&gpu_nap_event);     /* (parked with nothing to count: the idle countdown starts now) */
+	}
 	if (gpu_nap_low) {
 		t0 = mach_absolute_time();
 		gpu_nap_low = false;
@@ -4256,6 +4268,60 @@ gpu_nap_wake(void)
 	lck_mtx_unlock(&gpu_dcvs_lock);
 }
 
+/*
+ * One nap decision and its wait (gpu_nap_poll=0). Under gpu_dcvs_lock, as the old look did it: the countdown to gpu_nap_ms after the last
+ * submission is one timed wait; when it has run out and the last fence is through, the core is napped; a fence still in flight is waited
+ * for on its retire interrupt (gpu_irq_handler: no lock there, so the flag is checked again after assert_wait); with nothing to count the
+ * thread is parked (1 s look for the log line) and a submission wakes it at once (gpu_nap_wake).
+ */
+static void
+gpu_nap_event_wait(void)
+{
+	uint64_t deadline;
+	uint32_t left = 0;              /* 0: no timed wait, the 1 s look */
+	bool parked = true, fence = false;
+
+	lck_mtx_lock(&gpu_dcvs_lock);
+	gpu_nap_parked = gpu_nap_fence_wait = false;
+	if (gpu_kept && !gpu_nap_low && gpu_applied > 1) {
+		uint32_t idle = a618_gpu_idle_ms();
+
+		parked = false;
+		if (idle < gpu_nap_ms) {
+			left = gpu_nap_ms - idle;               /* the countdown: one timed wait to its end */
+		} else if (!a618_gpu_done(gpu_fence)) {
+			if (gpu_irq_on) {
+				fence = true;                   /* the retire interrupt wakes it */
+			} else {
+				left = gpu_nap_ms < 2 ? 1 : gpu_nap_ms / 2;    /* (no interrupt: the old look) */
+			}
+		} else if (!gx_on()) {
+			parked = true;
+		} else if (rd(gpu.base + RBBM_STATUS) & RBBM_STATUS_BUSY) {
+			left = gpu_nap_ms < 2 ? 1 : gpu_nap_ms / 2;    /* done, but the core still says busy: look again */
+		} else {
+			gpu_nap_low = true;
+			if (gpu_level_apply(NULL)) {
+				gpu_nap_stat.naps++;
+			} else {
+				gpu_nap_low = false;
+				gpu_nap_stat.fails++;
+			}
+			parked = true;
+		}
+	}
+	gpu_nap_parked = parked;
+	gpu_nap_fence_wait = fence;
+	clock_interval_to_deadline(left != 0 ? left : 1000, NSEC_PER_MSEC, &deadline);
+	assert_wait_deadline((event_t)&gpu_nap_event, THREAD_UNINT, deadline);
+	if (fence && a618_gpu_done(gpu_fence)) {
+		thread_wakeup((event_t)&gpu_nap_event);     /* retired before the wait was set: its interrupt came too early to wake us */
+	}
+	lck_mtx_unlock(&gpu_dcvs_lock);
+	thread_block(THREAD_CONTINUE_NULL);
+	gpu_nap_fence_wait = false;
+}
+
 static void
 gpu_nap_thread(__unused void *arg, __unused wait_result_t result)
 {
@@ -4266,19 +4332,23 @@ gpu_nap_thread(__unused void *arg, __unused wait_result_t result)
 		uint64_t now, deadline;
 		uint32_t wait_ms = gpu_nap_ms < 2 ? 1 : gpu_nap_ms / 2;
 
-		if (gpu_nap_low) {
-			wait_ms = 1000;         /* (a submission wakes the core itself; this is for the log line) */
-		} else if (gpu_nap_dark_ms != 0 && gpu_screen_dark && wait_ms < gpu_nap_dark_ms) {
-			wait_ms = gpu_nap_dark_ms;      /* (a dark screen: at the lowest level already; look less often) */
+		if (!gpu_nap_poll) {
+			gpu_nap_event_wait();
+		} else {
+			if (gpu_nap_low) {
+				wait_ms = 1000;         /* (a submission wakes the core itself; this is for the log line) */
+			} else if (gpu_nap_dark_ms != 0 && gpu_screen_dark && wait_ms < gpu_nap_dark_ms) {
+				wait_ms = gpu_nap_dark_ms;      /* (a dark screen: at the lowest level already; look less often) */
+			}
+			clock_interval_to_deadline(wait_ms, NSEC_PER_MSEC, &deadline);
+			assert_wait_deadline((event_t)&gpu_nap_event, THREAD_UNINT, deadline);
+			thread_block(THREAD_CONTINUE_NULL);
 		}
-		clock_interval_to_deadline(wait_ms, NSEC_PER_MSEC, &deadline);
-		assert_wait_deadline((event_t)&gpu_nap_event, THREAD_UNINT, deadline);
-		thread_block(THREAD_CONTINUE_NULL);
 		if (!gpu_kept) {
 			(void)thread_terminate(current_thread());
 			thread_block(THREAD_CONTINUE_NULL);
 		}
-		if (!gpu_nap_low && a618_gpu_idle_ms() >= gpu_nap_ms) {
+		if (gpu_nap_poll && !gpu_nap_low && a618_gpu_idle_ms() >= gpu_nap_ms) {
 			lck_mtx_lock(&gpu_dcvs_lock);
 			if (!gpu_nap_low && gpu_kept && gpu_applied > 1 && a618_gpu_idle_ms() >= gpu_nap_ms &&
 			    a618_gpu_done(gpu_fence) && gx_on() && !(rd(gpu.base + RBBM_STATUS) & RBBM_STATUS_BUSY)) {
