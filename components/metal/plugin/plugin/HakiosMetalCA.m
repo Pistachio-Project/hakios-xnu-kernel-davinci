@@ -14559,9 +14559,122 @@ hm_spec_queue(void)
 	return compiling[__atomic_fetch_add(&turn, 1, __ATOMIC_RELAXED) % HM_SPEC_QUEUES];
 }
 
+/* boot-arg metal_fold_cache=0 (on by default; 0: every boot translates each uber shader's fold again, as before). The fold of an
+ * uber shader (hakiosAskFold) is a translation of its fragment function on a utility queue, 0.7 to 2.5 s on the phone, and every
+ * draw of that pipeline waits for it on the uber shader itself at 3 to 8 ms a draw: run 093949 drew 127 of its uber draws so
+ * (fallbacks: 127 "with the bytes that choose not known yet", 0 for the compiles), run 000542 62, run 001731 115. The fold is a
+ * function of the AIR, the constants and the binding alone, so it is kept in HAKIOS_METAL_CACHE/folds, keyed by the OS build
+ * and those, and read back by the first draw (a 256-byte file, no translation) at the next start. Only a fold the compiler
+ * said is kept (ok == 0); the programs themselves are still compiled as before. */
+static BOOL
+hm_fold_cache_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		on = hm_boot_arg_set("metal_fold_cache=0") ? 0 : 1;
+		hm_print("metal_fold_cache=%d (the uber shaders' folds kept in HAKIOS_METAL_CACHE/folds)\n", on);
+	}
+	return on != 0;
+}
+
+static const char *
+hm_fold_dir(void)
+{
+	static char dir[512];
+	static dispatch_once_t once;
+	static BOOL ok;
+
+	dispatch_once(&once, ^{
+		ok = stitch_cache_subdir(getenv("HAKIOS_METAL_CACHE"), "folds", dir, sizeof(dir)) == 0;
+	});
+	return ok ? dir : NULL;
+}
+
+/* the LC_UUID of the image the fold's translator (hakios_metal_function_control_bytes) is in. The fold is OUR translator's output,
+ * not Apple's: a build whose analysis marks other bytes must not read an older build's fold (a byte left out of the fold is not in
+ * the specialised program's key, and two contents that differ there would share one program: wrong pixels). Every build has its
+ * own UUID, so a new plug-in translates its folds once again; all zero when it cannot be read (then "fold1" alone, as a key) */
+static void
+hm_fold_translator_uuid(uint8_t uuid[16])
+{
+	Dl_info info;
+
+	memset(uuid, 0, 16);
+	if (dladdr((const void *)&hakios_metal_function_control_bytes, &info) == 0 || info.dli_fbase == NULL) return;
+	const struct mach_header_64 *mh = (const struct mach_header_64 *)info.dli_fbase;
+	if (mh->magic != MH_MAGIC_64) return;
+	const struct load_command *lc = (const struct load_command *)(mh + 1);
+	for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize)) {
+		if (lc->cmd == LC_UUID) {
+			memcpy(uuid, ((const struct uuid_command *)lc)->uuid, 16);
+			return;
+		}
+	}
+}
+
+/* the key of a fold: its version, the translator's build (its image's UUID), the OS build, the binding and length, the fragment's AIR
+ * (its 128-bit hash) and the constants it was translated with (each field: the constants are a struct with padding) */
+static void
+hm_fold_key(struct stitch_key *key, NSData *air, const hakios_metal_constant *constants, unsigned count, int binding, unsigned length)
+{
+	static uint8_t uuid[16];
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{ hm_fold_translator_uuid(uuid); });
+	stitch_key_init(key);
+	stitch_key_str(key, "fold1");
+	stitch_key_bytes(key, uuid, sizeof(uuid));
+	stitch_key_str(key, hm_stitch_os_build());
+	stitch_key_u64(key, (uint64_t)binding);
+	stitch_key_u64(key, length);
+	stitch_key_bytes(key, [air bytes], [air length]);
+	stitch_key_u64(key, count);
+	for (unsigned i = 0; i < count; i++) {
+		stitch_key_u64(key, constants[i].index);
+		stitch_key_u64(key, constants[i].bits);
+		stitch_key_u64(key, constants[i].bits_hi);
+	}
+}
+
+/* YES, with FOLD filled in, when the cache holds this fold; NO otherwise (also when the cache is off or has no directory) */
+static BOOL
+hm_fold_load(NSData *air, const hakios_metal_constant *constants, unsigned count, int binding, unsigned length, uint8_t *fold)
+{
+	const char *dir = hm_fold_cache_on() ? hm_fold_dir() : NULL;
+	struct stitch_key key;
+	uint8_t *data = NULL;
+	size_t n = 0;
+	const char *why = "";
+	BOOL hit = NO;
+
+	if (dir == NULL) return NO;
+	hm_fold_key(&key, air, constants, count, binding, length);
+	if (!key.failed && stitch_cache_load(dir, &key, &data, &n, &why) == 0) {
+		hit = n == length;
+		if (hit) memcpy(fold, data, length);
+		free(data);
+	}
+	stitch_key_free(&key);
+	return hit;
+}
+
+static void
+hm_fold_save(NSData *air, const hakios_metal_constant *constants, unsigned count, int binding, unsigned length, const uint8_t *fold)
+{
+	const char *dir = hm_fold_cache_on() ? hm_fold_dir() : NULL;
+	struct stitch_key key;
+
+	if (dir == NULL) return;
+	hm_fold_key(&key, air, constants, count, binding, length);
+	if (!key.failed) stitch_cache_save(dir, &key, fold, length);
+	stitch_key_free(&key);
+}
+
 /* the bytes that choose the path, asked for once (a translation of the uber shader on a queue of the compiles: the frames
  * meanwhile are drawn by the pipeline's own program); with metal_specsync=2 when the pipeline is made, by the first draw
- * otherwise. Answers whether it was asked now */
+ * otherwise. Answers whether it was asked now. A fold the cache holds (metal_fold_cache) is taken here, at once: the draw
+ * that asks is not a fallback then */
 - (BOOL)hakiosAskFold
 {
 	BOOL ask = NO;
@@ -14569,6 +14682,15 @@ hm_spec_queue(void)
 		if (!_specFoldKnown && !_specFoldAsked) _specFoldAsked = ask = YES;
 	}
 	if (!ask) return NO;
+	uint8_t kept[256];
+	if (hm_fold_load(_fsAir, _fsConstants, _fsConstantCount, _specBinding, _specLength, kept)) {
+		@synchronized(self) {
+			memcpy(_specFold, kept, _specLength);
+			_specFoldKnown = YES;
+		}
+		if (hm_fps_on()) hm_print("specialise: %s: its fold of %u bytes from the cache (metal_fold_cache)\n", hakios_metal_program_name(_program), _specLength);
+		return NO;
+	}
 	const uint64_t asked = hm_spec_now();
 	[self retain];
 	dispatch_async(hm_spec_queue(), ^{
@@ -14582,6 +14704,7 @@ hm_spec_queue(void)
 			if (ok != 0) fold[i] = 1;   /* (not said: every byte, as before) */
 			control += fold[i] != 0;
 		}
+		if (ok == 0) hm_fold_save(_fsAir, _fsConstants, _fsConstantCount, _specBinding, _specLength, fold);   /* (metal_fold_cache) */
 		if (hm_fps_on()) {
 			hm_print("specialise: %s: %u of the %u bytes of its buffer %d choose its path%s\n", hakios_metal_program_name(_program),
 				 control, _specLength, _specBinding, ok != 0 ? (whole ? " (metal_spec_whole=1)" : " (not said: all of them)") : "");
