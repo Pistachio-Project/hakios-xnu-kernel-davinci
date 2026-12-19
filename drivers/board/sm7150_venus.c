@@ -1017,7 +1017,6 @@ q_wait(uint32_t want, uint32_t ms)
 			}
 			/* A session error is a rejection, not an acknowledgement. Stop draining now. */
 			if (pkt[1] == HFI_MSG_EVENT_NOTIFY && n > 4 && pkt[3] == EV_SESSION_ERR) {
-				dc.err = pkt[4];
 				/* In the run-1 payload 0x100e is HFI_ERR_SESSION_CMDSIZE; 0x1007 is detail. */
 				say("venus: session packet rejected: error %#x detail %#x\n", pkt[4], n > 5 ? pkt[5] : 0);
 				return false;
