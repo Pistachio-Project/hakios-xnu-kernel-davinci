@@ -3141,7 +3141,7 @@ traitprobe_set_override(id self, SEL selector, long value)
 	Class c = object_getClass(self);
 	unsigned i;
 
-	if (traitprobe_ovr_lines < 120) {
+	if (traitprobe_ovr_lines < 700) {
 		traitprobe_ovr_lines++;
 		say("hakios: sb_traitprobe: setOverrideUserInterfaceStyle:%ld on %s %p uptime %.3f main %d site %#lx\n", value,
 		    class_getName(c), (void *)self, ccbg_uptime(), pthread_main_np() ? 1 : 0,
