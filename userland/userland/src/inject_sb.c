@@ -3106,11 +3106,25 @@ traitprobe_did(id self, SEL selector, const void *change)
 			b = db ? ((const char *(*)(id, SEL))objc_msgSend)(db, utf8) : NULL;
 		}
 		if (a != NULL && b != NULL) {
-			while (a[k] != 0 && a[k] == b[k]) k++;
-			k = k > 40 ? k - 40 : 0;
+			char out[400];
+			size_t used = 0;
+			const char *pa = strchr(a, ';'), *pb = strchr(b, ';');
+
+			/* walk both descriptions field by field (", " apart), after the object address; keep the fields that differ */
+			while (pa != NULL && pb != NULL && used < sizeof(out) - 120) {
+				const char *ea = strstr(pa + 1, ", "), *eb = strstr(pb + 1, ", ");
+				size_t la = ea ? (size_t)(ea - pa) : strlen(pa), lb = eb ? (size_t)(eb - pb) : strlen(pb);
+
+				if (la != lb || strncmp(pa, pb, la) != 0) {
+					used += (size_t)snprintf(out + used, sizeof(out) - used, "[%.*s -> %.*s] ", (int)(la < 60 ? la : 60), pa + 1,
+					    (int)(lb < 60 ? lb : 60), pb + 1);
+				}
+				pa = ea; pb = eb;
+			}
+			(void)k;
 			traitprobe_lines++;
-			say("hakios: sb_traitprobe: change %s call %u old ...%.200s | new ...%.200s\n", class_getName(object_getClass(self)),
-			    traitprobe_calls, a + k, b + k);
+			say("hakios: sb_traitprobe: change %s call %u differs: %s\n", class_getName(object_getClass(self)), traitprobe_calls,
+			    used ? out : "(printed alike)");
 		}
 	}
 	original_traitprobe_did(self, selector, change);
