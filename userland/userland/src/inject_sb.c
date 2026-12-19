@@ -3092,8 +3092,11 @@ trait_collection_probe(void)
 	view = objc_getClass("UIView");
 	method = view ? class_getInstanceMethod(view,
 	    sel_registerName("_updateTraitCollectionAndProcessChangesWithBehavior:previousCollection:")) : NULL;
-	if (method == NULL || !same_types(method_getTypeEncoding(method), "v32@0:8Q16@24")) {
-		say("hakios: sb_traitprobe: UIView trait update method missing or has unexpected types; left alone\n");
+	/* shortcut: shape check only (void, id self, SEL, 8-byte integer, id), q and Q are the same call; log the real encoding */
+	const char *enc = method ? method_getTypeEncoding(method) : NULL;
+	say("hakios: sb_traitprobe: method %s, types %s\n", method ? "found" : "missing", enc ? enc : "-");
+	if (enc == NULL || strncmp(enc, "v32@0:8", 7) != 0 || (enc[7] != 'q' && enc[7] != 'Q') || strcmp(enc + 8, "16@24") != 0) {
+		say("hakios: sb_traitprobe: unexpected types; left alone\n");
 		return;
 	}
 	traitprobe_traits_sel = sel_registerName("traitCollection");
