@@ -2,7 +2,8 @@
  * The SM7150's video engine ("Venus", VPU5/IRIS1, HFI generation 1): Qualcomm's hardware H.264/HEVC decoder of the
  * Pixel 4a and, on the same SoC, of the Mi 9T (davinci: carveout 0x93400000, iris clock 192 MHz). Brought up in steps,
  * as the audio DSP was (adsp.c). Boot-arg venus=N runs steps 1 to N once, about venus_delay seconds after the kernel
- * starts (default 60: after the modem and the audio DSP), and says what each did. Off unless venus is given.
+ * starts (default 60: after the modem and the audio DSP), and says what each did; venus=8 includes the opt-in H.264
+ * encoder smoke test (ten synthetic NV12 frames). Off unless venus is given.
  *
  *   1  PROBE   read only: the GCC video clocks, the SMMU's stream matches for the video SIDs (0x1080 mask 0x60), the
  *              MM2/MM3 BCMs in cmd-db; the video clock controller only when its AHB clock is on.
@@ -25,6 +26,9 @@
  *              boot but at the first client's open, and shut down venus_idle seconds (default 10) after the last session
  *              closed: nothing of the video block runs, powered or voted, while no one decodes.
  *
+ *   8  ENCODE  ten synthetic 320x240 NV12 frames submitted to an H.264 encoder; output sizes, prefix bytes and CRC32.
+ *              HFI encoder IDs and payloads remembered from msm_vidc are marked unverified and raw replies are logged.
+ *
  * The register facts and the order are Yofuness/ios-sunfish's (MIT; phone/wifi/venus_core.c, docs/features/video.md:
  * the iOS 16.5 port of this phone, which decoded H.264 and HEVC with it), there from downstream msm-4.14's
  * videocc-sdmmagpie.c and msm_vidc venus_hfi.c. Their rules against hard resets are kept as code: no access to the
@@ -46,6 +50,7 @@
 #include "board.h"
 #include "mmio.h"
 #include "scm.h"
+#include "venus_hfi_encode.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_putc(char c);
@@ -165,6 +170,7 @@ extern void hakios_sm7150_smmu_space_fault(const struct hakios_smmu_space *sp, u
 #define HFI_MSG_SYS_SESSION_INIT_DONE 0x20006u
 #define HFI_MSG_SYS_SESSION_END_DONE 0x20007u
 #define HFI_DOMAIN_DECODER      2u
+#define HFI_DOMAIN_ENCODER      1u /* unverified: from msm_vidc memory */
 #define HFI_CODEC_H264          2u
 #define HFI_CODEC_HEVC          0x2000u         /* (also the bit of the decode mask SYS_INIT_DONE gives) */
 #define SESSION_ID              0x76656e75u     /* any cookie: "venu" */
@@ -1379,7 +1385,9 @@ sess_cmd(uint32_t type)
 static bool
 set_prop(uint32_t prop, uint32_t a, uint32_t b, uint32_t c, unsigned nbody)
 {
-	const uint32_t p[8] = { 20 + 4 * nbody, S_SET_PROP, SESSION_ID, 1, prop, a, b, c };
+	uint32_t p[8];
+
+	venus_enc_set_property(p, SESSION_ID, prop, a, b, c, nbody);
 
 	if (!q_write(p) || !q_wait(0, 20)) {
 		return false;
@@ -1991,6 +1999,105 @@ decode_test(void)
 	return dc.frames == dc.want;
 }
 
+/* ---- step 8: a small H.264 encoder smoke test (HFI 1.x IDs from memory) ---- */
+#define ENC_P_FRAME_RATE        0x1005u /* unverified: from msm_vidc memory */
+#define ENC_P_BITRATE           0x1006u /* unverified: from msm_vidc memory */
+#define ENC_P_PROFILE_LEVEL     0x1007u /* unverified: from msm_vidc memory */
+#define ENC_P_INTRA_PERIOD      0x1008u /* unverified: from msm_vidc memory */
+#define ENC_M_FBD               0x221008u
+#define ENC_B_INPUT             1u
+#define ENC_B_OUTPUT            2u
+#define ENC_NV12                2u
+#define ENC_FRAMES              10u
+#define ENC_FRAME_BYTES         (320u * 240u * 3u / 2u)
+#define ENC_OUT_BYTES           0x100000u
+
+static uint32_t enc_total, enc_crc;
+static unsigned enc_done;
+
+static void
+enc_packet(int n)
+{
+	uint32_t count = MIN((uint32_t)n, (uint32_t)(sizeof(pkt) / sizeof(pkt[0])));
+
+	say("venus: encoder reply type %#x status %#x words", pkt[1], n > 3 ? pkt[3] : 0);
+	for (uint32_t i = 0; i < count; i++) say(" %#x", pkt[i]);
+	say("\n");
+	if (pkt[1] == ENC_M_FBD && n >= 11) {
+		uint32_t at = pkt[7], offset = pkt[8], bytes = pkt[9];
+		uint8_t *p = host(at);
+		if (p != NULL && offset <= ENC_OUT_BYTES && bytes <= ENC_OUT_BYTES - offset) {
+			bflush(at + offset, bytes);
+			say("venus: encode frame %u: %u bytes, first", enc_done, bytes);
+			for (uint32_t i = 0; i < MIN(bytes, 16u); i++) say(" %02x", p[offset + i]);
+			say("\n");
+			enc_crc = crc32_of(p + offset, bytes, enc_crc);
+			enc_total += bytes;
+			enc_done++;
+		}
+	}
+}
+
+static bool
+encode_test(void)
+{
+	uint32_t init[5];
+	const uint32_t end[3] = { 12, HFI_CMD_SYS_SESSION_END, SESSION_ID };
+	uint32_t in = 0, out = 0;
+	bool opened = false, ok = false;
+
+	memset(&dc, 0, sizeof(dc));
+	bfree_all();
+	enc_total = enc_crc = enc_done = 0;
+	venus_enc_session_init(init, SESSION_ID, HFI_DOMAIN_ENCODER, HFI_CODEC_H264);
+	if (!q_write(init) || !q_wait(HFI_MSG_SYS_SESSION_INIT_DONE, 1000)) goto done;
+	opened = true;
+	say("venus: encoder session init reply type %#x status %#x words", pkt[1], pkt[3]);
+	for (uint32_t i = 0; i < MIN(pkt[0] / 4, 1024u); i++) say(" %#x", pkt[i]);
+	say("\n");
+	if (pkt[3] != 0) goto done;
+	on_packet = enc_packet;
+	/* Property payload word counts and value packing are unverified: from msm_vidc memory. */
+	if (!set_prop(P_FRAME_SIZE, ENC_B_INPUT, 320, 240, 3) || !set_prop(P_FMT_SEL, ENC_B_INPUT, ENC_NV12, 0, 2) ||
+	    !set_prop(ENC_P_FRAME_RATE, 30u << 16, 1, 0, 2) || !set_prop(ENC_P_BITRATE, 512000, 0, 0, 1) ||
+	    !set_prop(ENC_P_PROFILE_LEVEL, 1, 0x100, 0, 2) || !set_prop(ENC_P_INTRA_PERIOD, 30, 0, 0, 2) ||
+	    !get_bufreq()) goto done;
+	in = balloc(ENC_FRAME_BYTES);
+	out = balloc(ENC_OUT_BYTES);
+	if (in == 0 || out == 0 || !buf_cmd(ENC_B_INPUT, in, ENC_FRAME_BYTES, false) ||
+	    !buf_cmd(ENC_B_OUTPUT, out, ENC_OUT_BYTES, false) || !q_wait(0, 50)) goto done;
+	{
+		const uint32_t load[3] = { 12, S_LOAD_RES, SESSION_ID }, start[3] = { 12, S_START, SESSION_ID };
+		if (!q_write(load) || !q_wait(M_LOAD_DONE, 1000) || !q_write(start) || !q_wait(M_START_DONE, 1000)) goto done;
+	}
+	for (uint32_t frame = 0; frame < ENC_FRAMES; frame++) {
+		uint8_t *pixels = host(in);
+		const uint32_t ftb_pkt[11] = { 44, S_FTB, SESSION_ID, 0, 0, ENC_OUT_BYTES, 0, out, out, 0, 0 };
+		const uint32_t etb_pkt[15] = { 60, S_ETB, SESSION_ID, 0, frame * 33333u, F_EOF, 0, 0, 0,
+		    ENC_FRAME_BYTES, ENC_FRAME_BYTES, ENC_B_INPUT, in, 0, 0 };
+		for (uint32_t i = 0; i < ENC_FRAME_BYTES; i++) pixels[i] = (uint8_t)(i * 13u + frame * 29u);
+		bflush(in, ENC_FRAME_BYTES);
+		if (!q_write(ftb_pkt) || !q_write(etb_pkt) || !q_wait(0, 1000)) goto done;
+	}
+	(void)q_wait(0, 100);
+	say("venus: encoder total %u bytes, stream crc32 %08x\n", enc_total, enc_crc);
+	ok = enc_done == ENC_FRAMES && enc_total != 0;
+done:
+	if (opened) {
+		const uint32_t flush[4] = { 16, S_FLUSH, SESSION_ID, FLUSH_ALL };
+		const uint32_t stop[3] = { 12, S_STOP, SESSION_ID };
+		const uint32_t rel[3] = { 12, S_REL_RES, SESSION_ID };
+		(void)q_write(flush); (void)q_wait(M_FLUSH_DONE, 500);
+		(void)q_write(stop); (void)q_wait(M_STOP_DONE, 500);
+		(void)q_write(rel); (void)q_wait(M_RELRES_DONE, 500);
+		(void)q_write(end); (void)q_wait(HFI_MSG_SYS_SESSION_END_DONE, 1000);
+	}
+	on_packet = NULL;
+	bfree_all();
+	return ok;
+}
+
+
 /* ---- step 7: the service (iokit/Kernel/BoardVideo.cpp: HakiosVideo, for VideoToolbox's decoder) ---- */
 
 /*
@@ -2391,7 +2498,7 @@ venus_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	say("venus: the video engine, steps 1 to %u\n", steps);
 	step_probe();
-	if (steps >= 7) {
+	if (steps == 7) {
 		uint32_t autostart = 0;
 
 		/* venus_idle=N: with venus_auto=1, the seconds the core stays up after the last session closed (default 10, 1 to 3600) */
@@ -2422,7 +2529,7 @@ venus_thread(__unused void *parameter, __unused wait_result_t result)
 
 				core_status("after the HFI start");
 				say("venus: step 4 %s\n", up ? "done: SYS_INIT answered" : "FAILED");
-				if (up && steps >= 7) {
+				if (up && steps == 7) {
 					core_on = true;
 					svc_up = true;
 					HakiosVideoStart();
@@ -2436,6 +2543,10 @@ venus_thread(__unused void *parameter, __unused wait_result_t result)
 				}
 				if (up && steps >= 6) {
 					say("venus: step 6 %s\n", decode_test() ? "done: the clip decoded" : "FAILED");
+				}
+				if (up && steps >= 8) {
+					bool encoded = encode_test();
+					say("venus: step 8 %s: H.264 encoder smoke test\n", encoded ? "done" : "FAILED");
 				}
 			}
 			fw_stop();

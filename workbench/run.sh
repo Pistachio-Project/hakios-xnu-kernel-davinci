@@ -123,6 +123,7 @@ run init_test -I"$HERE/../lib/libmini" "$HERE/init_test.c"
 run audio_clock_test -I"$HERE/../userland/userland/src" "$HERE/audio_clock_test.c"
 # the rules of XNU's mappings that drivers/iokit/BoardGPU.cpp dropUserMaps() depends on (an IOSurface's memory held after surface and buffer are gone), as a model
 run iosurface_maps_test "$HERE/iosurface_maps_test.c"
+run venus_hfi_encode_test "$HERE/venus_hfi_encode_test.c"
 
 # the loader's parts that are plain C, and the drivers themselves against models of the hardware, one scenario a process; on the host, then built for
 # aarch64 and run under qemu-aarch64 when both are there (apt: gcc-aarch64-linux-gnu qemu-user)
