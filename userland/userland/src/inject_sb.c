@@ -3130,6 +3130,59 @@ traitprobe_did(id self, SEL selector, const void *change)
 	original_traitprobe_did(self, selector, change);
 }
 
+/* sb_traitprobe: who sets an interface-style override, and when (UIView, UIViewController, UIWindow: the ones that own the method) */
+#define TP_OVR 3
+static struct { Class cls; void (*orig)(id, SEL, long); } traitprobe_ovr[TP_OVR];
+static unsigned traitprobe_ovr_lines;
+
+static void
+traitprobe_set_override(id self, SEL selector, long value)
+{
+	Class c = object_getClass(self);
+	unsigned i;
+
+	if (traitprobe_ovr_lines < 120) {
+		traitprobe_ovr_lines++;
+		say("hakios: sb_traitprobe: setOverrideUserInterfaceStyle:%ld on %s %p uptime %.3f main %d site %#lx\n", value,
+		    class_getName(c), (void *)self, ccbg_uptime(), pthread_main_np() ? 1 : 0,
+		    (((uintptr_t)__builtin_return_address(0)) & 0x7fffffffffUL) - slide);
+	}
+	for (; c != Nil; c = class_getSuperclass(c)) {
+		for (i = 0; i < TP_OVR; i++) {
+			if (traitprobe_ovr[i].cls == c && traitprobe_ovr[i].orig != NULL) {
+				traitprobe_ovr[i].orig(self, selector, value);
+				return;
+			}
+		}
+	}
+}
+
+static void
+traitprobe_overrides(void)
+{
+	static const char *const classes[TP_OVR] = {"UIView", "UIViewController", "UIWindow"};
+	SEL sel = sel_registerName("setOverrideUserInterfaceStyle:");
+
+	for (unsigned i = 0; i < TP_OVR; i++) {
+		Class c = objc_getClass(classes[i]);
+		unsigned n = 0;
+		Method *list = c ? class_copyMethodList(c, &n) : NULL;
+
+		for (unsigned j = 0; j < n; j++) {
+			const char *name = sel_getName(method_getName(list[j]));
+			if (strstr(name, "OverrideUserInterface") != NULL || strstr(name, "UserInterfaceLevel") != NULL) {
+				say("hakios: sb_traitprobe: %s has %s %s\n", classes[i], name, method_getTypeEncoding(list[j]));
+			}
+			if (method_getName(list[j]) == sel && strcmp(method_getTypeEncoding(list[j]), "v24@0:8q16") == 0) {
+				traitprobe_ovr[i].cls = c;
+				traitprobe_ovr[i].orig = (void (*)(id, SEL, long))method_setImplementation(list[j], (IMP)traitprobe_set_override);
+				say("hakios: sb_traitprobe: hooked %s setOverrideUserInterfaceStyle:\n", classes[i]);
+			}
+		}
+		free(list);
+	}
+}
+
 static void
 trait_collection_probe(void)
 {
@@ -3148,6 +3201,7 @@ trait_collection_probe(void)
 		say("hakios: sb_traitprobe: UIView %s: %s %s\n", names[i], found[i] ? "found" : "missing",
 		    found[i] ? method_getTypeEncoding(found[i]) : "-");
 	}
+	traitprobe_overrides();
 	traitprobe_traits_sel = sel_registerName("traitCollection");
 	traitprobe_equal_sel = sel_registerName("isEqual:");
 	/* shortcut: argument widths taken from the encodings seen in the log, shape not re-checked beyond the first letters */
