@@ -3009,7 +3009,7 @@ cc_background_skip(void)
 #define TRAITPROBE_BURST_GAP 0.5
 
 static void (*original_traitprobe_update)(id, SEL, id, id, unsigned long);
-static void (*original_traitprobe_did)(id, SEL, id);
+static void (*original_traitprobe_did)(id, SEL, const void *);
 static SEL traitprobe_traits_sel, traitprobe_equal_sel;
 static struct {
 	char name[TRAITPROBE_CLASS_NAME];
@@ -3085,12 +3085,13 @@ traitprobe_update(id self, SEL selector, id old, id new, unsigned long behavior)
 	original_traitprobe_update(self, selector, old, new, behavior);
 }
 
-/* -[UIView _traitCollectionDidChangeInternal:] (previous collection; redundant = equal to the view's current one) */
+/* -[UIView _traitCollectionDidChangeInternal:] takes a const _UITraitCollectionChangeDescription * (passed through
+ * untouched); it only runs for a real change, so "redundant" stays 0 and the per-class call counts are the data */
 static void
-traitprobe_did(id self, SEL selector, id previous)
+traitprobe_did(id self, SEL selector, const void *change)
 {
-	traitprobe_note(self, previous, ((id (*)(id, SEL))objc_msgSend)(self, traitprobe_traits_sel));
-	original_traitprobe_did(self, selector, previous);
+	traitprobe_note(self, NULL, NULL);
+	original_traitprobe_did(self, selector, change);
 }
 
 static void
@@ -3117,8 +3118,8 @@ trait_collection_probe(void)
 	if (found[0] != NULL && strncmp(method_getTypeEncoding(found[0]), "v40@0:8@16@24", 13) == 0) {
 		original_traitprobe_update = (void (*)(id, SEL, id, id, unsigned long))method_setImplementation(found[0], (IMP)traitprobe_update);
 		say("hakios: sb_traitprobe: hooked _processChangesFromOldTraits (bursts of 0.5 s)\n");
-	} else if (found[1] != NULL && strncmp(method_getTypeEncoding(found[1]), "v24@0:8@16", 10) == 0) {
-		original_traitprobe_did = (void (*)(id, SEL, id))method_setImplementation(found[1], (IMP)traitprobe_did);
+	} else if (found[1] != NULL && strncmp(method_getTypeEncoding(found[1]), "v24@0:8r^{", 10) == 0) {
+		original_traitprobe_did = (void (*)(id, SEL, const void *))method_setImplementation(found[1], (IMP)traitprobe_did);
 		say("hakios: sb_traitprobe: hooked _traitCollectionDidChangeInternal (bursts of 0.5 s)\n");
 	} else {
 		say("hakios: sb_traitprobe: no usable method; left alone\n");
