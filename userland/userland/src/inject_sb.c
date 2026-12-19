@@ -3010,6 +3010,8 @@ cc_background_skip(void)
 
 static void (*original_traitprobe_update)(id, SEL, id, id, unsigned long);
 static void (*original_traitprobe_did)(id, SEL, const void *);
+static int traitprobe_equal_skip; /* sb_traitskip=1: skip the callback when the old and new trait collections are isEqual: */
+static unsigned traitprobe_equal_skipped;
 static SEL traitprobe_traits_sel, traitprobe_equal_sel;
 static struct {
 	char name[TRAITPROBE_CLASS_NAME];
@@ -3091,6 +3093,14 @@ traitprobe_update(id self, SEL selector, id old, id new, unsigned long behavior)
 static void
 traitprobe_did(id self, SEL selector, const void *change)
 {
+	if (traitprobe_equal_skip && change != NULL) {
+		id was = ((id const *)change)[0], now = ((id const *)change)[1];
+
+		if (was != NULL && now != NULL && ((BOOL (*)(id, SEL, id))objc_msgSend)(was, traitprobe_equal_sel, now)) {
+			if (++traitprobe_equal_skipped % 500 == 1) say("hakios: sb_traitskip: %u equal-trait updates skipped\n", traitprobe_equal_skipped);
+			return;
+		}
+	}
 	traitprobe_note(self, NULL, NULL);
 	/* the struct starts with the previous and the current trait collection (see its type encoding); print where
 	 * their descriptions first differ for the 1st call of a burst and every 150th, at most 60 lines in all */
@@ -3203,6 +3213,7 @@ trait_collection_probe(void)
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) return;
 	traitprobe_ovr_log = boot_arg(arguments, "sb_traitprobe=1");
 	traitprobe_ovr_skip = boot_arg(arguments, "sb_ovrskip=1");
+	traitprobe_equal_skip = boot_arg(arguments, "sb_traitskip=1");
 	if (traitprobe_ovr_skip && !traitprobe_ovr_log) {
 		traitprobe_overrides();
 		return;
