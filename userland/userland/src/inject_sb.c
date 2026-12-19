@@ -3134,6 +3134,8 @@ traitprobe_did(id self, SEL selector, const void *change)
 #define TP_OVR 3
 static struct { Class cls; void (*orig)(id, SEL, long); } traitprobe_ovr[TP_OVR];
 static unsigned traitprobe_ovr_lines;
+static int traitprobe_ovr_log, traitprobe_ovr_skip; /* sb_traitprobe=1 logs; sb_ovrskip=1 drops a set that changes nothing */
+static unsigned traitprobe_ovr_skipped;
 
 static void
 traitprobe_set_override(id self, SEL selector, long value)
@@ -3141,7 +3143,11 @@ traitprobe_set_override(id self, SEL selector, long value)
 	Class c = object_getClass(self);
 	unsigned i;
 
-	if (traitprobe_ovr_lines < 700) {
+	if (traitprobe_ovr_skip && value == ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("overrideUserInterfaceStyle"))) {
+		if (++traitprobe_ovr_skipped % 100 == 1) say("hakios: sb_ovrskip: %u same-value sets dropped\n", traitprobe_ovr_skipped);
+		return;
+	}
+	if (traitprobe_ovr_log && traitprobe_ovr_lines < 700) {
 		traitprobe_ovr_lines++;
 		say("hakios: sb_traitprobe: setOverrideUserInterfaceStyle:%ld on %s %p uptime %.3f main %d site %#lx\n", value,
 		    class_getName(c), (void *)self, ccbg_uptime(), pthread_main_np() ? 1 : 0,
@@ -3194,7 +3200,14 @@ trait_collection_probe(void)
 	Class view;
 	Method found[4];
 
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || !boot_arg(arguments, "sb_traitprobe=1")) return;
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) return;
+	traitprobe_ovr_log = boot_arg(arguments, "sb_traitprobe=1");
+	traitprobe_ovr_skip = boot_arg(arguments, "sb_ovrskip=1");
+	if (traitprobe_ovr_skip && !traitprobe_ovr_log) {
+		traitprobe_overrides();
+		return;
+	}
+	if (!traitprobe_ovr_log) return;
 	view = objc_getClass("UIView");
 	for (int i = 0; i < 4; i++) {
 		found[i] = view ? class_getInstanceMethod(view, sel_registerName(names[i])) : NULL;
