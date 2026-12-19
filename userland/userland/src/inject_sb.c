@@ -3002,6 +3002,106 @@ cc_background_skip(void)
 #endif
 }
 
+/* Log which view classes receive trait updates in each short burst. This is observational only: every call
+ * reaches UIKit's original implementation. */
+#define TRAITPROBE_CLASSES 64
+#define TRAITPROBE_CLASS_NAME 96
+#define TRAITPROBE_BURST_GAP 0.5
+
+static void (*original_traitprobe_update)(id, SEL, unsigned long, id);
+static SEL traitprobe_traits_sel, traitprobe_equal_sel;
+static struct {
+	char name[TRAITPROBE_CLASS_NAME];
+	unsigned calls, redundant;
+} traitprobe_classes[TRAITPROBE_CLASSES];
+static unsigned traitprobe_burst, traitprobe_calls, traitprobe_redundant;
+static double traitprobe_start, traitprobe_last;
+
+static void
+traitprobe_say_burst(void)
+{
+	unsigned top[8], used = 0;
+
+	for (unsigned i = 0; i < TRAITPROBE_CLASSES; i++) {
+		if (traitprobe_classes[i].calls == 0) continue;
+		unsigned at = used;
+		if (at > 8) at = 8;
+		while (at > 0 && traitprobe_classes[top[at - 1]].calls < traitprobe_classes[i].calls) at--;
+		if (at < 8) {
+			unsigned end = used < 8 ? used : 7;
+			for (unsigned j = end; j > at; j--) top[j] = top[j - 1];
+			top[at] = i;
+			if (used < 8) used++;
+		}
+	}
+	say("hakios: sb_traitprobe: burst %u uptime %.3f-%.3f s: %u calls, %u redundant, top classes: ",
+	    traitprobe_burst, traitprobe_start, traitprobe_last, traitprobe_calls, traitprobe_redundant);
+	for (unsigned i = 0; i < used; i++) {
+		unsigned k = top[i];
+		say("%s%s %u/%u", i == 0 ? "" : ", ", traitprobe_classes[k].name,
+		    traitprobe_classes[k].calls, traitprobe_classes[k].redundant);
+	}
+	say("\n");
+	memset(traitprobe_classes, 0, sizeof(traitprobe_classes));
+	traitprobe_calls = traitprobe_redundant = 0;
+}
+
+static void
+traitprobe_update(id self, SEL selector, unsigned long behavior, id previous)
+{
+	double now = ccbg_uptime();
+	const char *name;
+	unsigned slot;
+	id current;
+	bool redundant;
+
+	original_traitprobe_update(self, selector, behavior, previous);
+	if (!pthread_main_np()) return;
+	if (traitprobe_calls != 0 && now - traitprobe_last > TRAITPROBE_BURST_GAP) {
+		traitprobe_say_burst();
+	}
+	if (traitprobe_calls == 0) {
+		traitprobe_burst++;
+		traitprobe_start = now;
+	}
+	traitprobe_last = now;
+	traitprobe_calls++;
+	name = class_getName(object_getClass(self));
+	for (slot = 0; slot < TRAITPROBE_CLASSES; slot++) {
+		if (traitprobe_classes[slot].calls == 0 || strcmp(traitprobe_classes[slot].name, name) == 0) break;
+	}
+	if (slot == TRAITPROBE_CLASSES) return;
+	if (traitprobe_classes[slot].calls == 0) snprintf(traitprobe_classes[slot].name, TRAITPROBE_CLASS_NAME, "%s", name);
+	current = ((id (*)(id, SEL))objc_msgSend)(self, traitprobe_traits_sel);
+	redundant = previous != NULL && current != NULL &&
+	    ((BOOL (*)(id, SEL, id))objc_msgSend)(previous, traitprobe_equal_sel, current);
+	traitprobe_classes[slot].calls++;
+	traitprobe_classes[slot].redundant += redundant;
+	traitprobe_redundant += redundant;
+}
+
+static void
+trait_collection_probe(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	Class view;
+	Method method;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || !boot_arg(arguments, "sb_traitprobe=1")) return;
+	view = objc_getClass("UIView");
+	method = view ? class_getInstanceMethod(view,
+	    sel_registerName("_updateTraitCollectionAndProcessChangesWithBehavior:previousCollection:")) : NULL;
+	if (method == NULL || !same_types(method_getTypeEncoding(method), "v32@0:8Q16@24")) {
+		say("hakios: sb_traitprobe: UIView trait update method missing or has unexpected types; left alone\n");
+		return;
+	}
+	traitprobe_traits_sel = sel_registerName("traitCollection");
+	traitprobe_equal_sel = sel_registerName("isEqual:");
+	original_traitprobe_update = (void (*)(id, SEL, unsigned long, id))method_setImplementation(method, (IMP)traitprobe_update);
+	say("hakios: sb_traitprobe: UIView trait updates logged in uptime bursts (sb_traitprobe=0 turns it off)\n");
+}
+
 /*
  * The occlusion update at the end of a layout transition run later (boot-arg sb_occl_defer=MS; 0 or unset = off).
  * -[SBHomeScreenController layoutStateTransitionCoordinator:transitionDidEndWithTransitionContext:] calls
@@ -3704,6 +3804,7 @@ hakios_springboard_init(void)
 	occlusion_update_defer();
 	cc_status_bar_reuse();
 	cc_background_skip();
+	trait_collection_probe();
 	keyboard_reload_skip();
 	sb_clip_hold_install();
 	/*

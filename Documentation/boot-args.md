@@ -848,6 +848,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `notif_ask` | "Allow" without the alert (iOS 27; boot-arg notif_ask=1 shows it again): see request_authorization(). - Darwin notifications as a remote control, for scripts (rwtouch notify NAME): com.hakios.unlock what the lock screen does after "swipe up to open" com.hakios.layers write down the layers SpringBoar… |
 | `poster_switcher` | poster_switcher=0 withholds it, poster_switcher=1 offers it. |
 | `sb_ccbg` | Control Center's material rebuilt only when it must be (boot-arg sb_ccbg=1 log, =2 skip, =3 skip with printed-trait equality; default 3; sb_ccbg=0 off). |
+| `sb_traitprobe` | sb_traitprobe=1 logs UIView trait-collection updates by class in uptime bursts, including calls where the previous collection equals the current one (default 0: no swizzle). |
 | `sb_ccreuse` | Control Center's status bar kept between presentations (boot-arg sb_ccreuse; default on, sb_ccreuse=0 off). |
 | `sb_clip_hold` | sb_clip_hold=1 turns it on (default 0: off, as it was). Seen in 2 of 18 closes on 01.12 (clipped to the upper 46%, the "half" of the close animation). Status: opt-in, no fps effect expected. |
 | `sb_delay` | - SpringBoard starts a few seconds late where the kernel's boot-args say so (sb_delay=N; "xl run" does for the phone). /private/var is empty at every boot, so the applications are registered anew each time, one after another; one that is registered after SpringBoard has laid out the home screen ends… |
