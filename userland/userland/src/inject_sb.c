@@ -3008,7 +3008,8 @@ cc_background_skip(void)
 #define TRAITPROBE_CLASS_NAME 96
 #define TRAITPROBE_BURST_GAP 0.5
 
-static void (*original_traitprobe_update)(id, SEL, unsigned long, id);
+static void (*original_traitprobe_update)(id, SEL, id, id, unsigned long);
+static void (*original_traitprobe_did)(id, SEL, id);
 static SEL traitprobe_traits_sel, traitprobe_equal_sel;
 static struct {
 	char name[TRAITPROBE_CLASS_NAME];
@@ -3047,15 +3048,13 @@ traitprobe_say_burst(void)
 }
 
 static void
-traitprobe_update(id self, SEL selector, unsigned long behavior, id previous)
+traitprobe_note(id self, id old, id new)
 {
 	double now = ccbg_uptime();
 	const char *name;
 	unsigned slot;
-	id current;
 	bool redundant;
 
-	original_traitprobe_update(self, selector, behavior, previous);
 	if (!pthread_main_np()) return;
 	if (traitprobe_calls != 0 && now - traitprobe_last > TRAITPROBE_BURST_GAP) {
 		traitprobe_say_burst();
@@ -3072,37 +3071,58 @@ traitprobe_update(id self, SEL selector, unsigned long behavior, id previous)
 	}
 	if (slot == TRAITPROBE_CLASSES) return;
 	if (traitprobe_classes[slot].calls == 0) snprintf(traitprobe_classes[slot].name, TRAITPROBE_CLASS_NAME, "%s", name);
-	current = ((id (*)(id, SEL))objc_msgSend)(self, traitprobe_traits_sel);
-	redundant = previous != NULL && current != NULL &&
-	    ((BOOL (*)(id, SEL, id))objc_msgSend)(previous, traitprobe_equal_sel, current);
+	redundant = old != NULL && new != NULL && ((BOOL (*)(id, SEL, id))objc_msgSend)(old, traitprobe_equal_sel, new);
 	traitprobe_classes[slot].calls++;
 	traitprobe_classes[slot].redundant += redundant;
 	traitprobe_redundant += redundant;
 }
 
+/* -[UIView _processChangesFromOldTraits:toCurrentTraits:withBehavior:] */
+static void
+traitprobe_update(id self, SEL selector, id old, id new, unsigned long behavior)
+{
+	traitprobe_note(self, old, new);
+	original_traitprobe_update(self, selector, old, new, behavior);
+}
+
+/* -[UIView _traitCollectionDidChangeInternal:] (previous collection; redundant = equal to the view's current one) */
+static void
+traitprobe_did(id self, SEL selector, id previous)
+{
+	traitprobe_note(self, previous, ((id (*)(id, SEL))objc_msgSend)(self, traitprobe_traits_sel));
+	original_traitprobe_did(self, selector, previous);
+}
+
 static void
 trait_collection_probe(void)
 {
+	static const char *const names[] = {"_processChangesFromOldTraits:toCurrentTraits:withBehavior:",
+	    "_traitCollectionDidChangeInternal:", "_wrappedProcessTraitChanges:withBehavior:",
+	    "_updateTraitCollectionAndProcessChangesWithBehavior:previousCollection:"};
 	char arguments[1024] = "";
 	size_t size = sizeof(arguments) - 1;
 	Class view;
-	Method method;
+	Method found[4];
 
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || !boot_arg(arguments, "sb_traitprobe=1")) return;
 	view = objc_getClass("UIView");
-	method = view ? class_getInstanceMethod(view,
-	    sel_registerName("_updateTraitCollectionAndProcessChangesWithBehavior:previousCollection:")) : NULL;
-	/* shortcut: shape check only (void, id self, SEL, 8-byte integer, id), q and Q are the same call; log the real encoding */
-	const char *enc = method ? method_getTypeEncoding(method) : NULL;
-	say("hakios: sb_traitprobe: method %s, types %s\n", method ? "found" : "missing", enc ? enc : "-");
-	if (enc == NULL || strncmp(enc, "v32@0:8", 7) != 0 || (enc[7] != 'q' && enc[7] != 'Q') || strcmp(enc + 8, "16@24") != 0) {
-		say("hakios: sb_traitprobe: unexpected types; left alone\n");
-		return;
+	for (int i = 0; i < 4; i++) {
+		found[i] = view ? class_getInstanceMethod(view, sel_registerName(names[i])) : NULL;
+		say("hakios: sb_traitprobe: UIView %s: %s %s\n", names[i], found[i] ? "found" : "missing",
+		    found[i] ? method_getTypeEncoding(found[i]) : "-");
 	}
 	traitprobe_traits_sel = sel_registerName("traitCollection");
 	traitprobe_equal_sel = sel_registerName("isEqual:");
-	original_traitprobe_update = (void (*)(id, SEL, unsigned long, id))method_setImplementation(method, (IMP)traitprobe_update);
-	say("hakios: sb_traitprobe: UIView trait updates logged in uptime bursts (sb_traitprobe=0 turns it off)\n");
+	/* shortcut: argument widths taken from the encodings seen in the log, shape not re-checked beyond the first letters */
+	if (found[0] != NULL && strncmp(method_getTypeEncoding(found[0]), "v40@0:8@16@24", 13) == 0) {
+		original_traitprobe_update = (void (*)(id, SEL, id, id, unsigned long))method_setImplementation(found[0], (IMP)traitprobe_update);
+		say("hakios: sb_traitprobe: hooked _processChangesFromOldTraits (bursts of 0.5 s)\n");
+	} else if (found[1] != NULL && strncmp(method_getTypeEncoding(found[1]), "v24@0:8@16", 10) == 0) {
+		original_traitprobe_did = (void (*)(id, SEL, id))method_setImplementation(found[1], (IMP)traitprobe_did);
+		say("hakios: sb_traitprobe: hooked _traitCollectionDidChangeInternal (bursts of 0.5 s)\n");
+	} else {
+		say("hakios: sb_traitprobe: no usable method; left alone\n");
+	}
 }
 
 /*
