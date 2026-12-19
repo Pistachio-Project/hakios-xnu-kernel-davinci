@@ -27,7 +27,7 @@
  *              closed: nothing of the video block runs, powered or voted, while no one decodes.
  *
  *   8  ENCODE  ten synthetic 320x240 NV12 frames submitted to an H.264 encoder; output sizes, prefix bytes and CRC32.
- *              HFI encoder IDs and payloads remembered from msm_vidc are marked unverified and raw replies are logged.
+ *              HFI 1.x property IDs/layouts follow msm_vidc hfi_helper.h; every firmware reply is logged verbatim.
  *
  * The register facts and the order are Yofuness/ios-sunfish's (MIT; phone/wifi/venus_core.c, docs/features/video.md:
  * the iOS 16.5 port of this phone, which decoded H.264 and HEVC with it), there from downstream msm-4.14's
@@ -162,6 +162,8 @@ extern void hakios_sm7150_smmu_space_fault(const struct hakios_smmu_space *sp, u
 #define HFI_MSG_SYS_DEBUG       0x20004u
 #define HFI_MSG_SYS_PROPERTY_INFO 0x2000au
 #define HFI_MSG_EVENT_NOTIFY    0x21001u
+#define EV_SESSION_ERR          2u
+#define HFI_ERR_SESSION_CMDSIZE 0x100eu
 #define HFI_PROPERTY_SYS_IMAGE_VERSION 0x6u
 #define HFI_PROPERTY_PARAM_CODEC_SUPPORTED 0x1009u              /* { dec_codecs, enc_codecs } (mainline hfi_helper.h:444,1034) */
 #define HFI_PROPERTY_PARAM_MAX_SESSIONS_SUPPORTED 0x1010u      /* { max_sessions } */
@@ -1013,6 +1015,13 @@ q_wait(uint32_t want, uint32_t ms)
 			if (on_packet != NULL) {
 				on_packet(n);
 			}
+			/* A session error is a rejection, not an acknowledgement. Stop draining now. */
+			if (pkt[1] == HFI_MSG_EVENT_NOTIFY && n > 4 && pkt[3] == EV_SESSION_ERR) {
+				dc.err = pkt[4];
+				/* In the run-1 payload 0x100e is HFI_ERR_SESSION_CMDSIZE; 0x1007 is detail. */
+				say("venus: session packet rejected: error %#x detail %#x\n", pkt[4], n > 5 ? pkt[5] : 0);
+				return false;
+			}
 			if (want != 0 && pkt[1] == want) {
 				return true;
 			}
@@ -1230,7 +1239,6 @@ session_test(void)
 #define P_BUF_SIZE_MIN          0x20100cu
 #define P_BUF_REQ               0x202001u
 #define P_CROP                  0x0700000eu
-#define EV_SESSION_ERR          2u
 #define EV_SEQ_CHANGED          0x1000003u
 #define EV_INSUFFICIENT         0x1000002u
 #define EV_RELEASE_REF          0x1000006u
@@ -1385,9 +1393,9 @@ sess_cmd(uint32_t type)
 static bool
 set_prop(uint32_t prop, uint32_t a, uint32_t b, uint32_t c, unsigned nbody)
 {
-	uint32_t p[8];
+	uint32_t p[8], value[3] = { a, b, c };
 
-	venus_enc_set_property(p, SESSION_ID, prop, a, b, c, nbody);
+	(void)venus_enc_property_packet(p, SESSION_ID, prop, value, nbody);
 
 	if (!q_write(p) || !q_wait(0, 20)) {
 		return false;
@@ -2000,10 +2008,10 @@ decode_test(void)
 }
 
 /* ---- step 8: a small H.264 encoder smoke test (HFI 1.x IDs from memory) ---- */
-#define ENC_P_FRAME_RATE        0x1005u /* unverified: from msm_vidc memory */
-#define ENC_P_BITRATE           0x1006u /* unverified: from msm_vidc memory */
-#define ENC_P_PROFILE_LEVEL     0x1007u /* unverified: from msm_vidc memory */
-#define ENC_P_INTRA_PERIOD      0x1008u /* unverified: from msm_vidc memory */
+#define ENC_P_FRAME_RATE        0x2001u /* HFI_PROPERTY_CONFIG_FRAME_RATE */
+#define ENC_P_BITRATE           0x2006001u /* HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE */
+#define ENC_P_IDR_PERIOD        0x2006002u /* HFI_PROPERTY_CONFIG_VENC_IDR_PERIOD */
+#define ENC_P_PROFILE_LEVEL     0x1005u /* HFI_PROPERTY_PARAM_PROFILE_LEVEL_CURRENT */
 #define ENC_M_FBD               0x221008u
 #define ENC_B_INPUT             1u
 #define ENC_B_OUTPUT            2u
@@ -2014,6 +2022,17 @@ decode_test(void)
 
 static uint32_t enc_total, enc_crc;
 static unsigned enc_done;
+static uint32_t enc_inputs[8], enc_input_size;
+static unsigned enc_input_count;
+static uint32_t enc_outputs[8], enc_output_size;
+static unsigned enc_output_count;
+
+static bool
+enc_ftb(uint32_t at)
+{
+	const uint32_t p[11] = { 44, S_FTB, SESSION_ID, 0, 0, enc_output_size, 0, at, at, 0, 0 };
+	return q_write(p);
+}
 
 static void
 enc_packet(int n)
@@ -2023,6 +2042,8 @@ enc_packet(int n)
 	say("venus: encoder reply type %#x status %#x words", pkt[1], n > 3 ? pkt[3] : 0);
 	for (uint32_t i = 0; i < count; i++) say(" %#x", pkt[i]);
 	say("\n");
+	if (pkt[1] == HFI_MSG_EVENT_NOTIFY && n > 4 && pkt[3] == EV_SESSION_ERR)
+		dc.err = pkt[4];
 	if (pkt[1] == ENC_M_FBD && n >= 11) {
 		uint32_t at = pkt[7], offset = pkt[8], bytes = pkt[9];
 		uint8_t *p = host(at);
@@ -2035,6 +2056,7 @@ enc_packet(int n)
 			enc_total += bytes;
 			enc_done++;
 		}
+		if (enc_done < ENC_FRAMES) (void)enc_ftb(at);
 	}
 }
 
@@ -2043,12 +2065,17 @@ encode_test(void)
 {
 	uint32_t init[5];
 	const uint32_t end[3] = { 12, HFI_CMD_SYS_SESSION_END, SESSION_ID };
-	uint32_t in = 0, out = 0;
+	uint32_t *ri;
+	unsigned internal_types[] = { 6, 7, 8, 9 };
 	bool opened = false, ok = false;
 
 	memset(&dc, 0, sizeof(dc));
 	bfree_all();
 	enc_total = enc_crc = enc_done = 0;
+	enc_output_count = 0;
+	enc_input_count = 0;
+	memset(enc_inputs, 0, sizeof(enc_inputs));
+	memset(enc_outputs, 0, sizeof(enc_outputs));
 	venus_enc_session_init(init, SESSION_ID, HFI_DOMAIN_ENCODER, HFI_CODEC_H264);
 	if (!q_write(init) || !q_wait(HFI_MSG_SYS_SESSION_INIT_DONE, 1000)) goto done;
 	opened = true;
@@ -2057,33 +2084,60 @@ encode_test(void)
 	say("\n");
 	if (pkt[3] != 0) goto done;
 	on_packet = enc_packet;
-	/* Property payload word counts and value packing are unverified: from msm_vidc memory. */
-	if (!set_prop(P_FRAME_SIZE, ENC_B_INPUT, 320, 240, 3) || !set_prop(P_FMT_SEL, ENC_B_INPUT, ENC_NV12, 0, 2) ||
-	    !set_prop(ENC_P_FRAME_RATE, 30u << 16, 1, 0, 2) || !set_prop(ENC_P_BITRATE, 512000, 0, 0, 1) ||
-	    !set_prop(ENC_P_PROFILE_LEVEL, 1, 0x100, 0, 2) || !set_prop(ENC_P_INTRA_PERIOD, 30, 0, 0, 2) ||
+	/* HFI 1.x property order: format, dimensions, frame rate, target bitrate, profile/level, IDR interval. */
+	if (!set_prop(P_FMT_SEL, ENC_B_INPUT, ENC_NV12, 0, 2) || !set_prop(P_FRAME_SIZE, ENC_B_INPUT, 320, 240, 3) ||
+	    !set_prop(ENC_P_FRAME_RATE, ENC_B_INPUT, 30u << 16, 0, 2) || !set_prop(ENC_P_BITRATE, 512000, 0, 0, 2) ||
+	    !set_prop(ENC_P_PROFILE_LEVEL, 10, 1, 0, 2) || !set_prop(ENC_P_IDR_PERIOD, ENC_FRAMES, 0, 0, 2) ||
 	    !get_bufreq()) goto done;
-	in = balloc(ENC_FRAME_BYTES);
-	out = balloc(ENC_OUT_BYTES);
-	if (in == 0 || out == 0 || !buf_cmd(ENC_B_INPUT, in, ENC_FRAME_BYTES, false) ||
-	    !buf_cmd(ENC_B_OUTPUT, out, ENC_OUT_BYTES, false) || !q_wait(0, 50)) goto done;
+	/* Register the firmware's requested scratch/persist buffers before the external input/output buffers. */
+	for (unsigned t = 0; t < sizeof(internal_types) / sizeof(internal_types[0]); t++) {
+		ri = req_of(internal_types[t]);
+		uint32_t count = ri != NULL ? (ri[5] != 0 ? ri[5] : ri[3]) : 0;
+		for (uint32_t i = 0; ri != NULL && ri[1] != 0 && i < count && dc.nintl < 16; i++) {
+			uint32_t at = balloc(ri[1]);
+			if (at == 0 || !buf_cmd(internal_types[t], at, ri[1], false)) goto done;
+			dc.intl[dc.nintl] = (struct vb){ at, ri[1], true };
+			dc.intl_type[dc.nintl++] = internal_types[t];
+		}
+	}
+	ri = req_of(ENC_B_INPUT);
+	enc_input_size = ri != NULL && ri[1] >= ENC_FRAME_BYTES ? ri[1] : ENC_FRAME_BYTES;
+	enc_input_count = ri != NULL ? (ri[5] != 0 ? ri[5] : ri[3]) : 1;
+	enc_input_count = MIN(MAX(enc_input_count, 1u), 8u);
+	for (unsigned i = 0; i < enc_input_count; i++) {
+		enc_inputs[i] = balloc(enc_input_size);
+		if (enc_inputs[i] == 0 || !buf_cmd(ENC_B_INPUT, enc_inputs[i], enc_input_size, false)) goto done;
+	}
+	ri = req_of(ENC_B_OUTPUT);
+	enc_output_size = ri != NULL && ri[1] != 0 ? ri[1] : ENC_OUT_BYTES;
+	enc_output_count = ri != NULL ? (ri[5] != 0 ? ri[5] : ri[3]) : 1;
+	enc_output_count = MIN(MAX(enc_output_count, 1u), 8u);
+	for (unsigned i = 0; i < enc_output_count; i++) {
+		enc_outputs[i] = balloc(enc_output_size);
+		if (enc_outputs[i] == 0 || !buf_cmd(ENC_B_OUTPUT, enc_outputs[i], enc_output_size, false)) goto done;
+	}
+	if (!q_wait(0, 50)) goto done;
 	{
 		const uint32_t load[3] = { 12, S_LOAD_RES, SESSION_ID }, start[3] = { 12, S_START, SESSION_ID };
 		if (!q_write(load) || !q_wait(M_LOAD_DONE, 1000) || !q_write(start) || !q_wait(M_START_DONE, 1000)) goto done;
 	}
 	for (uint32_t frame = 0; frame < ENC_FRAMES; frame++) {
+		uint32_t in = enc_inputs[frame % enc_input_count];
 		uint8_t *pixels = host(in);
-		const uint32_t ftb_pkt[11] = { 44, S_FTB, SESSION_ID, 0, 0, ENC_OUT_BYTES, 0, out, out, 0, 0 };
 		const uint32_t etb_pkt[15] = { 60, S_ETB, SESSION_ID, 0, frame * 33333u, F_EOF, 0, 0, 0,
 		    ENC_FRAME_BYTES, ENC_FRAME_BYTES, ENC_B_INPUT, in, 0, 0 };
 		for (uint32_t i = 0; i < ENC_FRAME_BYTES; i++) pixels[i] = (uint8_t)(i * 13u + frame * 29u);
 		bflush(in, ENC_FRAME_BYTES);
-		if (!q_write(ftb_pkt) || !q_write(etb_pkt) || !q_wait(0, 1000)) goto done;
+		if (frame == 0) {
+			for (unsigned i = 0; i < enc_output_count; i++) if (!enc_ftb(enc_outputs[i])) goto done;
+		}
+		if (!q_write(etb_pkt) || !q_wait(0, 1000) || dc.err != 0) goto done;
 	}
 	(void)q_wait(0, 100);
 	say("venus: encoder total %u bytes, stream crc32 %08x\n", enc_total, enc_crc);
 	ok = enc_done == ENC_FRAMES && enc_total != 0;
 done:
-	if (opened) {
+	if (opened && dc.err == 0) {
 		const uint32_t flush[4] = { 16, S_FLUSH, SESSION_ID, FLUSH_ALL };
 		const uint32_t stop[3] = { 12, S_STOP, SESSION_ID };
 		const uint32_t rel[3] = { 12, S_REL_RES, SESSION_ID };
