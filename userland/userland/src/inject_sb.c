@@ -3017,6 +3017,7 @@ static struct {
 } traitprobe_classes[TRAITPROBE_CLASSES];
 static unsigned traitprobe_burst, traitprobe_calls, traitprobe_redundant;
 static double traitprobe_start, traitprobe_last;
+static unsigned traitprobe_lines;
 
 static void
 traitprobe_say_burst(void)
@@ -3091,6 +3092,27 @@ static void
 traitprobe_did(id self, SEL selector, const void *change)
 {
 	traitprobe_note(self, NULL, NULL);
+	/* the struct starts with the previous and the current trait collection (see its type encoding); print where
+	 * their descriptions first differ for the 1st call of a burst and every 150th, at most 60 lines in all */
+	if (change != NULL && traitprobe_lines < 60 && (traitprobe_calls == 1 || traitprobe_calls % 150 == 0)) {
+		id old = ((id const *)change)[0], cur = ((id const *)change)[1];
+		SEL description = sel_registerName("description"), utf8 = sel_registerName("UTF8String");
+		const char *a = NULL, *b = NULL;
+		size_t k = 0;
+
+		if (old != NULL && cur != NULL) {
+			id da = ((id (*)(id, SEL))objc_msgSend)(old, description), db = ((id (*)(id, SEL))objc_msgSend)(cur, description);
+			a = da ? ((const char *(*)(id, SEL))objc_msgSend)(da, utf8) : NULL;
+			b = db ? ((const char *(*)(id, SEL))objc_msgSend)(db, utf8) : NULL;
+		}
+		if (a != NULL && b != NULL) {
+			while (a[k] != 0 && a[k] == b[k]) k++;
+			k = k > 40 ? k - 40 : 0;
+			traitprobe_lines++;
+			say("hakios: sb_traitprobe: change %s call %u old ...%.200s | new ...%.200s\n", class_getName(object_getClass(self)),
+			    traitprobe_calls, a + k, b + k);
+		}
+	}
 	original_traitprobe_did(self, selector, change);
 }
 
