@@ -424,8 +424,6 @@ minisandbox_extension_consume(user_addr_t arg)
 #define SANDBOX_SYSCALL_CHECK                   2
 static TUNABLE(uint32_t, minisandbox_blastdoor, "sandbox_blastdoor", 1);
 
-/* The preference domain's filter as the kernel gets it (libsystem_sandbox turns CoreFoundation's 6 into 0x1c; 6 is a Mach service) */
-#define SANDBOX_FILTER_PREFERENCE_DOMAIN 0x1c
 /* boot-arg sandbox_debug=1: every check with an operation, and its answer, to the kernel log; off by default */
 static TUNABLE(uint32_t, minisandbox_debug, "sandbox_debug", 0);
 
@@ -502,7 +500,8 @@ minisandbox_check_operation(const struct sandbox_check_args *args)
 		return 0;
 	}
 	identity = cs_identity_get(p);
-	denied = identity != NULL && strcmp(identity, domain) == 0 && minisandbox_in_app_container(p);
+	denied = sandbox_app_pref_denied(args->filter_type, operation, domain, identity,
+	    identity != NULL && strcmp(identity, domain) == 0 && minisandbox_in_app_container(p));
 	proc_rele(p);
 	if (denied) {
 		const uint64_t one = 1;

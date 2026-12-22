@@ -3,7 +3,7 @@
  * run as a host program: kern_minimac.c copies in request 2's arguments, looks up the name of the process they name, and
  * writes "sandboxed" into the caller's result when this says so.
  *
- *   sandbox_blastdoor_test SCENARIO      one scenario a process
+ *   sandbox_blastdoor_test SCENARIO      one scenario a process (app_preference_domain: the denied preference checks of an app)
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -74,12 +74,29 @@ turned_off(void)
 	CHECK(sandbox_blastdoor_sandboxed(&am_i, "MessagesBlastDoorService", 0) == 0, "sandbox_blastdoor=0");
 }
 
+/* an app's own preference domain, read or written from its container: denied; every other check is left allowed */
+static void
+app_preference_domain(void)
+{
+	const char *own = "com.example.app";
+
+	CHECK(sandbox_app_pref_denied(SANDBOX_FILTER_PREFERENCE_DOMAIN, "user-preference-read", own, own, 1) == 1, "read");
+	CHECK(sandbox_app_pref_denied(SANDBOX_FILTER_PREFERENCE_DOMAIN, "user-preference-write", own, own, 1) == 1, "write");
+	CHECK(sandbox_app_pref_denied(0x10001cULL, "user-preference-read", own, own, 1) == 1, "filter type's high bits");
+	CHECK(sandbox_app_pref_denied(SANDBOX_FILTER_PREFERENCE_DOMAIN, "user-preference-read", own, own, 0) == 0, "not in a container");
+	CHECK(sandbox_app_pref_denied(SANDBOX_FILTER_PREFERENCE_DOMAIN, "user-preference-read", ".GlobalPreferences", own, 1) == 0,
+	    "another domain");
+	CHECK(sandbox_app_pref_denied(SANDBOX_FILTER_PREFERENCE_DOMAIN, "file-read-data", own, own, 1) == 0, "another operation");
+	CHECK(sandbox_app_pref_denied(6, "user-preference-read", own, own, 1) == 0, "another filter type");
+	CHECK(sandbox_app_pref_denied(SANDBOX_FILTER_PREFERENCE_DOMAIN, "user-preference-read", own, NULL, 1) == 0, "no identity");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "blastdoor_sandboxed", blastdoor_sandboxed }, { "others_not", others_not }, { "operation_left", operation_left },
-		{ "bad_arguments", bad_arguments }, { "turned_off", turned_off },
+		{ "bad_arguments", bad_arguments }, { "turned_off", turned_off }, { "app_preference_domain", app_preference_domain },
 	};
 
 	if (argc < 2) {
