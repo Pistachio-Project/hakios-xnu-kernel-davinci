@@ -31,15 +31,6 @@ venus_enc_property_packet(uint32_t packet[8], uint32_t session, uint32_t propert
 	return 5u + value_words;
 }
 
-/* HFI_MSG_SESSION_PROPERTY_INFO for HFI_PROPERTY_PARAM_BUFFER_REQUIREMENTS. */
-static inline unsigned
-venus_enc_buffer_requirement_count(const uint32_t *words, unsigned word_count)
-{
-	if (word_count < 5 || words[1] != 0x221009u || words[4] != 0x202001u ||
-	    words[0] % 4u != 0 || words[0] / 4u != word_count || (word_count - 5u) % 8u != 0) return 0;
-	return (word_count - 5u) / 8u;
-}
-
 /*
  * The encoder's configuration, in msm_vidc's order: the formats (msm_venc.c:2705-2830, mainline venc.c venc_init_session),
  * the rate settings (mainline venc.c:661-860), then work route, work mode and core (msm_vidc_clocks.c:1197-1270,
