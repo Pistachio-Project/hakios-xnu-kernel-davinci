@@ -1263,10 +1263,16 @@ diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
-@@ -2361,6 +2361,21 @@ sysctl_sysctl_bootargs
- 	char buf[BOOT_LINE_LENGTH];
+@@ -2358,10 +2358,25 @@ sysctl_sysctl_bootargs
+ (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+ {
+ 	int error;
+-	char buf[BOOT_LINE_LENGTH];
++	char buf[1024];         /* hakios: longer than the loader's line (BOOT_LINE_LENGTH): bsd/dev/board/cmdline.c adds to it */
  
- 	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
+-	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
+-	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
++	strlcpy(buf, PE_boot_args(), sizeof(buf));
 +	/*
 +	 * hakios: the root is a RAM disk (rd=mdN), and Darwin 26's launchd takes "rd=md0" in the boot-args
 +	 * for the restore environment: it then runs only the restore boot tasks (no keybagd --init, no
@@ -1282,9 +1288,10 @@ diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
 +			w++;
 +		}
 +	}
- 	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
++	error = sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
  	return error;
  }
+ 
 diff --git a/bsd/kern/lockdown_mode.c b/bsd/kern/lockdown_mode.c
 --- a/bsd/kern/lockdown_mode.c
 +++ b/bsd/kern/lockdown_mode.c

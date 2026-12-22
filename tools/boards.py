@@ -1411,6 +1411,8 @@ def platforms_text(socs, boards):
                    f'.fb_base = {loader.get("fb_base", 0):#010x}']
         if loader.get('uefi_charger_no_this'):
             fields.append('.uefi_charger_no_this = 1')
+        if 'torch' in board:
+            fields.append('.torch = 1')
         if 'timer_intid' in platform:
             fields.append(f'.timer_intid = {platform["timer_intid"]}')
         own = board.get('storage')

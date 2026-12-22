@@ -746,6 +746,7 @@ static void hm_fps_shadow(BOOL in, double seconds);   /* metal_fps's count of th
 static void hm_fps_encoded(double seconds, BOOL held);   /* metal_fps: a buffer's making to its commit */
 static BOOL hm_timeline_on(void);   /* metal_fps=timeline */
 static BOOL hm_touch_lat_on(void);   /* touch_lat=1 */
+static BOOL hm_spike_on(void);    /* metal_spike=1: the SPIKE lines */
 static BOOL hm_stamps_on(void);   /* a consumer of a buffer's made/committed times is on */
 static void hm_fps_waited(double seconds);   /* metal_fps: time in -waitUntilCompleted */
 static void hm_fps_drew(double seconds, unsigned cpu);   /* metal_fps: our time in a draw call */
@@ -1510,6 +1511,8 @@ static BOOL hm_fnptr_render_on(void);
 	BOOL _owesSlot;                          /* holds one of the queue's maxCommandBufferCount slots */
 	double _committedAt;                     /* host seconds, for the GPU times Metal reports */
 	double _createdAt;                       /* ...and when it was made: metal_fps's encoding time */
+	unsigned long long _madePipeNs, _committedPipeNs;      /* metal_spike=1: the process's pipeline-build time and surface copies, as they */
+	unsigned _madeShadows, _committedShadows;              /* were when it was made and at its commit (snapshots: nothing is reset) */
 	NSUInteger _protectionOptions;
 	NSMutableArray *_signals, *_waits;       /* { HakiosMetalEvent, value }: applied at completion / met before the GPU sees it */
 	dispatch_semaphore_t _sent;              /* a held commit: signalled once it has reached the GPU */
@@ -1525,6 +1528,7 @@ static BOOL hm_fnptr_render_on(void);
 - (void)hakiosTurnAtCommit:(id)texture;
 - (hakios_metal_cb *)hakiosCommandBuffer;
 - (double)hakiosCreatedAt;
+- (void)hakiosSpikeAt:(double)now;
 - (void)hakiosScheduledNow;
 - (void)hakiosScheduledSubmitted;
 - (BOOL)hakiosDeferCompleted;
@@ -4547,7 +4551,7 @@ hm_boot_arg_uint(const char *name)
 	return (unsigned)strtoul(at + strlen(name), NULL, 0);
 }
 
-/* boot-arg metal_msaa=2|4 (default 1: off): the largest multisample count the device answers YES to (-supportsSampleCount:,
+/* boot-arg metal_msaa=2|4 (default 4; 0 or 1: off): the largest multisample count the device answers YES to (-supportsSampleCount:,
  * -supportsTextureSampleCount:), and with it multisample passes are drawn in GMEM -- the bins hold the samples -- and a
  * MTLStoreActionMultisampleResolve is done by the tiles as they store (the RB's event blit averages the samples into the
  * resolveTexture, so they never reach memory) where the format allows, by the 2D engine after the pass otherwise. Off, a
@@ -4559,7 +4563,7 @@ hm_msaa_max(void)
 	static unsigned max;
 
 	if (max == 0) {
-		unsigned n = hm_boot_arg_uint("metal_msaa=");
+		unsigned n = hm_boot_arg_set("metal_msaa=") ? hm_boot_arg_uint("metal_msaa=") : 4;	/* default 4; metal_msaa=0 is off */
 
 		max = n == 2 || n == 4 ? n : 1;
 		hm_print("msaa: metal_msaa=%u (%s)\n", max, max > 1 ? "supportsSampleCount answers YES up to this; multisample passes are drawn in GMEM and "
@@ -4854,6 +4858,7 @@ hm_own_cache_dir(const char *dir)
 		if (hm_boot_arg_set("metal_delta_memo=0")) setenv("HAKIOS_METAL_DELTA_MEMO", "0", 1);
 		if (hm_boot_arg_set("metal_bulk_append=0")) setenv("HAKIOS_METAL_BULK_APPEND", "0", 1);
 		if (hm_boot_arg_set("metal_bind_scratch=0")) setenv("HAKIOS_METAL_BIND_SCRATCH", "0", 1);
+		if (hm_spike_on()) setenv("HAKIOS_METAL_SPIKE", "1", 1);   /* (the core asks the kernel for the times from 16.6 ms, not 50) */
 		/* metal_key_fast=0 (DRAW-PLAN step 1): the program key hashed and both stages compared every draw, not skipped for the last draw's Program */
 		if (hm_boot_arg_set("metal_key_fast=0")) setenv("HAKIOS_METAL_KEY_FAST", "0", 1);
 		/* metal_prog_sticky=0 (DRAW-PLAN step 2): every draw invalidates the stages and loads its program, immediates and UBO descriptors again,
@@ -6149,28 +6154,14 @@ hm_async_pipelines(void)
 static void
 hm_frame_pacing(const char *what, const unsigned *bins, unsigned frames, double worst)
 {
-	double total = 0, low1 = 0, low01 = 0;
-	unsigned n1 = frames / 100 ? frames / 100 : 1, n01 = frames / 1000 ? frames / 1000 : 1, seen = 0, k1 = 0, k01 = 0;
+	double avg, low1, low01;
 
 	if (frames == 0) {
 		return;
 	}
-	for (unsigned b = 0; b < 500; b++) {
-		total += bins[b] * ((b + 0.5) / 2000.0);
-	}
-	for (int b = 499; b >= 0 && (k1 < n1 || k01 < n01); b--) {
-		for (unsigned i = 0; i < bins[b] && (k1 < n1 || k01 < n01); i++) {
-			const double t = (b + 0.5) / 2000.0;
-
-			if (k1 < n1) { low1 += t; k1++; }
-			if (k01 < n01) { low01 += t; k01++; }
-			seen++;
-		}
-	}
+	fs_bins_stats(bins, frames, &avg, &low1, &low01);
 	hm_print("fps: ... frame pacing (%s): %u frames while something moved, %.1f fps on average, 1%% low %.1f fps, 0.1%% low %.1f fps, "
-		 "worst frame %.1f ms (target 60 average, 50 for the 1%% low)\n", what, frames, frames / total, k1 ? k1 / low1 : 0.0,
-		 k01 ? k01 / low01 : 0.0, worst * 1e3);
-	(void)seen;
+		 "worst frame %.1f ms (target 60 average, 50 for the 1%% low)\n", what, frames, avg, low1, low01, worst * 1e3);
 }
 
 /* the same figures with the idle tails left out (plugin/frame_score.h): a frame over 50 ms counts only if the next follows within
@@ -6203,7 +6194,7 @@ static struct { unsigned bins[500]; unsigned frames, hitches; double worst, bega
  * as a frame of a screen that moves; the lines below keep them apart. Step 0 is what came before the first step's notice,
  * and the last slot takes every step from there on. */
 #define HM_BENCH_STEPS 512
-#define HM_BENCH_DUMP 6000
+#define HM_BENCH_DUMP 16000   /* a 4-round run counts 7000-8300 frames; 6000 overflowed in 90 of 91 runs */
 static volatile unsigned hm_bench_step;
 static int hm_bench_step_token = -1;
 static struct {
@@ -6286,9 +6277,8 @@ hm_bench_long(double gap)
 static void
 hm_bench_steps_print(void)
 {
-	double total = 0, low1 = 0, low01 = 0, tickTime = 0;
-	unsigned ticks = 0, n1 = hm_bench_tickFrames / 100 ? hm_bench_tickFrames / 100 : 1, n01 = hm_bench_tickFrames / 1000 ? hm_bench_tickFrames / 1000 : 1;
-	unsigned k1 = 0, k01 = 0, lineStep = 0;
+	double avg = 0, low1 = 0, low01 = 0, tickTime = 0;
+	unsigned ticks = 0, lineStep = 0;
 	char line[900];
 	size_t at = 0;
 
@@ -6304,19 +6294,10 @@ hm_bench_steps_print(void)
 			 t->sum > t->tickSum ? (t->frames - t->ticks) / (t->sum - t->tickSum) : 0.0, t->ticks, t->slow20, t->slow50, t->longs,
 			 t->longSum * 1e3, t->ticks, t->worst * 1e3);
 	}
-	for (unsigned b = 0; b < 500; b++) total += hm_bench_tickBins[b] * ((b + 0.5) / 2000.0);
-	for (int b = 499; b >= 0 && (k1 < n1 || k01 < n01); b--) {
-		for (unsigned i = 0; i < hm_bench_tickBins[b] && (k1 < n1 || k01 < n01); i++) {
-			const double t = (b + 0.5) / 2000.0;
-
-			if (k1 < n1) { low1 += t; k1++; }
-			if (k01 < n01) { low01 += t; k01++; }
-		}
-	}
+	fs_bins_stats(hm_bench_tickBins, hm_bench_tickFrames, &avg, &low1, &low01);
 	hm_print("fps: ... frame pacing (ui_bench window, ticks left out): %u frames, %.1f fps avg, 1%% low %.1f fps, 0.1%% low %.1f fps, "
 		 "worst %.1f ms; left out: %u ticks (frames 100 ms +-1.5 ms after the one before), %.0f ms\n", hm_bench_tickFrames,
-		 total > 0 ? hm_bench_tickFrames / total : 0.0, k1 ? k1 / low1 : 0.0, k01 ? k01 / low01 : 0.0, hm_bench_tickWorst * 1e3, ticks,
-		 tickTime * 1e3);
+		 avg, low1, low01, hm_bench_tickWorst * 1e3, ticks, tickTime * 1e3);
 	/* every frame in 0.1 ms, a line a step at most as long as a line may be; P: a gap of 250 ms or more */
 	for (unsigned i = 0; i < hm_bench_dumped; i++) {
 		if (at != 0 && (hm_bench_dump[i].step != lineStep || at > sizeof(line) - 16)) {
@@ -6376,22 +6357,12 @@ hm_bench_window(BOOL start)
 		if (hm_bench.frames == 0) {
 			hm_print("fps: ... frame pacing (ui_bench window): no frames while something moved\n");
 		} else {
-			double total = 0, low1 = 0, low01 = 0;
-			unsigned n1 = hm_bench.frames / 100 ? hm_bench.frames / 100 : 1, n01 = hm_bench.frames / 1000 ? hm_bench.frames / 1000 : 1;
-			unsigned k1 = 0, k01 = 0;
+			double avg, low1, low01;
 
-			for (unsigned b = 0; b < 500; b++) total += hm_bench.bins[b] * ((b + 0.5) / 2000.0);
-			for (int b = 499; b >= 0 && (k1 < n1 || k01 < n01); b--) {
-				for (unsigned i = 0; i < hm_bench.bins[b] && (k1 < n1 || k01 < n01); i++) {
-					const double t = (b + 0.5) / 2000.0;
-
-					if (k1 < n1) { low1 += t; k1++; }
-					if (k01 < n01) { low01 += t; k01++; }
-				}
-			}
+			fs_bins_stats(hm_bench.bins, hm_bench.frames, &avg, &low1, &low01);
 			hm_print("fps: ... frame pacing (ui_bench window): %u frames, %.1f fps avg, 1%% low %.1f fps, 0.1%% low %.1f fps, "
-				 "worst %.1f ms, %u hitches (frames over 100 ms)\n", hm_bench.frames, hm_bench.frames / total,
-				 k1 ? k1 / low1 : 0.0, k01 ? k01 / low01 : 0.0, hm_bench.worst * 1e3, hm_bench.hitches);
+				 "worst %.1f ms, %u hitches (frames over 100 ms)\n", hm_bench.frames, avg, low1, low01, hm_bench.worst * 1e3,
+				 hm_bench.hitches);
 			hm_print("fps: ... frame pacing (ui_bench window), gaps of 250 ms or more between frames, not in the figures above: %u, %.0f ms in all, "
 				 "the longest %.1f ms\n", hm_bench.longs, hm_bench.longSum * 1e3, hm_bench.longWorst * 1e3);
 			hm_bench_steps_print();
@@ -6419,6 +6390,7 @@ hm_bench_register(void)
 }
 
 static unsigned hm_pipelines_total;   /* pipelines built in this process (the hitch lines) */
+static unsigned hm_shadow_copies;       /* surface copies by the processor, both ways, never reset (metal_spike) */
 static unsigned long long hm_pipe_ns;   /* time in render and compute pipeline builds, the hitch breakdown's "compile" */
 static unsigned hm_compute_pipes;
 
@@ -10403,6 +10375,10 @@ HM_REFUSES_OUT_LOUD
 	_queue = [queue retain];
 	_cb = hakios_metal_cb_new([queue hakiosQueue]);
 	_createdAt = hm_stamps_on() ? hm_now() : 0.0;
+	if (hm_spike_on()) {
+		_madePipeNs = __atomic_load_n(&hm_pipe_ns, __ATOMIC_RELAXED);
+		_madeShadows = __atomic_load_n(&hm_shadow_copies, __ATOMIC_RELAXED);
+	}
 	if (_cb != NULL) {
 		hakios_metal_cb_skip_refused(_cb, !hm_strict());
 		hakios_metal_cb_set_profile(_cb, hm_fps_on());
@@ -10568,6 +10544,22 @@ HM_REFUSES_OUT_LOUD
 	return _committedAt;
 }
 - (double)hakiosCreatedAt         { return _createdAt; }
+/* (metal_spike: see hm_spike_on) */
+- (void)hakiosSpikeAt:(double)now
+{
+	static unsigned said;
+	const double encode = _committedAt - _createdAt, total = now - _createdAt;
+	unsigned passes = 0, gmem = 0;
+	double h[13];
+
+	if (_createdAt == 0.0 || _committedAt == 0.0 || total <= 0.0166 || __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) >= 800) return;
+	hakios_metal_cb_counts(_cb, &passes, NULL, NULL, NULL, NULL);
+	hakios_metal_cb_gmem_counts(_cb, &gmem, NULL);
+	if (!hakios_metal_cb_path(_cb, h)) h[3] = h[5] = h[6] = h[8] = -1.0;   /* (the kernel's times: only for a commit to completion over 16.6 ms) */
+	hm_print("SPIKE %.1f at %.3f s: compile %.1f encode %.1f submit %.1f klock %.1f queued %.1f gpu %.1f wake %.1f gmem %u sysmem %u cpucopy %u\n",
+		 total * 1e3, now, (double)(_committedPipeNs - _madePipeNs) / 1e6, encode * 1e3, h[2], h[3], h[5], h[6], h[8], gmem, passes - gmem,
+		 _committedShadows - _madeShadows);
+}
 - (CFTimeInterval)GPUEndTime      { return [self GPUStartTime] + (double)hakios_metal_cb_gpu_nanoseconds(_cb) / 1e9; }
 - (CFTimeInterval)kernelStartTime { return [self GPUStartTime]; }
 - (CFTimeInterval)kernelEndTime   { return [self GPUEndTime]; }
@@ -12292,6 +12284,7 @@ hm_fps_shadow(BOOL in, double seconds)
 	if (!hm_fps_on()) {
 		return;
 	}
+	__atomic_fetch_add(&hm_shadow_copies, 1, __ATOMIC_RELAXED);
 	pthread_mutex_lock(&hm_fps.lock);
 	if (in) {
 		hm_fps.shadowIn += seconds;
@@ -12572,6 +12565,18 @@ hm_lf_on(void)
 
 	if (on < 0) on = hm_boot_arg_set("metal_lf=0") ? 0 : 1;
 	return on;
+}
+
+/* boot-arg metal_spike=1 (a diagnostic, default 0; needs metal_fps or ui_bench=): a SPIKE line for each command buffer of more than 16.6 ms
+ * from being made to its completion, at most 800 a process: pipeline builds of the process meanwhile, encoding, the submit call, the
+ * kernel's lock, the wait in the ring, the GPU, the wake of the waiter, GMEM and sysmem passes, surface copies by the processor (ms) */
+static BOOL
+hm_spike_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) on = hm_boot_arg_set("metal_spike=1") ? 1 : 0;
+	return on != 0;
 }
 
 static void
@@ -12877,6 +12882,7 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	if (hm_fps_on()) {
 		hm_fps_note(NO, (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e9, now - [self GPUStartTime], cb);
 	}
+	if (needTime && hm_spike_on()) [self hakiosSpikeAt:now];
 	/* hakios-metal's queue thread has no autorelease pool of its own, and the NSError built here and whatever a
 	 * handler autoreleases would otherwise leak, silently, once per command buffer */
 	if ([self hakiosDeferCompleted]) return;   /* (async submit: after the scheduled handlers, which let go of the reference) */
@@ -13056,6 +13062,10 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 	}
 	_committed = YES;
 	_committedAt = hm_stamps_on() ? hm_now() : 0.0;
+	if (hm_spike_on()) {
+		_committedPipeNs = __atomic_load_n(&hm_pipe_ns, __ATOMIC_RELAXED);
+		_committedShadows = __atomic_load_n(&hm_shadow_copies, __ATOMIC_RELAXED);
+	}
 	/* (metal_prewarm: a queue that commits what renders into a window server surface is CoreAnimation's; a flag test per commit) */
 	if (_ioTarget && hm_prewarm_mb != 0) hakios_metal_queue_prewarm([_queue hakiosQueue]);
 	/* each turned framebuffer drawn into, laid into its surface by the 2D engine after everything that drew it */

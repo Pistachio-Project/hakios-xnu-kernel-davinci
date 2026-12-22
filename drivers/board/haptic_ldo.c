@@ -32,7 +32,7 @@
  * takes only the enable and only clears it, whatever went before. Transfers through the arbiter are made
  * one at a time with the buttons' driver (hakios_spmi_lock()).
  *
- * Nothing here is done unless a boot-arg asks for it:
+ * haptic_ldo=3 is the default on a board that has the part; haptic_ldo=0 does nothing at all:
  *
  *   haptic_ldo=1   a look, reading only: the arbiter's channel for the LDO and who may write through it, its type,
  *                  subtype and revision, its status, enable and voltage registers, and the registers 0x00 to 0x4f
@@ -669,7 +669,10 @@ hakios_haptic_ldo_init(void)
 	uint32_t mv = 0;
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("haptic_ldo", &level, sizeof(level)) || level == 0) {
+	if (!PE_parse_boot_argn("haptic_ldo", &level, sizeof(level))) {
+		level = 3;	/* default on (haptic_ldo=3); haptic_ldo=0 turns it off */
+	}
+	if (level == 0) {
 		return;
 	}
 	if (!hakios_board_has(HAKIOS_HAS_HAPTIC_PMIC_LDO)) {

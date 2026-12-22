@@ -17,3 +17,7 @@ export XNU_ARCH=${XNU_ARCH:-arm64}
 # order, the later winning -- hakios (every driver), phone (none of the emulator's), qemu (only the emulator's), bringup
 # (only those common to every Snapdragon) -- or files of your own. tools/gen_headers.py makes kconfig.h of them.
 export KCONFIG_FRAGMENTS=${KCONFIG_FRAGMENTS:-hakios}
+
+# The boot arguments built into the kernel (Linux's CONFIG_CMDLINE): a defconfig of arch/arm64/configs/ or a file of your
+# own (tools/defconfig.py). None by default: one kernel for every board. A run's own arguments win over them.
+export KERNEL_DEFCONFIG=${KERNEL_DEFCONFIG:-}

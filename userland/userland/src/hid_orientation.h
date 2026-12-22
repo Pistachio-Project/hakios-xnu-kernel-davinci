@@ -149,7 +149,7 @@ sensors_wait(uint32_t sensor, uint32_t *seen, unsigned look_ms)
 	size_t size = sizeof(now);
 
 	if (polling < 0) {
-		char arguments[512] = { 0 };
+		char arguments[1024] = { 0 };
 		size_t length = sizeof(arguments) - 1;
 
 		polling = sysctlbyname("kern.bootargs", arguments, &length, NULL, 0) == 0 && strstr(arguments, "sensors_poll=1") != NULL;

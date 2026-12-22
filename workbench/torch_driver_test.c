@@ -327,7 +327,7 @@ static void
 for_darwin(void)
 {
 	phone("phone-video");
-	boot_args = "torch=3";
+	boot_args = "";                           /* (torch=3 is the default) */
 	hakios_torch_init();
 	WAIT_FOR(logged("THE LIGHT IS DARWIN'S"), 20000);
 	CHECK(logged("THE LIGHT IS DARWIN'S"), "the device is made: %s", log_text);
@@ -953,13 +953,13 @@ pm6150l_channel_open(void)
 }
 
 static void
-off_by_default(void)
+turned_off(void)
 {
 	phone("phone-video");
-	boot_args = "";
+	boot_args = "torch=0";
 	hakios_torch_init();
 	usleep(200 * 1000);
-	CHECK(spmi.transfers == 0 && log_text[0] == 0, "without torch=N: not a read, not a word");
+	CHECK(spmi.transfers == 0 && log_text[0] == 0, "torch=0: not a read, not a word");
 	hakios_torch_quiesce();
 	CHECK(spmi.transfers == 0, "... at the run's end either");
 }
@@ -968,7 +968,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "off_by_default", off_by_default }, { "look_only", look_only }, { "light_once", light_once }, { "another_chip", another_chip },
+		{ "turned_off", turned_off }, { "look_only", look_only }, { "light_once", light_once }, { "another_chip", another_chip },
 		{ "for_darwin", for_darwin },
 		{ "fault_while_lit", fault_while_lit }, { "module_fault", module_fault }, { "channel_fault", channel_fault },
 		{ "hotter_still", hotter_still }, { "supply_droops", supply_droops }, { "flags_not_readable", flags_not_readable },

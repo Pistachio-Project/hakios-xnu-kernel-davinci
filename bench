@@ -270,7 +270,7 @@ run_args() {
 	python3 - "$BOARD_ARGS" "$preset ${BENCH_CMDLINE:-}" "${BENCH_PLAIN:-}" "$CPUS" <<'PY'
 import sys
 board, run, plain, cpus = sys.argv[1].split(), sys.argv[2].split(), sys.argv[3], sys.argv[4]
-arguments = {}
+arguments = {'cmdline_builtin': 'cmdline_builtin=0'} if plain else {}       # (the kernel's own as well: drivers/board/cmdline.c)
 # (NAME=KEY=VALUE, as caenv=CA_SOMETHING=1, is one of several of that NAME, one for each KEY: its KEY is in the name it
 # replaces by -- two caenv= in BENCH_CMDLINE used to leave only the second)
 for argument in ([] if plain else board + ([f'cpus={cpus}'] if cpus else [])) + run:

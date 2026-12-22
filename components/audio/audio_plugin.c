@@ -468,7 +468,7 @@ destroy_device(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectI
 }
 
 /* The kernel's boot-args, read once (kern.bootargs: what the loader gave the kernel). */
-static char boot_args_text[700];
+static char boot_args_text[1024];
 static pthread_once_t boot_args_once = PTHREAD_ONCE_INIT;
 
 static void

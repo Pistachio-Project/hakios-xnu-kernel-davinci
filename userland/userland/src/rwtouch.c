@@ -191,8 +191,9 @@ zigzag(double x, double y0, double y1, int ms, int times, int step_ms)
 /*
  * boot-arg ui_bench=N: the same sequence N times through the queue the touch screen uses, from a fixed time after
  * boot, between the notifications com.hakios.ui_bench.start and .end that the Metal plug-in's frame pacing keys on
- * ("frame pacing (ui_bench window)"). Every step logs "ui_bench: step K: WHAT at uptime S" (CLOCK_MONOTONIC, the
- * clock of the plug-in's lines). Positions are for the default home screen layout of the 1080x2340 panel; no step
+ * ("frame pacing (ui_bench window)"). Every step logs "ui_bench: step K: WHAT at uptime S kernel T": S is CLOCK_MONOTONIC
+ * (the clock of the plug-in's lines), T is mach_absolute_time() in seconds (the clock of the kernel's "freeze" and "tl:"
+ * lines). Positions are for the default home screen layout of the 1080x2340 panel; no step
  * taps anywhere but the Settings icon, so nothing is changed: the rest is swipes, and the home button.
  *   ui_bench_at=S (default 90): uptime of the unlock swipe; the sequence starts 30 s later.
  */
@@ -213,7 +214,11 @@ static int bench_step_token = -1;
 static void
 mark(const char *what)
 {
-	printf("ui_bench: step %d: %s at uptime %.3f\n", ++bench_step, what, uptime());
+	double at = uptime();
+	uint64_t kernel = mach_absolute_time();
+
+	printf("ui_bench: step %d: %s at uptime %.3f kernel %.3f\n", ++bench_step, what, at,
+	    (double)kernel * timebase.numer / timebase.denom / 1e9);
 	fflush(stdout);
 	if (bench_step_token >= 0) {
 		notify_set_state(bench_step_token, (uint64_t)bench_step);
