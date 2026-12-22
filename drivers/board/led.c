@@ -3,7 +3,7 @@
  * driven by two of its LPGs ("qcom,pwm-lpg" at b100, its look-up table at b000). The LPG runs a breathing pattern by
  * itself, on the PMIC's clock: no processor is woken while it breathes.
  *
- * Boot-arg led=N, off by default:
+ * Boot-arg led=N (default 0, off): 1 a look, reading only, 2 also a self test, 3 also /dev/hakios-led and breathing.
  *
  *   led=1      a look, reading only: the channels of the arbiter, who may write through them, the registers
  *   led=2      ... and a self test: each LED on for 1 s at 10 % duty (green first, then blue), then off
@@ -53,6 +53,7 @@ static const uint8_t bytes_of[PERIPHERALS] = { 0xd0, 0xb2, 0xb3, 0xb0 };
 
 /* led.c:25-:36 */
 #define TRILED_TYPE_REG         0x04
+#define TRILED_SUBTYPE_REG      0x05
 #define TRILED_TYPE             0x19
 #define TRILED_EN_CTL           0x46
 #define TRILED_GREEN            0x40            /* bit 7 - source (led.c:176) */
@@ -161,7 +162,7 @@ put(int which, uint8_t reg, uint8_t mask, uint8_t value)
 	if (!send(which, reg, value) || !get(which, reg, &back)) {
 		return false;
 	}
-	if (back != value) {
+	if ((back ^ value) & mask) {
 		say("led: %#x%02x <- %#x, but it reads %#x\n", bytes_of[which], reg, value, back);
 		return false;
 	}
@@ -176,6 +177,10 @@ off(void)
 {
 	bool ok = put(TRILED, TRILED_EN_CTL, TRILED_GREEN | TRILED_BLUE, 0);
 
+	/* not read, so not written above: the whole register, blind */
+	if (!ok) {
+		(void)send(TRILED, TRILED_EN_CTL, 0);
+	}
 	for (int i = GREEN; i <= BLUE; i++) {
 		ok = put(i, LPG_ENABLE, ENABLE_MASK, 0) & ok;
 		ok = put(i, LPG_TYPE_CONFIG, 0x20, 0) & ok;
@@ -217,8 +222,9 @@ breathe(void)
 	for (unsigned n = 0; n < STEPS; n++) {
 		uint32_t value = PWM_FULL * pattern[n] / 100;
 
-		if (!put(LUT, (uint8_t)(LUT_FIRST + 2 * n), 0xff, (uint8_t)value) ||
-		    !put(LUT, (uint8_t)(LUT_FIRST + 2 * n + 1), 0x01, (uint8_t)(value >> 8))) {
+		/* (not read back: the vendor compares nothing here, and whether the table reads is UNCONFIRMED) */
+		if (!send(LUT, (uint8_t)(LUT_FIRST + 2 * n), (uint8_t)value) ||
+		    !send(LUT, (uint8_t)(LUT_FIRST + 2 * n + 1), (uint8_t)(value >> 8))) {
 			return false;
 		}
 	}
@@ -285,8 +291,11 @@ led_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		if ((error = uiomove((caddr_t)&value, sizeof(value), uio)) != 0) {
 			return error;
 		}
-		pending = value != 0;
-		say("led: %s\n", pending ? "a notification" : "no notification any more");
+		/* (the node is anyone's to write: a line only at a change) */
+		if (pending != (value != 0)) {
+			pending = value != 0;
+			say("led: %s\n", pending ? "a notification" : "no notification any more");
+		}
 		poke();
 	}
 	return 0;
@@ -376,7 +385,7 @@ find(void)
 static void
 led_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	uint8_t type = 0, en = 0;
+	uint8_t type = 0, sub = 0, en = 0;
 
 	say("led: level %u: %s\n", level, level == 1 ? "a look, reading only" : level == 2 ? "the self test" :
 	    "the light for Darwin");
@@ -385,10 +394,10 @@ led_thread(__unused void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 	find();
-	if (!get(TRILED, TRILED_TYPE_REG, &type) || !get(TRILED, TRILED_EN_CTL, &en)) {
+	if (!get(TRILED, TRILED_TYPE_REG, &type) || !get(TRILED, TRILED_SUBTYPE_REG, &sub) || !get(TRILED, TRILED_EN_CTL, &en)) {
 		goto out;
 	}
-	say("led: the tri-LED module says type %#x (0x19 expected), enable %#x\n", type, en);
+	say("led: the tri-LED module says type %#x (0x19 expected), subtype %#x, enable %#x\n", type, sub, en);
 	for (int i = GREEN; i <= BLUE; i++) {
 		uint8_t subtype = 0, clk = 0, enable = 0;
 

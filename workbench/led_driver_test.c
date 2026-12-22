@@ -18,11 +18,12 @@ static struct spmi_peripheral model[MODELS];
 static unsigned highest;        /* the highest duty value given, of 512 */
 static bool stuck;              /* the tri-LED module does not take what is written */
 static bool others;             /* the channels are another system's to write */
+static bool blind;              /* the look-up table does not read as written */
 
 static void
 written(struct spmi_peripheral *p, uint8_t reg, uint8_t value)
 {
-	if (!(stuck && p == &model[M_TRILED])) {
+	if (!(stuck && p == &model[M_TRILED]) && !(blind && p == &model[M_LUT] && reg < 0xc8)) {
 		p->reg[reg] = value;
 	}
 	if (p == &model[M_LUT] && reg >= 0x42 && reg < 0xc0 && !(reg & 1) && value > highest) {
@@ -191,6 +192,34 @@ write_does_not_stick(void)
 }
 
 static void
+table_reads_otherwise(void)
+{
+	blind = true;
+	phone("phone-keys", "led=3");
+	WAIT_FOR(logged("/dev/hakios-led:"));
+	notify(1);
+	hakios_led_screen(true);
+	WAIT_FOR(breathing());
+	CHECK(breathing() && !logged("given up on"), "the table is not read back: %s", log_text);
+	never();
+}
+
+/* the reads before the switch-off's write all fail: the switches are written all the same */
+static void
+off_without_a_read(void)
+{
+	phone("phone-keys", "led=3");
+	WAIT_FOR(logged("/dev/hakios-led:"));
+	notify(1);
+	hakios_led_screen(true);
+	WAIT_FOR(logged("led: breathing"));
+	spmi.drop_reads = 3;
+	hakios_led_quiesce();
+	CHECK(reg(M_TRILED, 0x46) == 0, "both switches off: %#x", reg(M_TRILED, 0x46));
+	never();
+}
+
+static void
 not_ours_to_write(void)
 {
 	others = true;
@@ -206,6 +235,7 @@ main(int argc, char **argv)
 		{ "turned_off", turned_off }, { "board_without_the_part", board_without_the_part }, { "look_only", look_only },
 		{ "self_test", self_test }, { "only_on_a_dark_display", only_on_a_dark_display },
 		{ "write_does_not_stick", write_does_not_stick }, { "not_ours_to_write", not_ours_to_write },
+		{ "table_reads_otherwise", table_reads_otherwise }, { "off_without_a_read", off_without_a_read },
 	};
 	const unsigned count = sizeof(scenarios) / sizeof(scenarios[0]);
 

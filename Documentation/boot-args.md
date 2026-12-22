@@ -1234,7 +1234,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `led` | led=N, off by default: |
+| `led` | led=N (default 0, off): 1 a look, reading only, 2 also a self test, 3 also /dev/hakios-led and breathing. |
 
 ### `bsd/dev/board/mpss.c`
 

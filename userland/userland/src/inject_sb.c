@@ -1041,7 +1041,9 @@ install_notification_light(void)
 		say("hakios: led: the notification light is NOT fed (method type %s)\n", type != NULL ? type : "none: not found");
 		return;
 	}
-	original_post_notification = (void (*)(id, SEL, id))method_setImplementation(method, (IMP)post_notification);
+	/* (stored first: another thread can post at once) */
+	original_post_notification = (void (*)(id, SEL, id))method_getImplementation(method);
+	method_setImplementation(method, (IMP)post_notification);
 	notify_register_dispatch("com.apple.springboard.lockstate", &token, dispatch_get_main_queue(), ^(int t) {
 		uint64_t locked = 1;
 
