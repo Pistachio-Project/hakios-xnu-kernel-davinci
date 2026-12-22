@@ -746,6 +746,7 @@ static void hm_fps_shadow(BOOL in, double seconds);   /* metal_fps's count of th
 static void hm_fps_encoded(double seconds, BOOL held);   /* metal_fps: a buffer's making to its commit */
 static BOOL hm_timeline_on(void);   /* metal_fps=timeline */
 static BOOL hm_touch_lat_on(void);   /* touch_lat=1 */
+static BOOL hm_spike_on(void);    /* metal_spike=1: the SPIKE lines */
 static BOOL hm_stamps_on(void);   /* a consumer of a buffer's made/committed times is on */
 static void hm_fps_waited(double seconds);   /* metal_fps: time in -waitUntilCompleted */
 static void hm_fps_drew(double seconds, unsigned cpu);   /* metal_fps: our time in a draw call */
@@ -1510,6 +1511,8 @@ static BOOL hm_fnptr_render_on(void);
 	BOOL _owesSlot;                          /* holds one of the queue's maxCommandBufferCount slots */
 	double _committedAt;                     /* host seconds, for the GPU times Metal reports */
 	double _createdAt;                       /* ...and when it was made: metal_fps's encoding time */
+	unsigned long long _madePipeNs, _committedPipeNs;      /* metal_spike=1: the process's pipeline-build time and surface copies, as they */
+	unsigned _madeShadows, _committedShadows;              /* were when it was made and at its commit (snapshots: nothing is reset) */
 	NSUInteger _protectionOptions;
 	NSMutableArray *_signals, *_waits;       /* { HakiosMetalEvent, value }: applied at completion / met before the GPU sees it */
 	dispatch_semaphore_t _sent;              /* a held commit: signalled once it has reached the GPU */
@@ -1525,6 +1528,7 @@ static BOOL hm_fnptr_render_on(void);
 - (void)hakiosTurnAtCommit:(id)texture;
 - (hakios_metal_cb *)hakiosCommandBuffer;
 - (double)hakiosCreatedAt;
+- (void)hakiosSpikeAt:(double)now;
 - (void)hakiosScheduledNow;
 - (void)hakiosScheduledSubmitted;
 - (BOOL)hakiosDeferCompleted;
@@ -4854,6 +4858,7 @@ hm_own_cache_dir(const char *dir)
 		if (hm_boot_arg_set("metal_delta_memo=0")) setenv("HAKIOS_METAL_DELTA_MEMO", "0", 1);
 		if (hm_boot_arg_set("metal_bulk_append=0")) setenv("HAKIOS_METAL_BULK_APPEND", "0", 1);
 		if (hm_boot_arg_set("metal_bind_scratch=0")) setenv("HAKIOS_METAL_BIND_SCRATCH", "0", 1);
+		if (hm_spike_on()) setenv("HAKIOS_METAL_SPIKE", "1", 1);   /* (the core asks the kernel for the times from 16.6 ms, not 50) */
 		/* metal_key_fast=0 (DRAW-PLAN step 1): the program key hashed and both stages compared every draw, not skipped for the last draw's Program */
 		if (hm_boot_arg_set("metal_key_fast=0")) setenv("HAKIOS_METAL_KEY_FAST", "0", 1);
 		/* metal_prog_sticky=0 (DRAW-PLAN step 2): every draw invalidates the stages and loads its program, immediates and UBO descriptors again,
@@ -6385,6 +6390,7 @@ hm_bench_register(void)
 }
 
 static unsigned hm_pipelines_total;   /* pipelines built in this process (the hitch lines) */
+static unsigned hm_shadow_copies;       /* surface copies by the processor, both ways, never reset (metal_spike) */
 static unsigned long long hm_pipe_ns;   /* time in render and compute pipeline builds, the hitch breakdown's "compile" */
 static unsigned hm_compute_pipes;
 
@@ -10369,6 +10375,10 @@ HM_REFUSES_OUT_LOUD
 	_queue = [queue retain];
 	_cb = hakios_metal_cb_new([queue hakiosQueue]);
 	_createdAt = hm_stamps_on() ? hm_now() : 0.0;
+	if (hm_spike_on()) {
+		_madePipeNs = __atomic_load_n(&hm_pipe_ns, __ATOMIC_RELAXED);
+		_madeShadows = __atomic_load_n(&hm_shadow_copies, __ATOMIC_RELAXED);
+	}
 	if (_cb != NULL) {
 		hakios_metal_cb_skip_refused(_cb, !hm_strict());
 		hakios_metal_cb_set_profile(_cb, hm_fps_on());
@@ -10534,6 +10544,22 @@ HM_REFUSES_OUT_LOUD
 	return _committedAt;
 }
 - (double)hakiosCreatedAt         { return _createdAt; }
+/* (metal_spike: see hm_spike_on) */
+- (void)hakiosSpikeAt:(double)now
+{
+	static unsigned said;
+	const double encode = _committedAt - _createdAt, total = now - _createdAt;
+	unsigned passes = 0, gmem = 0;
+	double h[13];
+
+	if (_createdAt == 0.0 || _committedAt == 0.0 || total <= 0.0166 || __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) >= 800) return;
+	hakios_metal_cb_counts(_cb, &passes, NULL, NULL, NULL, NULL);
+	hakios_metal_cb_gmem_counts(_cb, &gmem, NULL);
+	if (!hakios_metal_cb_path(_cb, h)) h[3] = h[5] = h[6] = h[8] = -1.0;   /* (the kernel's times: only for a commit to completion over 16.6 ms) */
+	hm_print("SPIKE %.1f at %.3f s: compile %.1f encode %.1f submit %.1f klock %.1f queued %.1f gpu %.1f wake %.1f gmem %u sysmem %u cpucopy %u\n",
+		 total * 1e3, now, (double)(_committedPipeNs - _madePipeNs) / 1e6, encode * 1e3, h[2], h[3], h[5], h[6], h[8], gmem, passes - gmem,
+		 _committedShadows - _madeShadows);
+}
 - (CFTimeInterval)GPUEndTime      { return [self GPUStartTime] + (double)hakios_metal_cb_gpu_nanoseconds(_cb) / 1e9; }
 - (CFTimeInterval)kernelStartTime { return [self GPUStartTime]; }
 - (CFTimeInterval)kernelEndTime   { return [self GPUEndTime]; }
@@ -12258,6 +12284,7 @@ hm_fps_shadow(BOOL in, double seconds)
 	if (!hm_fps_on()) {
 		return;
 	}
+	__atomic_fetch_add(&hm_shadow_copies, 1, __ATOMIC_RELAXED);
 	pthread_mutex_lock(&hm_fps.lock);
 	if (in) {
 		hm_fps.shadowIn += seconds;
@@ -12538,6 +12565,18 @@ hm_lf_on(void)
 
 	if (on < 0) on = hm_boot_arg_set("metal_lf=0") ? 0 : 1;
 	return on;
+}
+
+/* boot-arg metal_spike=1 (a diagnostic, default 0; needs metal_fps or ui_bench=): a SPIKE line for each command buffer of more than 16.6 ms
+ * from being made to its completion, at most 800 a process: pipeline builds of the process meanwhile, encoding, the submit call, the
+ * kernel's lock, the wait in the ring, the GPU, the wake of the waiter, GMEM and sysmem passes, surface copies by the processor (ms) */
+static BOOL
+hm_spike_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) on = hm_boot_arg_set("metal_spike=1") ? 1 : 0;
+	return on != 0;
 }
 
 static void
@@ -12843,6 +12882,7 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	if (hm_fps_on()) {
 		hm_fps_note(NO, (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e9, now - [self GPUStartTime], cb);
 	}
+	if (needTime && hm_spike_on()) [self hakiosSpikeAt:now];
 	/* hakios-metal's queue thread has no autorelease pool of its own, and the NSError built here and whatever a
 	 * handler autoreleases would otherwise leak, silently, once per command buffer */
 	if ([self hakiosDeferCompleted]) return;   /* (async submit: after the scheduled handlers, which let go of the reference) */
@@ -13022,6 +13062,10 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 	}
 	_committed = YES;
 	_committedAt = hm_stamps_on() ? hm_now() : 0.0;
+	if (hm_spike_on()) {
+		_committedPipeNs = __atomic_load_n(&hm_pipe_ns, __ATOMIC_RELAXED);
+		_committedShadows = __atomic_load_n(&hm_shadow_copies, __ATOMIC_RELAXED);
+	}
 	/* (metal_prewarm: a queue that commits what renders into a window server surface is CoreAnimation's; a flag test per commit) */
 	if (_ioTarget && hm_prewarm_mb != 0) hakios_metal_queue_prewarm([_queue hakiosQueue]);
 	/* each turned framebuffer drawn into, laid into its surface by the 2D engine after everything that drew it */

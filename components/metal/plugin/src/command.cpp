@@ -1807,7 +1807,8 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
         const int64_t waitedNs = cb->completedAt_ - waitFrom;
         cb->prevFinishFrom_ = finishFrom_;
         cb->prevFinishTo_ = finishTo_;
-        if (cb->completedAt_ - cb->committedAt_ > 50000000 && e == 0) {
+        static const int64_t slowNs = getenv("HAKIOS_METAL_SPIKE") != nullptr ? 16600000 : 50000000;   // (boot-arg metal_spike=1)
+        if (cb->completedAt_ - cb->committedAt_ > slowNs && e == 0) {
             // (a slow one: the kernel's account of where the time went, asked for here, off the handlers' path)
             cb->haveKernelTimes_ = gpu_.fenceTimes(cb->fence_, &cb->kernelTimes_) == 0;
         }
