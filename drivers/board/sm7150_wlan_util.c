@@ -471,6 +471,9 @@ swu_assoc_req(uint8_t *f, size_t size, const struct swu_assoc *a)
 			0x00                    /* asel caps */
 		};
 		memcpy(p, ht_cap_ie, 28);
+		if (a->nss >= 2) {
+			p[6] = 0xff;            /* MCS 8..15 too (sunfish beaae831) */
+		}
 		if (a->ht_cap_info) {
 			p[2] = (uint8_t)a->ht_cap_info;
 			p[3] = (uint8_t)(a->ht_cap_info >> 8);

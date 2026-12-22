@@ -121,6 +121,14 @@ class AppleHal(unittest.TestCase):
         self.assertFalse(sel.wanted_file(hal + 'BuiltinAudioPlugin.driver/BuiltinAudioPlugin', 1000))
         self.assertFalse(sel.wanted_file(hal + 'AppleAOPAudioPlugin.driver/Info.plist', 10))
 
+    def test_bluetooth_plug_in_only_when_asked(self):
+        hal = 'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/BTAudioHALPlugin'
+        with mock.patch.dict(os.environ):
+            os.environ.pop('HAKIOS_BT_AUDIO', None)
+            self.assertFalse(load('select-system').wanted_file(hal, 1000))
+            os.environ['HAKIOS_BT_AUDIO'] = '1'
+            self.assertTrue(load('select-system').wanted_file(hal, 1000))
+
 
 class Loctable(unittest.TestCase):
     def test_only_english_base_and_the_loc_keys_stay(self):

@@ -13,6 +13,7 @@ struct swu_assoc {
 	size_t ap_ies_len;
 	const uint8_t *rsn_ie;
 	size_t rsn_ie_len;
+	uint8_t nss;                    /* spatial streams we receive: 2 (wlan_fast=4, two chains), else 1 */
 	uint16_t ht_cap_info;           /* our HT capabilities (0: the 20 MHz default) */
 	const uint8_t *vht_ie;          /* our VHT capabilities element, complete with id and length (NULL: none) */
 	size_t vht_ie_len;
@@ -76,4 +77,39 @@ void swu_wpa_start(struct swu_wpa *w, const struct swu_wpa_ops *ops, void *arg, 
     const uint8_t spa[6], const uint8_t *sta_rsn, size_t sta_rsn_len);
 void swu_wpa_stop(struct swu_wpa *w);
 int swu_wpa_rx(struct swu_wpa *w, const uint8_t *f, size_t len);
+
+/*
+ * The station's choices that are arithmetic, held by workbench/wlan_fast_test.c. drivers/board/sm7150_mpss.c uses them behind
+ * boot-arg wlan_fast=N (bit 1: data class; bit 2: the 5 GHz preference and no power save on 5 GHz; bit 4: two streams).
+ */
+#define SWU_TID_BEST_EFFORT         0u      /* ath10k_htt_tx_get_tid: aggregated (A-MPDU) when the firmware does it */
+#define SWU_TID_NON_QOS_MCAST_BCAST 16u     /* HTT_DATA_TX_EXT_TID_NON_QOS_MCAST_BCAST: never aggregated */
+
+/* the traffic class of a data frame: best effort for unicast to a WMM peer once the pairwise key is in, else the class never aggregated (sunfish 8691e0f4) */
+static inline unsigned
+swu_data_tid(bool ptk_installed, bool wmm, bool eapol, bool multicast)
+{
+	return ptk_installed && wmm && !eapol && !multicast ? SWU_TID_BEST_EFFORT : SWU_TID_NON_QOS_MCAST_BCAST;
+}
+
+/* the score a scanned BSS is picked by: 5 GHz gets 30 dB more while it is heard at -70 dBm or better (2.4 GHz is nearly always the louder) */
+static inline int
+swu_bss_score(int rssi, unsigned mhz, bool prefer5)
+{
+	return rssi + (prefer5 && mhz > 4900 && rssi >= -70 ? 30 : 0);
+}
+
+/* power save once associated: the station's boot-arg wifi_ps (1 by default) but not on 5 GHz when prefer5 says the AP never sees it sleep */
+static inline bool
+swu_ps_on(unsigned wifi_ps, unsigned mhz, bool prefer5)
+{
+	return wifi_ps != 0 && (mhz < 4900 || !prefer5);
+}
+
+/* spatial streams: 2 only when asked, the chip reports two chains, and the AP takes two (its HT or VHT MCS sets) */
+static inline unsigned
+swu_streams(bool asked, unsigned chains, bool ap_two)
+{
+	return asked && chains >= 2 && ap_two ? 2 : 1;
+}
 #endif

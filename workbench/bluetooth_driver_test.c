@@ -126,6 +126,7 @@ hakios_rpmh_vreg_off(const char *res)
 int
 hakios_rpmh_rfclk_enable(const char *res)
 {
+	chip_rate = 115200;             /* a powered chip starts at 115200 (what a power cycle makes of baud_lost) */
 	rpmh_calls++;
 	rail_note("rfclk", res, 0);
 	return 0;
@@ -244,6 +245,9 @@ peer(void)
 		if (tx[0] == 0xc0 && baud == 2400) {
 			armed = true;
 			awake = false;
+			if (baud_lost) {
+				chip_rate = 115200;     /* the OFF pulse resets the chip's baud (the power-off the driver now does through the pulses) */
+			}
 		} else if (tx[0] == 0xfc && baud == 115200 && armed && !deaf && (engine[0x25c / 4] & 2)) {
 			static const uint8_t first_byte[] = { 0 };       /* the single 0x00 the chip sends once it is up */
 
@@ -933,10 +937,11 @@ static void
 pulse_checks(const char *scenario)
 {
 	unsigned at = os16 ? 2 : 0;             /* the pulses of the way that worked: after the two of the way that did not */
+	unsigned again = baud_lost ? 2 : 0;     /* baud_cycle's OFF and ON, after a baud the chip lost: then the power-down OFF comes after them */
 	unsigned sampling = os16 ? 16 : 32, d2400 = os16 ? 192 : 96, d115200 = os16 ? 4 : 2;
 	char text[200];
 
-	CHECK(pulses == 3 + at && pulse_n == 3 + at && last_pulse == 0xc0, "pulse bytes (OFF, ON, and OFF at power-down; two more for a way that failed), the last 0xc0: %u, last %#x", pulses, last_pulse);
+	CHECK(pulses == 3 + at + again && pulse_n == 3 + at + again && last_pulse == 0xc0, "pulse bytes (OFF, ON, and OFF at power-down; two more for a way that failed, two more after a lost baud), the last 0xc0: %u, last %#x", pulses, last_pulse);
 	if (os16) {
 		CHECK(pulse_log[0].byte == 0xc0 && pulse_log[0].baud == 4800 && pulse_log[1].byte == 0xfc && pulse_log[1].baud == 230400,
 		    "the first way on a 16x engine: 4800 and 230400 baud (the chip does not hear): %u %u", pulse_log[0].baud, pulse_log[1].baud);
@@ -945,9 +950,9 @@ pulse_checks(const char *scenario)
 	    pulse_log[at].byte, pulse_log[at].baud, pulse_log[at].cts_ignored);
 	CHECK(pulse_log[at + 1].byte == 0xfc && pulse_log[at + 1].baud == 115200 && pulse_log[at + 1].cts_ignored, "ON 0xfc at 115200 baud, flow control off: %#x at %u (%d)",
 	    pulse_log[at + 1].byte, pulse_log[at + 1].baud, pulse_log[at + 1].cts_ignored);
-	CHECK(pulse_log[at + 2].byte == 0xc0 && pulse_log[at + 2].baud == 2400 && pulse_log[at + 2].cts_ignored, "OFF again at power-down, at 2400 baud, with the sampling that worked");
-	CHECK(pulse_log[at].rts_held && pulse_log[at + 1].rts_held && pulse_log[at + 2].rts_held, "RTS held not ready (manual RFR) for each pulse, as hci_uart_set_flow_control(hu, true): %d %d %d",
-	    pulse_log[at].rts_held, pulse_log[at + 1].rts_held, pulse_log[at + 2].rts_held);
+	CHECK(pulse_log[at + 2 + again].byte == 0xc0 && pulse_log[at + 2 + again].baud == 2400 && pulse_log[at + 2 + again].cts_ignored, "OFF again at power-down, at 2400 baud, with the sampling that worked");
+	CHECK(pulse_log[at].rts_held && pulse_log[at + 1].rts_held && pulse_log[at + 2 + again].rts_held, "RTS held not ready (manual RFR) for each pulse, as hci_uart_set_flow_control(hu, true): %d %d %d",
+	    pulse_log[at].rts_held, pulse_log[at + 1].rts_held, pulse_log[at + 2 + again].rts_held);
 	CHECK(first_reset_rfr == 0, "RFR back to the hardware for the first command: %#x", first_reset_rfr);
 	snprintf(text, sizeof(text), "pulse 1/5: UART to 2400 baud (divider %u of 7372800 Hz at sampling %u), flow control off", d2400, sampling);
 	CHECK(logged(text), "the 2400 baud step said: %s", log_text);
@@ -963,7 +968,8 @@ pulse_checks(const char *scenario)
 	CHECK(logged("CTS after the boot wait: 1 (before the pulses: 0)") && logged("CTS after the re-init: 1") && logged("the line moved (the chip drives it)"),
 	    "the CTS line after the boot wait and after the re-init: %s", log_text);
 	/* the port is set up again between the ON pulse and the first command, with CTS/RTS flow control */
-	CHECK(starts_at_first_reset >= starts_at_on + 1, "the engine was set up again between the ON pulse and HCI_Reset: %u then %u", starts_at_on, starts_at_first_reset);
+	/* (baud_lost: the last ON is baud_cycle's, after the first HCI_Reset, so only the first ON is checked there) */
+	CHECK(baud_lost || starts_at_first_reset >= starts_at_on + 1, "the engine was set up again between the ON pulse and HCI_Reset: %u then %u", starts_at_on, starts_at_first_reset);
 	CHECK(first_reset_baud == d115200, "the first HCI_Reset that reached the chip at 115200 (divider %u): %u", d115200, first_reset_baud);
 	if (!strcmp(scenario, "pulse_cts_high")) {
 		CHECK(first_reset_cts_ignored == 1, "(the reset that came was the one with CTS ignored)");
@@ -1380,7 +1386,7 @@ main(int argc, char **argv)
 			{ "firmware_refused", "bt_wcn=3" }, { "firmware_unanswered", "bt_wcn=3" },
 			{ "firmware_logs", "bt_wcn=3" }, { "firmware_logs_stubborn", "bt_wcn=3" },
 			{ "baud_230400", "bt_wcn=3 bt_wcn_baud=230400" }, { "baud_3200000", "bt_wcn=3 bt_wcn_baud=3200000" }, { "baud_unmoved", "bt_wcn=3 bt_wcn_baud=3200000" },
-			{ "baud_lost", "bt_wcn=3 bt_wcn_baud=3200000" }, { "baud_unreachable", "bt_wcn=3 bt_wcn_baud=720000" },
+			{ "baud_lost", "bt_wcn=3 bt_wcn_baud=3200000 mpss=1" }, { "baud_unreachable", "bt_wcn=3 bt_wcn_baud=720000" },
 			{ "stock_follow", "bt_wcn=3 bt_wcn_nvm=1 bt_wcn_baud=1" }, { "stock_hunt", "bt_wcn=3 bt_wcn_nvm=1" }, { "hunt_230400", "bt_wcn=3" },
 			{ "firmware_real", "bt_wcn=3 bt_wcn_scan=8" }, { "no_address", "bt_wcn=3" }, { "scan", "bt_wcn=3 bt_wcn_scan=1" }, { "pulse", "bt_wcn=2 bt_wcn_pulse=1" }, { "pulse_default", "bt_wcn=2" },
 			{ "pulse_silent", "bt_wcn=2" }, { "pulse_cts_high", "bt_wcn=2" }, { "pulse_os16", "bt_wcn=2" },
@@ -1509,7 +1515,7 @@ main(int argc, char **argv)
 		if (!strcmp(scenario, "power_wifi")) {
 			CHECK(!rail_was("off ldoc1 0") && !rail_was("off ldoc2 0") && !rail_was("off ldoc10 0") && !rail_was("off ldoa9 0") && logged("supply ldoc10 left on (Wi-Fi's too)"),
 			    "Wi-Fi's rail_log left on");
-		} else if (strcmp(scenario, "power_mic") != 0) {
+		} else if (strcmp(scenario, "power_mic") != 0 && strcmp(scenario, "baud_lost") != 0) {     /* (baud_lost runs with mpss=1: the rails stay on) */
 			CHECK(rail_index("off ldoc10 0") < rail_index("off ldoc2 0") && rail_index("off ldoc2 0") < rail_index("off ldoc1 0") &&
 			    rail_index("off ldoc1 0") < rail_index("off ldoa9 0") && rail_index("off ldoc10 0") > rail_index("rfclk rfclka2 0"),
 			    "the rail_log off in the reverse order");
@@ -1557,10 +1563,11 @@ main(int argc, char **argv)
 				CHECK(logged("no answer at 3200000 baud: the UART back to 115200") && logged("the controller did not move: it answers at 115200 baud") && logged("stage firmware: ok") &&
 				    logged("stage address: ok") && nvm_got[t17 + 2] == 0, "back at 115200 and asked there; the configuration asks for 115200: %s", log_text);
 			} else if (!strcmp(scenario, "baud_lost")) {
-				CHECK(baud_cmds == 1 && chip_rate == 4800 && garbled == 2 && segments_seen == 0, "the chip went somewhere nobody can hear: asked at 3.2 Mbaud and 115200, no firmware sent: %u garbled", garbled);
+				/* the chip went to 4800 (nobody hears it): asked at 3.2 Mbaud and 115200 in vain, then off and on again (kiwiiiii-eth's fallback), at 115200 */
+				CHECK(baud_cmds == 1 && chip_rate == 115200 && garbled == 2 && segments_seen > 0, "the chip powered off and on, then the firmware sent at 115200: %u commands, %u garbled", baud_cmds, garbled);
 				garbled = 0;
-				CHECK(logged("stopped at: the controller answers at neither 115200 baud nor the baud asked for") && logged("bring-up stopped; powering down") && rail_was("off ldoc10 0") &&
-				    !logged("stage firmware"), "stopped, powered down: %s", log_text);
+				CHECK(logged("the controller off and on again, to be at 115200 baud") && logged("stage firmware: ok") && logged("stage address: ok") &&
+				    nvm_got[t17 + 2] == 0, "powered again at 115200; the configuration asks for 115200: %s", log_text);
 			} else if (!strcmp(scenario, "baud_unreachable")) {
 				CHECK(baud_cmds == 0 && chip_rate == 115200 && logged("bt_wcn_baud=720000: no code for it or not reachable here: the controller stays at 115200 baud") && logged("stage address: ok") &&
 				    nvm_got[t17 + 2] == 0, "720000 baud has no entry: the run stays at 115200: %s", log_text);

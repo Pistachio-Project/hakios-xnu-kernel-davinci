@@ -156,6 +156,18 @@ static uint32_t g_glink_trace;   /* boot-arg glink_trace=1: a line for every dat
 static uint32_t g_glink_data_seen;
 static uint32_t g_wifi_ps = 1;   /* boot-arg wifi_ps=0: the station's power save stays off (as before 2026-11-20) */
 /*
+ * boot-arg wlan_fast=N, all off by default until measured on the phone (lopro104's sunfish 8691e0f4, beaae831): bit 1 (1) the data
+ * frames in the aggregated traffic class and no 5-minute rate-control reset (which ended in OFDM 48 Mbit/s); bit 2 (2) 5 GHz preferred
+ * when it is heard at -70 dBm or better, no power save there, beacon interval and DTIM in VDEV_START; bit 4 (4) two spatial streams when
+ * the chip reports two chains and the AP takes them.
+ */
+#define WLAN_FAST_DATA  1u
+#define WLAN_FAST_5G    2u
+#define WLAN_FAST_NSS   4u
+static uint32_t g_wlan_fast;
+/* boot-arg wlan_switch=1: Settings' Wi-Fi switch off leaves the network and on again rejoins it (default 0: the switch is ignored, Wi-Fi stays on) */
+static uint32_t g_wlan_switch;
+/*
  * boot-arg wlan_autojoin=0: the network kern.sweet_wlan_known keeps (the last join that succeeded) is not joined at start-up
  * (default 1: once init has loaded it from /private/var/hakios/wlan-known, the station joins it again, one time per boot)
  */
@@ -4865,9 +4877,12 @@ jn_pick(void)
 		if (!rsn || rsn[1] < 8) {
 			continue;
 		}
-		if (wp.bss[k].rssi > best_rssi) {
+		/* the same network on both bands: 5 GHz while it is heard well (wlan_fast bit 2; swu_bss_score in sm7150_wlan_util.h) */
+		int score = swu_bss_score(wp.bss[k].rssi, wp.bss[k].mhz, (g_wlan_fast & WLAN_FAST_5G) != 0);
+
+		if (score > best_rssi) {
 			best = (int)k;
-			best_rssi = wp.bss[k].rssi;
+			best_rssi = score;
 		}
 	}
 	if (best < 0) {
@@ -5035,7 +5050,9 @@ jn_tx_eth(const uint8_t *eth, size_t len, bool eapol)
 	}
 	sc = (uint16_t)(jn.seq++ << 4);
 	memcpy(fr + 22, &sc, 2);
-	if (!jn_htt_tx((unsigned)id, (uint16_t)n, false, !jn.ptk_installed, 16)) {
+	/* the traffic class: best effort to a WMM peer once keyed (wlan_fast bit 1), 16 is never aggregated by the firmware */
+	if (!jn_htt_tx((unsigned)id, (uint16_t)n, false, !jn.ptk_installed,
+	    (g_wlan_fast & WLAN_FAST_DATA) != 0 ? swu_data_tid(jn.ptk_installed, jn.ar.wmm, eapol, (eth[0] & 1) != 0) : SWU_TID_NON_QOS_MCAST_BCAST)) {
 		jn_txid_free((unsigned)id);
 		return 28;
 	}
@@ -5330,7 +5347,7 @@ jn_mode_name(uint32_t m)
 
 /* highest 1-stream PHY rate of the negotiated mode (short GI), Mbit/s */
 static unsigned
-jn_phy_rate(void)
+jn_phy_rate_1(void)
 {
 	unsigned m = 0;      /* VHT: highest MCS the AP takes at 1 stream: 7, 8 or 9 */
 
@@ -5369,6 +5386,10 @@ jn_vdev_start(void)
 	(void)g5;
 	ev("JOIN: vdev start %u MHz, center %u, phy mode %u (%s)", jn.mhz, jn.plan.center, jn.plan.mode, jn_mode_name(jn.plan.mode));
 	memset(v, 0, sizeof(v));
+	if ((g_wlan_fast & WLAN_FAST_5G) != 0) {
+		v[2] = wp.bss[jn.bss].bint;             /* bcn_intval, dtim_period (ath10k_vdev_start_restart; sunfish 8691e0f4) */
+		v[3] = jn.dtim;
+	}
 	n = wp_cmd(c, 0x5003, 88, v, 72);
 	wp_tlv(c, &n, 80, ch, 24);
 	wp_tlv(c, &n, 18, NULL, 0);
@@ -5377,11 +5398,41 @@ jn_vdev_start(void)
 	return wp_wmi("vdev start", c, n);
 }
 
+/* the streams we receive, as the association request says them (sent before the AP answers: no AP's sets yet) */
+static unsigned
+jn_our_nss(void)
+{
+	return swu_streams((g_wlan_fast & WLAN_FAST_NSS) != 0, g_fw_chains, true);
+}
+
+/* spatial streams with this AP: wlan_fast bit 4, two chains (SERVICE_READY), an AP that takes MCS 8..15 (sunfish beaae831) */
+static unsigned
+jn_nss(void)
+{
+	const struct swu_ap_caps *v = (jn.ar.caps.vht || !jn.bcaps.vht) ? &jn.ar.caps : &jn.bcaps;
+	const struct swu_ap_caps *h = jn.ar.caps.ht ? &jn.ar.caps : &jn.bcaps;
+	bool two;
+
+	if (!jn.ar.ht) {
+		return 1;
+	}
+	two = (jn.plan.vht && v->vht) ? ((v->vht_rx_map >> 2) & 3u) != 3 : (h->ht && h->ht_mcs[1] != 0);
+	return swu_streams((g_wlan_fast & WLAN_FAST_NSS) != 0, g_fw_chains, two);
+}
+
+/* the top PHY rate with the streams joined (short GI), Mbit/s: the 1-stream rate times the streams */
+static unsigned
+jn_phy_rate(void)
+{
+	return jn_phy_rate_1() * jn_nss();
+}
+
 static bool
 jn_peer_assoc(void)
 {
 	static const uint8_t ours[12] = { 2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108 };
-	uint8_t ht_rates[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+	uint8_t ht_rates[16] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+	const unsigned nss = jn_nss();
 	uint8_t legacy[16], c[8 + 76 + 4 + 16 + 4 + 16 + 4 + 16];
 	unsigned nl = 0, n_ht = 0;
 	bool g5 = jn.mhz > 4900;
@@ -5451,6 +5502,7 @@ jn_peer_assoc(void)
 		}
 		a[9] = mpdu;
 		a[10] = dens;
+		if (nss == 2 && hc->ht && hc->ht_mcs[1] != 0) rate_caps |= 0x01;      /* WMI_RC_DS_FLAG (ath10k mac.c:2398) */
 		a[11] |= rate_caps;
 		n_ht = 8;
 		for (unsigned i = 0; i < 8; i++) {
@@ -5459,8 +5511,8 @@ jn_peer_assoc(void)
 		if (hc->ht && (hc->ht_mcs[0] & 0xff) != 0) {
 			unsigned k = 0;
 
-			for (unsigned i = 0; i < 8; i++) {
-				if (hc->ht_mcs[0] & (1u << i)) {
+			for (unsigned i = 0; i < 8 * nss; i++) {
+				if (hc->ht_mcs[i / 8] & (1u << (i % 8))) {
 					ht_rates[k++] = (uint8_t)i;
 				}
 			}
@@ -5469,7 +5521,7 @@ jn_peer_assoc(void)
 	}
 	a[6] = jn.ar.cap;
 	a[7] = 1;
-	a[12] = 1;                                              /* nss */
+	a[12] = nss;                                            /* nss */
 	if (jn.ar.ht) {
 		a[14] = jn.plan.mode;                           /* MODE_11NA_HT20 (4) ... MODE_11AC_VHT80 (10): the same as the channel's */
 	} else {
@@ -5494,8 +5546,8 @@ jn_peer_assoc(void)
 		wp_tlv(c, &n, 17, NULL, 0);
 	}
 	wp_tlv(c, &n, 102, vht, 16);
-	ev("JOIN: peer assoc aid %u flags %#x caps %#x phy mode %u (%s), %u legacy, %u HT rates, %u VHT MCS (rx map %#x tx map %#x), max mpdu %u, max PHY rate %u Mbit/s",
-	    jn.aid, a[5], a[6], a[14], jn_mode_name(a[14]), nl, n_ht, n_vht, vht[1], vht[3], a[9], jn_phy_rate());
+	ev("JOIN: peer assoc aid %u flags %#x caps %#x phy mode %u (%s), %u legacy, %u HT rates, %u VHT MCS (rx map %#x tx map %#x), max mpdu %u, max PHY rate %u Mbit/s, streams %u of %u (chains)",
+	    jn.aid, a[5], a[6], a[14], jn_mode_name(a[14]), nl, n_ht, n_vht, vht[1], vht[3], a[9], jn_phy_rate(), nss, g_fw_chains);
 	return wp_wmi("peer assoc", c, n);
 }
 
@@ -5831,6 +5883,7 @@ jn_join(void)
 		as.ap_ies_len = wp.bss[jn.bss].ie_len;
 		as.rsn_ie = rsn;
 		as.rsn_ie_len = rl;
+		as.nss = (uint8_t)jn_our_nss();
 		if (jn.plan.bw >= 40) {
 			as.ht_cap_info = 0x012d | 0x0002 | 0x0040;      /* + 40 MHz channel width, short GI 40 */
 		}
@@ -5843,10 +5896,14 @@ jn_join(void)
 			}
 			vie[0] = 191; vie[1] = 12;
 			memcpy(vie + 2, &vc, 4);
-			vie[6] = 0xfe; vie[7] = 0xff;           /* rx MCS map: 1 stream MCS 0-9, the rest none */
-			vie[8] = 0xb1; vie[9] = 0x01;           /* rx highest 433 */
-			vie[10] = 0xfe; vie[11] = 0xff;         /* tx MCS map */
-			vie[12] = 0xb1; vie[13] = 0x01;
+			if (jn_our_nss() == 2) {
+				vie[6] = 0xfa; vie[7] = 0xff;   /* rx MCS map: 2 streams MCS 0-9, the rest none */
+				vie[8] = 0x63; vie[9] = 0x03;   /* rx highest 867 */
+			} else {
+				vie[6] = 0xfe; vie[7] = 0xff;   /* rx MCS map: 1 stream MCS 0-9, the rest none */
+				vie[8] = 0xb1; vie[9] = 0x01;   /* rx highest 433 */
+			}
+			memcpy(vie + 10, vie + 6, 4);       /* tx the same */
 			as.vht_ie = vie;
 			as.vht_ie_len = sizeof(vie);
 		}
@@ -5872,6 +5929,7 @@ jn_join(void)
 	swu_wpa_start(&jn.wpa, &jn_ops, NULL, jn.pmk, jn.bssid, wp_mac, jn.sta_rsn, jn.sta_rsn_len);
 	if (!jn_vdev_param(0x0d, jn.dtim, "dtim period") ||
 	    !jn_vdev_param(0x14, 1, "feature wmm") ||
+	    ((g_wlan_fast & WLAN_FAST_NSS) != 0 && !jn_vdev_param(0x22, jn_nss(), "spatial streams")) ||      /* 0x22: WMI_TLV_VDEV_PARAM_NSS (ath10k wmi-tlv.h) */
 	    !jn_vdev_wmm_params() ||
 	    !jn_peer_assoc()) {
 		return false;
@@ -6504,9 +6562,17 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 		if (set) {
 			uint32_t in[6] = { 0 };
 
+			if (rq->req_len < 12) {         /* power_state[0..2]: in[2] is the switch; a short set must not read as "off" */
+				err = EINVAL;
+				break;
+			}
 			err = copyin((user_addr_t)rq->req_data, in, MIN((size_t)rq->req_len, sizeof(in)));
-			if (err == 0) {
+			if (err == 0 && g_wlan_switch != 0) {   /* (without wlan_switch=1 the switch is ignored: the stored value stays 1) */
+				if (g_a80211_power != in[2]) {
+					hakios_say("wifi: switched %s\n", in[2] ? "on" : "off");
+				}
 				g_a80211_power = in[2];
+				thread_wakeup((event_t)&wlan_kick_chan);        /* (the station loop's idle wait) */
 			}
 		} else {
 			uint32_t out[6] = { 1, 1, g_a80211_power, 0, 0, 0 };
@@ -7091,7 +7157,7 @@ sysctl_wlan_info SYSCTL_HANDLER_ARGS
 	return SYSCTL_OUT(req, ew.info, strlen(ew.info) + 1);
 }
 
-/* kern.sweet_wlan_vparam = (vdev param id << 24) | value: set a WMI vdev parameter on the running station (e.g. 0x1b000004 = fixed rate OFDM 24 Mbit/s, 0x1b000207 = HT MCS 7, 0x1b000000 = back to rate control) */
+/* kern.sweet_wlan_vparam = (vdev param id << 24) | value: set a WMI vdev parameter on the running station (e.g. 0x1b000004 = fixed rate OFDM 24 Mbit/s, 0x1b000207 = HT MCS 7, 0x1b000000 = OFDM 48 Mbit/s, 0x1b0000ff = rate control) */
 static volatile uint32_t g_vparam;
 
 static int
@@ -7816,6 +7882,18 @@ wlan_station_loop(void)
 		if (g_wlan_crashed || g_modem_crashed) {
 			return;
 		}
+		/*
+		 * Settings' Wi-Fi switch off (boot-arg wlan_switch=1; g_a80211_power stays 1 without it): no network, no scan, no join
+		 * until it is on again (sunfish a189a574; before, only the answer to wifid changed, the link stayed up as the default route).
+		 */
+		if (g_a80211_power == 0) {
+			g_scan_req = 0;
+			wp_poll();
+			if (!wp_ce_wait(50, wp_ce_tx_pending)) {
+				sleep_ms(50);
+			}
+			continue;
+		}
 		g_join_t0 = 0;
 		/*
 		 * wlan_autojoin (default 1): the network kern.sweet_wlan_known keeps is asked for once this boot, as a join Settings asked for
@@ -7848,7 +7926,7 @@ wlan_station_loop(void)
 		}
 		const bool dark_pass = g_dark_noscan != 0 && hakios_screen_dark != 0 && g_join_t0 == 0;   /* (a Settings join keeps its four scans) */
 
-		for (unsigned att = 0; att < (dark_pass ? 1u : 4u) && !found && !g_wlan_crashed && !g_modem_crashed; att++) {
+		for (unsigned att = 0; att < (dark_pass ? 1u : 4u) && !found && !g_wlan_crashed && !g_modem_crashed && g_a80211_power != 0; att++) {
 			if (att > 0 && g_ujoin_pending && !g_ujoin_valid) {
 				break;          /* a join Settings asked for came while this one (the stored network) went on: that one first */
 			}
@@ -7913,6 +7991,10 @@ wlan_station_loop(void)
 
 				hakios_say("wifi-dark: no connection, dark pass: waiting %u s (poll 200 ms)\n", g_dark_noscan);
 				while (nt_us() < wend) {
+					if (g_a80211_power == 0) {
+						why = "Wi-Fi switched off";
+						break;
+					}
 					if (g_wlan_crashed || g_modem_crashed) {
 						why = "crash";
 						break;
@@ -7942,7 +8024,7 @@ wlan_station_loop(void)
 					hakios_say("wifi-dark: wait left early after %llu ms: %s\n", (nt_us() - w0) / 1000, why);
 				}
 			} else
-			for (unsigned t = 0; t < 5000 && !g_wlan_crashed && !g_modem_crashed && !g_ujoin_pending; t += 10) {
+			for (unsigned t = 0; t < 5000 && !g_wlan_crashed && !g_modem_crashed && !g_ujoin_pending && g_a80211_power != 0; t += 10) {
 				wp_poll();
 				sleep_ms(10);
 			}
@@ -7962,7 +8044,7 @@ wlan_station_loop(void)
 		 * (WMI_STA_POWERSAVE_MODE 0 before VDEV_UP, as ath10k does), and Linux turns it back on after association
 		 * (ath10k_config_ps); this driver never did, so the radio stayed awake listening all the time.
 		 */
-		if (g_wifi_ps) {
+		if (swu_ps_on(g_wifi_ps, jn.mhz, (g_wlan_fast & WLAN_FAST_5G) != 0)) {
 			uint8_t c[32];
 			uint32_t v[2] = { 0, 1 };                       /* vdev 0, WMI_STA_PS_MODE_ENABLED */
 
@@ -7992,7 +8074,7 @@ wlan_station_loop(void)
 		st_busy = 0;
 		st_loops = st_active = 0;
 		st_rx = ew.rx_frames; st_tx = ew.tx_frames; st_rxb = ew.rx_bytes; st_txb = ew.tx_bytes; st_ent = g_rx_ent; st_drop = jn.rx_drop;
-		while (!g_wlan_crashed && !g_modem_crashed && !jn.kicked) {
+		while (!g_wlan_crashed && !g_modem_crashed && !jn.kicked && g_a80211_power != 0) {
 			uint64_t t_loop = nt_us();
 			uint64_t act0 = ew.rx_frames + ew.tx_frames;
 
@@ -8028,15 +8110,16 @@ wlan_station_loop(void)
 			/*
 			 * The firmware's rate control starts at a poor TX rate on some links (5 GHz: 4.5 Mbit/s for hours where 13 is possible) and does
 			 * not climb by itself; forcing a fixed OFDM rate for a second and then handing the vdev back to rate control restarts it.
-			 * Once 3 s after the link comes up and then every 5 minutes (it costs a second at 24 Mbit/s).
+			 * Once 3 s after the link comes up and then every 5 minutes (it costs a second at 24 Mbit/s). Not with wlan_fast bit 1: 0x1b000000 is
+			 * OFDM 48 Mbit/s there, not rate control, and frames that aggregate do not need it (sunfish 8691e0f4).
 			 */
-			if (rc_phase == 0 && nt_us() >= rc_next) {
+			if ((g_wlan_fast & WLAN_FAST_DATA) == 0 && rc_phase == 0 && nt_us() >= rc_next) {
 				(void)jn_vdev_param(0x1b, 4, "rate control reset");             /* WMI_VDEV_PARAM_FIXED_RATE = OFDM 24 Mbit/s */
 				rc_phase = 1;
 				rc_at = nt_us() + 1000000;
 				rc_next = nt_us() + 300000000ull;
 			} else if (rc_phase == 1 && nt_us() >= rc_at) {
-				(void)jn_vdev_param(0x1b, 0, "rate control back");              /* 0 = rate control */
+				(void)jn_vdev_param(0x1b, 0xff, "rate control back");           /* WMI_FIXED_RATE_NONE (ath10k wmi.h:5139): 0 is OFDM 48 */
 				rc_phase = 0;
 			}
 			if (g_scan_req != 0) {
@@ -8115,7 +8198,7 @@ wlan_station_loop(void)
 			ev("EW: the %s crashed: link down", g_modem_crashed ? "modem" : "WLAN domain");
 			return;
 		}
-		ev("EW: link lost (kicked by the AP or the firmware): joining again");
+		ev("EW: %s", g_a80211_power == 0 ? "Wi-Fi switched off: network left" : "link lost (kicked by the AP or the firmware): joining again");
 		jn_cleanup();
 		memset(&nt, 0, sizeof(nt));
 		{
@@ -9643,6 +9726,8 @@ hakios_mpss_sm7150_start(void)
 	}
 	PE_parse_boot_argn("glink_trace", &g_glink_trace, sizeof(g_glink_trace));
 	PE_parse_boot_argn("wifi_ps", &g_wifi_ps, sizeof(g_wifi_ps));
+	PE_parse_boot_argn("wlan_fast", &g_wlan_fast, sizeof(g_wlan_fast));
+	PE_parse_boot_argn("wlan_switch", &g_wlan_switch, sizeof(g_wlan_switch));
 	PE_parse_boot_argn("wlan_autojoin", &g_wlan_autojoin, sizeof(g_wlan_autojoin));
 	PE_parse_boot_argn("awdl_tap", &g_awdl_tap, sizeof(g_awdl_tap));
 	PE_parse_boot_argn("awdl_listen", &g_awdl_listen, sizeof(g_awdl_listen));
