@@ -4547,7 +4547,7 @@ hm_boot_arg_uint(const char *name)
 	return (unsigned)strtoul(at + strlen(name), NULL, 0);
 }
 
-/* boot-arg metal_msaa=2|4 (default 1: off): the largest multisample count the device answers YES to (-supportsSampleCount:,
+/* boot-arg metal_msaa=2|4 (default 4; 0 or 1: off): the largest multisample count the device answers YES to (-supportsSampleCount:,
  * -supportsTextureSampleCount:), and with it multisample passes are drawn in GMEM -- the bins hold the samples -- and a
  * MTLStoreActionMultisampleResolve is done by the tiles as they store (the RB's event blit averages the samples into the
  * resolveTexture, so they never reach memory) where the format allows, by the 2D engine after the pass otherwise. Off, a
@@ -4559,7 +4559,7 @@ hm_msaa_max(void)
 	static unsigned max;
 
 	if (max == 0) {
-		unsigned n = hm_boot_arg_uint("metal_msaa=");
+		unsigned n = hm_boot_arg_set("metal_msaa=") ? hm_boot_arg_uint("metal_msaa=") : 4;	/* default 4; metal_msaa=0 is off */
 
 		max = n == 2 || n == 4 ? n : 1;
 		hm_print("msaa: metal_msaa=%u (%s)\n", max, max > 1 ? "supportsSampleCount answers YES up to this; multisample passes are drawn in GMEM and "
@@ -6149,28 +6149,14 @@ hm_async_pipelines(void)
 static void
 hm_frame_pacing(const char *what, const unsigned *bins, unsigned frames, double worst)
 {
-	double total = 0, low1 = 0, low01 = 0;
-	unsigned n1 = frames / 100 ? frames / 100 : 1, n01 = frames / 1000 ? frames / 1000 : 1, seen = 0, k1 = 0, k01 = 0;
+	double avg, low1, low01;
 
 	if (frames == 0) {
 		return;
 	}
-	for (unsigned b = 0; b < 500; b++) {
-		total += bins[b] * ((b + 0.5) / 2000.0);
-	}
-	for (int b = 499; b >= 0 && (k1 < n1 || k01 < n01); b--) {
-		for (unsigned i = 0; i < bins[b] && (k1 < n1 || k01 < n01); i++) {
-			const double t = (b + 0.5) / 2000.0;
-
-			if (k1 < n1) { low1 += t; k1++; }
-			if (k01 < n01) { low01 += t; k01++; }
-			seen++;
-		}
-	}
+	fs_bins_stats(bins, frames, &avg, &low1, &low01);
 	hm_print("fps: ... frame pacing (%s): %u frames while something moved, %.1f fps on average, 1%% low %.1f fps, 0.1%% low %.1f fps, "
-		 "worst frame %.1f ms (target 60 average, 50 for the 1%% low)\n", what, frames, frames / total, k1 ? k1 / low1 : 0.0,
-		 k01 ? k01 / low01 : 0.0, worst * 1e3);
-	(void)seen;
+		 "worst frame %.1f ms (target 60 average, 50 for the 1%% low)\n", what, frames, avg, low1, low01, worst * 1e3);
 }
 
 /* the same figures with the idle tails left out (plugin/frame_score.h): a frame over 50 ms counts only if the next follows within
@@ -6203,7 +6189,7 @@ static struct { unsigned bins[500]; unsigned frames, hitches; double worst, bega
  * as a frame of a screen that moves; the lines below keep them apart. Step 0 is what came before the first step's notice,
  * and the last slot takes every step from there on. */
 #define HM_BENCH_STEPS 512
-#define HM_BENCH_DUMP 6000
+#define HM_BENCH_DUMP 16000   /* a 4-round run counts 7000-8300 frames; 6000 overflowed in 90 of 91 runs */
 static volatile unsigned hm_bench_step;
 static int hm_bench_step_token = -1;
 static struct {
@@ -6286,9 +6272,8 @@ hm_bench_long(double gap)
 static void
 hm_bench_steps_print(void)
 {
-	double total = 0, low1 = 0, low01 = 0, tickTime = 0;
-	unsigned ticks = 0, n1 = hm_bench_tickFrames / 100 ? hm_bench_tickFrames / 100 : 1, n01 = hm_bench_tickFrames / 1000 ? hm_bench_tickFrames / 1000 : 1;
-	unsigned k1 = 0, k01 = 0, lineStep = 0;
+	double avg = 0, low1 = 0, low01 = 0, tickTime = 0;
+	unsigned ticks = 0, lineStep = 0;
 	char line[900];
 	size_t at = 0;
 
@@ -6304,19 +6289,10 @@ hm_bench_steps_print(void)
 			 t->sum > t->tickSum ? (t->frames - t->ticks) / (t->sum - t->tickSum) : 0.0, t->ticks, t->slow20, t->slow50, t->longs,
 			 t->longSum * 1e3, t->ticks, t->worst * 1e3);
 	}
-	for (unsigned b = 0; b < 500; b++) total += hm_bench_tickBins[b] * ((b + 0.5) / 2000.0);
-	for (int b = 499; b >= 0 && (k1 < n1 || k01 < n01); b--) {
-		for (unsigned i = 0; i < hm_bench_tickBins[b] && (k1 < n1 || k01 < n01); i++) {
-			const double t = (b + 0.5) / 2000.0;
-
-			if (k1 < n1) { low1 += t; k1++; }
-			if (k01 < n01) { low01 += t; k01++; }
-		}
-	}
+	fs_bins_stats(hm_bench_tickBins, hm_bench_tickFrames, &avg, &low1, &low01);
 	hm_print("fps: ... frame pacing (ui_bench window, ticks left out): %u frames, %.1f fps avg, 1%% low %.1f fps, 0.1%% low %.1f fps, "
 		 "worst %.1f ms; left out: %u ticks (frames 100 ms +-1.5 ms after the one before), %.0f ms\n", hm_bench_tickFrames,
-		 total > 0 ? hm_bench_tickFrames / total : 0.0, k1 ? k1 / low1 : 0.0, k01 ? k01 / low01 : 0.0, hm_bench_tickWorst * 1e3, ticks,
-		 tickTime * 1e3);
+		 avg, low1, low01, hm_bench_tickWorst * 1e3, ticks, tickTime * 1e3);
 	/* every frame in 0.1 ms, a line a step at most as long as a line may be; P: a gap of 250 ms or more */
 	for (unsigned i = 0; i < hm_bench_dumped; i++) {
 		if (at != 0 && (hm_bench_dump[i].step != lineStep || at > sizeof(line) - 16)) {
@@ -6376,22 +6352,12 @@ hm_bench_window(BOOL start)
 		if (hm_bench.frames == 0) {
 			hm_print("fps: ... frame pacing (ui_bench window): no frames while something moved\n");
 		} else {
-			double total = 0, low1 = 0, low01 = 0;
-			unsigned n1 = hm_bench.frames / 100 ? hm_bench.frames / 100 : 1, n01 = hm_bench.frames / 1000 ? hm_bench.frames / 1000 : 1;
-			unsigned k1 = 0, k01 = 0;
+			double avg, low1, low01;
 
-			for (unsigned b = 0; b < 500; b++) total += hm_bench.bins[b] * ((b + 0.5) / 2000.0);
-			for (int b = 499; b >= 0 && (k1 < n1 || k01 < n01); b--) {
-				for (unsigned i = 0; i < hm_bench.bins[b] && (k1 < n1 || k01 < n01); i++) {
-					const double t = (b + 0.5) / 2000.0;
-
-					if (k1 < n1) { low1 += t; k1++; }
-					if (k01 < n01) { low01 += t; k01++; }
-				}
-			}
+			fs_bins_stats(hm_bench.bins, hm_bench.frames, &avg, &low1, &low01);
 			hm_print("fps: ... frame pacing (ui_bench window): %u frames, %.1f fps avg, 1%% low %.1f fps, 0.1%% low %.1f fps, "
-				 "worst %.1f ms, %u hitches (frames over 100 ms)\n", hm_bench.frames, hm_bench.frames / total,
-				 k1 ? k1 / low1 : 0.0, k01 ? k01 / low01 : 0.0, hm_bench.worst * 1e3, hm_bench.hitches);
+				 "worst %.1f ms, %u hitches (frames over 100 ms)\n", hm_bench.frames, avg, low1, low01, hm_bench.worst * 1e3,
+				 hm_bench.hitches);
 			hm_print("fps: ... frame pacing (ui_bench window), gaps of 250 ms or more between frames, not in the figures above: %u, %.0f ms in all, "
 				 "the longest %.1f ms\n", hm_bench.longs, hm_bench.longSum * 1e3, hm_bench.longWorst * 1e3);
 			hm_bench_steps_print();

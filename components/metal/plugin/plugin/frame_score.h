@@ -134,28 +134,34 @@ fs_view(const struct fs_figure *f, const struct fs_state *s)
 	return v;
 }
 
-/* the figure's numbers, as the first score's line gives them: fps on average, 1% low, 0.1% low (the average fps of the slowest
- * 1% and 0.1% of the frames, at least one each) */
+/* the bins' numbers, as the first score's line gives them: fps on average, 1% low, 0.1% low (the average fps of the slowest
+ * 1% and 0.1% of the frames, at least one each); no frames, all 0 */
 static inline void
-fs_stats(const struct fs_figure *f, double *avg, double *low1, double *low01)
+fs_bins_stats(const unsigned *bins, unsigned frames, double *avg, double *low1, double *low01)
 {
 	double total = 0, s1 = 0, s01 = 0;
-	unsigned n1 = f->frames / 100 ? f->frames / 100 : 1, n01 = f->frames / 1000 ? f->frames / 1000 : 1, k1 = 0, k01 = 0;
+	unsigned n1 = frames / 100 ? frames / 100 : 1, n01 = frames / 1000 ? frames / 1000 : 1, k1 = 0, k01 = 0;
 
 	*avg = *low1 = *low01 = 0;
-	if (f->frames == 0) return;
-	for (unsigned b = 0; b < FS_BINS; b++) total += f->bins[b] * ((b + 0.5) / 2000.0);
+	if (frames == 0) return;
+	for (unsigned b = 0; b < FS_BINS; b++) total += bins[b] * ((b + 0.5) / 2000.0);
 	for (int b = FS_BINS - 1; b >= 0 && (k1 < n1 || k01 < n01); b--) {
-		for (unsigned i = 0; i < f->bins[b] && (k1 < n1 || k01 < n01); i++) {
+		for (unsigned i = 0; i < bins[b] && (k1 < n1 || k01 < n01); i++) {
 			const double t = (b + 0.5) / 2000.0;
 
 			if (k1 < n1) { s1 += t; k1++; }
 			if (k01 < n01) { s01 += t; k01++; }
 		}
 	}
-	*avg = f->frames / total;
+	*avg = frames / total;
 	*low1 = k1 ? k1 / s1 : 0.0;
 	*low01 = k01 ? k01 / s01 : 0.0;
+}
+
+static inline void
+fs_stats(const struct fs_figure *f, double *avg, double *low1, double *low01)
+{
+	fs_bins_stats(f->bins, f->frames, avg, low1, low01);
 }
 
 /* a gap that held no client work: no buffers made, at most one command buffer, the process's CPU near its idle floor */
