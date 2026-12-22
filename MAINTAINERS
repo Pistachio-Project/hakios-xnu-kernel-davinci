@@ -471,6 +471,7 @@ F:	drivers/board/sta.c
 F:	drivers/board/apple80211.c
 F:	drivers/board/net.c
 F:	drivers/iokit/BoardWLAN.cpp
+F:	drivers/board/sm7150_wlan_util.h
 F:	drivers/iokit/MiniIONetworkStack.cpp
 F:	include/board/lx.h
 F:	include/board/net.h
@@ -479,6 +480,7 @@ F:	kernel/lx/src/lx_80211.c
 F:	kernel/lx/src/lx_wpa.c
 F:	kernel/lx/src/lx_wpa.h
 T:	workbench/wifi_driver_test.c
+T:	workbench/wlan_fast_test.c
 T:	workbench/apple80211_test.c
 T:	workbench/station_test.c
 T:	workbench/lx_test.c
