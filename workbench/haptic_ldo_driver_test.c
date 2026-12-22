@@ -185,13 +185,13 @@ seconds(void)
 /* ---- scenarios ---------------------------------------------------------------------------------- */
 
 static void
-off_by_default(void)
+turned_off(void)
 {
 	phone("phone-keys");
-	boot_args = "";
+	boot_args = "haptic_ldo=0";
 	hakios_haptic_ldo_init();
 	usleep(200 * 1000);
-	CHECK(spmi.transfers == 0 && log_text[0] == 0, "without haptic_ldo=N: not a read, not a word");
+	CHECK(spmi.transfers == 0 && log_text[0] == 0, "haptic_ldo=0: not a read, not a word");
 	hakios_haptic_ldo_quiesce();
 	CHECK(spmi.transfers == 0, "... at the run's end either");
 }
@@ -279,7 +279,7 @@ a_tap(void)
 	double on;
 
 	phone("phone-keys");
-	boot_args = "haptic_ldo=3";
+	boot_args = "";                 /* (haptic_ldo=3 is the default) */
 	hakios_haptic_ldo_init();
 	WAIT_FOR(published == 1, 5000);
 	CHECK(published == 1 && logged("THE MOTOR RUNS WHAT DARWIN PLAYS"), "the service is published: %s", log_text);
@@ -544,7 +544,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "off_by_default", off_by_default }, { "look_only", look_only }, { "once", once },
+		{ "turned_off", turned_off }, { "look_only", look_only }, { "once", once },
 		{ "voltage_never_above_the_boards", voltage_never_above_the_boards }, { "voltage_lower_is_taken", voltage_lower_is_taken },
 		{ "voltage_not_below_the_ldos_least", voltage_not_below_the_ldos_least },
 		{ "a_tap", a_tap }, { "a_tap_during_the_run_is_not_a_spin", a_tap_during_the_run_is_not_a_spin },

@@ -211,8 +211,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	uint64_t this_mpidr = READ_SYSREG(MPIDR_EL1) & 0xFFFFFF, kernel_mpidr = this_mpidr;
 	/* "cpus=N" or "cpumask=M" there too: the kernel may have more cores than the one it starts on */
 	int more_cores = 0, battery_requested = 0, ufs_requested = 0;
-	/* "torch=N" (not 0) there too: the phone's flashlight is the kernel's (bsd/dev/board/torch.c) */
-	int torch_requested = 0;
+	/* the phone's flashlight is the kernel's where the board has one, unless "torch=0" (drivers/board/torch.c) */
+	int torch_requested = PLAT->torch;
 	/* "cam=5" there too: the phone's wide camera is Darwin's (bsd/dev/board/camera.c) */
 	int camera_requested = 0;
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
@@ -230,7 +230,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
 		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
 		    (c[9] == 0 || c[9] == ' ');
-		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
+		if (starts_with(c, "torch=0") && (c == pi.cmdline || c[-1] == ' ') && (c[7] == 0 || c[7] == ' ')) {
+			torch_requested = 0;
+		}
 		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
 		gamut_p3 |= starts_with(c, "gamut=p3") && (c == pi.cmdline || c[-1] == ' ');
 		if (starts_with(c, "ufs=") && (c == pi.cmdline || c[-1] == ' ') && c[4] >= '1' && c[4] <= '2' &&
@@ -593,7 +595,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_identity(&w, id.haptics.props, id.haptics.count, id.haptics.data);
 	dt_end(&w);
 	/*
-	 * and of its camera what is here: with torch=N the flash (MobileGestalt's camera-flash; without
+	 * and of its camera what is here: the flash where the board has one, unless torch=0 (MobileGestalt's camera-flash; without
 	 * it Control Center has no flashlight); with cam=5 the node itself, for a camera there is (with it
 	 * MobileGestalt's video-camera). The rest of the iPhone's camera is not here, nor said to be.
 	 */

@@ -236,14 +236,14 @@ boot_arg(const char *word)
 }
 
 /*
- * rwa_software=1 (QEMU), or boot-arg poster_slow=1 on a phone whose Metal compiles a poster's shaders slower than
+ * rwa_software=1 (QEMU), or boot-arg poster_slow (default 1, 0: off) for a phone whose Metal compiles a poster's shaders slower than
  * PosterBoard waits (davinci: MercuryPosterExtension's specialised functions take 1-2 s each, 5-17 s in all, and its
  * gallery snapshot was killed first, so the iOS 27 hero showed black): the watchdogs and snapshot timeouts stretched.
  */
 static bool
 software_metal(void)
 {
-	return boot_arg("rwa_software=1") || boot_arg("poster_slow=1");
+	return boot_arg("rwa_software=1") || !boot_arg("poster_slow=0");
 }
 
 /*

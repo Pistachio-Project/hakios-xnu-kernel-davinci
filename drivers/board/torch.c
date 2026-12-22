@@ -25,12 +25,12 @@
  * times, until they read back off. Transfers through the arbiter are made one at a time with the
  * buttons' driver (hakios_spmi_lock()): two at once, and it drops one.
  *
- * What Darwin's flashlight is on this machine: the loader says the camera has a flash (with torch=N,
+ * What Darwin's flashlight is on this machine: the loader says the camera has a flash (unless torch=0,
  * /product/camera "flash": MobileGestalt's camera-flash, Control Center's flashlight button), and
  * libhakios-media.dylib in mediaserverd hands FigFlashlight, which finds no camera here, a device
  * of ours whose torch level is written to /dev/hakios-torch (userland/src/inject_media.c).
  *
- * Nothing here is done unless a boot-arg asks for it:
+ * torch=3 is the default on a board that has the part; torch=0 does nothing at all:
  *
  *   torch=1    a look, reading only: the arbiter's channel for the module and who may write
  *              through it, the module's type, its registers, the PMIC's temperature alarm
@@ -759,7 +759,10 @@ hakios_torch_init(void)
 {
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("torch", &level, sizeof(level)) || level == 0) {
+	if (!PE_parse_boot_argn("torch", &level, sizeof(level))) {
+		level = 3;	/* default on (torch=3); torch=0 turns it off */
+	}
+	if (level == 0) {
 		return;
 	}
 	if (hakios_board_has(HAKIOS_HAS_TORCH_PM6150L)) {
