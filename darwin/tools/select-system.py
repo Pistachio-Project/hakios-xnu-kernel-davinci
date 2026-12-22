@@ -33,6 +33,7 @@ The whole root is 7.9 GB and the kernel on the phone has about 4 GB of RAM for e
     for all languages: they are how CoreFoundation knows which languages a bundle has, and
     without them every string comes out as its key.
 """
+import os
 import re
 import stat
 import sys
@@ -103,9 +104,11 @@ BIG_PROGRAM = 10 << 20           # daemons bigger than this (locationd, lskdd, .
 # (BuiltinAudioPlugin, AppleAOPAudioPlugin, BasebandVoice, ...) would sit beside HakiosAudio's "Speaker".
 # BTAudioHALPlugin is the Bluetooth route: audiomxd looks up com.apple.BTAudioHALPlugin.xpc (mkjobs.py), and without the
 # bundle no audio goes to Bluetooth headphones or speakers (sunfish 7f9527dd, which bound it in from a side directory).
+# Off unless HAKIOS_BT_AUDIO=1 at build time: it loads into audiomxd on every boot, so it goes in an image of its own to compare.
 AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/',
-         'System/Library/Audio/UISounds/', 'System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver/',
-         'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/')
+         'System/Library/Audio/UISounds/', 'System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver/')
+if os.environ.get('HAKIOS_BT_AUDIO') == '1':
+    AUDIO += ('System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/',)
 SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
 KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
 
