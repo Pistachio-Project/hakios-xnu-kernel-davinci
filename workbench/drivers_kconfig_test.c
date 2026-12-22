@@ -25,7 +25,7 @@ STARTS(hakios_thermal_init) STARTS(hakios_wifi_init) STARTS(hakios_adsp_init) ST
 STARTS(hakios_virtio_sound_init) STARTS(hakios_speaker_init) STARTS(hakios_haptic_init) STARTS(hakios_haptic_ldo_init) STARTS(hakios_imu_init) STARTS(hakios_torch_init) STARTS(hakios_led_init)
  STARTS(hakios_nfc_init)
 void hakios_cmdline_report(void); void hakios_cmdline_report(void) { }
-STARTS(hakios_camera_init) STARTS(hakios_virtio_blk_init) STARTS(hakios_sparse_init) STARTS(hakios_apfs_check_init)
+STARTS(hakios_camera_probe_init) STARTS(hakios_camera_init) STARTS(hakios_virtio_blk_init) STARTS(hakios_sparse_init) STARTS(hakios_apfs_check_init)
 
 /* a kernel of a fragment that leaves the GPU, two of the touch screens' drivers, the modem and QEMU's disk out */
 #define CONFIG_ADRENO_A6XX      0

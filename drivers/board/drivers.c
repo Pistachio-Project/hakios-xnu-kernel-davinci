@@ -31,6 +31,7 @@ extern void hakios_scmi_perf_init(void);
 extern void hakios_prof_start(void);            /* osfmk/arm64/prof.c */
 extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
+extern void hakios_camera_probe_init(void);     /* bsd/dev/board/camera_probe_sm7150.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_battery_qg_init(void);      /* bsd/dev/board/battery_qg.c */
 extern void hakios_battery_pmic_init(void);    /* bsd/dev/board/battery_pmic.c */
@@ -166,6 +167,8 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_LED) {
 		hakios_led_init();  /* boot-arg led=N: the notification light */
+	if (CONFIG_CAMERA_PROBE_SM7150) {
+		hakios_camera_probe_init();  /* boot-arg cam_probe=1: an SM7150's rear sensors' chip IDs */
 	}
 	if (CONFIG_CAMERA_SM7325) {
 		hakios_camera_init();  /* boot-arg cam=N: the cameras */

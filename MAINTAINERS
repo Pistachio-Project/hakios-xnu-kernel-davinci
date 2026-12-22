@@ -130,16 +130,19 @@ K:	buttons-pmic; buttons=
 CAMERA AND FLASHLIGHT
 F:	drivers/board/camera.c
 F:	drivers/board/led.c
+F:	drivers/board/camera_probe_sm7150.c
 F:	drivers/board/torch.c
 F:	components/camera/
 F:	include/board/camera.h
 T:	workbench/camera_device_test.c
 T:	workbench/camera_driver_test.c
 T:	workbench/camera_isp_test.c
+T:	workbench/camera_probe_test.c
 T:	workbench/camera_wiring_test.c
 T:	workbench/led_driver_test.c
 T:	workbench/torch_driver_test.c
 K:	camera-sm7325, torch-pm8350c, led-pm6150l; cam=, torch=, led=
+ camera-probe-sm7150, torch-pm8350c; cam=, cam_probe=, torch=
 
 CLOCK AND THE TIME OF DAY
 F:	drivers/board/rtc.c

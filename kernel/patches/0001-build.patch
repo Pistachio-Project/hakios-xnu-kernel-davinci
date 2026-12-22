@@ -144,6 +144,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/cmdpanel.c	standard
 +bsd/dev/board/thermal.c	standard
 +bsd/dev/board/camera.c	standard
++bsd/dev/board/camera_probe_sm7150.c	standard
 +bsd/dev/board/mic.c	standard
 +bsd/dev/board/wifi.c	standard
 +bsd/dev/board/adsp.c	standard

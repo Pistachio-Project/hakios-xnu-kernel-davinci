@@ -79,6 +79,7 @@ enum {
 	                                         * (board/haptic_ldo.c) */
 	HAKIOS_HAS_NFC_NQ          = 1u << 23,  /* an NXP NFC controller ("qcom,nq-nci") on two pins as I2C, wired as nfc { }
 	                                         * says (board/nfc.c, nfc=) */
+	HAKIOS_HAS_CAMERA_PROBE_SM7150 = 1u << 26, /* an SM7150's rear sensors, chip IDs only (board/camera_probe_sm7150.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -86,6 +87,18 @@ enum {
 	HAKIOS_BACKLIGHT_NONE = 0,
 	HAKIOS_BACKLIGHT_DCS  = 1,              /* MIPI DCS 0x51 through the SoC's DSI controller */
 	HAKIOS_BACKLIGHT_SOFT = 2,              /* the display driver darkens the picture */
+};
+
+/* board: camera-probe { }: a supply by its RPMh name, and a sensor's wiring */
+struct hakios_probe_rail {
+	char name[8];
+	uint16_t mv;
+};
+struct hakios_probe_sensor {
+	uint8_t sda, scl, reset;        /* its CCI master's pins and its reset (high: running) */
+	uint8_t mclk, mclk_pin;         /* which of camcc's MCLKs, and that clock's pin */
+	uint8_t enable;                 /* the SoC pin that switches the module's regulators ... */
+	uint16_t enable_pmic;           /* ... or, if not 0, the PMIC GPIO that does (SPMI slave << 8 | peripheral) */
 };
 
 /* how a camera sensor's supply is switched (board: sensor@N { } vana, vdig, vio) */
@@ -114,6 +127,7 @@ struct hakios_board {
 	/* the clocks the display block's registers need (soc: clocks { }) */
 	struct {
 		uint32_t gcc, gcc_disp_ahb_cbcr;
+		uint32_t camcc;                 /* the camera clock controller, for board/camera_probe_sm7150.c */
 		uint32_t dispcc, dispcc_mdss_gdscr, dispcc_mdss_ahb_cbcr;
 		uint32_t dispcc_mdss_pclk0_cbcr, dispcc_mdss_mdp_cbcr;  /* only looked at (display_probe=1); 0: not known */
 	} clocks;
@@ -445,6 +459,12 @@ struct hakios_board {
 			} vana, vdig, vio;
 		} sensors[4];
 	} cameras;
+
+	/* the rear cameras' wiring for cam_probe=1 (board: camera-probe { }) */
+	struct {
+		struct hakios_probe_rail vio, vaux, vdig;
+		struct hakios_probe_sensor ov8856, s5k3l6;
+	} camera_probe;
 
 	/* CPU frequency (soc: cpufreq { }) */
 	struct {

@@ -333,6 +333,15 @@ config CAMERA_SM7325
 	  The camera clock controller, CSIPHY, CSID and IFE, the sensors the board's camera { } wires, frames for Darwin
 	  (board/camera.c, the board's "camera-sm7325", cam=).
 
+config CAMERA_PROBE_SM7150
+	bool "The rear camera sensors' chip IDs on an SM7150"
+	default y
+	select QCOM_GCC
+	select QCOM_TLMM
+	help
+	  Each rear sensor whose power-up is known powered, its chip ID read, powered down; the pop-up motor is not
+	  touched (board/camera_probe_sm7150.c, the board's "camera-probe-sm7150", cam_probe=1).
+
 config BT_WCN_UART
 	bool "Qualcomm Bluetooth on a UART, and Darwin's side of it"
 	default y
