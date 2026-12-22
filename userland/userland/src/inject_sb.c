@@ -3654,7 +3654,7 @@ cc_status_bar_reuse(void)
  * switches is followed by a trait pass over the whole Control Center (run 133624: 486 callbacks after a dismiss, 881 on an
  * open), most with no trait changed that a description prints. Here the hide made from inside that method is not passed on: the window's
  * layer gets opacity 0 and takes no hits, and isHidden says YES to that method alone, so the next present still makes the
- * window key. Any other caller's setHidden: hides or shows it for real.
+ * window key. Any other caller's setHidden: goes through, and the layer stays transparent until the next present.
  */
 #if defined(HAKIOS_IOS27)
 static void (*original_cckeep_update)(id, SEL);
@@ -3692,9 +3692,6 @@ cckeep_set_hidden(id self, SEL selector, BOOL hidden)
 			say("hakios: sb_cckeep: Control Center's window kept, transparent (%u so far)\n", cckeep_hides);
 		}
 		return;
-	}
-	if (self == cckeep_window) {
-		cckeep_show_layer(self, true);
 	}
 	original_cckeep_set_hidden(self, selector, hidden);
 }
@@ -3750,6 +3747,57 @@ control_center_keep_window(void)
 	}
 	say("hakios: sb_cckeep: %s\n", replace_method("SBControlCenterController", "_updateWindowVisibility", 0x227685418UL,
 	    (IMP)cckeep_update, (IMP *)&original_cckeep_update) ? "Control Center's window is kept after a dismiss" : "NOT hooked");
+#endif
+}
+
+/*
+ * Control Center's pages keep their controls' views across a dismiss (boot-arg sb_ccpages=1; default off: prototype).
+ * -[CCUIMainViewController _endDismissalWithUUID:animated:] takes the icon views out of the page lists and then scrolls to the
+ * default page, which makes that page's views again: 228-364 ms of the main thread in 9 of 12 dismisses (run 194936). As
+ * sb_keep_widgets does for the home screen's lists: for an attached, unpurged CCUIIconListView a hide (or a partial set of
+ * cells) is made a show of what is there. Not together with sb_keep_widgets or sb_pages, which replace the same method.
+ */
+#if defined(HAKIOS_IOS27)
+static void (*original_ccpages_cells)(id, SEL, unsigned long, id, id);
+static Class ccpages_list_class;
+static unsigned ccpages_kept;
+
+static void
+ccpages_set_cell_visibility(id self, SEL selector, unsigned long visibility, id visible, id prefetched)
+{
+	if (visibility != 0 && SEND1(BOOL, self, "isKindOfClass:", Class, ccpages_list_class) && !SEND(BOOL, self, "isPurged") &&
+	    SEND(id, self, "superview") != NULL) {
+		bool hiding = visibility == 2 || ((visible == NULL || SEND(unsigned long, visible, "count") == 0) &&
+		    (prefetched == NULL || SEND(unsigned long, prefetched, "count") == 0));
+
+		if (!hiding || SEND(unsigned long, self, "numberOfDisplayedIconViews") > 0) {
+			if (++ccpages_kept % 100 == 1) {
+				say("hakios: sb_ccpages: a page's controls kept (%u so far)\n", ccpages_kept);
+			}
+			visibility = 0;
+			visible = prefetched = NULL;
+		}
+	}
+	original_ccpages_cells(self, selector, visibility, visible, prefetched);
+}
+#endif
+
+static void
+control_center_keep_pages(void)
+{
+#if defined(HAKIOS_IOS27)
+	if (!boot_arg_is_set("sb_ccpages=1")) {
+		return;
+	}
+	ccpages_list_class = objc_getClass("CCUIIconListView");
+	if (ccpages_list_class == NULL || !class_respondsToSelector(ccpages_list_class, sel_registerName("isPurged")) ||
+	    !class_respondsToSelector(ccpages_list_class, sel_registerName("numberOfDisplayedIconViews"))) {
+		say("hakios: sb_ccpages: CCUIIconListView is not what it was; left alone\n");
+		return;
+	}
+	say("hakios: sb_ccpages: %s\n", replace_method("SBIconListView",
+	    "setCellVisibility:visibleGridCellIndexes:prefetchedGridCellIndexes:", 0x1c5e23080UL,
+	    (IMP)ccpages_set_cell_visibility, (IMP *)&original_ccpages_cells) ? "Control Center's pages keep their controls" : "NOT hooked");
 #endif
 }
 
@@ -4048,6 +4096,7 @@ hakios_springboard_init(void)
 	occlusion_update_defer();
 	cc_status_bar_reuse();
 	control_center_keep_window();
+	control_center_keep_pages();
 	cc_background_skip();
 	trait_collection_probe();
 	keyboard_reload_skip();
