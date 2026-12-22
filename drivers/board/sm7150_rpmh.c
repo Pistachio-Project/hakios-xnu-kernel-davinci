@@ -18,6 +18,7 @@
 #include <machine/machine_routines.h>
 #include "board.h"
 #include "mmio.h"
+#include "log.h"
 #include "rpmh.h"
 
 extern void hakios_rpmh_lock(void);     /* bsd/dev/board/input.c: the SoC's one lock for the slot set */
@@ -938,6 +939,82 @@ rpmh_list(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		printf("rpmh: BCMs:%s\n", line);
 	}
 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+}
+
+/* the cmd-db entry whose address is `address' (the ARC, VRM and BCM slaves, as rh_lookup): its name in `name' */
+static bool
+rh_name(uint32_t address, char *name)
+{
+	for (unsigned i = 0; i < 8; ++i) {
+		uint32_t h = 8u + 16u * i, entries;
+		unsigned slave = rh_db16(h), count;
+
+		if (!slave) {
+			break;
+		}
+		entries = RH_DB_HEADER + rh_db16(h + 2);
+		count = rh_db16(h + 6);
+		if (slave < 3 || slave > 5 || (entries & 3u) || !rh_range(entries, count * RH_DB_ENTRY)) {
+			continue;
+		}
+		for (unsigned j = 0; j < count && j < 128; ++j) {
+			uint32_t e = entries + RH_DB_ENTRY * j;
+
+			if ((rh_read(rh_db, e + 16) & ~3u) != (address & ~3u)) {
+				continue;
+			}
+			for (unsigned b = 0; b < 8; b++) {
+				name[b] = (char)(rh_read(rh_db, e + 4 * (b / 4)) >> (8 * (b % 4)));
+			}
+			name[8] = 0;
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * sleep_report=1 (sleep_stats.c): the RSC's sleep sets (TCS 2-4) and wake sets (TCS 5-7) as they stand, read only, under
+ * the slot lock. Each enabled command is named by the cmd-db when it has the address. This driver writes no sleep or
+ * wake set (see the top), so an entry there is the boot firmware's or another processor's. CMD_ENABLE (0x1c) bit c is
+ * command c (linux rpmh-rsc.c, RSC_DRV_CMD_ENABLE); TCS layout: sdmmagpie.dtsi:1553-1557, stride as above.
+ */
+void
+hakios_rpmh_sleep_say(void)
+{
+	char line[320];
+	size_t at;
+
+	if (rh_poisoned || rh_tcs == 0 || rh_db == 0 || rh_ncpt == 0) {
+		hakios_say("sleepreport: rpmh unknown (the RSC or the cmd-db is not mapped)\n");
+		return;
+	}
+	hakios_rpmh_lock();
+	for (unsigned t = RH_ACTIVE_N; t < RH_NORMAL_N; ++t) {
+		uint32_t b = t * RH_TCS_STRIDE, en = rh_read(rh_tcs, b + RH_ENABLE);
+
+		at = (size_t)snprintf(line, sizeof(line), "sleepreport: rpmh tcs%u %s en %#x:", t, t < 5 ? "sleep" : "wake", en);
+		for (unsigned c = 0; c < rh_ncpt; ++c) {
+			char name[12];
+			uint32_t addr, data;
+
+			if ((en & (1u << c)) == 0) {
+				continue;
+			}
+			addr = rh_read(rh_tcs, b + RH_ADDR + c * RH_CMD_STRIDE);
+			data = rh_read(rh_tcs, b + RH_DATA + c * RH_CMD_STRIDE);
+			if (!rh_name(addr, name)) {
+				snprintf(name, sizeof(name), "%#x", addr);
+			}
+			if (at > 240) {
+				hakios_say("%s\n", line);
+				at = (size_t)snprintf(line, sizeof(line), "sleepreport: rpmh tcs%u cont.:", t);
+			}
+			at += (size_t)snprintf(line + at, sizeof(line) - at, " %s=%#x", name, data);
+		}
+		hakios_say("%s\n", line);
+	}
+	hakios_rpmh_unlock();
 }
 
 __startup_func

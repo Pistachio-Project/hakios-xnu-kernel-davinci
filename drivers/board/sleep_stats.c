@@ -13,7 +13,7 @@
  *    states, aosd = AOSS sleep (the crystal oscillator is shut down), cxsd = CX collapse. In the AOP's message RAM,
  *    0x0c300000; the offset of the records in it is the word at 0x0c3f0004. A record is 32 bytes: u32 type (four
  *    letters), u32 count, u64 last entered, u64 last exited, u64 accumulated (ticks of the 19.2 MHz counter).
- *    Source: vendor drivers/soc/qcom/rpm_stats.c with qcom,rpm-stats@c300000 of sm6150-pm.dtsi (reg 0xc300000 0x1000,
+ *    Source: vendor drivers/soc/qcom/rpm_stats.c with qcom,rpm-stats@c300000 of sdmmagpie-pm.dtsi:159-164 (reg 0xc300000 0x1000,
  *    0xc3f0004 4, qcom,num-records = <3>); Linux drivers/soc/qcom/qcom_stats.c has the same record.
  *  - mpss adsp cdsp slpi: the other processors' own records, in shared memory (SMEM, board/smem.h): items 605 (modem,
  *    host 1), 606 (audio DSP, host 2), 607 (compute DSP, host 5), 608 (sensors, host 3), found in the partition of
@@ -26,7 +26,18 @@
  *    "ext"; "-" if the unit says not valid: a cx-off sequence never ran, which is what a phone that never sleeps
  *    shows), and in brackets how often they changed.
  *
- * Reads only: no write to the AOP, RPMh, SMEM or a PMIC's register. Everything is mapped as the other drivers map
+ * Boot-arg sleep_report=1 (default off; needs sleep_stats=1): what keeps the SoC awake. Said once when the screen
+ * has been dark for 60 s, and then every 5 minutes, after that tick's sleepstats line:
+ *
+ *   sleepreport: gcc votes 0x52004=... 0x5200c=... 0x7100c=... 0x4452c=... 0x502c=...
+ *   sleepreport: gcc running (+v: voted): gcc_ce1_clk+v gcc_qupv3_wrap0_s0_clk+v ...
+ *   sleepreport: pdc armed (enable ...): 0 rpmh_wake; 1 ee0_apps_hlos_spmi_periph_irq; ...
+ *   sleepreport: rpmh tcs2 sleep en 0x...: NAME=data ...   (TCS 2-4 sleep sets, 5-7 wake sets; names from cmd-db)
+ *
+ * GCC: the vote words and branches are the vendor's (gcc-sdmmagpie.c, the table below), a branch runs when CBCR
+ * bit 31 is clear (clk-branch.c:55). PDC keeps no pending bit (irqchip/qcom/pdc.c has only the enable banks), so the
+ * pins it says are the armed ones; a pending wake source needs the GIC and is not read here. Reads only: no write to
+ * the AOP, RPMh, GCC, PDC, SMEM or a PMIC's register. Everything is mapped as the other drivers map
  * theirs (ml_io_map: device memory; SMEM as in mpss.c, uncached memory). A block whose place is not known, or
  * whose contents are not what the layout says, is said as "unknown", not guessed at.
  */
@@ -44,6 +55,7 @@
 #include "log.h"
 #include "mmio.h"
 #include "smem.h"
+#include "time.h"
 
 #define SS_AOP_BASE             0x0c300000u     /* qcom,rpm-stats@c300000: the AOP's message RAM */
 #define SS_AOP_OFFSET_WORD      0x0c3f0004u     /* ... and the word in it that says where the records are */
@@ -58,6 +70,16 @@
 #define SS_TICKS_PER_MS         19200u          /* the always-on counter: 19.2 MHz */
 #define SS_PERIOD_MS            5000u
 #define SS_HOST_APPS            0
+#define SS_GCC_MAP              0x80000u        /* the clock controller's registers: 0x0-0x7ffff (clock-controller@100000, sdmmagpie.dtsi:913) */
+#define SS_GCC_CBCR_OFF         (1u << 31)      /* a branch's CBCR: set while its clock is off (clk-branch.c:55) */
+#define SS_GCC_WORDS            5u
+#define SS_PDC_PA               0x0b220000u     /* the system PDC: reg 0xb220000 0x400 (sdmmagpie.dtsi:787-789) */
+#define SS_PDC_SIZE             0x400u
+#define SS_PDC_ENABLE_BANK      0x10u           /* irqchip/qcom/pdc.c:39: enable bit pin % 32 of bank pin / 32, 4 bytes each */
+#define SS_PDC_PINS             126u            /* pdc-sdmmagpie.c: pins 0-125 (the table below) */
+#define SS_PDC_BANKS            4u
+#define SS_REPORT_FIRST_US      (60ull * 1000000ull)
+#define SS_REPORT_EVERY_US      (300ull * 1000000ull)
 
 struct ss_record {
 	bool     ok;
@@ -92,6 +114,9 @@ static vm_offset_t ss_msgram, ss_stats_page;    /* mapped: the AOP's message RAM
 static uint32_t ss_offset_word;
 static volatile uint32_t ss_dark;
 static int ss_event;
+static vm_offset_t ss_gcc_regs, ss_pdc_regs;   /* mapped: the clock controller, the PDC */
+static bool ss_report_on;
+static uint64_t ss_report_at;
 
 static uint64_t
 ss_rd64(vm_offset_t at)
@@ -350,7 +375,269 @@ ss_map(void)
 	smem_size = b->ipc.smem_size != 0 ? b->ipc.smem_size : SS_SMEM_DEFAULT_SIZE;
 	ss_smem.at = (const volatile uint8_t *)ml_io_map_wcomb(ss_smem_phys, smem_size);
 	ss_smem.size = ss_smem.at != NULL ? smem_size : 0;
+	ss_gcc_regs = b->clocks.gcc != 0 ? ml_io_map(b->clocks.gcc, SS_GCC_MAP) : 0;
+	ss_pdc_regs = ml_io_map(SS_PDC_PA, SS_PDC_SIZE);
 	ss_lookup(true);
+}
+
+/* sleep_report=1: the GCC votes and running branches, the PDC pins armed, and the RSC's sleep and wake sets */
+	struct ss_gcc_branch {
+		uint32_t vote;                        /* the vote word (enable_reg) */
+		uint8_t bit;                          /* its bit (enable_mask) */
+		uint32_t halt;                        /* the branch's CBCR (halt_reg); 0: none, only the vote shows it */
+		const char *name;
+	};
+	static const uint32_t ss_gcc_word[SS_GCC_WORDS] = { 0x52004, 0x5200c, 0x7100c, 0x4452c, 0x502c };
+/* gcc-sdmmagpie.c, every clk_branch whose enable_reg is one of the words above (47 rows, the vendor's names) */
+static const struct ss_gcc_branch ss_gcc[] = {
+	{ 0x52004, 10, 0x38004, "gcc_boot_rom_ahb_clk" },
+	{ 0x52004,  3, 0x4100c, "gcc_ce1_ahb_clk" },
+	{ 0x52004,  4, 0x41008, "gcc_ce1_axi_clk" },
+	{ 0x52004,  5, 0x41004, "gcc_ce1_clk" },
+	{ 0x502c,  0, 0x502c, "gcc_cfg_noc_usb3_prim_axi_clk" },
+	{ 0x52004, 21, 0x48000, "gcc_cpuss_ahb_clk" },
+	{ 0x4452c,  0, 0x4452c, "gcc_ddrss_gpu_axi_clk" },
+	{ 0x52004, 18, 0x0, "gcc_disp_gpll0_clk_src" },
+	{ 0x52004, 19, 0x0, "gcc_disp_gpll0_div_clk_src" },
+	{ 0x52004, 15, 0x0, "gcc_gpu_gpll0_clk_src" },
+	{ 0x52004, 16, 0x0, "gcc_gpu_gpll0_div_clk_src" },
+	{ 0x7100c,  0, 0x7100c, "gcc_gpu_memnoc_gfx_clk" },
+	{ 0x52004, 25, 0x0, "gcc_npu_gpll0_clk_src" },
+	{ 0x52004, 26, 0x0, "gcc_npu_gpll0_div_clk_src" },
+	{ 0x5200c,  3, 0x6b01c, "gcc_pcie_0_aux_clk" },
+	{ 0x5200c,  2, 0x6b018, "gcc_pcie_0_cfg_ahb_clk" },
+	{ 0x5200c,  1, 0x6b014, "gcc_pcie_0_mstr_axi_clk" },
+	{ 0x5200c,  4, 0x6b020, "gcc_pcie_0_pipe_clk" },
+	{ 0x5200c,  0, 0x6b010, "gcc_pcie_0_slv_axi_clk" },
+	{ 0x5200c,  5, 0x6b00c, "gcc_pcie_0_slv_q2a_axi_clk" },
+	{ 0x52004, 13, 0x34004, "gcc_prng_ahb_clk" },
+	{ 0x5200c,  9, 0x17014, "gcc_qupv3_wrap0_core_2x_clk" },
+	{ 0x5200c,  8, 0x1700c, "gcc_qupv3_wrap0_core_clk" },
+	{ 0x5200c, 10, 0x17030, "gcc_qupv3_wrap0_s0_clk" },
+	{ 0x5200c, 11, 0x17160, "gcc_qupv3_wrap0_s1_clk" },
+	{ 0x5200c, 12, 0x17290, "gcc_qupv3_wrap0_s2_clk" },
+	{ 0x5200c, 13, 0x173c0, "gcc_qupv3_wrap0_s3_clk" },
+	{ 0x5200c, 14, 0x174f0, "gcc_qupv3_wrap0_s4_clk" },
+	{ 0x5200c, 15, 0x17620, "gcc_qupv3_wrap0_s5_clk" },
+	{ 0x5200c, 16, 0x17750, "gcc_qupv3_wrap0_s6_clk" },
+	{ 0x5200c, 17, 0x17880, "gcc_qupv3_wrap0_s7_clk" },
+	{ 0x5200c, 18, 0x18004, "gcc_qupv3_wrap1_core_2x_clk" },
+	{ 0x5200c, 19, 0x18008, "gcc_qupv3_wrap1_core_clk" },
+	{ 0x5200c, 22, 0x18014, "gcc_qupv3_wrap1_s0_clk" },
+	{ 0x5200c, 23, 0x18144, "gcc_qupv3_wrap1_s1_clk" },
+	{ 0x5200c, 24, 0x18274, "gcc_qupv3_wrap1_s2_clk" },
+	{ 0x5200c, 25, 0x183a4, "gcc_qupv3_wrap1_s3_clk" },
+	{ 0x5200c, 26, 0x184d4, "gcc_qupv3_wrap1_s4_clk" },
+	{ 0x5200c, 27, 0x18604, "gcc_qupv3_wrap1_s5_clk" },
+	{ 0x5200c, 28, 0x18734, "gcc_qupv3_wrap1_s6_clk" },
+	{ 0x5200c, 29, 0x18864, "gcc_qupv3_wrap1_s7_clk" },
+	{ 0x5200c,  6, 0x17004, "gcc_qupv3_wrap_0_m_ahb_clk" },
+	{ 0x5200c,  7, 0x17008, "gcc_qupv3_wrap_0_s_ahb_clk" },
+	{ 0x5200c, 20, 0x1800c, "gcc_qupv3_wrap_1_m_ahb_clk" },
+	{ 0x5200c, 21, 0x18010, "gcc_qupv3_wrap_1_s_ahb_clk" },
+	{ 0x52004,  0, 0x4144, "gcc_sys_noc_cpuss_ahb_clk" },
+	{ 0x52004, 22, 0x48004, "gcc_cpuss_gnoc_clk" },
+};
+
+/* pdc-sdmmagpie.c: the name of each pin, in pin order (the vendor's comment) */
+static const char *const ss_pdc_name[SS_PDC_PINS] = {
+	"rpmh_wake",
+	"ee0_apps_hlos_spmi_periph_irq",
+	"ee1_apps_trustzone_spmi_periph_irq",
+	"secure_wdog_expired",
+	"secure_wdog_bark_irq",
+	"aop_wdog_expired_irq",
+	"qmp_usb3_lfps_rxterm_irq",
+	"not-connected",
+	"eud_p0_dmse_int_mx",
+	"eud_p0_dpse_int_mx",
+	"not-connected",
+	"not-connected",
+	"eud_int_mx[1]",
+	"ssc_xpu_irq_summary",
+	"wd_bite_apps",
+	"ssc_vmidmt_irq_summary",
+	"sdc_gpo[0]",
+	"not-connected",
+	"aoss_pmic_arb_mpu_xpu_summary_irq",
+	"rpmh_wake_2",
+	"apps_pdc_irq_in_20",
+	"apps_pdc_irq_in_21",
+	"pdc_apps_epcb_timeout_summary_irq",
+	"spmi_protocol_irq",
+	"tsense0_tsense_max_min_int",
+	"tsense1_tsense_max_min_int",
+	"tsense0_upper_lower_intr",
+	"tsense1_upper_lower_intr",
+	"tsense0_critical_intr",
+	"tsense1_critical_intr",
+	"core_bi_px_gpio_82",
+	"core_bi_px_gpio_78",
+	"core_bi_px_gpio_69",
+	"core_bi_px_gpio_31",
+	"core_bi_px_gpio_43",
+	"core_bi_px_gpio_42",
+	"core_bi_px_gpio_48",
+	"core_bi_px_gpio_49",
+	"core_bi_px_gpio_50",
+	"core_bi_px_gpio_52",
+	"core_bi_px_gpio_0",
+	"core_bi_px_gpio_6",
+	"core_bi_px_gpio_4",
+	"core_bi_px_gpio_34",
+	"core_bi_px_gpio_65",
+	"core_bi_px_gpio_56",
+	"core_bi_px_gpio_57",
+	"core_bi_px_gpio_59",
+	"core_bi_px_gpio_62",
+	"core_bi_px_gpio_67",
+	"core_bi_px_gpio_3",
+	"core_bi_px_gpio_11",
+	"core_bi_px_gpio_26",
+	"core_bi_px_gpio_37",
+	"core_bi_px_gpio_70",
+	"core_bi_px_gpio_68",
+	"core_bi_px_gpio_30",
+	"core_bi_px_gpio_9",
+	"core_bi_px_gpio_84",
+	"core_bi_px_gpio_86",
+	"core_bi_px_gpio_87",
+	"core_bi_px_gpio_24",
+	"core_bi_px_gpio_33",
+	"core_bi_px_gpio_38",
+	"core_bi_px_gpio_73",
+	"core_bi_px_gpio_88",
+	"core_bi_px_gpio_89",
+	"core_bi_px_gpio_90",
+	"core_bi_px_gpio_91",
+	"core_bi_px_gpio_92",
+	"core_bi_px_gpio_5",
+	"core_bi_px_gpio_74",
+	"core_bi_px_gpio_39",
+	"core_bi_px_gpio_45",
+	"core_bi_px_gpio_64",
+	"core_bi_px_gpio_93",
+	"core_bi_px_gpio_96",
+	"core_bi_px_gpio_98",
+	"core_bi_px_gpio_101",
+	"core_bi_px_gpio_110",
+	"core_bi_px_gpio_10",
+	"core_bi_px_gpio_32",
+	"core_bi_px_gpio_47",
+	"core_bi_px_gpio_58",
+	"core_bi_px_gpio_94",
+	"core_bi_px_gpio_113",
+	"gp_irq_hvm[56]",
+	"gp_irq_hvm[57]",
+	"gp_irq_hvm[58]",
+	"gp_irq_hvm[59]",
+	"core_bi_px_gpio_22",
+	"core_bi_px_gpio_36",
+	"core_bi_px_gpio_55",
+	"core_bi_px_gpio_66",
+	"core_bi_px_gpio_95",
+	"bi_px_ssc_27_mx",
+	"bi_px_ssc_28_mx",
+	"bi_px_ssc_29_mx",
+	"bi_px_ssc_30_mx",
+	"core_bi_px_gpio_104",
+	"core_bi_px_gpio_30",
+	"core_bi_px_gpio_41",
+	"core_bi_px_gpio_53",
+	"core_bi_px_gpio_85",
+	"core_bi_px_gpio_109",
+	"bi_px_ssc_18_mx",
+	"bi_px_ssc_20_mx",
+	"bi_px_ssc_23_mx",
+	"bi_px_ssc_24_mx",
+	"bi_px_ssc_25_mx",
+	"bi_px_ssc_26_mx",
+	"core_bi_px_sdc1_data_1",
+	"core_bi_px_sdc2_data[1]",
+	"core_bi_px_sdc2_data[3]",
+	"core_bi_px_sdc2_cmd",
+	"gp_irq_hvm[85]",
+	"gp_irq_hvm[86]",
+	"gp_irq_hvm[87]",
+	"gp_irq_hvm[88]",
+	"gp_irq_hvm[89]",
+	"gp_irq_hvm[90]",
+	"gp_irq_hvm[91]",
+	"gp_irq_hvm[92]",
+	"core_bi_px_gpio_0",
+	"core_bi_px_gpio_59",
+	"core_bi_px_gpio_6",
+};
+
+static void
+ss_gcc_say(void)
+{
+	char line[320];
+	int at;
+	size_t n;
+
+	if (ss_gcc_regs == 0) {
+		hakios_say("sleepreport: gcc unknown (no clocks { gcc } in the SoC file)\n");
+		return;
+	}
+	at = snprintf(line, sizeof(line), "sleepreport: gcc votes");
+	for (uint32_t w = 0; w < SS_GCC_WORDS; w++) {
+		at += snprintf(line + at, sizeof(line) - (size_t)at, " %#x=%#x", ss_gcc_word[w], rd(ss_gcc_regs + ss_gcc_word[w]));
+	}
+	hakios_say("%s\n", line);
+	at = snprintf(line, sizeof(line), "sleepreport: gcc running (+v: voted):");
+	for (n = 0; n < sizeof(ss_gcc) / sizeof(ss_gcc[0]); n++) {
+		const struct ss_gcc_branch *g = &ss_gcc[n];
+		bool voted = ((rd(ss_gcc_regs + g->vote) >> g->bit) & 1) != 0;
+		bool running = g->halt != 0 ? (rd(ss_gcc_regs + g->halt) & SS_GCC_CBCR_OFF) == 0 : voted;
+
+		if (!running) {
+			continue;
+		}
+		if (at > 240) {
+			hakios_say("%s\n", line);
+			at = snprintf(line, sizeof(line), "sleepreport: gcc running (cont.):");
+		}
+		at += snprintf(line + at, sizeof(line) - (size_t)at, " %s%s", g->name, voted ? "+v" : "");
+	}
+	hakios_say("%s\n", line);
+}
+
+static void
+ss_pdc_say(void)
+{
+	char line[320];
+	uint32_t bank[SS_PDC_BANKS];
+	int at;
+
+	if (ss_pdc_regs == 0) {
+		hakios_say("sleepreport: pdc unknown\n");
+		return;
+	}
+	for (uint32_t k = 0; k < SS_PDC_BANKS; k++) {
+		bank[k] = rd(ss_pdc_regs + SS_PDC_ENABLE_BANK + 4 * k);
+	}
+	at = snprintf(line, sizeof(line), "sleepreport: pdc armed (enable %#x %#x %#x %#x):", bank[0], bank[1], bank[2], bank[3]);
+	for (uint32_t p = 0; p < SS_PDC_PINS; p++) {
+		if (((bank[p / 32] >> (p % 32)) & 1) == 0) {
+			continue;
+		}
+		if (at > 240) {
+			hakios_say("%s\n", line);
+			at = snprintf(line, sizeof(line), "sleepreport: pdc armed (cont.):");
+		}
+		at += snprintf(line + at, sizeof(line) - (size_t)at, " %u %s;", p, ss_pdc_name[p]);
+	}
+	hakios_say("%s\n", line);
+}
+
+void hakios_rpmh_sleep_say(void);       /* sm7150_rpmh.c */
+static void
+ss_report(void)
+{
+	ss_gcc_say();
+	ss_pdc_say();
+	hakios_rpmh_sleep_say();
 }
 
 static void
@@ -383,7 +670,14 @@ ss_thread(void *arg __unused, wait_result_t w __unused)
 		ss_map_aop();
 		ss_lookup(false);
 		ss_read(&now, &was);
+		if (ss_dark && !dark) {
+			ss_report_at = now_us() + SS_REPORT_FIRST_US;
+		}
 		ss_say(ss_dark ? (dark ? "dark" : "dark enter") : "lit", &now, &was);
+		if (ss_dark && ss_report_on && now_us() >= ss_report_at) {
+			ss_report();
+			ss_report_at = now_us() + SS_REPORT_EVERY_US;
+		}
 		dark = ss_dark != 0;
 		was = now;
 	}
@@ -403,12 +697,18 @@ void hakios_sleep_stats_start(void);
 void
 hakios_sleep_stats_start(void)
 {
-	static uint32_t on = 1;
+	static uint32_t on = 1, report = 0;
 	thread_t thread;
 
 	(void)PE_parse_boot_argn("sleep_stats", &on, sizeof(on));
 	if (on == 0) {
 		return;
+	}
+	/* sleep_report=1 (see the top of this file): needs the sleep statistics above; off otherwise */
+	(void)PE_parse_boot_argn("sleep_report", &report, sizeof(report));
+	ss_report_on = report != 0;
+	if (ss_report_on) {
+		hakios_say("sleepreport: on: 60 s dark, then every 300 s; reads only\n");
 	}
 	if (kernel_thread_start(ss_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
