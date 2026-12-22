@@ -48,6 +48,7 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include "hevc_format.h"
 
 typedef struct OpaqueVTVideoDecoder *VTVideoDecoderRef;
 typedef struct OpaqueVTVideoDecoderSession *VTVideoDecoderSession;
@@ -319,9 +320,8 @@ put_int(CFMutableDictionaryRef d, CFStringRef key, int32_t value)
 }
 
 /*
- * Whether the HEVC format is what Venus decodes here: Main profile, 8-bit luma and chroma, 4:2:0 (-> NV12). From the hvcC
- * the container gave (profile_idc, chroma_format_idc, bit depths: ISO/IEC 14496-15 8.3.3.1.2); where the format has none,
- * from the SPS's profile_tier_level (the profile only: a Main stream has 8 bits). `why' says what was not.
+ * Whether the HEVC format is what Venus decodes here (hevc_format.h): from the hvcC the container gave; where the format
+ * has none, from the SPS. `why' says what was not.
  */
 static bool
 hevc_is_main8(CMVideoFormatDescriptionRef format, const char **why)
@@ -332,29 +332,18 @@ hevc_is_main8(CMVideoFormatDescriptionRef format, const char **why)
 	const uint8_t *sps = NULL;
 	size_t sps_len = 0;
 
-	*why = NULL;
 	if (hvcc != NULL && CFGetTypeID(hvcc) == CFDataGetTypeID() && CFDataGetLength(hvcc) >= 22) {
-		const uint8_t *c = CFDataGetBytePtr(hvcc);
-
-		if ((c[1] & 0x1f) != 1 && !(c[2] & 0x40)) {     /* general_profile_idc 1, or compatibility flag 1 set */
-			*why = "not the Main profile";
-		} else if ((c[16] & 3) != 1) {
-			*why = "not 4:2:0";
-		} else if ((c[17] & 7) != 0 || (c[18] & 7) != 0) {
-			*why = "more than 8 bits (Main 10)";
-		}
-		return *why == NULL;
-	}
-	/* (the SPS: two bytes of NAL header, then vps_id and sub-layer count, then profile_space/tier/profile_idc, then the
-	 * 32 compatibility flags: profile 1 (Main) or flag 1) */
-	if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 1, &sps, &sps_len, NULL, NULL) != 0 || sps == NULL ||
-	    sps_len < 8 || ((sps[0] >> 1) & 0x3f) != 33) {
+		*why = hevc_hvcc_refused(CFDataGetBytePtr(hvcc), (size_t)CFDataGetLength(hvcc));
+	} else if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 1, &sps, &sps_len, NULL, NULL) != 0 ||
+	    sps == NULL) {
 		*why = "no hvcC and no SPS to read the profile from";
-	} else if ((sps[3] & 0x1f) != 1 && !(sps[4] & 0x40)) {
-		*why = "not the Main profile";
+	} else {
+		*why = hevc_sps_refused(sps, sps_len);
 	}
 	return *why == NULL;
 }
+
+static void drop_pending(struct decoder *d);
 
 /* NV12 as Venus writes it: rows of a multiple of 128 bytes, the chroma plane after a multiple of 32 rows */
 static OSStatus
@@ -371,6 +360,18 @@ start_session(void *object, VTVideoDecoderSession session, CMVideoFormatDescript
 	size_t count = 0;
 	int unit = 4;
 
+	/* (started again on the same object: the kernel's session ours would be refused as busy, the sets appended) */
+	if (d->open) {
+		drop_pending(d);
+		kernel_close(d);
+		d->open = false;
+	}
+	if (d->format != NULL) {
+		CFRelease(d->format);
+	}
+	d->params_len = 0;
+	d->next_tag = 0;
+	d->restart = false;
 	d->session = session;
 	d->width = size.width;
 	d->height = size.height;
@@ -442,7 +443,10 @@ start_session(void *object, VTVideoDecoderSession session, CMVideoFormatDescript
 		CFRelease(a);
 		return kVTCouldNotFindVideoDecoderErr;
 	}
-	put_int(a, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+	/* (the samples' own range, the same layout: full-range video and HEIC images called '420v' would be stretched) */
+	put_int(a, kCVPixelBufferPixelFormatTypeKey,
+	    CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_FullRangeVideo) == kCFBooleanTrue ?
+	    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
 	put_int(a, kCVPixelBufferWidthKey, size.width);
 	put_int(a, kCVPixelBufferHeightKey, size.height);
 	put_int(a, kCVPixelBufferBytesPerRowAlignmentKey, 128);

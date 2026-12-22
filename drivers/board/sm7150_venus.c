@@ -1272,6 +1272,7 @@ static struct {
 	uint32_t w, h, ystride, yscan, rw, rh, rcount, top, err, codec;     /* codec: an HFI_CODEC_ */
 	uint32_t req[16][8];
 	int nreq, nin, ndpb, nopb, nintl, frames, want, reconfig;
+	int out_mark;           /* mems[] from here on: the output buffers, given back at a reconfiguration */
 	struct vb in[8], dpb[32], opb[32], intl[16];
 	uint32_t intl_type[16];
 	bool eos, hold, stopping, started, service;
@@ -1347,14 +1348,22 @@ balloc(uint32_t size)
 	return iova;
 }
 
+/* the buffers from `mark' on given back, the newest first (the space is handed out in order) */
 static void
-bfree_all(void)
+bfree_to(int mark)
 {
-	while (nmems > 0) {
+	while (nmems > mark) {
 		nmems--;
 		hakios_sm7150_smmu_space_unmap(space, mems[nmems].iova, mems[nmems].size);
 		kmem_free(kernel_map, mems[nmems].va, mems[nmems].size);
+		iova_next = mems[nmems].iova;
 	}
+}
+
+static void
+bfree_all(void)
+{
+	bfree_to(0);
 	iova_next = BUF_IOVA;
 }
 
@@ -1728,6 +1737,7 @@ alloc_outputs(uint32_t count)
 	if (!set_prop(P_BUF_SIZE_MIN, B_OUTPUT, ro[1], 0, 2) || !set_prop(P_BUF_COUNT, B_OUTPUT, nd, nd, 3)) {
 		return false;
 	}
+	dc.out_mark = nmems;
 	dc.ndpb = 0;
 	for (uint32_t i = 0; i < nd; i++) {
 		uint32_t at = balloc(ro[1]);
@@ -1757,6 +1767,35 @@ alloc_outputs(uint32_t count)
 	return true;
 }
 
+/*
+ * The old outputs given back before the new ones are made (as Linux venus's vdec_stop_capture: flush, then
+ * venus_helper_free_dpb_bufs): without it a 1080p session's arena is taken twice. Kept, as before, when one is still
+ * marked the core's after the flush (one returned READONLY is not: freed too, the SMMU unmap contains a late use).
+ */
+static void
+free_outputs(void)
+{
+	for (int i = 0; i < dc.ndpb; i++) {
+		if (dc.dpb[i].fw) {
+			say("venus: a reference buffer still the core's after the flush: the old outputs kept\n");
+			return;
+		}
+	}
+	for (int i = 0; i < dc.nopb; i++) {
+		if (dc.opb[i].fw) {
+			say("venus: an output still the core's after the flush: the old outputs kept\n");
+			return;
+		}
+	}
+	while (dc.zc && dc.nopb > 0) {
+		lent_drop(dc.nopb - 1, true);
+	}
+	hakios_sm7150_smmu_space_sync(space);
+	bfree_to(dc.out_mark);
+	dc.ndpb = dc.nopb = 0;
+	dc.tail_iova = 0;       /* (made after the reference buffers: gone with them) */
+}
+
 static bool
 reconfig(void)
 {
@@ -1777,12 +1816,20 @@ reconfig(void)
 	}
 	/* (frames not yet taken are of the outputs about to be replaced: dropped, their buffers given back with the rest --
 	 * lent ones as unwritten -- so that no later take finds a stale address, perhaps a new surface's slot) */
+	for (int i = 0; i < dc.nready; i++) {
+		struct vb *b = find_vb(dc.opb, dc.nopb, dc.ready[i].iova);
+
+		if (b != NULL) {
+			b->fw = false;  /* (ours, not the core's: else free_outputs keeps every buffer) */
+		}
+	}
 	dc.nready = 0;
 	if (dc.rw != dc.w || dc.rh != dc.h) {
 		dc.w = dc.rw;
 		dc.h = dc.rh;
 		nv12_layout();
 	}
+	free_outputs();
 	if (!set_prop(P_FRAME_SIZE, B_OUTPUT2, dc.w, dc.h, 3) || !get_bufreq() || !alloc_outputs(MAX(dc.rcount, 8u))) {
 		return false;
 	}

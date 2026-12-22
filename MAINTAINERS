@@ -463,6 +463,13 @@ T:	workbench/touch_gt9889_test.c
 T:	workbench/synaptics_report_test.c
 K:	touch-goodix, touch-ft3658u, touch-ft5x06, touch-gt9889; touchscreen=
 
+VIDEO DECODER (VENUS)
+F:	drivers/board/sm7150_venus.c
+F:	drivers/iokit/BoardVideo.cpp
+F:	components/video/
+T:	workbench/hevc_format_test.c
+K:	venus=, venus_auto, hakios_vdec, hakios_vhevc
+
 WI-FI AND THE NETWORK
 F:	drivers/board/wifi.c
 F:	drivers/board/wlfw.c
