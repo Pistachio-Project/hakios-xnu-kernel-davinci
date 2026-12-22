@@ -249,6 +249,7 @@ ml_io_map(vm_offset_t phys, vm_size_t size __unused)
 static unsigned pm_screen_calls, pm_screen_last_off, wakers_dark, wakers_lit, autorefresh_stops, autorefresh_restores;
 static unsigned button_presses;
 void hakios_pm_screen(bool off) { pm_screen_calls++; pm_screen_last_off = off; }
+void hakios_led_screen(bool off) { (void)off; }
 bool hakios_cmdpanel_dark(bool dark) { if (dark) { autorefresh_stops++; } else { autorefresh_restores++; } return true; }
 void hakios_display_dark(bool dark, bool kick) { (void)dark; (void)kick; }
 void hakios_buttons_dark(bool dark) { if (dark) { wakers_dark++; } else { wakers_lit++; } }

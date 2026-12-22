@@ -67,6 +67,7 @@ extern void hakios_fts_quiesce(void);
 extern void hakios_ft5x06_quiesce(void);
 extern void hakios_gt9889_quiesce(void);
 extern void hakios_torch_quiesce(void);
+extern void hakios_led_quiesce(void);
 extern void hakios_backlight_quiesce(void);
 extern void hakios_chg_hold_quiesce(void);
 extern void hakios_thermal_quiesce(void);
@@ -661,6 +662,7 @@ loader_return(void)
 	hakios_ft5x06_quiesce();       /* ... and the one on I2C, its bus's pins given back as they were found */
 	hakios_gt9889_quiesce();       /* ... and the Goodix one on I2C likewise: polling stopped, the chip powered off */
 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
+	hakios_led_quiesce();          /* the notification light out: the PMIC would go on breathing by itself */
 	hakios_backlight_quiesce();     /* the panel's light back where the loader expects it */
 	hakios_thermal_quiesce();       /* the processors' groups back at the rows they were found at */
 	hakios_scmi_perf_quiesce();     /* ... and, where the firmware sets them (SCMI), at the levels they were found at */
