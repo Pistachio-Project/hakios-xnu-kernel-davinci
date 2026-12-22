@@ -61,6 +61,8 @@ static char sent[1024];                 /* every command it was sent, in hex */
 static bool nci_2;
 static const uint8_t *tags[4];          /* the frames it sends when polled, one a poll */
 static unsigned polls;
+static bool active;                     /* a tag is activated */
+static unsigned unread;                 /* polls asked for with a frame still to give */
 
 static void
 irq_line(bool high)
@@ -93,7 +95,7 @@ chip_command(const uint8_t *c, unsigned length)
 	if (c[0] == 0x20 && c[1] == 0x00) {
 		if (nci_2) {
 			GIVE(0x40, 0x00, 0x01, 0x00);
-			GIVE(0x60, 0x00, 0x09, 0x02, 0x00, 0x20, 0x04, 0x04, 0x51, 0x11, 0x01, 0x2a);
+			GIVE(0x60, 0x00, 0x0d, 0x02, 0x00, 0x20, 0x04, 0x08, 0xaa, 0xbb, 0xcc, 0xdd, 0x51, 0x11, 0x01, 0x2a);
 		} else {
 			GIVE(0x40, 0x00, 0x03, 0x00, 0x10, 0x00);
 		}
@@ -104,13 +106,19 @@ chip_command(const uint8_t *c, unsigned length)
 			GIVE(0x40, 0x01, 0x0a, 0x00, 0, 0, 0, 0, 0, 0x40, 0x11, 0x01, 0x22);
 		}
 	} else if (c[0] == 0x21 && c[1] == 0x03) {
+		unread += taken < queued;
 		GIVE(0x41, 0x03, 0x01, 0x00);
 		if (polls < 4 && tags[polls] != NULL) {
 			give(tags[polls]);
+			active = tags[polls][1] == 0x05;
 		}
 		polls++;
 	} else if (c[0] == 0x21 && c[1] == 0x06) {
 		GIVE(0x41, 0x06, 0x01, 0x00);
+		if (active) {
+			active = false;
+			GIVE(0x61, 0x06, 0x02, 0x00, 0x00);
+		}
 	}
 }
 
@@ -315,6 +323,7 @@ three_tags(void)
 	run();
 	CHECK(logged("nfc: tag: ISO14443-A, UID of 4 bytes") && logged("nfc: tag: ISO14443-B, UID of 4 bytes") &&
 	    logged("nfc: tag: ISO15693, UID of 8 bytes") && logged("3 tags seen"), "%s", log_text);
+	CHECK(unread == 0, "polled with RF_DEACTIVATE_NTF unread");
 	CHECK(!logged("deadbeef") && !logged("de ad"), "the UID is not said");
 	CHECK(strncmp(sent, "20000100 200100 21030703000101010601 21060100 21030703", 52) == 0, "sent: %s", sent);
 	left_off();

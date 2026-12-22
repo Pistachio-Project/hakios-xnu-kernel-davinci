@@ -75,7 +75,7 @@ enum {
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 	HAKIOS_HAS_HAPTIC_PMIC_LDO = 1u << 25,  /* a vibration motor on a PMIC's vibrator LDO, wired as vibrator { } says
 	                                         * (board/haptic_ldo.c) */
-	HAKIOS_HAS_NFC_NQ          = 1u << 30,  /* an NXP NFC controller ("qcom,nq-nci") on two pins as I2C, wired as nfc { }
+	HAKIOS_HAS_NFC_NQ          = 1u << 23,  /* an NXP NFC controller ("qcom,nq-nci") on two pins as I2C, wired as nfc { }
 	                                         * says (board/nfc.c, nfc=) */
 };
 

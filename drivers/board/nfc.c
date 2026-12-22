@@ -20,9 +20,8 @@
  *   framing            a 3 byte header, then the payload, read as two transfers (Linux drivers/nfc/nxp-nci/i2c.c)
  *   standby            a write that is not acknowledged is made again, 6 times, 1 ms apart (vendor nqx_standby_write())
  *   NCI                Linux include/net/nfc/nci.h, net/nfc/nci/{core,ntf}.c
- *   version            NCI 1: the last 4 bytes of CORE_INIT_RSP (vendor nfcc_hw_check()); NCI 2: the 4 manufacturer
- *                      bytes of CORE_RESET_NTF (Linux struct nci_core_reset_ntf; that NXP puts the same four in the
- *                      same order there is UNCONFIRMED)
+ *   version            the last 4 bytes of CORE_INIT_RSP (NCI 1) or of CORE_RESET_NTF (NCI 2): chip type, ROM,
+ *                      firmware major, minor (Xiaomi phoenix-r-oss nq-nci.h:63-66, get_nfcc_hw_info())
  * UNCONFIRMED: which chip it is and where its reference clock comes from (the node names no clock; CLKREQ, an input,
  * is left alone). NOT RUN ON A PHONE: tested against a model of the chip only (workbench/nfc_driver_test.c).
  */
@@ -75,6 +74,7 @@ nfc_irq(void)
 		return false;
 	}
 	gpio_edge_clear(WIRED->irq);            /* (an edge: cleared here, so the summary needs no mask) */
+	(void)rd(GPIO_INTR_STATUS(WIRED->irq));  /* (the posted clear landed before the level summary is ended) */
 	__atomic_fetch_add(&irq_count, 1, __ATOMIC_SEQ_CST);
 	thread_wakeup((event_t)&irq_event);
 	return true;
@@ -229,7 +229,9 @@ discover(uint8_t *frame)
 	}
 	hakios_say("nfc: polling for %u s: hold a tag to the back of the phone\n", DISCOVERY_MS / 1000);
 	for (uint64_t now; (now = now_us()) < end && !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST);) {
-		int n = receive(frame, (end - now) / 1000 + 1);
+		uint64_t ms = (end - now) / 1000 + 1;
+		int n = receive(frame, ms < 1000 ? ms : 1000);  /* (a summary left masked by another pin is unmasked again) */
+		bool active;
 		const char *kind = "";
 		unsigned uid;
 
@@ -250,8 +252,13 @@ discover(uint8_t *frame)
 		if (frame[1] == 0x03 && frame[n - 1] == 2) {
 			continue;               /* (several tags: "more notifications follow") */
 		}
+		active = frame[1] == 0x05;
 		if (command(idle, sizeof(idle), frame, "RF_DEACTIVATE") == 0) {
 			break;
+		}
+		/* an activated tag's deactivation ends only at RF_DEACTIVATE_NTF (Linux net/nfc/nci/rsp.c:262-276) */
+		for (unsigned i = 0; active && i < 8; i++) {
+			active = receive(frame, RESPONSE_MS) > 0 && (frame[0] != 0x61 || frame[1] != 0x06);
 		}
 		sleep_ms(AGAIN_MS);
 		if (command(poll, sizeof(poll), frame, "RF_DISCOVER") == 0) {
@@ -286,7 +293,7 @@ initialise(uint8_t *frame)
 		hakios_say("nfc: CORE_RESET_NTF trigger 0x%02x, configuration status 0x%02x, NCI version 0x%02x, manufacturer 0x%02x\n",
 		    frame[3], frame[4], frame[5], frame[6]);
 		if (frame[7] >= 4 && n >= 3 + 9) {
-			memcpy(version, frame + 8, 4);
+			memcpy(version, frame + n - 4, 4);
 		}
 	}
 	n = nci_2 ? command(init_2, sizeof(init_2), frame, "CORE_INIT") : command(init_1, sizeof(init_1), frame, "CORE_INIT");

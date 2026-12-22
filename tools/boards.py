@@ -227,7 +227,7 @@ FEATURE_BOOTARGS = {
     'battery-uefi': 'battery=1',
     'buttons-pmic': 'buttons=1',
     'adsp': 'adsp=1',
-    'adsp-sm7150': 'adsp=1 (adsp_step=N: steps 1..N only; the firmware in fw/ of the small image or of the root)',
+    'adsp-sm7150': 'adsp=1 (adsp_step=N: steps 1..N only; the firmware in fw/ of the small image or of the root); with it sound=N / audio_tone=1 drive the TFA9874 speaker (board/tfa9874.h, fw/tfa9874.seq)',
     'display-scan': 'fb_scan=1, the default',
     'gpu-a660': 'gpu=1',
     'virtio': 'virtio_net=1, virtio_input=1',
