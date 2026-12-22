@@ -77,6 +77,8 @@ enum {
 	                                         * on its third; the PMIC is torch { }'s (board/led.c) */
 	HAKIOS_HAS_HAPTIC_PMIC_LDO = 1u << 25,  /* a vibration motor on a PMIC's vibrator LDO, wired as vibrator { } says
 	                                         * (board/haptic_ldo.c) */
+	HAKIOS_HAS_NFC_NQ          = 1u << 23,  /* an NXP NFC controller ("qcom,nq-nci") on two pins as I2C, wired as nfc { }
+	                                         * says (board/nfc.c, nfc=) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -287,6 +289,11 @@ struct hakios_board {
 		uint16_t peripheral;            /* the LDO's registers ("qcom,qpnp-vibrator-ldo", reg 0x5300 of slave 1: 0x153) */
 		uint32_t volt_uv;               /* its supply while the motor runs: the device tree's "qcom,vib-ldo-volt-uv" */
 	} vibrator;
+
+	/* the NFC controller (board: nfc { }): its bus's two pins, its interrupt, VEN and firmware download pins */
+	struct {
+		uint8_t sda, scl, irq, enable, firmware, address;
+	} nfc;
 
 	/*
 	 * The motion sensor (board: imu { }): an ST LSM6DSO or a Bosch BMI160 (the board's feature says which) on two

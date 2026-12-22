@@ -128,6 +128,7 @@ side to see it by.
 | `bsd/dev/board/haptic.c` | An Awinic AW86927 vibration motor driver. | `haptic-aw86927` / `haptic=` | part; which pins it is on and the motor's calibration are data (`haptic { }`) |
 | `bsd/dev/board/haptic_ldo.c` | A vibration motor on a PMIC's vibrator LDO (`qcom,qpnp-vibrator-ldo`); Darwin's haptics through `/dev/hakios-haptic` as `haptic.c`'s. | `haptic-pmic-ldo` / `haptic_ldo=` | part; where the LDO is on the PMICs' bus and its voltage are data (`spmi { }`, `vibrator { }`) |
 | `bsd/dev/board/led.c` | The notification light: two LEDs of a PM6150L's tri-LED module, breathing by the PMIC's LPG while the display is off. Not yet seen on a phone. | `led-pm6150l` / `led=` | part; the PMIC is `torch { }`'s |
+| `bsd/dev/board/nfc.c` | An NXP NFC controller (`qcom,nq-nci`): chip and firmware version, or a minute of tag polling, said in the log. Nothing for Darwin yet. | `nfc-nq` / `nfc=` | part; pins and address are data (`nfc { }`); not run on a phone |
 | `bsd/dev/board/torch.c` | The flash LED module of a PM8350C, or of a PM6150L. | `torch-pm8350c` or `torch-pm6150l` / `torch=` | part; the arbiter and where the module is on the PMICs' bus are data (`spmi { }`, `torch { }`) |
 | `bsd/dev/board/camera.c` | cameras on an SM7325 as the board's `camera { }` wires them: sensors (four chips known), CSI, ISP. | `camera-sm7325` / `cam=` | part; each sensor's wiring and supplies, and which is Darwin's back and front camera, are data (`camera { }`), as are where the camera's clocks are in its clock controller and how its PLLs are configured (the SoC file's `camera { }`) |
 | `bsd/dev/board/virtio_sound.c` | QEMU's sound device as the sink. | QEMU only | any (QEMU) |
@@ -218,6 +219,7 @@ says what each test covers and what it leaves out.
 | `board/battery.c` | `battery_driver_test.c` | the page the loader writes the battery's state into |
 | `board/battery_pmic.c` | `battery_pmic_test.c`, `battery_soc_test.c` | the PMIC arbiter with a fuel gauge, its SDAM, the charger's blocks and the clock behind it |
 | `board/haptic.c` | `haptic_driver_test.c` | the SoC's pins with an I2C chip on them |
+| `board/nfc.c` | `nfc_driver_test.c` | the pins with an NCI chip on them |
 | `board/haptic_ldo.c` | `haptic_ldo_driver_test.c` | the PMIC arbiter with a vibrator LDO behind it |
 | `board/imu.c` | `imu_driver_test.c` | the SoC's pins with an LSM6DSO on them, or a BMI160 |
 | `board/speaker.c` | `speaker_driver_test.c` | the pins with two amplifiers, a configuration file |

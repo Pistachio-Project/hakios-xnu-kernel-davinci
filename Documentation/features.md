@@ -34,6 +34,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `imu-bmi160` | `pins { }` | `imu { }`: `sda`, `scl`, `interrupt`, `address`, `full-scale`, `mount` | `sensors=1 looks; sensors=2 follows the orientation` |
 | `touch-ft5x06` | `pins { }` | `touch-i2c { }`: `sda`, `scl`, `interrupt`, `reset`, `address`, `contacts`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
 | `touch-gt9889` | `pins { }` | `touch-i2c { }`: `sda`, `scl`, `interrupt`, `reset`, `address`, `contacts`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
+| `nfc-nq` | `pins { }` | `nfc { }`: `sda`, `scl`, `irq`, `enable`, `firmware`, `address` | `nfc=1 reads the chip's version; nfc=2 polls for tags for 60 s` |
 | `torch-pm6150l` | `spmi { }`: `channels` | `torch { }`: `flash`, `alarm` | `torch=1 looks; torch=3 is the light for Darwin` |
 | `haptic-pmic-ldo` | `spmi { }`: `channels` | `vibrator { }`: `peripheral`, `volt-uv` | `haptic_ldo=1 looks; haptic_ldo=3 is the motor for Darwin` |
 | `wifi-wcn3990` | `spmi { }` | nothing | `mpss=1 (wlanprobe=8: the Wi-Fi after the modem)` |

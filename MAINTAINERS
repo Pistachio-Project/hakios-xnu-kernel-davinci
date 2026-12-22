@@ -297,6 +297,12 @@ T:	workbench/nas_test.c
 T:	workbench/qmi/run.sh
 K:	mpss=
 
+NFC
+F:	drivers/board/nfc.c
+F:	drivers/board/tlmm_irq.h
+T:	workbench/nfc_driver_test.c
+K:	nfc-nq; nfc=
+
 ORIENTATION AND SENSORS
 F:	drivers/board/imu.c
 F:	drivers/board/orientation_core.h

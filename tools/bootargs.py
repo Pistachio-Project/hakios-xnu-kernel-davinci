@@ -188,7 +188,7 @@ AREAS = [
                                     B + 'battery', B + 'battery_qg', B + 'battery_pmic', B + 'rtc', 'iokit/Kernel/BoardBattery', 'osfmk/arm64/cpu_idle', 'osfmk/arm64/psci_smp',
                                     'iokit/Kernel/GenericARMPE', 'iokit/Kernel/IOPMrootDomain')),
     ('Sound, camera, haptics, flashlight', (B + 'adsp', B + 'audio', B + 'sound', B + 'speaker', B + 'guard', B + 'mic',
-                                            B + 'virtio_sound', B + 'camera', B + 'haptic', B + 'torch')),
+                                            B + 'virtio_sound', B + 'camera', B + 'haptic', B + 'torch', B + 'nfc')),
     ('Wi-Fi, Bluetooth and network', (B + 'wifi', B + 'wlfw', B + 'qmi', B + 'lx', B + 'sta', B + 'net', B + 'virtio_net',
                                       B + 'apple80211', B + 'bt_uart', 'iokit/Kernel/BoardWLAN', 'iokit/Kernel/MiniIONetworkStack')),
     ('Storage and file systems', (B + 'ufs', B + 'virtio_blk', B + 'sparse', B + 'image', B + 'apfs_check', 'bsd/miscfs/',

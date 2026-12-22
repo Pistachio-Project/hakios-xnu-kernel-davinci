@@ -730,8 +730,6 @@ static bool powered;                    /* bring-up has begun to change things: 
  * waiting when it is enabled is found by the line's level. If edges show in the latch and no interrupt comes for
  * IRQ_SILENT_US, or the summary fires without our pin (IRQ_STORM times), the interrupt is given up and the latch polled.
  */
-#define TLMM_SUMMARY_SPI        208
-#define TLMM_SUMMARY_INTID      (TLMM_SUMMARY_SPI + 32)
 #define INTR_TARGET_MASK        (7u << 5)
 #define INTR_TARGET_APPS        (3u << 5)    /* kpss_val 3 on sdmmagpie (4 is a later SoC's) */
 #define IRQ_SILENT_US           2000000
@@ -776,9 +774,8 @@ crossed(unsigned prev, unsigned tick, unsigned period)
 	return prev / period != tick / period;
 }
 
-extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
-extern void gic_v3_spi_mask(uint32_t intid);
-extern void gic_v3_spi_unmask(uint32_t intid);
+#include "tlmm_irq.h"           /* the summary interrupt, shared with nfc.c */
+
 extern void gic_v3_spi_state(uint32_t intid, uint32_t *flags, uint64_t *route);
 
 static uint32_t irq_pending, irq_event, irq_storm, irq_stat_silent;
@@ -800,23 +797,27 @@ irq_dump(const char *when)
 static uint32_t irq_want = 1;           /* boot-arg touch_irq (default 1: the interrupt, latch polled as fallback; 0: polled only) */
 static bool irq_attached, irq_mode;     /* the interrupt is ours / it is what the thread waits for */
 
-static void
-irq_handler(__unused void *context, __unused uint32_t intid)
+static bool
+irq_handler(void)
 {
 	/*
 	 * The summary is level: masked here, and the thread (which clears the pin's latch before it reads the chip, as the
 	 * polling does, and unmasks before it sleeps) is the only one to clear the latch, so that no edge is ever lost.
 	 */
-	gic_v3_spi_mask(TLMM_SUMMARY_INTID);
 	if (rd(GPIO_INTR_STATUS(PIN_INT)) & 1) {
+		gic_v3_spi_mask(TLMM_SUMMARY_INTID);
 		__atomic_fetch_add(&irq_count, 1, __ATOMIC_SEQ_CST);
 		if (__atomic_exchange_n(&irq_pending, 1, __ATOMIC_SEQ_CST) == 0) {
 			__atomic_store_n(&irq_at_us, now_us(), __ATOMIC_SEQ_CST);
 		}
 		thread_wakeup((event_t)&irq_event);
-	} else if (__atomic_add_fetch(&irq_spurious, 1, __ATOMIC_SEQ_CST) > IRQ_STORM && !__atomic_exchange_n(&irq_storm, 1, __ATOMIC_SEQ_CST)) {
+		return true;
+	}
+	/* not our pin (tlmm_irq.h masks it if it is nobody's) */
+	if (__atomic_add_fetch(&irq_spurious, 1, __ATOMIC_SEQ_CST) > IRQ_STORM && !__atomic_exchange_n(&irq_storm, 1, __ATOMIC_SEQ_CST)) {
 		thread_wakeup((event_t)&irq_event);
 	}
+	return false;
 }
 
 /* the interrupt given up (thread): masked, and the pin back to the latch alone */
@@ -844,7 +845,7 @@ irq_start(void)
 	if (irq_want != 1 || !latch_armed) {
 		return;
 	}
-	kr = gic_v3_spi_attach(TLMM_SUMMARY_INTID, false, irq_handler, NULL);
+	kr = hakios_tlmm_irq_add(irq_handler);
 	if (kr != KERN_SUCCESS) {
 		say("gt9889: touch_irq: the pin controller's interrupt (SPI %u) could not be taken (%d): polling\n", TLMM_SUMMARY_SPI, (int)kr);
 		return;

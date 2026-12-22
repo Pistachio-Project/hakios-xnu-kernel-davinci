@@ -1,0 +1,26 @@
+/dts-v1/;
+
+// A test phone with an NFC controller: the stand-in workbench/nfc_driver_test.c runs board/nfc.c against.
+// Its pins are a real phone's; it is not a device anybody boots.
+/ {
+	name = "phone-nfc";
+	description = "Test phone, NFC controller";
+	soc = "sm7350";
+
+	features = "nfc-nq";
+
+	nfc {
+		sda = <34>;
+		scl = <35>;
+		irq = <37>;
+		enable = <67>;
+		firmware = <36>;
+		address = <0x28>;
+	};
+
+	boot {
+		fastboot-product = "phone-nfc";
+		cpus = <8>;
+		bootargs = "nfc=1";
+	};
+};
