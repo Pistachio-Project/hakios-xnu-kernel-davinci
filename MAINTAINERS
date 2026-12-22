@@ -293,6 +293,7 @@ F:	drivers/board/mpss.c
 F:	drivers/board/nas.c
 F:	drivers/board/cell.c
 F:	drivers/board/loc_qmi.h
+F:	drivers/board/cell_probe.h
 F:	drivers/board/ipa.c
 F:	include/board/ipa.h
 F:	include/board/nas.h
@@ -300,6 +301,7 @@ T:	workbench/cell_driver_test.c
 T:	workbench/mpss_driver_test.c
 T:	workbench/nas_test.c
 T:	workbench/gps_loc_test.c
+T:	workbench/cell_probe_test.c
 T:	workbench/qmi/run.sh
 K:	mpss=
 

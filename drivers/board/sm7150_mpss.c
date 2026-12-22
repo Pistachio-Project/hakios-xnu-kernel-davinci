@@ -47,6 +47,7 @@ extern kern_return_t kernel_thread_start_priority(thread_continue_t, void *, int
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
 #include "board.h"            /* hakios_board_has(): only on a board that lists wifi-wcn3990 */
 #include "loc_qmi.h"          /* QMI LOC for the GPS session: messages and steps (host-tested, workbench/gps_loc_test.c) */
+#include "cell_probe.h"       /* the cell probe's parsing and what it may send (host-tested, workbench/cell_probe_test.c) */
 #include "fat_core.h"         /* firmware read out of the phone's own modem partition (wcn3990 { firmware-partition }) */
 #include "log.h"              /* hakios_say(): to the loader's log as well, read while the phone runs */
 #include <sys/sysctl.h>
@@ -91,6 +92,7 @@ static uint32_t g_mpss_size = 0x9800000u;
 static uint64_t g_msa_addr = 0x98d00000ull;
 static uint32_t g_msa_size = 0x200000u;
 static uint64_t g_rmtfs_phys;  /* 0 = none: the modem is not started (no address of any phone is assumed to be free RAM) */
+static uint32_t g_cell_rmtfs_writes, g_cell_tftp_files;   /* cell_probe=1 counts: RMTFS writes dropped; TFTP writes kept in RAM */
 static uint64_t g_rmtfs_size = 0x600000ull;
 static const char *g_bdf_names[3] = { "bdwlan-sunfish.bin", NULL, NULL };
 static char g_bdf_override[48];
@@ -1556,6 +1558,7 @@ sweet_rmtfs_handle_qmi(struct sweet_glink_channel *ch, const struct qrtr_hdr_v1 
 			}
 			__asm__ volatile ("dsb sy" ::: "memory");
 		} else if (direction == 1) {
+			g_cell_rmtfs_writes++;
 			hakios_say("SWEET RMTFS: WRITE ignored (read-only safe mode)\n");
 			note("[RMTFS WR ign]");
 		}
@@ -2324,6 +2327,9 @@ sweet_tftp_handle(struct sweet_glink_channel *ch, const struct qrtr_hdr_v1 *qh, 
 			(void)tftp_send_to(x->cnode, x->cport, tftp_lport(x), ack, 4);
 		}
 		if (payload < x->blksize) {
+			if (x->ram != NULL) {
+				g_cell_tftp_files++;
+			}
 			hakios_say("SWEET TFTP: write '%s' kept in memory (%u blocks, %u bytes)\n", x->path, block, x->ram != NULL ? x->ram->size : 0);
 			note("[TFTP wr done]");
 			tftp_free(x);
@@ -8852,6 +8858,161 @@ static uint32_t g_modem_lpm = 1, g_dms_sent, g_dms_node, g_dms_port;
 static uint32_t g_dms_lpm = 1, g_dms_lpm_phase;
 static bool g_dms_known;
 
+/*
+ * Boot-arg cell_probe=1 (default 0): once per run, from 90 s of the modem's life, the services the modem announces, its
+ * firmware revision (DMS Get Revision), its operating mode (the DMS read sweet_dms_send makes) and whether a SIM is there
+ * (UIM Get Card Status: the first slot's state, yes or no), as one report. Only the requests of cell_probe_may_send() are
+ * sent, and each asks: nothing is set on the radio or the SIM, nothing is stored, and no identity (IMEI, IMSI, ICCID,
+ * phone number, cell) is asked for or logged. It runs only while the radio is kept in low power (modem_lpm or dms_lpm, both
+ * 1 by default; both 0 refuses it) and only once the mode reads low power. The IPA version is not read: nothing here votes
+ * its clock, so it is not known to be on. The file system counts: RMTFS writes are dropped, TFTP writes stay in RAM.
+ */
+#define CELL_UIM_CLIENT_PORT    104     /* our QRTR port for UIM: the ports in use here are 14, 64, 100, 102, 103 and 4096 */
+#define CELL_STEP_WAIT          0       /* waiting for the mode to read low power */
+#define CELL_STEP_REV_ASKED     1
+#define CELL_STEP_REV_DONE      2
+#define CELL_STEP_CARD_ASKED    3
+#define CELL_STEP_DONE          4
+#define CELL_WAIT_S             10      /* an answer is waited for this long */
+#define CELL_LAST_S             100     /* a step that has not begun by this second of the modem's life is not run */
+static uint32_t g_cell_probe;
+static uint32_t g_cell_services[CELL_SERVICES_MAX], g_cell_nservices;
+static bool g_cell_uim_known;
+static uint32_t g_cell_uim_node, g_cell_uim_port;
+static unsigned g_cell_step = CELL_STEP_WAIT;
+static uint32_t g_cell_asked;           /* the second the request in flight was sent */
+static int g_cell_mode = -1;            /* the DMS operating mode, -1: not read */
+static int g_cell_card = -1;            /* the first slot's card state, -1: not read */
+static char g_cell_rev[64];
+
+static void
+cell_probe_end(const char *why)
+{
+	char services[CELL_SERVICES_MAX * 12] = "";
+	unsigned n = 0;
+
+	g_cell_step = CELL_STEP_DONE;
+	for (unsigned i = 0; i < g_cell_nservices; i++) {
+		n += (unsigned)snprintf(services + n, sizeof(services) - n, "%s%u", i ? "," : "", g_cell_services[i]);
+	}
+	hakios_say("mpss: cell_probe: %s\n", why);
+	hakios_say("mpss: cell_probe: report: radio mode %d (1 low power, 3 offline, 6 persistent; -1 not read), firmware \"%s\", "
+	    "SIM %s, services the modem announced (%u): %s\n", g_cell_mode, g_cell_rev[0] != 0 ? g_cell_rev : "not read",
+	    cell_sim_text(g_cell_card), g_cell_nservices, services[0] != 0 ? services : "none");
+	hakios_say("mpss: cell_probe: file system: RMTFS writes %u, dropped and not stored; TFTP files kept in RAM %u; "
+	    "IPA version not read (no clock vote here, so not known to be on)\n", g_cell_rmtfs_writes, g_cell_tftp_files);
+}
+
+static bool
+cell_probe_send(uint32_t service, uint32_t node, uint32_t port, uint32_t lport, uint16_t msg)
+{
+	uint8_t q[7];
+
+	if (!cell_probe_may_send(service, msg)) {
+		return false;
+	}
+	qmi_put_header(q, 1, msg);      /* no TLVs: the request asks */
+	return tftp_send_to(node, port, lport, q, sizeof(q));
+}
+
+static void
+cell_probe_service(uint32_t service, uint32_t node, uint32_t port)
+{
+	g_cell_nservices = cell_note_service(g_cell_services, g_cell_nservices, service);
+	if (service == CELL_QMI_UIM) {
+		g_cell_uim_known = true;
+		g_cell_uim_node = node;
+		g_cell_uim_port = port;
+	}
+}
+
+static void
+cell_probe_revision(const uint8_t *p, uint32_t len)
+{
+	uint16_t result = 0xffff, error = 0;
+
+	if (g_cell_step != CELL_STEP_REV_ASKED) {
+		return;
+	}
+	if (!cell_result(p, len, &result, &error) || result != 0) {
+		hakios_say("mpss: cell_probe: DMS revision: result %u error %u\n", result, error);
+		cell_probe_end("DMS revision not read");
+		return;
+	}
+	(void)cell_revision(p, len, g_cell_rev, sizeof(g_cell_rev));
+	g_cell_step = CELL_STEP_REV_DONE;
+}
+
+static void
+cell_probe_uim_handle(const uint8_t *p, uint32_t len)
+{
+	uint16_t result = 0xffff, error = 0;
+	int state;
+
+	if (len < 7 || (uint16_t)(p[3] | p[4] << 8) != CELL_UIM_GET_CARD_STATUS || g_cell_step != CELL_STEP_CARD_ASKED) {
+		return;
+	}
+	if (!cell_result(p, len, &result, &error) || result != 0) {
+		hakios_say("mpss: cell_probe: SIM answer: result %u error %u\n", result, error);
+		cell_probe_end("SIM not read");
+		return;
+	}
+	state = cell_card_state(p, len);
+	if (state < 0) {
+		cell_probe_end("SIM not read: no card status in the answer");
+		return;
+	}
+	g_cell_card = state;
+	cell_probe_end("done");
+}
+
+/* On the 1 Hz tick from 90 s: each step is asked once its predecessor has answered, and an answer is waited for 10 s. */
+static void
+cell_probe_tick(uint32_t sec)
+{
+	if (g_cell_probe == 0 || g_cell_step == CELL_STEP_DONE || sec < 90) {
+		return;
+	}
+	switch (g_cell_step) {
+	case CELL_STEP_WAIT:
+		if (!g_modem_lpm && !g_dms_lpm) {
+			cell_probe_end("refused: the radio is not kept in low power (modem_lpm=0 and dms_lpm=0)");
+		} else if (!g_dms_known) {
+			cell_probe_end("not run: no DMS service was announced");
+		} else if (!cell_probe_mode_quiet(g_cell_mode)) {
+			if (sec > CELL_LAST_S) {
+				cell_probe_end("not run: the radio is not in low power by 100 s");
+			}
+		} else if (!cell_probe_send(CELL_QMI_DMS, g_dms_node, g_dms_port, DMS_CLIENT_PORT, CELL_DMS_GET_REVISION)) {
+			cell_probe_end("not run: the revision request was not sent");
+		} else {
+			g_cell_step = CELL_STEP_REV_ASKED;
+			g_cell_asked = sec;
+		}
+		break;
+	case CELL_STEP_REV_ASKED:
+	case CELL_STEP_CARD_ASKED:
+		if (sec - g_cell_asked > CELL_WAIT_S) {
+			cell_probe_end("no answer within 10 s: stopped");
+		}
+		break;
+	case CELL_STEP_REV_DONE:
+		if (!g_cell_uim_known) {
+			if (sec > CELL_LAST_S) {
+				cell_probe_end("not run: no UIM service was announced by 100 s");
+			}
+		} else if (!cell_probe_send(CELL_QMI_UIM, g_cell_uim_node, g_cell_uim_port, CELL_UIM_CLIENT_PORT, CELL_UIM_GET_CARD_STATUS)) {
+			cell_probe_end("not run: the SIM request was not sent");
+		} else {
+			g_cell_step = CELL_STEP_CARD_ASKED;
+			g_cell_asked = sec;
+		}
+		break;
+	default:
+		break;
+	}
+}
+
 /* (noted when the modem announces it; asked at 90 s of the modem's life, by the 1 Hz loop, where the log keeps it) */
 static void
 sweet_dms_server(uint32_t node, uint32_t port)
@@ -8893,6 +9054,11 @@ sweet_dms_handle(const uint8_t *p, uint32_t len)
 	uint16_t msg = len >= 7 ? (uint16_t)(p[3] | p[4] << 8) : 0;
 	unsigned result = 0xffff, error = 0, mode = 0xff;
 
+	if (g_cell_probe != 0 && msg == CELL_DMS_GET_REVISION) {
+		cell_probe_revision(p, len);
+		return;
+	}
+
 	for (uint32_t at = 7; at + 3 <= len;) {
 		uint8_t type = p[at];
 		uint16_t n = (uint16_t)(p[at + 1] | p[at + 2] << 8);
@@ -8909,6 +9075,7 @@ sweet_dms_handle(const uint8_t *p, uint32_t len)
 		at += 3 + n;
 	}
 	if (msg == DMS_GET_OPERATING_MODE) {
+		g_cell_mode = result == 0 && mode != 0xff ? (int)mode : -1;
 		hakios_say("mpss: DMS: the cellular radio's operating mode is %u (0 online, 1 low power, 3 offline, 6 persistent low power), result %u error %u\n",
 		    mode, result, error);
 		if (g_dms_lpm && g_dms_lpm_phase == 3) {
@@ -9455,6 +9622,9 @@ sweet_glink_poll(void)
 					if (cp->server.service == WLFW_SERVICE) {
 						sweet_wlfw_server(ch, cp->server.node, cp->server.port);
 					}
+					if (g_cell_probe != 0) {
+						cell_probe_service(cp->server.service, cp->server.node, cp->server.port);
+					}
 					if (cp->server.service == DMS_SERVICE) {
 						sweet_dms_server(cp->server.node, cp->server.port);
 					}
@@ -9471,6 +9641,9 @@ sweet_glink_poll(void)
 						sweet_wlfw_handle(ch, qhdr, payload + sizeof(*qhdr), tdata.chunk_size - (uint32_t)sizeof(*qhdr));
 					} else if (qhdr->dst_port_id == DMS_CLIENT_PORT) {
 						sweet_dms_handle(payload + sizeof(*qhdr), tdata.chunk_size - (uint32_t)sizeof(*qhdr));
+					} else if (qhdr->dst_port_id == CELL_UIM_CLIENT_PORT) {
+						cell_probe_uim_handle(payload + sizeof(*qhdr),
+						    MIN(qhdr->size, MIN(tdata.chunk_size, (uint32_t)sizeof(payload)) - (uint32_t)sizeof(*qhdr)));
 					} else if (qhdr->dst_port_id == GPS_CLIENT_PORT) {
 						/* the chunk is padded to 4 bytes: the QRTR size is the payload's length */
 						gps_handle(payload + sizeof(*qhdr),
@@ -9723,6 +9896,7 @@ mpss_run(void)
 						sweet_dms_send();
 					}
 					gps_tick((uint32_t)sec);
+					cell_probe_tick((uint32_t)sec);
 					/* boot-arg mpss_dump=N: every N seconds of the modem's life, the event ring one event a line (the
 					 * alive line above is cut after about 2 KB and the middle of a long run's log is dropped) */
 					if (g_ev_dump != 0 && sec % (int)g_ev_dump == 0) {
@@ -9916,6 +10090,7 @@ hakios_mpss_sm7150_start(void)
 	PE_parse_boot_argn("dms_lpm", &g_dms_lpm, sizeof(g_dms_lpm));
 	PE_parse_boot_argn("gps", &g_gps, sizeof(g_gps));
 	PE_parse_boot_argn("gps_test", &g_gps_test, sizeof(g_gps_test));
+	PE_parse_boot_argn("cell_probe", &g_cell_probe, sizeof(g_cell_probe));   /* cell_probe=1: the read-only report of the cell probe (above sweet_dms_send); default 0 */
 	PE_parse_boot_argn("wlan_kdhcp", &g_kdhcp, sizeof(g_kdhcp));
 	PE_parse_boot_argn("mpss_dump", &g_ev_dump, sizeof(g_ev_dump));
 	PE_parse_boot_argn("wlannoht", &swu_no_ht, sizeof(swu_no_ht));
