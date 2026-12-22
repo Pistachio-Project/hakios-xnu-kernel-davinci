@@ -88,6 +88,13 @@ reading(void)
 	CHECK(!loc_read(d, n, &r), "a kind that is neither reply nor indication: not taken");
 	CHECK(!loc_read(d, 0, &r), "nothing: not taken");
 	{
+		uint8_t padded[16] = { 0 };                  /* a 14-byte reply in a 16-byte chunk, the modem pads it to 4 bytes */
+
+		make(padded, 2, 5, LOC_MSG_START, OK_TLV, 7);
+		CHECK(!loc_read(padded, 16, &r), "a reply with its padded chunk length: not taken (the caller passes the QRTR size)");
+		CHECK(loc_read(padded, 14, &r) && r.result, "the same reply with its QRTR size: read");
+	}
+	{
 		uint8_t hostile[10] = { 4, 0, 0, 0x24, 0, 0x03, 0, 0x10, 0xff, 0xff };
 		CHECK(!loc_read(hostile, 10, &r), "a 16-bit TLV length far past the end: not taken");
 		uint8_t trailing[9] = { 4, 0, 0, 0x01, 0, 0x02, 0, 0x01, 0x00 };
@@ -106,6 +113,7 @@ position(void)
 	k += put(t + k, 0x10, 0x4046800000000000ull, 8);    /* latitude: never logged */
 	k += put(t + k, 0x11, 0x4066800000000000ull, 8);
 	k += put(t + k, 0x12, 0x3f800000u, 4);              /* accuracy 1.0 m */
+	k += put(t + k, 0x23, 1, 4);                        /* technology used: satellite */
 	k += put(t + k, 0x25, 1000000, 8);                  /* UTC, ms */
 	t[k] = 0x2c; t[k + 1] = 5; t[k + 2] = 0; t[k + 3] = 2; t[k + 4] = 5; t[k + 5] = 0; t[k + 6] = 6; t[k + 7] = 0; k += 8;
 	CHECK(loc_read(d, make(d, 4, 0, LOC_MSG_POSITION, t, k), &r), "a position report read");
@@ -118,6 +126,16 @@ position(void)
 	k = put(t, 0x01, 0, 4);
 	k += put(t + k, 0x10, 0x4046800000000000ull, 8);    /* latitude only */
 	CHECK(loc_read(d, make(d, 4, 0, LOC_MSG_POSITION, t, k), &r) && !r.has_fix, "no longitude or accuracy: no fix");
+
+	k = put(t, 0x01, 0, 4);                             /* a cell fix: a position with no satellite in use is not a fix */
+	k += put(t + k, 0x10, 0x4046800000000000ull, 8);
+	k += put(t + k, 0x11, 0x4066800000000000ull, 8);
+	k += put(t + k, 0x12, 0x3f800000u, 4);
+	k += put(t + k, 0x23, 2, 4);                        /* technology: cellular only */
+	CHECK(loc_read(d, make(d, 4, 0, LOC_MSG_POSITION, t, k), &r) && !r.has_fix, "a cell-only position is not a fix");
+
+	k -= 7;                                             /* no technology TLV at all: not a fix either */
+	CHECK(loc_read(d, make(d, 4, 0, LOC_MSG_POSITION, t, k), &r) && !r.has_fix, "no technology: not a fix");
 }
 
 static void
@@ -185,25 +203,44 @@ running(void)
 		j += put(u + j, 0x10, 0x4046800000000000ull, 8);
 		j += put(u + j, 0x11, 0x4066800000000000ull, 8);
 		j += put(u + j, 0x12, 0x41200000u, 4);
+		j += put(u + j, 0x23, 1, 4);
 		CHECK(loc_read(d, make(d, 4, 0, LOC_MSG_POSITION, u, j), &r) && r.has_fix && r.code == 3, "a report with status 3");
-		CHECK(loc_indication(&s, &r) == 0 && s.fixes == 0 && s.reports == 1, "a status other than 0 is no fix");
+		CHECK(loc_indication(&s, &r) == LOC_STATUS_NEW && s.fixes == 0 && s.reports == 1, "a status other than 0 is no fix");
+		CHECK(loc_indication(&s, &r) == 0 && s.reports == 2, "the same status again: not new");
 	}
 	k = put(t, 0x01, 0, 4);
 	k += put(t + k, 0x10, 0x4046800000000000ull, 8);
 	k += put(t + k, 0x11, 0x4066800000000000ull, 8);
 	k += put(t + k, 0x12, 0x41200000u, 4);              /* 10 m */
+	k += put(t + k, 0x23, 1, 4);
 	CHECK(loc_read(d, make(d, 4, 0, LOC_MSG_POSITION, t, k), &r) && r.has_fix, "a position report");
-	CHECK(loc_indication(&s, &r) == LOC_NEW_FIX && s.fixes == 1, "the first fix is flagged");
-	CHECK(loc_indication(&s, &r) == 0 && s.fixes == 2 && s.reports == 3, "the next fix is counted, not flagged");
+	CHECK(loc_indication(&s, &r) == (LOC_NEW_FIX | LOC_STATUS_NEW) && s.fixes == 1 && s.reports == 3,
+	    "the first fix is flagged, and the status change with it");
+	CHECK(loc_indication(&s, &r) == 0 && s.fixes == 2 && s.reports == 4, "the next fix is counted, not flagged");
+	{
+		uint8_t o[16];
+		unsigned j = put(o, 0x01, 0, 4);
+
+		j += put(o + j, 0x02, 2, 1);                    /* another session's report: not ours */
+		CHECK(loc_read(d, make(d, 4, 0, LOC_MSG_POSITION, o, j), &r) && r.session == 2, "a report of session 2 read");
+		CHECK(loc_indication(&s, &r) == 0 && s.reports == 4, "a report of another session is not counted");
+	}
 
 	k = put(t, 0x01, 0, 4);                             /* no fix: the report counts, the fix does not */
 	CHECK(loc_read(d, make(d, 4, 0, LOC_MSG_POSITION, t, k), &r) && !r.has_fix, "a report without a position");
-	CHECK(loc_indication(&s, &r) == 0 && s.fixes == 2 && s.reports == 4, "a report without a position counts as a report");
+	CHECK(loc_indication(&s, &r) == 0 && s.fixes == 2 && s.reports == 5, "a report without a position counts as a report");
 
 	k = put(t, 0x01, 2, 4);
 	CHECK(loc_read(d, make(d, 4, 0, LOC_MSG_ENGINE_STATE, t, k), &r), "an engine state read");
 	CHECK(loc_indication(&s, &r) == LOC_ENGINE_NEW, "the first engine state is new");
 	CHECK(loc_indication(&s, &r) == 0, "the same state again: not new");
+
+	{
+		uint8_t e[8] = { 0x10, 1, 0, 0 };           /* an SV report of 0 satellites: a result, counted */
+
+		CHECK(loc_read(d, make(d, 4, 0, LOC_MSG_SV_INFO, e, 4), &r) && r.sv == 0, "an empty SV report read");
+		CHECK(loc_indication(&s, &r) == 0 && s.sv_reports == 1 && s.sv_seen == 0, "an empty SV report is counted");
+	}
 
 	CHECK(loc_stop(&s) == LOC_MSG_STOP && s.phase == LOC_STOPPING, "stop asked");
 	CHECK(loc_stop(&s) == 0, "a second stop asks nothing");
@@ -230,10 +267,6 @@ refused(void)
 	CHECK(loc_read(d, make(d, 2, s.txn, LOC_MSG_REG_EVENTS, OK_TLV, 0), &r) && !r.result, "a reply without a result TLV");
 	CHECK(loc_step(&s, &r) == 0 && s.phase == LOC_FOUND, "a reply without a result: not a success");
 
-	s.phase = LOC_FOUND;
-	CHECK(loc_step(&s, NULL) == LOC_MSG_REG_EVENTS, "setup a third time");
-	loc_abort(&s);
-	CHECK(s.phase == LOC_FOUND && s.pending == 0, "a request that could not be sent: back to found");
 }
 
 static void

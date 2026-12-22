@@ -8970,39 +8970,39 @@ sweet_dms_handle(const uint8_t *p, uint32_t len)
  * A session starts only for a test, boot-arg gps_test=S (seconds, default 0): when the service is found, and it is
  * stopped S seconds later. Without a test none starts (a client asking for one is the next step, not done here).
  * The session asks for the event mask, standalone mode and a start, and stops with a stop: nothing is asked of XTRA,
- * the servers, the engine lock or the modem's storage, and no position is injected. The session is stopped when the
- * modem's run ends, and only while the modem is alive (a GLINK send during a crash aborts the kernel). The log gives
- * the satellites seen and used, the time to the first fix, its accuracy and age, and never a position.
+ * the servers, the engine lock or the modem's storage, and no position is injected. A request with no reply in 2 s, or
+ * a send that failed, is sent again. When the modem's run ends the session is dropped without a STOP (the modem is
+ * reloaded next; a GLINK send then would write through unmapped memory). The log gives the satellites seen and used,
+ * the time to the first fix, its accuracy and age, and never a position.
  * All of it runs on the mission thread (the QRTR dispatch and the 1 Hz tick): no lock.
  */
 #define GPS_CLIENT_PORT         103     /* our QRTR port for LOC: the ports in use here are 14, 64, 69, 100, 102 and 4096 on */
-static uint32_t g_gps, g_gps_test, g_gps_sec, g_gps_started, g_gps_bad;
+static uint32_t g_gps, g_gps_test, g_gps_sec, g_gps_started, g_gps_bad, g_gps_sent, g_gps_retries;
 static bool g_gps_asked;
 static struct loc_session g_loc;
 
+/* Sends the request in flight (g_loc.pending). A failed send is not final: gps_tick sends it again 2 s later, as it does
+ * when no reply has come in 2 s (munch-x55's LOC deadline). */
 static void
-gps_send(uint16_t msg)
+gps_send(void)
 {
 	uint8_t q[64];
-	unsigned n = loc_build_request(q, sizeof(q), g_loc.txn, msg);
+	unsigned n = loc_build_request(q, sizeof(q), g_loc.txn, g_loc.pending);
 
+	g_gps_sent = g_gps_sec;
 	if (n == 0 || !tftp_send_to(g_loc.node, g_loc.port, GPS_CLIENT_PORT, q, n)) {
-		hakios_say("gps: request %#x not sent\n", msg);
-		loc_abort(&g_loc);
+		hakios_say("gps: request %#x not sent (again in 2 s)\n", g_loc.pending);
 	}
 }
 
 static void
 gps_end(const char *why, bool send)
 {
-	uint16_t msg;
-
 	if (!g_gps_asked) {
 		return;
 	}
-	msg = send ? loc_stop(&g_loc) : 0;
-	if (msg != 0) {
-		gps_send(msg);
+	if (send && loc_stop(&g_loc) != 0) {
+		gps_send();
 	}
 	g_gps_asked = false;
 	hakios_say("gps: session ends (%s): %u position reports, %u fixes%s, %u SV reports, %u satellites used of %u seen\n",
@@ -9020,7 +9020,7 @@ gps_begin(void)
 	g_gps_asked = true;
 	g_gps_started = g_gps_sec;
 	hakios_say("gps: a session is asked for: started (test of %u s)\n", g_gps_test);
-	gps_send(msg);
+	gps_send();
 }
 
 static void
@@ -9081,11 +9081,14 @@ gps_handle(const uint8_t *p, uint32_t len)
 		}
 		msg = loc_step(&g_loc, &r);
 		if (msg != 0) {
-			gps_send(msg);
+			gps_send();
 		} else if (ours && g_loc.phase == LOC_RUNNING) {
 			hakios_say("gps: session running: the modem searches for satellites\n");
 		}
 		return;
+	}
+	if (r.message == LOC_MSG_SET_MODE && r.has_status) {
+		hakios_say("gps: set operation mode indication: status %u\n", r.code);   /* the mode's real outcome (0x4a) */
 	}
 	if (g_loc.phase != LOC_RUNNING) {
 		return;
@@ -9094,10 +9097,13 @@ gps_handle(const uint8_t *p, uint32_t len)
 	if ((flags & LOC_NEW_FIX) != 0) {
 		gps_fix(&r);
 	}
+	if ((flags & LOC_STATUS_NEW) != 0) {       /* 0 ok, 1 in progress, 2 failed, 3 timeout, 4 ended by the user, 5 bad parameter, 6 phone offline (libqmi) */
+		hakios_say("gps: position status %u (report %u, %u used)\n", g_loc.pos_status, g_loc.reports, g_loc.sv_used);
+	}
 	if ((flags & LOC_ENGINE_NEW) != 0) {
 		hakios_say("gps: engine state %u\n", g_loc.engine_state);
 	}
-	if (r.message == LOC_MSG_SV_INFO && r.sv != 0 && (g_loc.sv_reports <= 2 || g_loc.sv_reports % 30 == 0)) {
+	if (r.message == LOC_MSG_SV_INFO && (g_loc.sv_reports <= 2 || g_loc.sv_reports % 30 == 0)) {
 		hakios_say("gps: %u satellites in view, report %u\n", g_loc.sv_seen, g_loc.sv_reports);
 	}
 }
@@ -9110,15 +9116,23 @@ gps_tick(uint32_t sec)
 	if (g_gps_asked && g_gps_test != 0 && sec - g_gps_started >= g_gps_test) {
 		gps_end("the test's time is up", true);
 	}
+	if (g_loc.pending != 0 && sec - g_gps_sent >= 2) {     /* no reply in 2 s, or a send that failed: ask again */
+		if (g_gps_retries++ < 4) {
+			hakios_say("gps: no reply to %#x in 2 s: asked again\n", g_loc.pending);
+		}
+		gps_send();
+	}
 }
 
-/* The modem's run has ended (after mpss_run): a session is stopped only while the modem can still be talked to. */
+/* The modem's run has ended (after mpss_run). Nothing is sent: the modem is reloaded next, and the GLINK memory a STOP
+ * would write through is unmapped by now. */
 static void
 gps_run_ended(void)
 {
-	gps_end("the modem run ends", !g_modem_crashed && g_glink.ready);
+	gps_end("the modem run ends", false);
 	memset(&g_loc, 0, sizeof(g_loc));
 	g_gps_asked = false;
+	g_gps_sec = g_gps_sent = 0;
 }
 
 /*
@@ -9458,7 +9472,9 @@ sweet_glink_poll(void)
 					} else if (qhdr->dst_port_id == DMS_CLIENT_PORT) {
 						sweet_dms_handle(payload + sizeof(*qhdr), tdata.chunk_size - (uint32_t)sizeof(*qhdr));
 					} else if (qhdr->dst_port_id == GPS_CLIENT_PORT) {
-						gps_handle(payload + sizeof(*qhdr), tdata.chunk_size - (uint32_t)sizeof(*qhdr));
+						/* the chunk is padded to 4 bytes: the QRTR size is the payload's length */
+						gps_handle(payload + sizeof(*qhdr),
+						    MIN(qhdr->size, MIN(tdata.chunk_size, (uint32_t)sizeof(payload)) - (uint32_t)sizeof(*qhdr)));
 					} else if (qhdr->dst_port_id == SERVREG_LOC_PORT) {
 						sweet_servreg_loc_handle(ch, qhdr, payload + sizeof(*qhdr), tdata.chunk_size - (uint32_t)sizeof(*qhdr));
 					} else if (qhdr->dst_port_id >= TFTP_PORT && qhdr->dst_port_id <= TFTP_PORT + TFTP_XFERS) {

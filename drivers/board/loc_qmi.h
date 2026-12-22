@@ -39,6 +39,7 @@
 #define LOC_SESSION_ID          1
 #define LOC_SV_ENTRY            28      /* bytes per satellite in an SV report (munch loc_satellites) */
 #define LOC_SV_MAX              64      /* a count above this is taken as wrong (munch GNSS_SATS) */
+#define LOC_TECH_SATELLITE      1u      /* technology used, bit 0: satellite (libqmi qmi-enums-loc.h:195, TLV 0x23) */
 
 enum loc_phase { LOC_ABSENT, LOC_FOUND, LOC_SETUP, LOC_RUNNING, LOC_STOPPING };
 
@@ -53,6 +54,8 @@ struct loc_session {
 	uint32_t sv_seen, sv_used;      /* the last SV report, the last position report's used list */
 	bool engine_known;
 	uint32_t engine_state;
+	bool pos_known;
+	uint32_t pos_status;            /* the last position report's session status */
 };
 
 /* What one datagram from the modem says. Pointers are not kept: everything is copied out. */
@@ -62,7 +65,8 @@ struct loc_reply {
 	bool result;                    /* a reply's result TLV (0x02) was read */
 	bool has_status;                /* an indication's status (TLV 0x01), or a reply's code */
 	uint32_t code;                  /* a reply: result << 16 | error; an indication: its status */
-	bool has_fix;                   /* latitude, longitude and accuracy all present (a position report) */
+	bool has_fix;                   /* latitude, longitude, accuracy present and technology used is satellite (a position report) */
+	uint8_t session;                /* a position report's session id (TLV 0x02); 1 when absent (munch: the same default) */
 	uint32_t accuracy_bits;         /* float32, metres (munch: TLV 0x12) */
 	uint64_t utc_ms;                /* the modem's UTC of the fix, 0 when absent (munch: TLV 0x25) */
 	uint32_t used;                  /* satellites in a position report's used list (munch: TLV 0x2c) */
@@ -72,6 +76,7 @@ struct loc_reply {
 /* indication flags from loc_indication() */
 #define LOC_NEW_FIX     1u           /* the first fix of the session */
 #define LOC_ENGINE_NEW  2u           /* the engine state changed */
+#define LOC_STATUS_NEW  4u           /* the position report's session status: the first report, or a change */
 
 static inline uint16_t
 loc_le16(const uint8_t *p)
@@ -150,10 +155,12 @@ loc_build_request(uint8_t *q, unsigned cap, uint16_t txn, uint16_t message)
 static inline bool
 loc_read(const uint8_t *q, uint32_t len, struct loc_reply *r)
 {
-	bool lat = false, lon = false, acc = false;
+	bool lat = false, lon = false, acc = false, sat = false;
 	uint32_t at = 7;
 
 	memset(r, 0, sizeof(*r));
+	r->session = LOC_SESSION_ID;
+	/* len is the QMI length: the caller passes the QRTR size, not the chunk, which the modem pads to 4 bytes */
 	if (len < 7 || (q[0] != 2 && q[0] != 4) || loc_le16(q + 5) != len - 7) {
 		return false;
 	}
@@ -185,10 +192,14 @@ loc_read(const uint8_t *q, uint32_t len, struct loc_reply *r)
 			} else if (type == 0x12 && n == 4) {
 				acc = true;
 				r->accuracy_bits = loc_le32(v);
+			} else if (type == 0x23 && n == 4) {
+				sat = (loc_le32(v) & LOC_TECH_SATELLITE) != 0;
 			} else if (type == 0x25 && n == 8) {
 				r->utc_ms = (uint64_t)loc_le32(v) | (uint64_t)loc_le32(v + 4) << 32;
 			} else if (type == 0x2c && n >= 1 && v[0] <= (n - 1) / 2) {
 				r->used = v[0];
+			} else if (type == 0x02 && n == 1) {
+				r->session = v[0];
 			}
 		} else if (r->kind == 4 && r->message == LOC_MSG_SV_INFO && type == 0x10 && n >= 1 &&
 		    v[0] <= (n - 1) / LOC_SV_ENTRY && v[0] <= LOC_SV_MAX) {
@@ -196,7 +207,7 @@ loc_read(const uint8_t *q, uint32_t len, struct loc_reply *r)
 		}
 		at += 3 + n;
 	}
-	r->has_fix = lat && lon && acc;
+	r->has_fix = lat && lon && acc && sat;
 	return true;
 }
 
@@ -258,16 +269,6 @@ loc_stop(struct loc_session *s)
 	return LOC_MSG_STOP;
 }
 
-/* A request that could not be sent: the session goes back to where it was asked for, with nothing in flight. */
-static inline void
-loc_abort(struct loc_session *s)
-{
-	s->pending = 0;
-	if (s->phase == LOC_SETUP || s->phase == LOC_STOPPING) {
-		s->phase = LOC_FOUND;
-	}
-}
-
 /* An indication (a position report, an SV report or the engine state): counted into s; LOC_* flags say what is new. */
 static inline unsigned
 loc_indication(struct loc_session *s, const struct loc_reply *r)
@@ -277,14 +278,19 @@ loc_indication(struct loc_session *s, const struct loc_reply *r)
 	if (r->kind != 4 || s->phase != LOC_RUNNING) {
 		return 0;
 	}
-	if (r->message == LOC_MSG_POSITION && r->has_status) {
+	if (r->message == LOC_MSG_POSITION && r->has_status && r->session == LOC_SESSION_ID) {
 		s->reports++;
 		s->sv_used = r->used;
+		if (!s->pos_known || s->pos_status != r->code) {
+			flags |= LOC_STATUS_NEW;
+		}
+		s->pos_known = true;
+		s->pos_status = r->code;
 		if (r->code == 0 && r->has_fix && s->fixes++ == 0) {
 			flags |= LOC_NEW_FIX;
 		}
-	} else if (r->message == LOC_MSG_SV_INFO && r->sv != 0) {
-		s->sv_reports++;
+	} else if (r->message == LOC_MSG_SV_INFO) {
+		s->sv_reports++;            /* an empty report counts too: 0 satellites in view is a result */
 		s->sv_seen = r->sv;
 	} else if (r->message == LOC_MSG_ENGINE_STATE && r->has_status) {
 		if (!s->engine_known || s->engine_state != r->code) {
