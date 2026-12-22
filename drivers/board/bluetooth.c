@@ -1746,15 +1746,15 @@ rfr_release(void)
 }
 
 /* The controller may be at a baud the host is not at (the baud command was taken, the host could not follow, or no answer came at either): off and on
- * again, at 115200 and with no firmware yet, as kiwiiiii-eth 9e82820's uart_go_fast does. true when HCI_Reset is answered at 115200. */
+ * again through the UART pulses (pulse_boot: 0xc0 at 2400 baud, 0xfc at 115200, as Linux's qca_power_shutdown and qca_regulator_init), with the rails left
+ * as they are (power_off leaves them on whenever Wi-Fi may run, so it cannot cut the chip's power here), and no firmware yet. true when HCI_Reset is answered at 115200. */
 static bool
 baud_cycle(void)
 {
 	hakios_say("bt-wcn: the controller off and on again, to be at %u baud\n", BTW_BAUD_INIT);
 	uart_stop_rx();
-	power_off();
-	waitms(100);
-	if (!power_on() || !uart_init(cur_sampling, true, BTW_BAUD_INIT)) {
+	host_baud = BTW_BAUD_INIT;
+	if ((!dfs_on && !set_source(btw_source_at(0))) || !pulse_boot(cur_sampling)) {     /* (in DFS mode the table decides the rate, as the power-down does) */
 		return false;
 	}
 	return reset_answered(1500);
@@ -1764,7 +1764,7 @@ baud_cycle(void)
  * the chip is at; the controller changes at once and its host follows (10 ms for a wcn399x); what the controller answers comes at the new baud. The RFR line is held
  * "not ready" from the command until the host is at the new baud, so the chip sends nothing at a speed the host is not at (kiwiiiii-eth 9e82820). Checked here with an
  * HCI_Reset at the new baud; when that is not answered the UART goes back to 115200 and the same is asked there, and when that is not answered either the chip is
- * powered off and on again (baud_cycle). 1: the controller answers at BAUD; 0: it answers at 115200; -1: it answers at neither. */
+ * off and on again through the pulses (baud_cycle). 1: the controller answers at BAUD; 0: it answers at 115200; -1: it answers at neither. */
 static int
 baud_up(unsigned baud)
 {
