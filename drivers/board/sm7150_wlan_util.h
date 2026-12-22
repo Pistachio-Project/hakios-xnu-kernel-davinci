@@ -80,7 +80,7 @@ int swu_wpa_rx(struct swu_wpa *w, const uint8_t *f, size_t len);
 
 /*
  * The station's choices that are arithmetic, held by workbench/wlan_fast_test.c. drivers/board/sm7150_mpss.c uses them behind
- * boot-arg wlan_fast=N (bit 1: data class and the 5 GHz preference; bit 2 is the same bits for power save; bit 4: two streams).
+ * boot-arg wlan_fast=N (bit 1: data class; bit 2: the 5 GHz preference and no power save on 5 GHz; bit 4: two streams).
  */
 #define SWU_TID_BEST_EFFORT         0u      /* ath10k_htt_tx_get_tid: aggregated (A-MPDU) when the firmware does it */
 #define SWU_TID_NON_QOS_MCAST_BCAST 16u     /* HTT_DATA_TX_EXT_TID_NON_QOS_MCAST_BCAST: never aggregated */

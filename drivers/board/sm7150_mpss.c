@@ -165,6 +165,8 @@ static uint32_t g_wifi_ps = 1;   /* boot-arg wifi_ps=0: the station's power save
 #define WLAN_FAST_5G    2u
 #define WLAN_FAST_NSS   4u
 static uint32_t g_wlan_fast;
+/* boot-arg wlan_switch=1: Settings' Wi-Fi switch off leaves the network and on again rejoins it (default 0: the switch is ignored, Wi-Fi stays on) */
+static uint32_t g_wlan_switch;
 /*
  * boot-arg wlan_autojoin=0: the network kern.sweet_wlan_known keeps (the last join that succeeded) is not joined at start-up
  * (default 1: once init has loaded it from /private/var/hakios/wlan-known, the station joins it again, one time per boot)
@@ -5345,7 +5347,7 @@ jn_mode_name(uint32_t m)
 
 /* highest 1-stream PHY rate of the negotiated mode (short GI), Mbit/s */
 static unsigned
-jn_phy_rate(void)
+jn_phy_rate_1(void)
 {
 	unsigned m = 0;      /* VHT: highest MCS the AP takes at 1 stream: 7, 8 or 9 */
 
@@ -5416,6 +5418,13 @@ jn_nss(void)
 	}
 	two = (jn.plan.vht && v->vht) ? ((v->vht_rx_map >> 2) & 3u) != 3 : (h->ht && h->ht_mcs[1] != 0);
 	return swu_streams((g_wlan_fast & WLAN_FAST_NSS) != 0, g_fw_chains, two);
+}
+
+/* the top PHY rate with the streams joined (short GI), Mbit/s: the 1-stream rate times the streams */
+static unsigned
+jn_phy_rate(void)
+{
+	return jn_phy_rate_1() * jn_nss();
 }
 
 static bool
@@ -5493,6 +5502,7 @@ jn_peer_assoc(void)
 		}
 		a[9] = mpdu;
 		a[10] = dens;
+		if (nss == 2 && hc->ht && hc->ht_mcs[1] != 0) rate_caps |= 0x01;      /* WMI_RC_DS_FLAG (ath10k mac.c:2398) */
 		a[11] |= rate_caps;
 		n_ht = 8;
 		for (unsigned i = 0; i < 8; i++) {
@@ -5536,8 +5546,8 @@ jn_peer_assoc(void)
 		wp_tlv(c, &n, 17, NULL, 0);
 	}
 	wp_tlv(c, &n, 102, vht, 16);
-	ev("JOIN: peer assoc aid %u flags %#x caps %#x phy mode %u (%s), %u legacy, %u HT rates, %u VHT MCS (rx map %#x tx map %#x), max mpdu %u, max PHY rate %u Mbit/s",
-	    jn.aid, a[5], a[6], a[14], jn_mode_name(a[14]), nl, n_ht, n_vht, vht[1], vht[3], a[9], jn_phy_rate());
+	ev("JOIN: peer assoc aid %u flags %#x caps %#x phy mode %u (%s), %u legacy, %u HT rates, %u VHT MCS (rx map %#x tx map %#x), max mpdu %u, max PHY rate %u Mbit/s, streams %u of %u (chains)",
+	    jn.aid, a[5], a[6], a[14], jn_mode_name(a[14]), nl, n_ht, n_vht, vht[1], vht[3], a[9], jn_phy_rate(), nss, g_fw_chains);
 	return wp_wmi("peer assoc", c, n);
 }
 
@@ -5919,7 +5929,7 @@ jn_join(void)
 	swu_wpa_start(&jn.wpa, &jn_ops, NULL, jn.pmk, jn.bssid, wp_mac, jn.sta_rsn, jn.sta_rsn_len);
 	if (!jn_vdev_param(0x0d, jn.dtim, "dtim period") ||
 	    !jn_vdev_param(0x14, 1, "feature wmm") ||
-	    (jn_nss() == 2 && !jn_vdev_param(0x22, 2, "spatial streams")) ||      /* 0x22 UNCONFIRMED against the firmware's ABI */
+	    ((g_wlan_fast & WLAN_FAST_NSS) != 0 && !jn_vdev_param(0x22, jn_nss(), "spatial streams")) ||      /* 0x22: WMI_TLV_VDEV_PARAM_NSS (ath10k wmi-tlv.h) */
 	    !jn_vdev_wmm_params() ||
 	    !jn_peer_assoc()) {
 		return false;
@@ -6552,12 +6562,17 @@ ew_a80211(bool set, struct sweet_a80211req *rq)
 		if (set) {
 			uint32_t in[6] = { 0 };
 
+			if (rq->req_len < 12) {         /* power_state[0..2]: in[2] is the switch; a short set must not read as "off" */
+				err = EINVAL;
+				break;
+			}
 			err = copyin((user_addr_t)rq->req_data, in, MIN((size_t)rq->req_len, sizeof(in)));
-			if (err == 0) {
+			if (err == 0 && g_wlan_switch != 0) {   /* (without wlan_switch=1 the switch is ignored: the stored value stays 1) */
 				if (g_a80211_power != in[2]) {
 					hakios_say("wifi: switched %s\n", in[2] ? "on" : "off");
 				}
-				g_a80211_power = in[2];         /* (the station loop looks at least every 50 ms) */
+				g_a80211_power = in[2];
+				thread_wakeup((event_t)&wlan_kick_chan);        /* (the station loop's idle wait) */
 			}
 		} else {
 			uint32_t out[6] = { 1, 1, g_a80211_power, 0, 0, 0 };
@@ -7868,13 +7883,15 @@ wlan_station_loop(void)
 			return;
 		}
 		/*
-		 * Settings' Wi-Fi switch off: no network, no scan, no join until it is on again (sunfish a189a574; before, only the
-		 * answer to wifid changed, the link stayed up as the default route and mobile data was never asked for).
+		 * Settings' Wi-Fi switch off (boot-arg wlan_switch=1; g_a80211_power stays 1 without it): no network, no scan, no join
+		 * until it is on again (sunfish a189a574; before, only the answer to wifid changed, the link stayed up as the default route).
 		 */
 		if (g_a80211_power == 0) {
 			g_scan_req = 0;
 			wp_poll();
-			sleep_ms(50);
+			if (!wp_ce_wait(50, wp_ce_tx_pending)) {
+				sleep_ms(50);
+			}
 			continue;
 		}
 		g_join_t0 = 0;
@@ -8102,7 +8119,7 @@ wlan_station_loop(void)
 				rc_at = nt_us() + 1000000;
 				rc_next = nt_us() + 300000000ull;
 			} else if (rc_phase == 1 && nt_us() >= rc_at) {
-				(void)jn_vdev_param(0x1b, 0, "rate control back");              /* 0 = rate control */
+				(void)jn_vdev_param(0x1b, 0xff, "rate control back");           /* WMI_FIXED_RATE_NONE (ath10k wmi.h:5139): 0 is OFDM 48 */
 				rc_phase = 0;
 			}
 			if (g_scan_req != 0) {
@@ -9710,6 +9727,7 @@ hakios_mpss_sm7150_start(void)
 	PE_parse_boot_argn("glink_trace", &g_glink_trace, sizeof(g_glink_trace));
 	PE_parse_boot_argn("wifi_ps", &g_wifi_ps, sizeof(g_wifi_ps));
 	PE_parse_boot_argn("wlan_fast", &g_wlan_fast, sizeof(g_wlan_fast));
+	PE_parse_boot_argn("wlan_switch", &g_wlan_switch, sizeof(g_wlan_switch));
 	PE_parse_boot_argn("wlan_autojoin", &g_wlan_autojoin, sizeof(g_wlan_autojoin));
 	PE_parse_boot_argn("awdl_tap", &g_awdl_tap, sizeof(g_awdl_tap));
 	PE_parse_boot_argn("awdl_listen", &g_awdl_listen, sizeof(g_awdl_listen));
