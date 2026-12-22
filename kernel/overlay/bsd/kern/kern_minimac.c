@@ -47,6 +47,15 @@
 
 void minimac_policy_init(void);
 
+/* (csblob_parse_teamid() is ubc_subr.c's own; the CodeDirectory is already validated here) */
+static bool
+miniamfi_has_teamid(struct cs_blob *cs_blob)
+{
+	const CS_CodeDirectory *cd = cs_blob->csb_cd;
+
+	return cd != NULL && ntohl(cd->version) >= CS_SUPPORTSTEAMID && cd->teamOffset != 0;
+}
+
 static int
 miniamfi_vnode_check_signature(__unused struct vnode *vp, __unused struct label *label, __unused cpu_type_t cpu_type,
     struct cs_blob *cs_blob, unsigned int *cs_flags, __unused unsigned int *signer_type, __unused int flags,
@@ -60,7 +69,14 @@ miniamfi_vnode_check_signature(__unused struct vnode *vp, __unused struct label 
 	 * kernel consults the signature of a process only when that is set.
 	 */
 	*cs_flags |= CS_SIGNED;
-	if (*cs_flags & CS_ADHOC) {
+	/*
+	 * A team identifier marks a third-party binary: Apple's own never carry one (not one of the
+	 * IPSW's ~3700 Mach-Os), an App Store or developer app always does. Taken for a platform
+	 * binary, an app gets the platform IPC restrictions (version 3) and is killed with
+	 * EXC_GUARD the first time it sets an exception port the way crash reporters do
+	 * (kGUARD_EXC_EXCEPTION_BEHAVIOR_ENFORCE). tools/ipa.py refuses an app whose signature has no team.
+	 */
+	if ((*cs_flags & CS_ADHOC) && !miniamfi_has_teamid(cs_blob)) {
 		*cs_flags |= CS_PLATFORM_BINARY;
 	}
 	return 0;
