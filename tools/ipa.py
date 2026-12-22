@@ -4,7 +4,8 @@
   ipa.py check SRC                  what the phone would refuse: an encrypted executable (cryptid != 0, an App Store
                                     app), no team identifier in its signature, no arm64 slice
   ipa.py prepare SRC OUTDIR         OUTDIR/NAME.app, ready for installd: SC_Info and UISupportedDevices taken out,
-                                    every bundle with code signed on its own with its team (rcodesign), the team checked
+                                    loose Mach-Os and every bundle signed with the team (rcodesign), with the app's
+                                    entitlements less Apple's own, the team checked. SRC is not changed
   ipa.py install SRC HOST           prepare, copy to HOST over scp (the phone's SSH server, rc.jobs.ssh), hakios-install
   ipa.py uninstall BUNDLE-ID HOST   hakios-install uninstall, over ssh
 
@@ -20,6 +21,7 @@ google_sunfish d50c10c, 2026-12-10), with the encrypted and team checks moved to
 """
 import os
 import plistlib
+import shlex
 import shutil
 import stat
 import struct
@@ -133,13 +135,14 @@ def macho_files(app):
 
 
 def unpack(src, work):
-    """the bundle NAME.app inside WORK, from an IPA file or a folder; raises Refused for what cannot be unpacked"""
-    src = Path(src)
-    if src.is_dir():
-        if src.name.endswith('.app'):
-            shutil.copytree(src, Path(work) / src.name, symlinks=False)
-            return Path(work) / src.name
-        payload = src / 'Payload'
+    """the bundle NAME.app inside WORK, copied from an IPA file or a folder (the source is never changed); raises Refused"""
+    src, work = Path(src), Path(work)
+    bundle_folder = src.is_dir() and src.name.endswith('.app')
+    if bundle_folder:
+        shutil.copytree(src, work / src.name, symlinks=True)
+    elif src.is_dir():
+        if (src / 'Payload').is_dir():
+            shutil.copytree(src / 'Payload', work / 'Payload', symlinks=True)
     else:
         with zipfile.ZipFile(src) as z:
             for info in z.infolist():
@@ -148,8 +151,13 @@ def unpack(src, work):
                 if info.filename.startswith('/') or '..' in Path(info.filename).parts:
                     raise Refused(f'{src.name}: the entry {info.filename} leaves the archive')
             z.extractall(work)
-        payload = Path(work) / 'Payload'
-    apps = sorted(payload.glob('*.app')) if payload.is_dir() else []
+    for path in work.rglob('*'):
+        if path.is_symlink():
+            raise Refused(f'{src.name}: contains the symbolic link {path.relative_to(work)}; the phone cannot take one')
+    if bundle_folder:
+        apps = [work / src.name]
+    else:
+        apps = sorted((work / 'Payload').glob('*.app')) if (work / 'Payload').is_dir() else []
     if not apps:
         raise Refused(f'{src}: no Payload/*.app in it')
     for path in apps[0].rglob('*'):
@@ -210,7 +218,14 @@ def prepare(src, outdir):
         main_ents, _ = check_app(app)
         team = team_of(main_ents)
         bundles = [p for p in app.rglob('*') if p.is_dir() and p.suffix in ('.appex', '.framework', '.app', '.xpc', '.bundle')]
-        for bundle in sorted(bundles, key=lambda p: len(p.parts), reverse=True) + [app]:
+        bundles.append(app)
+        mains = {bundle_executable(b) for b in bundles} - {None}
+        # a loose Mach-O (a dylib beside the bundles') is signed on its own: the bundles are signed with --exclude '**',
+        # which leaves the files nested in them as they are
+        for path in macho_files(app):
+            if path not in mains:
+                rcodesign(['--team-name', team], path, path.name)
+        for bundle in sorted(bundles, key=lambda p: len(p.parts), reverse=True):
             sign_bundle(bundle, team, work)
         outdir = Path(outdir)
         outdir.mkdir(parents=True, exist_ok=True)
@@ -227,25 +242,62 @@ def prepare(src, outdir):
     return outdir / app.name
 
 
-def sign_bundle(bundle, team, scratch):
-    """one bundle with code, on its own (rcodesign carries neither the team nor entitlements into nested bundles)"""
+def bundle_executable(bundle):
+    """the path of a bundle's main executable, or None when it has none"""
     info = bundle / 'Info.plist'
     if not info.is_file():
-        return
+        return None
     with open(info, 'rb') as f:
         executable = plistlib.load(f).get('CFBundleExecutable')
-    if not executable or not (bundle / executable).is_file():
+    path = bundle / executable if executable else None
+    return path if path is not None and path.is_file() else None
+
+
+# Apple's own: the kernel refuses them to an app (miniamfi_entitlements.cpp), but the daemons read a signature's list
+# themselves (csops), so an app is not signed with them at all
+APPLE_ONLY_ENTITLEMENTS = ('platform-application',)
+
+
+def signing_entitlements(text, team, bundle_id, is_app):
+    """the entitlements a bundle is signed with: its own minus Apple's, and for an app or appex the application
+    identifier and team that installd wants when they are missing ("Application is missing the application-identifier
+    entitlement", installd on iOS 27; whether an ad hoc signature is enough for it is not confirmed here)"""
+    try:
+        ents = plistlib.loads(text.encode('utf-8')) if text else {}
+    except (ValueError, plistlib.InvalidFileException):
+        ents = {}
+    if not isinstance(ents, dict):
+        ents = {}
+    ents = {k: v for k, v in ents.items() if k not in APPLE_ONLY_ENTITLEMENTS and not k.startswith('com.apple.private.')}
+    if is_app:
+        ents.setdefault('application-identifier', f'{team}.{bundle_id}')
+        ents.setdefault('com.apple.developer.team-identifier', team)
+    return ents
+
+
+def rcodesign(args, target, name):
+    """rcodesign sign ARGS TARGET; raises Refused with its message"""
+    try:
+        subprocess.run(['rcodesign', 'sign'] + args + [str(target)], check=True, capture_output=True)
+    except subprocess.CalledProcessError as e:
+        raise Refused(f'rcodesign failed on {name}: {e.stderr.decode(errors="replace").strip()}')
+
+
+def sign_bundle(bundle, team, scratch):
+    """one bundle with code, on its own (rcodesign carries neither the team nor entitlements into nested bundles)"""
+    executable = bundle_executable(bundle)
+    if executable is None:
         return
-    cmd = ['rcodesign', 'sign', '--exclude', '**', '--team-name', team]
-    _, _, ents = macho_info(bundle / executable)
+    with open(bundle / 'Info.plist', 'rb') as f:
+        bundle_id = plistlib.load(f).get('CFBundleIdentifier', '')
+    _, _, ents = macho_info(executable)
+    args = ['--exclude', '**', '--team-name', team]
+    ents = signing_entitlements(ents, team, bundle_id, bundle.suffix in ('.app', '.appex'))
     if ents:
         ents_file = Path(scratch) / f'ents-{abs(hash(str(bundle)))}.plist'
-        ents_file.write_text(ents, encoding='utf-8')
-        cmd += ['-e', str(ents_file)]
-    try:
-        subprocess.run(cmd + [str(bundle)], check=True, capture_output=True)
-    except subprocess.CalledProcessError as e:
-        raise Refused(f'rcodesign failed on {bundle.name}: {e.stderr.decode(errors="replace").strip()}')
+        ents_file.write_bytes(plistlib.dumps(ents, fmt=plistlib.FMT_XML))
+        args += ['-e', str(ents_file)]
+    rcodesign(args, bundle, bundle.name)
 
 
 def ssh_opts():
@@ -261,12 +313,26 @@ def install(src, host):
     work = tempfile.mkdtemp(prefix='hakios-send-')
     try:
         app = prepare(src, work)
-        remote = f'/private/var/tmp/{app.name}'
-        if subprocess.run(ssh_base(host) + [f"[ -e '{remote}' ]"]).returncode == 0:
+        remote = shlex.quote(f'/private/var/tmp/{app.name}')
+        probe = subprocess.run(ssh_base(host) + [f'[ -e {remote} ]']).returncode
+        if probe == 255:
+            raise Refused(f'cannot reach {host} over ssh (the phone on the network? its SSH server running?)')
+        if probe == 0:
             raise Refused(f'{remote} is already on the phone (an interrupted run?): move it away first')
         # (scp -O: the phone's server has no sftp; -r onto an existing folder would nest the bundle, hence the check above)
-        subprocess.run(['scp', '-O', '-q', '-r', '-p'] + ssh_opts() + [str(app), f'root@{host}:{remote}'], check=True)
-        return subprocess.run(ssh_base(host) + [f'/hakios/bin/hakios-install install {remote}']).returncode
+        ok = False
+        try:
+            try:
+                subprocess.run(['scp', '-O', '-q', '-r', '-p'] + ssh_opts() + [str(app), f'root@{host}:{remote}'], check=True)
+            except subprocess.CalledProcessError as e:
+                raise Refused(f'scp to {host} failed (exit {e.returncode})') from e
+            rc = subprocess.run(ssh_base(host) + [f'/hakios/bin/hakios-install install {remote}']).returncode
+            ok = rc == 0
+            return rc
+        finally:
+            if not ok:
+                # what was sent must not stay: the next run would refuse it as an interrupted one
+                subprocess.run(ssh_base(host) + [f'rm -rf -- {remote}'], capture_output=True)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -294,7 +360,7 @@ def main(argv):
         if cmd == 'install' and len(argv) == 4:
             return install(argv[2], argv[3])
         if cmd == 'uninstall' and len(argv) == 4:
-            return subprocess.run(ssh_base(argv[3]) + [f'/hakios/bin/hakios-install uninstall {argv[2]}']).returncode
+            return subprocess.run(ssh_base(argv[3]) + [f'/hakios/bin/hakios-install uninstall {shlex.quote(argv[2])}']).returncode
     except Refused as e:
         print(f'ipa.py: {e}', file=sys.stderr)
         return 1

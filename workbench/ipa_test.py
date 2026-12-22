@@ -5,7 +5,9 @@ rcodesign and the phone are not needed here."""
 import io
 import os
 import plistlib
+import shlex
 import struct
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -131,10 +133,86 @@ def ipas(d):
         check('rcodesign is needed' in str(e), 'prepare says it needs rcodesign')
 
 
+def signing(d):
+    """prepare with a fake rcodesign that logs its calls: loose Mach-Os first, the source folder untouched, the
+    entitlements kept to the app's own (no com.apple.private.*, no platform-application), install's remote command quoted"""
+    d = Path(d)
+    bindir, log = d / 'bin', d / 'rc.log'
+    bindir.mkdir()
+    (bindir / 'rcodesign').write_text('#!/bin/sh\necho "$@" >> "$RC_LOG"\n')
+    (bindir / 'rcodesign').chmod(0o755)
+    old_path, old_log = os.environ['PATH'], os.environ.get('RC_LOG')
+    os.environ['PATH'], os.environ['RC_LOG'] = f'{bindir}:{old_path}', str(log)
+    try:
+        src = d / 'src' / 'Test.app'
+        (src / 'Frameworks').mkdir(parents=True)
+        (src / 'SC_Info').mkdir()
+        (src / 'SC_Info' / 'Test.sinf').write_text('x')
+        info = {'CFBundleExecutable': 'Test', 'CFBundleIdentifier': 'com.example.test', 'UISupportedDevices': ['iPhone12,1']}
+        (src / 'Info.plist').write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
+        (src / 'Test').write_bytes(macho())
+        (src / 'Test').chmod(0o644)
+        (src / 'Frameworks' / 'libX.dylib').write_bytes(macho())
+        before = {p: p.read_bytes() for p in src.rglob('*') if p.is_file()}
+        ipa.prepare(src, d / 'out')
+        lines = log.read_text().splitlines()
+        dylib = [i for i, line in enumerate(lines) if 'libX.dylib' in line]
+        app = [i for i, line in enumerate(lines) if '--exclude' in line]
+        check(dylib and '--exclude' not in lines[dylib[0]] and '--team-name' in lines[dylib[0]],
+              'a loose dylib is signed on its own, without --exclude')
+        check(app and dylib and dylib[0] < app[0],
+              'the bundle is signed after its loose files')
+        check(not (d / 'out' / 'Test.app' / 'SC_Info').exists(), 'SC_Info is taken out of the output')
+        check({p: p.read_bytes() for p in src.rglob('*') if p.is_file()} == before and
+              (src / 'Test').stat().st_mode & 0o777 == 0o644, 'the source folder is not changed by prepare')
+    finally:
+        os.environ['PATH'] = old_path
+        if old_log is None:
+            os.environ.pop('RC_LOG', None)
+        else:
+            os.environ['RC_LOG'] = old_log
+    text = plistlib.dumps({'get-task-allow': True, 'com.apple.private.x': True, 'platform-application': True}).decode()
+    ents = ipa.signing_entitlements(text, 'TEAM1', 'com.example.test', True)
+    check(ents == {'get-task-allow': True, 'application-identifier': 'TEAM1.com.example.test',
+                   'com.apple.developer.team-identifier': 'TEAM1'}, 'Apple-only entitlements are not signed in; the app ids are')
+    check(ipa.signing_entitlements(None, 'TEAM1', 'x', False) == {}, 'a framework gets no application identifier')
+    check(ipa.signing_entitlements(text, 'TEAM1', 'x', False) == {'get-task-allow': True}, 'a framework keeps its own only')
+    # install: a name with shell syntax and spaces reaches the phone as one argument
+    calls = []
+    evil = 'a$(id);id My.app'
+
+    def fake_run(cmd, *a, **k):
+        calls.append(cmd)
+        rc = 1 if cmd[-1].startswith('[ -e') else (1 if 'install' in cmd[-1] else 0)
+        return subprocess.CompletedProcess(cmd, rc)
+    saved = (ipa.prepare, ipa.subprocess.run)
+    ipa.prepare = lambda src, work: Path(work) / evil
+    ipa.subprocess.run = fake_run
+    try:
+        check(ipa.install('x', 'HOST') == 1, 'install returns the phone\'s exit status')
+    finally:
+        ipa.prepare, ipa.subprocess.run = saved
+    remote = '/private/var/tmp/' + evil
+    check(shlex.split(calls[0][-1]) == ['[', '-e', remote, ']'], 'the probe quotes the remote path')
+    check(shlex.split(calls[1][-1].partition(':')[2]) == [remote], 'scp quotes the remote path')
+    check(shlex.split(calls[2][-1]) == ['/hakios/bin/hakios-install', 'install', remote], 'hakios-install gets one argument')
+    check(shlex.split(calls[3][-1]) == ['rm', '-rf', '--', remote], 'a failed install removes what it sent')
+    ipa.prepare = lambda src, work: Path(work) / evil
+    ipa.subprocess.run = lambda cmd, *a, **k: subprocess.CompletedProcess(cmd, 255)
+    try:
+        ipa.install('x', 'HOST')
+        check(False, 'an unreachable phone is refused')
+    except ipa.Refused as e:
+        check('cannot reach' in str(e), 'an unreachable phone says so')
+    finally:
+        ipa.prepare, ipa.subprocess.run = saved
+
+
 def main():
     with tempfile.TemporaryDirectory() as d:
         scenarios(d)
         ipas(d)
+        signing(d)
     for f in failures:
         print(f, file=sys.stderr)
     print('ipa_test: ' + ('FAILED' if failures else 'ok'))
