@@ -99,10 +99,13 @@ BIG_PROGRAM = 10 << 20           # daemons bigger than this (locationd, lskdd, .
 # hapticengineconfig.plist. Without them audiomxd played nothing on the actuator ("Cannot find strips file
 # N104/VAD/n104_actuator_general") and CoreHaptics made no engine.
 # Apple's AirPlay HAL bundle: airplayd CFPlugInCreate()s it (manager_createAirPlayHALDriver) and exits without it.
-# Only this one: every bundle in Plug-Ins/HAL is also loaded into audiomxd, and Apple's hardware ones
+# Only these two: every bundle in Plug-Ins/HAL is also loaded into audiomxd, and Apple's hardware ones
 # (BuiltinAudioPlugin, AppleAOPAudioPlugin, BasebandVoice, ...) would sit beside HakiosAudio's "Speaker".
+# BTAudioHALPlugin is the Bluetooth route: audiomxd looks up com.apple.BTAudioHALPlugin.xpc (mkjobs.py), and without the
+# bundle no audio goes to Bluetooth headphones or speakers (sunfish 7f9527dd, which bound it in from a side directory).
 AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/',
-         'System/Library/Audio/UISounds/', 'System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver/')
+         'System/Library/Audio/UISounds/', 'System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver/',
+         'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/')
 SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
 KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
 
