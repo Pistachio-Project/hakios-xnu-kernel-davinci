@@ -941,7 +941,11 @@ rpmh_list(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
 }
 
-/* the cmd-db entry whose address is `address' (the ARC, VRM and BCM slaves, as rh_lookup): its name in `name' */
+/*
+ * the cmd-db entry that `address' is (the ARC, VRM and BCM slaves, as rh_lookup): its name in `name' (24 bytes), with
+ * "+off" after it when `address' is not the entry itself. A VRM command sits 4 (enable) or 8 (mode) above its entry
+ * (rpmh-regulator.c:91-102).
+ */
 static bool
 rh_name(uint32_t address, char *name)
 {
@@ -958,15 +962,23 @@ rh_name(uint32_t address, char *name)
 			continue;
 		}
 		for (unsigned j = 0; j < count && j < 128; ++j) {
-			uint32_t e = entries + RH_DB_ENTRY * j;
+			uint32_t e = entries + RH_DB_ENTRY * j, a = rh_read(rh_db, e + 16), mask = slave == RH_VRM ? 15u : 3u;
 
-			if ((rh_read(rh_db, e + 16) & ~3u) != (address & ~3u)) {
+			if ((a & ~mask) != (address & ~mask)) {
 				continue;
 			}
 			for (unsigned b = 0; b < 8; b++) {
 				name[b] = (char)(rh_read(rh_db, e + 4 * (b / 4)) >> (8 * (b % 4)));
 			}
 			name[8] = 0;
+			if (address != a) {
+				unsigned l = 0;
+
+				while (l < 8 && name[l] != 0) {
+					l++;
+				}
+				snprintf(name + l, 24 - l, "+%#x", address - a);
+			}
 			return true;
 		}
 	}
@@ -985,8 +997,12 @@ hakios_rpmh_sleep_say(void)
 	char line[320];
 	size_t at;
 
-	if (rh_poisoned || rh_tcs == 0 || rh_db == 0 || rh_ncpt == 0) {
+	if (rh_tcs == 0 || rh_db == 0 || rh_ncpt == 0) {
 		hakios_say("sleepreport: rpmh unknown (the RSC or the cmd-db is not mapped)\n");
+		return;
+	}
+	if (rh_poisoned) {
+		hakios_say("sleepreport: rpmh skipped (an RPMh send failed this boot)\n");
 		return;
 	}
 	hakios_rpmh_lock();
@@ -995,7 +1011,7 @@ hakios_rpmh_sleep_say(void)
 
 		at = (size_t)snprintf(line, sizeof(line), "sleepreport: rpmh tcs%u %s en %#x:", t, t < 5 ? "sleep" : "wake", en);
 		for (unsigned c = 0; c < rh_ncpt; ++c) {
-			char name[12];
+			char name[24];
 			uint32_t addr, data;
 
 			if ((en & (1u << c)) == 0) {
