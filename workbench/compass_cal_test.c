@@ -82,6 +82,43 @@ raw_sample(double v[3], const double offset[3], const double u[3], double r, dou
 /* The davinci's first raw reading (logs/200740-run.log, -4893 19499 -206151 nT) is the offset's scale, in uT. */
 static const double davinci_offset[3] = { -4.893, 19.499, -206.151 };
 
+#define PI_RAD 3.14159265358979323846
+
+/*
+ * A turn about the diagonal (1,1,1): the field stays at half_angle from that axis, wobbling by wobble degrees. At 90 degrees the
+ * points lie nearly in a plane, so the offset along its normal is unseen: a lock there would be a wrong offset. Passes if it does
+ * not lock, or locks within 3 uT.
+ */
+static void
+test_a_turn_about_a_diagonal_axis_does_not_lock_on_a_wrong_offset(double half_angle_deg, double wobble_deg)
+{
+	static const double a[3] = { 0.5773502692, 0.5773502692, 0.5773502692 };
+	static const double e1[3] = { 0.7071067812, -0.7071067812, 0.0 };
+	static const double e2[3] = { 0.4082482905, 0.4082482905, -0.8164965809 };      /* a x e1 */
+	double v[3], u[3], worst = 0;
+	int n;
+
+	memset(&mag_cal, 0, sizeof(mag_cal));
+	for (n = 0; n < 3000 && !mag_cal.locked; n++) {
+		double phi = 2.0 * PI_RAD * rnd(), t = (half_angle_deg + noise(wobble_deg)) * PI_RAD / 180.0;
+
+		for (int i = 0; i < 3; i++) {
+			u[i] = cos(t) * a[i] + sin(t) * (cos(phi) * e1[i] + sin(phi) * e2[i]);
+		}
+		raw_sample(v, davinci_offset, u, 45.0, 0.3);
+		mag_cal_apply(v);
+	}
+	for (int i = 0; i < 3 && mag_cal.locked; i++) {
+		if (fabs(mag_cal.bias[i] - davinci_offset[i]) > worst) {
+			worst = fabs(mag_cal.bias[i] - davinci_offset[i]);
+		}
+	}
+	CHECK(!mag_cal.locked || worst < 3.0, "a turn of %.0f deg about (1,1,1) (wobble %.0f): locked after %d samples, %.1f uT off",
+	    half_angle_deg, wobble_deg, n, worst);
+	printf("  diagonal turn %.0f deg (wobble %.0f): %s after %d samples, worst offset error %.2f uT\n", half_angle_deg, wobble_deg,
+	    mag_cal.locked ? "locked" : "no lock", n, worst);
+}
+
 static void
 test_a_sphere_with_an_offset_and_noise_locks_on_the_offset(void)
 {
@@ -203,6 +240,9 @@ int
 main(void)
 {
 	test_a_sphere_with_an_offset_and_noise_locks_on_the_offset();
+	test_a_turn_about_a_diagonal_axis_does_not_lock_on_a_wrong_offset(90.0, 0.0);
+	test_a_turn_about_a_diagonal_axis_does_not_lock_on_a_wrong_offset(90.0, 5.0);
+	test_a_turn_about_a_diagonal_axis_does_not_lock_on_a_wrong_offset(60.0, 5.0);
 	test_too_little_rotation_never_locks();
 	test_bad_samples_do_not_move_the_lock();
 	test_a_repeated_point_is_not_taken_twice();

@@ -20,8 +20,9 @@
  *              the screen.
  * That a given event is taken as made here (IOHIDEventCreateProximtyEvent for the first; the generic IOHIDEventCreate and
  * IOHIDEventSetFloatValue for the second, whose own maker is not known) is not yet seen on a phone.
- * The compass gives no heading until its hard-iron offset is found by a sphere fit (the calibration block below); the DSP's
- * magnetometer axes are taken as the phone's (the DSP config's .orient for the AK991x: UNCONFIRMED until a phone is turned north).
+ * With adsp_see_mag_fit=1 the compass gives no heading until its hard-iron offset is found by a sphere fit (the calibration block
+ * below); without it the raw samples go out as before. The DSP's magnetometer axes are taken as the phone's (the DSP config's
+ * .orient for the AK991x: UNCONFIRMED until a phone is turned north).
  *
  * Included after hid_gyro.h, whose service, feed and kernel-number helpers it uses; compiled with the input part by the workbench tests.
  */
@@ -133,8 +134,10 @@ prox_thread(void *client)
  * (logs/200740-run.log: -4893 19499 -206151 nT, where Earth's is 25 to 65 uT): the DSP's factory bias is 0 in its config
  * (firmware/davinci/dsp/vendor/etc/sensors/config/sm6150_ak991x_0.json, .mag.fac_cal.bias), so the offset is all there is.
  * Points are taken when they are 12 uT or more from each of the last 12; a fit runs on each. It is kept only if the points lie
- * on a sphere of 35 to 60 uT with rms 3.5 uT or less and span 40 uT or more on every axis. Nothing is given before it locks:
- * a heading from an unknown offset is a wrong one. Not kept over a reboot (no store in this tree: the phone is turned once per boot).
+ * on a sphere of 35 to 60 uT with rms 3.5 uT or less, span 40 uT or more on every axis, and 10 uT rms or more in every direction
+ * (a turn about one diagonal axis passes the span test with the points in a plane, and the offset along its normal is then
+ * unseen). Nothing is given before it locks: a heading from an unknown offset is a wrong one. Not kept over a reboot (no store
+ * in this tree: the phone is turned once per boot).
  * shortcut: the 35-60 uT window leaves out the field near the equator (about 25-35 uT), so no lock there; widen it on a phone
  * tested there.
  */
@@ -191,14 +194,13 @@ mag_cal_solve_4x4(double a[4][5], double out[4])
 	return true;
 }
 
-static void
-mag_cal_try_lock(void)
+/* The fit of the points taken: true if they lock. span, radius and rms are what it found, as far as it got. */
+static bool
+mag_cal_fit(double *span, double *radius, double *rms)
 {
-	double lo[3], hi[3], mean[3] = { 0, 0, 0 }, ata[4][5] = { { 0 } }, sol[4], bx, by, bz, r2, r, rms = 0;
+	double lo[3], hi[3], mean[3] = { 0, 0, 0 }, cov[3][3] = { { 0 } }, ata[4][5] = { { 0 } }, sol[4], bx, by, bz, r2, r, err2 = 0;
+	double d2, d3;
 
-	if (mag_cal.count < 16) {
-		return;
-	}
 	for (int j = 0; j < 3; j++) {
 		lo[j] = hi[j] = mag_cal.pts[0][j];
 	}
@@ -213,11 +215,29 @@ mag_cal_try_lock(void)
 			mean[j] += mag_cal.pts[i][j];
 		}
 	}
+	*span = fmin(hi[0] - lo[0], fmin(hi[1] - lo[1], hi[2] - lo[2]));
+	if (*span < 40.0) {
+		return false;
+	}
 	for (int j = 0; j < 3; j++) {
-		if (hi[j] - lo[j] < 40.0) {
-			return;
-		}
 		mean[j] /= mag_cal.count;
+	}
+	/* the covariance less 100 uT^2 on its diagonal must be positive definite: all three leading minors above 0 */
+	for (int i = 0; i < mag_cal.count; i++) {
+		for (int p = 0; p < 3; p++) {
+			for (int q = 0; q < 3; q++) {
+				cov[p][q] += (mag_cal.pts[i][p] - mean[p]) * (mag_cal.pts[i][q] - mean[q]) / mag_cal.count;
+			}
+		}
+	}
+	for (int p = 0; p < 3; p++) {
+		cov[p][p] -= 100.0;
+	}
+	d2 = cov[0][0] * cov[1][1] - cov[0][1] * cov[0][1];
+	d3 = cov[0][0] * (cov[1][1] * cov[2][2] - cov[1][2] * cov[1][2]) - cov[0][1] * (cov[0][1] * cov[2][2] - cov[1][2] * cov[0][2]) +
+	    cov[0][2] * (cov[0][1] * cov[1][2] - cov[1][1] * cov[0][2]);
+	if (cov[0][0] <= 0 || d2 <= 0 || d3 <= 0) {
+		return false;
 	}
 	/* |p - c|^2 = r^2 is linear in c and k = r^2 - |c|^2 about the mean: 2 p.c + k = |p|^2 */
 	for (int i = 0; i < mag_cal.count; i++) {
@@ -235,18 +255,19 @@ mag_cal_try_lock(void)
 		}
 	}
 	if (!mag_cal_solve_4x4(ata, sol)) {
-		return;
+		return false;
 	}
 	bx = sol[0];
 	by = sol[1];
 	bz = sol[2];
 	r2 = sol[3] + bx * bx + by * by + bz * bz;
 	if (r2 <= 0) {
-		return;
+		return false;
 	}
 	r = sqrt(r2);
+	*radius = r;
 	if (r < 35.0 || r > 60.0) {
-		return;
+		return false;
 	}
 	for (int i = 0; i < mag_cal.count; i++) {
 		double dx = (mag_cal.pts[i][0] - mean[0]) - bx;
@@ -254,20 +275,38 @@ mag_cal_try_lock(void)
 		double dz = (mag_cal.pts[i][2] - mean[2]) - bz;
 		double err = sqrt(dx * dx + dy * dy + dz * dz) - r;
 
-		rms += err * err;
+		err2 += err * err;
 	}
-	rms = sqrt(rms / mag_cal.count);
-	if (rms > 3.5) {
-		return;
+	*rms = sqrt(err2 / mag_cal.count);
+	if (*rms > 3.5) {
+		return false;
 	}
 	mag_cal.bias[0] = mean[0] + bx;
 	mag_cal.bias[1] = mean[1] + by;
 	mag_cal.bias[2] = mean[2] + bz;
-	mag_cal.radius = r;
+	return true;
+}
+
+static void
+mag_cal_try_lock(void)
+{
+	double span = 0, radius = 0, rms = 0;
+
+	if (mag_cal.count < 16) {
+		return;
+	}
+	if (!mag_cal_fit(&span, &radius, &rms)) {
+		if (mag_cal.count == 16) {
+			say("hakios: compass: no hard-iron offset from the first 16 points (span %.1f uT, radius %.1f uT, rms %.1f uT): "
+			    "turn the phone more\n", span, radius, rms);
+		}
+		return;
+	}
+	mag_cal.radius = radius;
 	mag_cal.rms = rms;
 	mag_cal.locked = true;
 	say("hakios: compass: hard-iron offset locked (%.1f, %.1f, %.1f) uT, field %.1f uT (rms %.1f, %d points)\n",
-	    mag_cal.bias[0], mag_cal.bias[1], mag_cal.bias[2], r, rms, mag_cal.count);
+	    mag_cal.bias[0], mag_cal.bias[1], mag_cal.bias[2], radius, rms, mag_cal.count);
 }
 
 /* One raw sample in uT, turned in place to the field. False: give no heading from it (the offset is not known yet, or it is far off). */
@@ -332,9 +371,11 @@ compass_thread(void *client)
 	unsigned sent = 0;
 	int waited = 0;
 	uint32_t wait_seen = 0;
+	bool fit;
 
 	pthread_setname_np("hakios compass");
 	mach_timebase_info(&base);
+	fit = orientation_kernel_number("hw.sensors.mag_fit") == 1;
 	while (!sensors_flag("hw.sensors.mag_hid")) {
 		if (++waited > ORIENTATION_WAIT_S) {
 			say("hakios: compass: the kernel has no magnetometer for Darwin (hw.sensors.mag_hid; adsp_see_env bit 2): no compass "
@@ -364,7 +405,7 @@ compass_thread(void *client)
 		if (motion_interval(asked) != 0 && sensors_kernel_text("hw.sensors.mag", &number, &time, nt, 3) && number != 0 &&
 		    motion_feed_take(&feed, number, time * base.numer / base.denom / 1000, asked)) {
 			double uT[3] = { nt[0] / 1000.0, nt[1] / 1000.0, nt[2] / 1000.0 };
-			IOHIDEventRef event = mag_cal_apply(uT) ? generic(NULL, HID_EVENT_COMPASS, time, 0) : NULL;
+			IOHIDEventRef event = (!fit || mag_cal_apply(uT)) ? generic(NULL, HID_EVENT_COMPASS, time, 0) : NULL;
 
 			if (event != NULL) {
 				for (unsigned i = 0; i < 3; i++) {
@@ -374,7 +415,7 @@ compass_thread(void *client)
 				IOHIDVirtualServiceClientDispatchEvent(service, event);
 				CFRelease(event);
 				if (sent++ == 0) {
-					say("hakios: compass: the first sample sent: %lld %lld %lld nT\n", nt[0], nt[1], nt[2]);
+					say("hakios: compass: the first sample sent: %.1f %.1f %.1f uT\n", uT[0], uT[1], uT[2]);
 				}
 			}
 		}
