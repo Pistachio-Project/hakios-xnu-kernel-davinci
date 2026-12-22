@@ -3648,6 +3648,112 @@ cc_status_bar_reuse(void)
 
 
 /*
+ * Control Center's window left in place, transparent, after a dismiss (boot-arg sb_cckeep=1; default off: prototype).
+ * -[SBControlCenterController _updateWindowVisibility] (27.2: 0x227685418) ends each dismiss with resignAsKeyWindow and
+ * setHidden:YES and begins each present with makeKeyAndVisible, each only when isHidden says it is needed. Every one of those
+ * switches is followed by a trait pass over the whole Control Center (run 133624: 486 callbacks after a dismiss, 881 on an
+ * open), most with no trait changed that a description prints. Here the hide made from inside that method is not passed on: the window's
+ * layer gets opacity 0 and takes no hits, and isHidden says YES to that method alone, so the next present still makes the
+ * window key. Any other caller's setHidden: hides or shows it for real.
+ */
+#if defined(HAKIOS_IOS27)
+static void (*original_cckeep_update)(id, SEL);
+static void (*original_cckeep_set_hidden)(id, SEL, BOOL);
+static BOOL (*original_cckeep_is_hidden)(id, SEL);
+static void (*original_cckeep_make_key)(id, SEL);
+static id cckeep_window;        /* the window that is kept now; compared only */
+static int cckeep_depth;        /* inside _updateWindowVisibility (main thread) */
+static unsigned cckeep_hides;
+
+static void
+cckeep_show_layer(id window, bool shown)
+{
+	id layer = SEND(id, window, "layer");
+
+	SEND1(void, layer, "setOpacity:", float, shown ? 1.0f : 0.0f);
+	SEND1(void, layer, "setAllowsHitTesting:", BOOL, shown);
+	cckeep_window = shown ? NULL : window;
+}
+
+static void
+cckeep_update(id self, SEL selector)
+{
+	cckeep_depth++;
+	original_cckeep_update(self, selector);
+	cckeep_depth--;
+}
+
+static void
+cckeep_set_hidden(id self, SEL selector, BOOL hidden)
+{
+	if (hidden && cckeep_depth > 0) {
+		cckeep_show_layer(self, false);
+		if (++cckeep_hides % 10 == 1) {
+			say("hakios: sb_cckeep: Control Center's window kept, transparent (%u so far)\n", cckeep_hides);
+		}
+		return;
+	}
+	if (self == cckeep_window) {
+		cckeep_show_layer(self, true);
+	}
+	original_cckeep_set_hidden(self, selector, hidden);
+}
+
+static BOOL
+cckeep_is_hidden(id self, SEL selector)
+{
+	return (cckeep_depth > 0 && self == cckeep_window) || original_cckeep_is_hidden(self, selector);
+}
+
+static void
+cckeep_make_key(id self, SEL selector)
+{
+	if (self == cckeep_window) {
+		cckeep_show_layer(self, true);
+	}
+	original_cckeep_make_key(self, selector);
+}
+
+/* give `cls` its own method for `name`; false when it has one already */
+static bool
+cckeep_override(Class cls, const char *name, IMP replacement)
+{
+	SEL selector = sel_registerName(name);
+	Method method = class_getInstanceMethod(cls, selector);
+
+	return method != NULL && class_addMethod(cls, selector, replacement, method_getTypeEncoding(method));
+}
+#endif
+
+static void
+control_center_keep_window(void)
+{
+#if defined(HAKIOS_IOS27)
+	Class window = objc_getClass("SBControlCenterWindow"), layer = objc_getClass("CALayer");
+
+	if (!boot_arg_is_set("sb_cckeep=1")) {
+		return;
+	}
+	if (window == NULL || layer == NULL || !class_respondsToSelector(layer, sel_registerName("setAllowsHitTesting:"))) {
+		say("hakios: sb_cckeep: SBControlCenterWindow or -[CALayer setAllowsHitTesting:] not found; left alone\n");
+		return;
+	}
+	/* the window's overrides act only on a kept window, and nothing is kept before the last hook is in */
+	original_cckeep_set_hidden = (void (*)(id, SEL, BOOL))class_getMethodImplementation(window, sel_registerName("setHidden:"));
+	original_cckeep_is_hidden = (BOOL (*)(id, SEL))class_getMethodImplementation(window, sel_registerName("isHidden"));
+	original_cckeep_make_key = (void (*)(id, SEL))class_getMethodImplementation(window, sel_registerName("makeKeyAndVisible"));
+	if (!cckeep_override(window, "setHidden:", (IMP)cckeep_set_hidden) ||
+	    !cckeep_override(window, "isHidden", (IMP)cckeep_is_hidden) ||
+	    !cckeep_override(window, "makeKeyAndVisible", (IMP)cckeep_make_key)) {
+		say("hakios: sb_cckeep: SBControlCenterWindow has methods of its own; Control Center's window hidden as before\n");
+		return;
+	}
+	say("hakios: sb_cckeep: %s\n", replace_method("SBControlCenterController", "_updateWindowVisibility", 0x227685418UL,
+	    (IMP)cckeep_update, (IMP *)&original_cckeep_update) ? "Control Center's window is kept after a dismiss" : "NOT hooked");
+#endif
+}
+
+/*
  * Keyboard reloads with nothing to show skipped (boot-arg sb_kbskip=1; default off: opt-in).
  * Every key-window change in SpringBoard (a window made key or hidden, Control Center's pop) runs
  * -[UIKeyboardSceneDelegate _reloadInputViewsForResponder:force:fromBecomeFirstResponder:] (27.2: 0x1847e5f14), 15-21 ms. The
@@ -3941,6 +4047,7 @@ hakios_springboard_init(void)
 	home_screen_keep_visible();
 	occlusion_update_defer();
 	cc_status_bar_reuse();
+	control_center_keep_window();
 	cc_background_skip();
 	trait_collection_probe();
 	keyboard_reload_skip();
