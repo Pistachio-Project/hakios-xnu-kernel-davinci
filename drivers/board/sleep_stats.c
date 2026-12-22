@@ -70,9 +70,9 @@
 #define SS_TICKS_PER_MS         19200u          /* the always-on counter: 19.2 MHz */
 #define SS_PERIOD_MS            5000u
 #define SS_HOST_APPS            0
-#define SS_GCC_MAP              0x80000u        /* the clock controller's registers: 0x0-0x7ffff (clock-controller@100000, sdmmagpie.dtsi:913) */
+#define SS_GCC_MAP              0x90000u        /* the clock controller's registers: the branches reach 0x8c010 (reg 0x100000 0x1f0000, sdmmagpie.dtsi:917) */
 #define SS_GCC_CBCR_OFF         (1u << 31)      /* a branch's CBCR: set while its clock is off (clk-branch.c:55) */
-#define SS_GCC_WORDS            5u
+#define SS_GCC_WORDS            6u
 #define SS_PDC_PA               0x0b220000u     /* the system PDC: reg 0xb220000 0x400 (sdmmagpie.dtsi:787-789) */
 #define SS_PDC_SIZE             0x400u
 #define SS_PDC_ENABLE_BANK      0x10u           /* irqchip/qcom/pdc.c:39: enable bit pin % 32 of bank pin / 32, 4 bytes each */
@@ -375,20 +375,21 @@ ss_map(void)
 	smem_size = b->ipc.smem_size != 0 ? b->ipc.smem_size : SS_SMEM_DEFAULT_SIZE;
 	ss_smem.at = (const volatile uint8_t *)ml_io_map_wcomb(ss_smem_phys, smem_size);
 	ss_smem.size = ss_smem.at != NULL ? smem_size : 0;
-	ss_gcc_regs = b->clocks.gcc != 0 ? ml_io_map(b->clocks.gcc, SS_GCC_MAP) : 0;
-	ss_pdc_regs = ml_io_map(SS_PDC_PA, SS_PDC_SIZE);
+	/* mapped only for sleep_report=1: nothing is touched without its boot-arg */
+	ss_gcc_regs = ss_report_on && b->clocks.gcc != 0 ? ml_io_map(b->clocks.gcc, SS_GCC_MAP) : 0;
+	ss_pdc_regs = ss_report_on ? ml_io_map(SS_PDC_PA, SS_PDC_SIZE) : 0;
 	ss_lookup(true);
 }
 
 /* sleep_report=1: the GCC votes and running branches, the PDC pins armed, and the RSC's sleep and wake sets */
-	struct ss_gcc_branch {
-		uint32_t vote;                        /* the vote word (enable_reg) */
-		uint8_t bit;                          /* its bit (enable_mask) */
-		uint32_t halt;                        /* the branch's CBCR (halt_reg); 0: none, only the vote shows it */
-		const char *name;
-	};
-	static const uint32_t ss_gcc_word[SS_GCC_WORDS] = { 0x52004, 0x5200c, 0x7100c, 0x4452c, 0x502c };
-/* gcc-sdmmagpie.c, every clk_branch whose enable_reg is one of the words above (47 rows, the vendor's names) */
+struct ss_gcc_branch {
+	uint32_t vote;                        /* the vote word (enable_reg) */
+	uint8_t bit;                          /* its bit (enable_mask) */
+	uint32_t halt;                        /* the branch's CBCR (halt_reg); 0: none, only the vote shows it */
+	const char *name;
+};
+static const uint32_t ss_gcc_word[SS_GCC_WORDS] = { 0x52000, 0x52004, 0x5200c, 0x7100c, 0x4452c, 0x502c };
+/* gcc-sdmmagpie.c: every clk_branch of the file, with the vendor's names (113 rows; the first 47 vote in the words above) */
 static const struct ss_gcc_branch ss_gcc[] = {
 	{ 0x52004, 10, 0x38004, "gcc_boot_rom_ahb_clk" },
 	{ 0x52004,  3, 0x4100c, "gcc_ce1_ahb_clk" },
@@ -436,7 +437,72 @@ static const struct ss_gcc_branch ss_gcc[] = {
 	{ 0x5200c, 20, 0x1800c, "gcc_qupv3_wrap_1_m_ahb_clk" },
 	{ 0x5200c, 21, 0x18010, "gcc_qupv3_wrap_1_s_ahb_clk" },
 	{ 0x52004,  0, 0x4144, "gcc_sys_noc_cpuss_ahb_clk" },
-	{ 0x52004, 22, 0x48004, "gcc_cpuss_gnoc_clk" },
+	{ 0x52004, 22, 0x48004, "gcc_cpuss_gnoc_clk" },	{ 0x2800c, 0, 0x2800c, "gcc_aggre_noc_pcie_tbu_clk" },
+	{ 0x82024, 0, 0x82024, "gcc_aggre_ufs_phy_axi_clk" },
+	{ 0x82024, 1, 0x82024, "gcc_aggre_ufs_phy_axi_hw_ctl_clk" },
+	{ 0x8201c, 0, 0x8201c, "gcc_aggre_usb3_prim_axi_clk" },
+	{ 0x7a050, 0, 0x7a050, "gcc_apc_vs_clk" },
+	{ 0xb008, 0, 0xb008, "gcc_camera_ahb_clk" },
+	{ 0xb020, 0, 0xb020, "gcc_camera_hf_axi_clk" },
+	{ 0xb06c, 0, 0xb06c, "gcc_camera_sf_axi_clk" },
+	{ 0xb02c, 0, 0xb02c, "gcc_camera_xo_clk" },
+	{ 0x48008, 0, 0x48008, "gcc_cpuss_rbcpr_clk" },
+	{ 0xb00c, 0, 0xb00c, "gcc_disp_ahb_clk" },
+	{ 0xb024, 0, 0xb024, "gcc_disp_hf_axi_clk" },
+	{ 0xb070, 0, 0xb070, "gcc_disp_sf_axi_clk" },
+	{ 0xb030, 0, 0xb030, "gcc_disp_xo_clk" },
+	{ 0x64000, 0, 0x64000, "gcc_gp1_clk" },
+	{ 0x65000, 0, 0x65000, "gcc_gp2_clk" },
+	{ 0x66000, 0, 0x66000, "gcc_gp3_clk" },
+	{ 0x71004, 0, 0x71004, "gcc_gpu_cfg_ahb_clk" },
+	{ 0x71018, 0, 0x71018, "gcc_gpu_snoc_dvm_gfx_clk" },
+	{ 0x7a04c, 0, 0x7a04c, "gcc_gpu_vs_clk" },
+	{ 0x4d008, 0, 0x4d008, "gcc_npu_axi_clk" },
+	{ 0x4d004, 0, 0x4d004, "gcc_npu_cfg_ahb_clk" },
+	{ 0x8c008, 0, 0x8c008, "gcc_pcie_0_clkref_clk" },
+	{ 0x6f004, 0, 0x6f004, "gcc_pcie_phy_aux_clk" },
+	{ 0x6f02c, 0, 0x6f02c, "gcc_pcie_phy_refgen_clk" },
+	{ 0x3300c, 0, 0x3300c, "gcc_pdm2_clk" },
+	{ 0x33004, 0, 0x33004, "gcc_pdm_ahb_clk" },
+	{ 0x33008, 0, 0x33008, "gcc_pdm_xo4_clk" },
+	{ 0x12008, 0, 0x12008, "gcc_sdcc1_ahb_clk" },
+	{ 0x1200c, 0, 0x1200c, "gcc_sdcc1_apps_clk" },
+	{ 0x12040, 0, 0x12040, "gcc_sdcc1_ice_core_clk" },
+	{ 0x14008, 0, 0x14008, "gcc_sdcc2_ahb_clk" },
+	{ 0x14004, 0, 0x14004, "gcc_sdcc2_apps_clk" },
+	{ 0x16008, 0, 0x16008, "gcc_sdcc4_ahb_clk" },
+	{ 0x16004, 0, 0x16004, "gcc_sdcc4_apps_clk" },
+	{ 0x36004, 0, 0x36004, "gcc_tsif_ahb_clk" },
+	{ 0x3600c, 0, 0x3600c, "gcc_tsif_inactivity_timers_clk" },
+	{ 0x36008, 0, 0x36008, "gcc_tsif_ref_clk" },
+	{ 0x8c000, 0, 0x8c000, "gcc_ufs_mem_clkref_clk" },
+	{ 0x77014, 0, 0x77014, "gcc_ufs_phy_ahb_clk" },
+	{ 0x77038, 0, 0x77038, "gcc_ufs_phy_axi_clk" },
+	{ 0x77038, 1, 0x77038, "gcc_ufs_phy_axi_hw_ctl_clk" },
+	{ 0x77090, 0, 0x77090, "gcc_ufs_phy_ice_core_clk" },
+	{ 0x77090, 1, 0x77090, "gcc_ufs_phy_ice_core_hw_ctl_clk" },
+	{ 0x77094, 0, 0x77094, "gcc_ufs_phy_phy_aux_clk" },
+	{ 0x77094, 1, 0x77094, "gcc_ufs_phy_phy_aux_hw_ctl_clk" },
+	{ 0x7701c, 0, 0x7701c, "gcc_ufs_phy_rx_symbol_0_clk" },
+	{ 0x77018, 0, 0x77018, "gcc_ufs_phy_tx_symbol_0_clk" },
+	{ 0x7708c, 0, 0x7708c, "gcc_ufs_phy_unipro_core_clk" },
+	{ 0x7708c, 1, 0x7708c, "gcc_ufs_phy_unipro_core_hw_ctl_clk" },
+	{ 0xf010, 0, 0xf010, "gcc_usb30_prim_master_clk" },
+	{ 0xf018, 0, 0xf018, "gcc_usb30_prim_mock_utmi_clk" },
+	{ 0xf014, 0, 0xf014, "gcc_usb30_prim_sleep_clk" },
+	{ 0x8c010, 0, 0x8c010, "gcc_usb3_prim_clkref_clk" },
+	{ 0xf050, 0, 0xf050, "gcc_usb3_prim_phy_aux_clk" },
+	{ 0xf054, 0, 0xf054, "gcc_usb3_prim_phy_com_aux_clk" },
+	{ 0xf058, 0, 0x0, "gcc_usb3_prim_phy_pipe_clk" },
+	{ 0x6a004, 0, 0x6a004, "gcc_usb_phy_cfg_ahb2phy_clk" },
+	{ 0x7a00c, 0, 0x7a00c, "gcc_vdda_vs_clk" },
+	{ 0x7a004, 0, 0x7a004, "gcc_vddcx_vs_clk" },
+	{ 0x7a008, 0, 0x7a008, "gcc_vddmx_vs_clk" },
+	{ 0xb004, 0, 0xb004, "gcc_video_ahb_clk" },
+	{ 0xb01c, 0, 0xb01c, "gcc_video_axi_clk" },
+	{ 0xb028, 0, 0xb028, "gcc_video_xo_clk" },
+	{ 0x7a014, 0, 0x7a014, "gcc_vs_ctrl_ahb_clk" },
+	{ 0x7a010, 0, 0x7a010, "gcc_vs_ctrl_clk" },
 };
 
 /* pdc-sdmmagpie.c: the name of each pin, in pin order (the vendor's comment) */
