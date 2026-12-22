@@ -943,6 +943,7 @@ hakios_als_report(uint32_t millilux, const char *source)
 /* ---- sysctl hw.backlight ------------------------------------------------------------------------ */
 
 extern void hakios_pm_screen(bool off);
+extern void hakios_led_screen(bool screen_off);
 
 /* the screen-off power state, the parts that are not the panel's: the clock caps (cpufreq.c, ddr.c, adreno) and the wakers */
 extern void hakios_buttons_dark(bool dark);     /* buttons.c: polled every 32 ms, not 16 */
@@ -968,6 +969,7 @@ static void
 screen_power_changed(bool off)
 {
 	hakios_pm_screen(off);                  /* (pm_screen=0 turns the clock caps off: cpufreq.c) */
+	hakios_led_screen(off);                 /* (the notification light shows only on a dark display) */
 	if (dark_wakers_wanted != 0) {
 		hakios_dark_wakers(off);
 	}

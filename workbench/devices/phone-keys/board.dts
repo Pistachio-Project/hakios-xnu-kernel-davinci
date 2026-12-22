@@ -10,7 +10,7 @@
 	description = "Test phone, its parts wired otherwise";
 	soc = "soc-test";
 
-	features = "cpufreq-epss", "cpufreq-scmi", "ddr-rpmh", "buttons-pmic", "haptic-aw86927", "haptic-pmic-ldo", "torch-pm8350c", "speaker-aw88261";
+	features = "cpufreq-epss", "cpufreq-scmi", "ddr-rpmh", "buttons-pmic", "haptic-aw86927", "haptic-pmic-ldo", "torch-pm8350c", "led-pm6150l", "speaker-aw88261";
 
 	backlight {
 		type = "soft";

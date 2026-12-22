@@ -182,6 +182,14 @@ config BACKLIGHT
 	  running (MDSS DSI 2.2 and later), or darkened in software (board/backlight.c, backlight=). Automatic brightness
 	  and the thermal cap on it too.
 
+config LED
+	bool "The notification light on the PMIC's tri-LED module"
+	default y
+	select QCOM_SPMI
+	help
+	  Two LEDs of a PM6150L breathing by themselves while a notification waits and the display is off
+	  (board/led.c, led=).
+
 config TORCH
 	bool "The flashlight on the PMIC's flash LED"
 	default y

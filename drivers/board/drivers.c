@@ -161,6 +161,9 @@ hakios_drivers_init(void)
 	if (CONFIG_TORCH) {
 		hakios_torch_init();  /* boot-arg torch=N: the flashlight */
 	}
+	if (CONFIG_LED) {
+		hakios_led_init();  /* boot-arg led=N: the notification light */
+	}
 	if (CONFIG_CAMERA_SM7325) {
 		hakios_camera_init();  /* boot-arg cam=N: the cameras */
 	}

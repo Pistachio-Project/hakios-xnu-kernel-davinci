@@ -73,6 +73,8 @@ enum {
 	                                         * in board/adsp.c's chip_sm7150(), no adsp { } or ipc { } needed (board/adsp.c) */
 	HAKIOS_HAS_GPU_A618        = 1u << 28,  /* an SM7150's Adreno 618, as the Pixel 4a has it (board/adreno_a618.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
+	HAKIOS_HAS_LED_PM6150L     = 1u << 30,  /* two LEDs on a PM6150L's tri-LED module, green on its second LPG and blue
+	                                         * on its third; the PMIC is torch { }'s (board/led.c) */
 	HAKIOS_HAS_HAPTIC_PMIC_LDO = 1u << 25,  /* a vibration motor on a PMIC's vibrator LDO, wired as vibrator { } says
 	                                         * (board/haptic_ldo.c) */
 };

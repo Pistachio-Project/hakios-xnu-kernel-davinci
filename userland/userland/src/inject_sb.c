@@ -26,6 +26,7 @@
  *     window server here shows as a black screen (16.5; iOS 27 opens it): see poster_switcher_allowed().
  *   - A notification authorization request ("Wallet would like to send you notifications") is answered
  *     "Allow" without the alert (iOS 27; boot-arg notif_ask=1 shows it again): see request_authorization().
+ *   - A notification on a locked phone lights the kernel's notification light (led=3): see post_notification().
  *   - Darwin notifications as a remote control, for scripts (rwtouch notify NAME):
  *       com.hakios.unlock      what the lock screen does after "swipe up to open"
  *       com.hakios.layers      write down the layers SpringBoard has on the screen: see layers()
@@ -979,6 +980,79 @@ install_notification_auto_allow(void)
 {
 }
 #endif
+
+/*
+ * The notification light (boot-arg led=3: the kernel's /dev/hakios-led, board/led.c; without the node nothing here
+ * is changed). iOS has no notification light: a notification posted while the UI is locked is written to the
+ * kernel as 1, an unlock as 0. The kernel shows it only while the display is off, so a notification that wakes the
+ * display shows once that goes dark again, and stays until an unlock. Events only: no timer, nothing polled.
+ * -[NCNotificationDispatcher postNotificationWithRequest:] is in 27.2's UserNotificationsKit (the cache's local
+ * symbols); replaced by name, only with the type it is expected to have.
+ */
+static void (*original_post_notification)(id self, SEL selector, id request);
+static int led_fd = -1;
+
+static void
+led_write(uint32_t notification)
+{
+	if (write(led_fd, &notification, sizeof(notification)) != sizeof(notification)) {
+		say("hakios: led: /dev/hakios-led not written\n");
+	}
+}
+
+static bool
+ui_locked(void)
+{
+	Class cls = objc_getClass("SBLockScreenManager");
+	SEL shared = sel_registerName("sharedInstance"), locked = sel_registerName("isUILocked");
+	id manager;
+
+	if (cls == NULL || class_getClassMethod(cls, shared) == NULL || class_getInstanceMethod(cls, locked) == NULL) {
+		return false;
+	}
+	manager = ((id (*)(Class, SEL))objc_msgSend)(cls, shared);
+	return manager != NULL && ((BOOL (*)(id, SEL))objc_msgSend)(manager, locked);
+}
+
+static void
+post_notification(id self, SEL selector, id request)
+{
+	original_post_notification(self, selector, request);
+	/* (on the main queue: the dispatcher's own may be another, and SpringBoard's lock state is the main thread's) */
+	dispatch_async(dispatch_get_main_queue(), ^{
+		if (ui_locked()) {
+			led_write(1);
+		}
+	});
+}
+
+static void
+install_notification_light(void)
+{
+	Class cls = objc_getClass("NCNotificationDispatcher");
+	Method method = cls == NULL ? NULL : class_getInstanceMethod(cls, sel_registerName("postNotificationWithRequest:"));
+	const char *type = method == NULL ? NULL : method_getTypeEncoding(method);
+	int token;
+
+	if (access("/dev/hakios-led", F_OK) != 0) {
+		return;
+	}
+	if (type == NULL || strcmp(type, "v24@0:8@16") != 0 || (led_fd = open("/dev/hakios-led", O_WRONLY)) < 0) {
+		say("hakios: led: the notification light is NOT fed (method type %s)\n", type != NULL ? type : "none: not found");
+		return;
+	}
+	/* (stored first: another thread can post at once) */
+	original_post_notification = (void (*)(id, SEL, id))method_getImplementation(method);
+	method_setImplementation(method, (IMP)post_notification);
+	notify_register_dispatch("com.apple.springboard.lockstate", &token, dispatch_get_main_queue(), ^(int t) {
+		uint64_t locked = 1;
+
+		if (notify_get_state(t, &locked) == NOTIFY_STATUS_OK && locked == 0) {
+			led_write(0);
+		}
+	});
+	say("hakios: led: notifications on a locked phone light the notification light\n");
+}
 
 /*
  * SiriUIActivation arrives only when SpringBoard first wants Siri, which is after everything else
@@ -4136,6 +4210,7 @@ hakios_springboard_init(void)
 	    0x1c507e0fcUL, (IMP)poster_switcher_allowed, (IMP *)&original_poster_switcher_allowed);
 	replace_method("SBAppSwitcherPageView", "_createOrDestroyWallpaperOverlayView", 0x1c4af7860UL,
 	    (IMP)switcher_wallpaper_overlay, (IMP *)&original_switcher_wallpaper_overlay);
+	install_notification_light();
 	/*
 	 * Battery hooks on UIDevice: these are the methods every app and SpringBoard itself calls, so
 	 * hooking them here in the SpringBoard process covers both the status bar and any app that
