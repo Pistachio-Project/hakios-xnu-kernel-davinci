@@ -44,6 +44,7 @@
 #define SEE_MSG_ON_CHANGE       514u            /* start of a sensor that reports on change (light, proximity): no body */
 #define SEE_MSG_PROX_EVENT      769u            /* the proximity sensor's own event {1 near (1) or far (0), 2 its raw reading} */
 #define SEE_MSG_SENSOR_EVENT    1025u
+#define SEE_MSG_CAL_EVENT       1022u           /* a calibration, as the davinci's logs have it: {1 three floats (the bias, by its shape), 3 nine floats, varints} */
 #define SEE_SUID_LOW            0xababababababababull   /* the SUID sensor's, both words */
 #define SEE_SUID_HIGH           0xababababababababull
 #define SEE_MG_PER_MS2_Q16      6682812u        /* 101.97162 milli-g for a metre a second squared, times 65536 */
@@ -578,6 +579,7 @@ see_parse_suid_event(const uint8_t *data, uint32_t length, struct see_suid_event
 #define SEE_MAG         (1u << 2)
 #define SEE_ALS         (1u << 3)       /* on change */
 #define SEE_PROX        (1u << 4)       /* on change */
+#define SEE_CALIBRATIONS_SHOWN 40u              /* calibration events said in a run, at most */
 #define SEE_MAG_CAL     (1u << 16)      /* the DSP's calibrated magnetometer (sns_mag_cal), slot 16 */
 #define SEE_ON_CHANGE   SEE_PROX        /* started by 514; the light sensor too unless als_hz says a rate (it is a stream type the TCS3701 driver wants asked at a rate) */
 #define SEE_MAG_RATE_MAX 20u            /* Hz: a magnetometer is asked for no more than this */
@@ -605,7 +607,7 @@ struct see_client {
 	uint32_t node, port;            /* the DSP's service */
 	uint16_t transaction;
 	uint64_t began_us, stat_us;
-	uint32_t stats_done, datagrams, bad, unknown_shown, sent, send_failed, other_data_types;
+	uint32_t stats_done, datagrams, bad, unknown_shown, calibrations_shown, sent, send_failed, other_data_types;
 	bool stat_started;
 	bool streaming;                 /* some configuration has gone out: a DEL_CLIENT is due at the end */
 	uint32_t configs_sent;          /* configurations (513 / 514) that went out, all told (the dark-screen restart counts them) */
@@ -921,6 +923,33 @@ see_handle_suid_event(struct see_client *c, const struct see_event *e)
 	}
 }
 
+/* A calibration event, only said: whose it is, its three floats in thousandths, and its varints as field=value. */
+static inline void
+see_log_calibration(struct see_client *c, int i, const struct see_event *e)
+{
+	struct see_sample sample;
+	struct see_pb r;
+	struct see_field f;
+	char text[16], bias[64] = "", rest[64] = "";
+	size_t at = 0, at_rest = 0;
+
+	if (c->calibrations_shown >= SEE_CALIBRATIONS_SHOWN || !see_parse_sample(e->payload, e->size, &sample)) {
+		return;
+	}
+	c->calibrations_shown++;
+	for (uint32_t k = 0; k < sample.count && k < 3; k++) {
+		at += (size_t)snprintf(bias + at, sizeof(bias) - at, " %s", see_milli_str(text, sizeof(text), see_f32_scaled(sample.bits[k], SEE_MILLI_Q16)));
+	}
+	see_pb_open(&r, e->payload, e->size);
+	while (see_pb_next(&r, &f)) {
+		if (f.wire == 0 && at_rest < sizeof(rest)) {
+			at_rest += (size_t)snprintf(rest + at_rest, sizeof(rest) - at_rest, " %u=%llu", f.number, (unsigned long long)f.value);
+		}
+	}
+	printf("adsp: see: calibration from \"%s\": bias%s, fields%s (%u bytes)\n", i < 0 ? "a sensor not asked for" : see_type_name[i], bias, rest,
+	    e->size);
+}
+
 static inline void
 see_handle_events(struct see_client *c, const uint8_t *payload, uint32_t length, uint64_t now_us)
 {
@@ -963,6 +992,8 @@ see_handle_events(struct see_client *c, const uint8_t *payload, uint32_t length,
 			if (c->sink != NULL) {
 				c->sink(c->sink_context, (unsigned)i, &sample, e->timestamp);
 			}
+		} else if (e->msg_id == SEE_MSG_CAL_EVENT && events.has_suid) {
+			see_log_calibration(c, see_slot_of(c, events.suid_low, events.suid_high), e);
 		} else if (c->unknown_shown++ < 8) {
 			char hex[40] = "";
 

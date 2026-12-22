@@ -570,6 +570,28 @@ level_two(void)
 	CHECK(!see_stop(&client), "and only once");
 }
 
+/* 1022, a calibration: said with its sensor's name, and never taken for a sample (first 16 bytes: logs of the davinci) */
+static void
+calibration(void)
+{
+	uint8_t body[54] = { 0x0a, 0x0c, 0xc3, 0x64, 0xaa, 0xba, 0x53, 0x3d, 0x19, 0x3c, 0x0b, 0xd3, 0xf7, 0xbb, 0x1a, 0x24, [52] = 0x20, 3 };
+	uint8_t d[400], ev[200];
+	struct ev e = { SEE_MSG_CAL_EVENT, 5, body, sizeof(body) };
+	uint32_t n;
+
+	begin(2, 0x3ffff, SEE_MAG_CAL);
+	see_server_up(&client, 5, 14, 1000);
+	see_input(&client, 1300, d, suid_event_datagram(d, sizeof(d), "mag_cal", true, 0x55, 0x66));
+	n = event_message(ev, sizeof(ev), 0x55, 0x66, &e, 1, false);
+	see_input(&client, 1400, d, indication(d, sizeof(d), ev, n));
+	CHECK(client.calibrations_shown == 1 && client.unknown_shown == 0 && client.slot[16].events == 0, "said, not a sample");
+	n = event_message(ev, sizeof(ev), 0x99, 0x99, &e, 1, false);
+	for (int i = 0; i < 100; i++) {
+		see_input(&client, 1500, d, indication(d, sizeof(d), ev, n));
+	}
+	CHECK(client.calibrations_shown == SEE_CALIBRATIONS_SHOWN, "not without end: %u", client.calibrations_shown);
+}
+
 static void
 send_failures(void)
 {
@@ -632,7 +654,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "floats", floats }, { "requests", requests }, { "parsing", parsing }, { "qmi", qmi }, { "level_off", level_off },
-		{ "level_one", level_one }, { "level_two", level_two }, { "send_failures", send_failures }, { "fuzz", fuzz },
+		{ "level_one", level_one }, { "level_two", level_two }, { "calibration", calibration }, { "send_failures", send_failures }, { "fuzz", fuzz },
 	};
 
 	if (argc < 2) {

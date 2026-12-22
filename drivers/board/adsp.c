@@ -273,7 +273,8 @@ option(const char *name)
  *                   plain ambient_light never answered on the davinci; its events count as light);
  *                   default 0x3ffff, all)
  *   adsp_see_stream=MASK the data types streamed at level 2 (the same bits; default 3, accel and gyro, plus the bits adsp_see_env says: 0x1f on the davinci, with mag, ambient_light and proximity -- those last two are started on change; always looked up too)
- *   see_trim=1           (default 1; 0 off) with adsp_see=2, do not start the calibrated magnetometer (mag_cal: 0 events in the baseline run
+ *   see_trim=1           (default 1; 0 off) with adsp_see=2, do not start the calibrated magnetometer (mag_cal: 0 samples in the baseline run,
+ *                   where nobody turned the phone and calibration events, id 1022, were not told apart; see_trim=0 starts it and says them;
  *                   logs/210956-run.log; the raw mag serves Darwin) and, of the two light streams, only ambient_light_cal_strm (both
  *                   reach hakios_als_report alike, see_env_sample() slots 3 and 17; the baseline had 3456 events from the calibrated
  *                   one, 34 from ambient_light): ambient_light is not started. Logs "adsp: see: see_trim=1: streams trimmed: ..."

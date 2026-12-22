@@ -449,7 +449,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `link_idle_ms` | link_idle_ms=N (default 50) the longest wait while dark; link_idle_lit_ms=N (default 8) while lit |
 | `see_dark` | see_dark=1\|2 (0 off; 2, batch, the default): the dark screen and the sensor streams. hakios_adsp_dark() (the backlight's call) only sets see_want_dark and kicks the link thread; the link thread (adsp_see_dark_poll(), once per round) does the work, so the backlight call never waits on a send. 1: DEL_… |
 | `see_dark_batch_ms` | see_dark_batch_ms=N the batch period of see_dark=2, milliseconds, 100 to 60000 (default 5000) |
-| `see_trim` | see_trim=1 (default 1; 0 off) with adsp_see=2, do not start the calibrated magnetometer (mag_cal: 0 events in the baseline run logs/210956-run.log; the raw mag serves Darwin) and, of the two light streams, only ambient_light_cal_strm (both reach hakios_als_report alike, see_env_sample() slots 3 and… |
+| `see_trim` | see_trim=1 (default 1; 0 off) with adsp_see=2, do not start the calibrated magnetometer (mag_cal: 0 samples in the baseline run, where nobody turned the phone and calibration events, id 1022, were not told apart; see_trim=0 starts it and says them; logs/210956-run.log; the raw mag serves Darwin) and… |
 
 ### `bsd/dev/board/audio.c`
 
