@@ -2,7 +2,8 @@
  * The SM7150's video engine ("Venus", VPU5/IRIS1, HFI generation 1): Qualcomm's hardware H.264/HEVC decoder of the
  * Pixel 4a and, on the same SoC, of the Mi 9T (davinci: carveout 0x93400000, iris clock 192 MHz). Brought up in steps,
  * as the audio DSP was (adsp.c). Boot-arg venus=N runs steps 1 to N once, about venus_delay seconds after the kernel
- * starts (default 60: after the modem and the audio DSP), and says what each did. Off unless venus is given.
+ * starts (default 60: after the modem and the audio DSP), and says what each did; venus=8 includes the opt-in encoder
+ * test (ten synthetic NV12 frames to H.264, then to HEVC). Off unless venus is given.
  *
  *   1  PROBE   read only: the GCC video clocks, the SMMU's stream matches for the video SIDs (0x1080 mask 0x60), the
  *              MM2/MM3 BCMs in cmd-db; the video clock controller only when its AHB clock is on.
@@ -25,6 +26,9 @@
  *              boot but at the first client's open, and shut down venus_idle seconds (default 10) after the last session
  *              closed: nothing of the video block runs, powered or voted, while no one decodes.
  *
+ *   8  ENCODE  ten synthetic 320x240 NV12 frames submitted to an H.264 encoder; output sizes, prefix bytes and CRC32.
+ *              HFI 1.x property IDs/layouts follow msm_vidc hfi_helper.h; every firmware reply is logged verbatim.
+ *
  * The register facts and the order are Yofuness/ios-sunfish's (MIT; phone/wifi/venus_core.c, docs/features/video.md:
  * the iOS 16.5 port of this phone, which decoded H.264 and HEVC with it), there from downstream msm-4.14's
  * videocc-sdmmagpie.c and msm_vidc venus_hfi.c. Their rules against hard resets are kept as code: no access to the
@@ -46,9 +50,10 @@
 #include "board.h"
 #include "mmio.h"
 #include "scm.h"
+#include "venus_hfi_encode.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern void loader_log_putc(char c);
+extern void loader_log_line(const char *line);
 extern kern_return_t thread_terminate(thread_t);
 extern int hakios_rpmh_bcm_votes(const char *const *names, unsigned n, uint32_t vote);       /* sm7150_rpmh.c */
 extern int hakios_rpmh_crypto_vote_video(uint32_t vote);
@@ -157,6 +162,8 @@ extern void hakios_sm7150_smmu_space_fault(const struct hakios_smmu_space *sp, u
 #define HFI_MSG_SYS_DEBUG       0x20004u
 #define HFI_MSG_SYS_PROPERTY_INFO 0x2000au
 #define HFI_MSG_EVENT_NOTIFY    0x21001u
+#define EV_SESSION_ERR          2u
+#define HFI_ERR_SESSION_CMDSIZE 0x100eu
 #define HFI_PROPERTY_SYS_IMAGE_VERSION 0x6u
 #define HFI_PROPERTY_PARAM_CODEC_SUPPORTED 0x1009u              /* { dec_codecs, enc_codecs } (mainline hfi_helper.h:444,1034) */
 #define HFI_PROPERTY_PARAM_MAX_SESSIONS_SUPPORTED 0x1010u      /* { max_sessions } */
@@ -165,6 +172,7 @@ extern void hakios_sm7150_smmu_space_fault(const struct hakios_smmu_space *sp, u
 #define HFI_MSG_SYS_SESSION_INIT_DONE 0x20006u
 #define HFI_MSG_SYS_SESSION_END_DONE 0x20007u
 #define HFI_DOMAIN_DECODER      2u
+#define HFI_DOMAIN_ENCODER      1u              /* (msm_vidc vidc_hfi_helper.h:20) */
 #define HFI_CODEC_H264          2u
 #define HFI_CODEC_HEVC          0x2000u         /* (also the bit of the decode mask SYS_INIT_DONE gives) */
 #define SESSION_ID              0x76656e75u     /* any cookie: "venu" */
@@ -222,9 +230,7 @@ say(const char *format, ...)
 	vsnprintf(line, sizeof(line), format, arguments);
 	va_end(arguments);
 	printf("%s", line);
-	for (const char *c = line; *c != 0; c++) {
-		loader_log_putc(*c);
-	}
+	loader_log_line(line);  /* (whole under the log's lock: the hex lines are not split by other output) */
 }
 
 static void
@@ -987,6 +993,7 @@ say_fault(void)
 }
 
 static void (*on_packet)(int n);       /* step 6: sees every message (buffers done, events) before the `want' check */
+static bool stop_on_session_error;     /* the encoder test only: the decoder tolerates some (dec_packet) */
 
 /* the debug queue drained, then the message queue until a packet of type `want' (0: only drained) */
 static bool
@@ -1006,6 +1013,12 @@ q_wait(uint32_t want, uint32_t ms)
 			}
 			if (on_packet != NULL) {
 				on_packet(n);
+			}
+			/* A session error is a rejection, not an acknowledgement. Stop draining now. */
+			if (stop_on_session_error && pkt[1] == HFI_MSG_EVENT_NOTIFY && n > 4 && pkt[3] == EV_SESSION_ERR) {
+				/* In the run-1 payload 0x100e is HFI_ERR_SESSION_CMDSIZE; 0x1007 is detail. */
+				say("venus: session packet rejected: error %#x detail %#x\n", pkt[4], n > 5 ? pkt[5] : 0);
+				return false;
 			}
 			if (want != 0 && pkt[1] == want) {
 				return true;
@@ -1224,7 +1237,6 @@ session_test(void)
 #define P_BUF_SIZE_MIN          0x20100cu
 #define P_BUF_REQ               0x202001u
 #define P_CROP                  0x0700000eu
-#define EV_SESSION_ERR          2u
 #define EV_SEQ_CHANGED          0x1000003u
 #define EV_INSUFFICIENT         0x1000002u
 #define EV_RELEASE_REF          0x1000006u
@@ -1379,7 +1391,9 @@ sess_cmd(uint32_t type)
 static bool
 set_prop(uint32_t prop, uint32_t a, uint32_t b, uint32_t c, unsigned nbody)
 {
-	const uint32_t p[8] = { 20 + 4 * nbody, S_SET_PROP, SESSION_ID, 1, prop, a, b, c };
+	uint32_t p[8], value[3] = { a, b, c };
+
+	(void)venus_enc_property_packet(p, SESSION_ID, prop, value, nbody);
 
 	if (!q_write(p) || !q_wait(0, 20)) {
 		return false;
@@ -1991,6 +2005,269 @@ decode_test(void)
 	return dc.frames == dc.want;
 }
 
+/*
+ * ---- step 8: the encoder test. Ten synthetic 320x240 NV12 frames to H.264, then to HEVC; the streams are said in hex.
+ * msm_vidc's sequence (msm_vidc.c start_streaming): properties, buffer counts, internal scratch buffers, LOAD, START.
+ * Input and output buffers are not registered (dynamic mode, mainline helpers.c session_register_bufs) and the RECON
+ * requirement (type 9) is the firmware's own business: msm_vidc only counts it (msm_vidc_common.c:5089). Messages are
+ * read by q_wait, as in the other steps.
+ */
+#define ENC_W                   320u
+#define ENC_H                   240u
+#define ENC_STRIDE              384u            /* (nv12: the width to 128, the height to 32) */
+#define ENC_SCAN                256u
+#define ENC_FRAMES              10u
+#define ENC_INPUTS_MAX          8u
+#define ENC_DUMP_MAX            0x8000u         /* a stream's bytes said in the log, at most */
+
+static struct {
+	uint32_t total, crc, dumped, out_size;
+	unsigned done;
+	bool eos;
+	uint32_t in[ENC_INPUTS_MAX];
+	bool busy[ENC_INPUTS_MAX];      /* the firmware's until its EBD */
+} enc;
+
+static bool
+enc_ftb(uint32_t at)
+{
+	uint32_t p[11];
+
+	venus_enc_ftb_packet(p, SESSION_ID, enc.out_size, at);
+	return q_write(p);
+}
+
+static void
+enc_dump(const uint8_t *p, uint32_t bytes)
+{
+	static const char hex[] = "0123456789abcdef";
+
+	for (uint32_t o = 0; o < bytes && enc.dumped < ENC_DUMP_MAX; o += 32) {
+		char line[65];
+		uint32_t i, n = MIN(bytes - o, 32u);
+
+		for (i = 0; i < n; i++) {
+			line[2 * i] = hex[p[o + i] >> 4];
+			line[2 * i + 1] = hex[p[o + i] & 15];
+		}
+		line[2 * n] = 0;
+		say("venus: es %s\n", line);
+		enc.dumped += n;
+		if ((o & 0x3ff) == 0) {
+			sleep_ms(2);    /* (not to outrun the log) */
+		}
+	}
+}
+
+static void
+enc_packet(int n)
+{
+	struct venus_enc_fbd f;
+
+	if (venus_enc_fbd_parse(pkt, (unsigned)n, &f)) {
+		uint8_t *p = host(f.iova);
+
+		if (f.error != 0) {
+			say("venus: encoder output %#x came back with error %#x\n", f.iova, f.error);
+		}
+		if (p != NULL && f.filled != 0 && f.offset <= enc.out_size && f.filled <= enc.out_size - f.offset) {
+			bflush(f.iova, enc.out_size);
+			say("venus: encoded buffer: %u bytes, flags %#x, picture type %#x, crc32 %08x\n", f.filled, f.flags,
+			    f.picture, crc32_of(p + f.offset, f.filled, 0));
+			enc_dump(p + f.offset, f.filled);
+			enc.crc = crc32_of(p + f.offset, f.filled, enc.crc);
+			enc.total += f.filled;
+			if (!(f.flags & 0x80u)) {       /* (HFI_BUFFERFLAG_CODECCONFIG: parameter sets alone are no frame) */
+				enc.done++;
+			}
+		}
+		if (f.flags & F_EOS) {
+			enc.eos = true;
+		} else if (p != NULL && enc.done < ENC_FRAMES) {
+			(void)enc_ftb(f.iova);
+		}
+	} else if (pkt[1] == M_EBD) {
+		if (n > 3 && pkt[3] != 0) {
+			say("venus: encoder input came back with error %#x\n", pkt[3]);
+			dc.err = pkt[3];
+		}
+		for (unsigned i = 0; n > 7 && i < ENC_INPUTS_MAX; i++) {
+			if (enc.in[i] == pkt[7]) {      /* (packet_buffer, vidc_hfi.h:602-615) */
+				enc.busy[i] = false;
+			}
+		}
+	} else if (pkt[1] != M_PROP_INFO) {
+		say("venus: encoder reply");
+		for (int i = 0; i < MIN(n, 16); i++) say(" %#x", pkt[i]);
+		say("\n");
+		if (pkt[1] == HFI_MSG_EVENT_NOTIFY && n > 4 && pkt[3] == EV_SESSION_ERR) {
+			dc.err = pkt[4];
+		}
+	}
+}
+
+/* one command and its answer (want 0: only a refusal would come): a refusal says what was refused, size, id and error */
+static bool
+enc_send(const uint32_t *p, const char *what, uint32_t want)
+{
+	bool ok = q_write(p) && q_wait(want, want != 0 ? 1000 : 20);
+
+	if (ok && dc.err == 0 && (want == 0 || pkt[0] < 16 || pkt[3] == 0)) {
+		return true;
+	}
+	say("venus: encoder REFUSED at %s: packet %#x, %u bytes, id %#x, session error %#x, reply error %#x; words", what,
+	    p[1], p[0], p[0] >= 16 ? p[p[1] == S_SET_PROP ? 4 : 3] : 0, dc.err, ok && want != 0 ? pkt[3] : 0);
+	for (uint32_t i = 0; i < p[0] / 4; i++) say(" %#x", p[i]);
+	say("\n");
+	return false;
+}
+
+static bool
+enc_property(const char *what, uint32_t id, const uint32_t *value, unsigned n)
+{
+	uint32_t p[8];
+
+	(void)venus_enc_property_packet(p, SESSION_ID, id, value, n);
+	return enc_send(p, what, 0);
+}
+
+/* a synthetic picture the host can make again: a diagonal ramp, a white square 24 pixels further on each frame */
+static void
+enc_picture(uint8_t *nv12, uint32_t frame)
+{
+	for (uint32_t y = 0; y < ENC_H; y++) {
+		for (uint32_t x = 0; x < ENC_W; x++) {
+			bool square = x - (16 + 24 * frame) < 48 && y - 96 < 48;
+
+			nv12[y * ENC_STRIDE + x] = square ? 235 : (uint8_t)(32 + (x + y) / 4);
+		}
+	}
+	for (uint32_t y = 0; y < ENC_H / 2; y++) {
+		for (uint32_t x = 0; x < ENC_W; x += 2) {
+			nv12[ENC_STRIDE * ENC_SCAN + y * ENC_STRIDE + x] = (uint8_t)(64 + x / 4);
+			nv12[ENC_STRIDE * ENC_SCAN + y * ENC_STRIDE + x + 1] = 128;
+		}
+	}
+}
+
+/* *closed: the firmware confirmed the session's end (or none was opened), so another may follow */
+static bool
+encode_test(bool hevc, bool *closed)
+{
+	static const uint32_t internal[] = { 6, 7, 8, 4, 5 };       /* scratch, scratch_1, scratch_2, persist, persist_1 */
+	const char *name = hevc ? "HEVC" : "H.264";
+	struct venus_enc_prop prop[VENUS_ENC_PROPS];
+	uint32_t init[5], p[16], out[ENC_INPUTS_MAX], in_size, nin, nout, *ri, *ro;
+	const uint32_t end[3] = { 12, HFI_CMD_SYS_SESSION_END, SESSION_ID };
+	bool opened = false, ok = false;
+
+	*closed = true;
+	memset(&dc, 0, sizeof(dc));
+	memset(&enc, 0, sizeof(enc));
+	bfree_all();
+	on_packet = enc_packet;
+	stop_on_session_error = true;
+	say("venus: encoder %s: %ux%u, %u frames\n", name, ENC_W, ENC_H, ENC_FRAMES);
+	venus_enc_session_init(init, SESSION_ID, HFI_DOMAIN_ENCODER, hevc ? HFI_CODEC_HEVC : HFI_CODEC_H264);
+	if (!enc_send(init, "session init", HFI_MSG_SYS_SESSION_INIT_DONE)) goto done;
+	opened = true;
+	venus_enc_props(prop, ENC_W, ENC_H, 30, 512000, hevc);
+	for (unsigned i = 0; i < VENUS_ENC_PROPS; i++) {
+		if (!enc_property(prop[i].name, prop[i].id, prop[i].v, prop[i].n)) goto done;
+	}
+	if (!get_bufreq() || (ri = req_of(B_INPUT)) == NULL || (ro = req_of(B_OUTPUT)) == NULL) goto done;
+	nin = MIN(MAX(ri[5], 1u), ENC_INPUTS_MAX);
+	nout = MIN(MAX(ro[5], 1u), ENC_INPUTS_MAX);
+	{
+		const uint32_t ci[3] = { B_INPUT, nin, nin }, co[3] = { B_OUTPUT, nout, nout };
+
+		if (!enc_property("input buffer count", P_BUF_COUNT, ci, 3) ||
+		    !enc_property("output buffer count", P_BUF_COUNT, co, 3) || !get_bufreq()) goto done;
+	}
+	for (int i = 0; i < dc.nreq; i++) {
+		const uint32_t *r = dc.req[i];
+
+		say("venus: encoder requirement: type %u, %u bytes, count_min %u, count_min_host %u, actual %u, align %#x\n", r[0], r[1], r[3],
+		    r[4], r[5], r[7]);
+	}
+	for (unsigned t = 0; t < sizeof(internal) / sizeof(internal[0]); t++) {
+		uint32_t *r = req_of(internal[t]), count = r != NULL ? (r[5] != 0 ? r[5] : r[3]) : 0;
+
+		for (uint32_t i = 0; r != NULL && r[1] != 0 && i < count; i++) {
+			uint32_t at = balloc(r[1]);
+			const uint32_t set[9] = { 36, S_SET_BUFS, SESSION_ID, internal[t], r[1], 0, r[1], 1, at };
+
+			if (at == 0 || !enc_send(set, "set internal buffer", 0)) goto done;
+		}
+	}
+	ri = req_of(B_INPUT);
+	ro = req_of(B_OUTPUT);
+	if (ri == NULL || ro == NULL || ri[1] < ENC_STRIDE * ENC_SCAN * 3 / 2 || ro[1] == 0) {
+		say("venus: encoder: the buffer requirements are not the expected NV12 ones\n");
+		goto done;
+	}
+	in_size = ri[1];
+	enc.out_size = ro[1];
+	for (unsigned i = 0; i < nin; i++) {
+		if ((enc.in[i] = balloc(in_size)) == 0) goto done;
+	}
+	for (unsigned i = 0; i < nout; i++) {
+		if ((out[i] = balloc(enc.out_size)) == 0) goto done;
+	}
+	{
+		const uint32_t load[3] = { 12, S_LOAD_RES, SESSION_ID }, start[3] = { 12, S_START, SESSION_ID };
+
+		if (!enc_send(load, "load resources", M_LOAD_DONE) || !enc_send(start, "start", M_START_DONE)) goto done;
+	}
+	for (unsigned i = 0; i < nout; i++) {
+		if (!enc_ftb(out[i])) goto done;
+	}
+	for (uint32_t frame = 0; frame < ENC_FRAMES; frame++) {
+		uint32_t i, at;
+
+		/* the firmware may hold inputs until it has count_min of them: wait only when none is free */
+		for (;;) {
+			for (i = 0; i < nin && enc.busy[i]; i++) {
+			}
+			if (i < nin) {
+				break;
+			}
+			if (!q_wait(M_EBD, 1000) || dc.err != 0) {
+				say("venus: encoder: no input buffer came back for frame %u\n", frame);
+				goto done;
+			}
+		}
+		at = enc.in[i];
+		enc.busy[i] = true;
+		enc_picture(host(at), frame);
+		bflush(at, in_size);
+		venus_enc_etb(p, SESSION_ID, frame * 33333u, frame == ENC_FRAMES - 1 ? F_EOF | F_EOS : F_EOF, in_size, at);
+		if (!enc_send(p, "input frame", 0)) goto done;
+	}
+	while (enc.done < ENC_FRAMES && !enc.eos) {
+		if (!q_wait(M_FBD, 1000)) break;
+	}
+	say("venus: encoder %s: %u frames, %u bytes (%u said), stream crc32 %08x\n", name, enc.done, enc.total, enc.dumped,
+	    enc.crc);
+	ok = enc.done == ENC_FRAMES && enc.total != 0 && dc.err == 0;
+done:
+	stop_on_session_error = false;  /* (a late error must not end the teardown's waits) */
+	if (opened) {
+		const uint32_t flush[4] = { 16, S_FLUSH, SESSION_ID, FLUSH_ALL };
+		const uint32_t stop[3] = { 12, S_STOP, SESSION_ID };
+		const uint32_t rel[3] = { 12, S_REL_RES, SESSION_ID };
+
+		(void)q_write(flush); (void)q_wait(M_FLUSH_DONE, 500);
+		(void)q_write(stop); (void)q_wait(M_STOP_DONE, 500);
+		(void)q_write(rel); (void)q_wait(M_RELRES_DONE, 500);
+		*closed = q_write(end) && q_wait(HFI_MSG_SYS_SESSION_END_DONE, 1000);
+	}
+	on_packet = NULL;
+	bfree_all();
+	return ok;
+}
+
+
 /* ---- step 7: the service (iokit/Kernel/BoardVideo.cpp: HakiosVideo, for VideoToolbox's decoder) ---- */
 
 /*
@@ -2391,7 +2668,7 @@ venus_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	say("venus: the video engine, steps 1 to %u\n", steps);
 	step_probe();
-	if (steps >= 7) {
+	if (steps == 7) {
 		uint32_t autostart = 0;
 
 		/* venus_idle=N: with venus_auto=1, the seconds the core stays up after the last session closed (default 10, 1 to 3600) */
@@ -2422,7 +2699,7 @@ venus_thread(__unused void *parameter, __unused wait_result_t result)
 
 				core_status("after the HFI start");
 				say("venus: step 4 %s\n", up ? "done: SYS_INIT answered" : "FAILED");
-				if (up && steps >= 7) {
+				if (up && steps == 7) {
 					core_on = true;
 					svc_up = true;
 					HakiosVideoStart();
@@ -2436,6 +2713,15 @@ venus_thread(__unused void *parameter, __unused wait_result_t result)
 				}
 				if (up && steps >= 6) {
 					say("venus: step 6 %s\n", decode_test() ? "done: the clip decoded" : "FAILED");
+				}
+				if (up && steps >= 8) {
+					bool closed, encoded = encode_test(false, &closed);
+
+					say("venus: step 8 %s: H.264 encoder test\n", encoded ? "done" : "FAILED");
+					if (closed) {
+						encoded = encode_test(true, &closed);
+						say("venus: step 8 %s: HEVC encoder test\n", encoded ? "done" : "FAILED");
+					}
 				}
 			}
 			fw_stop();
