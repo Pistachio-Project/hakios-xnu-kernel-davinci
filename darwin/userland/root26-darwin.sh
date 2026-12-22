@@ -87,6 +87,11 @@ pac_strip "$OBJ/record_test"
 $DYN -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -o "$OBJ/hakios-vttest" \
 	"$RN/../components/video/vttest.c"
 pac_strip "$OBJ/hakios-vttest"
+# applications installed through installd, as user applications LaunchServices keeps (components/files/install.m; tools/ipa.py
+# prepares an IPA and sends it over the SSH server of rc.jobs.ssh). Our own tool: a platform binary, which installd wants.
+$DYN -framework Foundation -lobjc -o "$OBJ/hakios-install" "$RN/../components/files/install.m"
+pac_strip "$OBJ/hakios-install"
+"$LDID" -S"$RN/../components/files/install.entitlements" "$OBJ/hakios-install"
 
 # --- the tree ----------------------------------------------------------------------------------------
 rm -rf "$T"
@@ -121,6 +126,7 @@ cp "$OBJ/torch_test" "$T/bin/torch_test"
 cp "$OBJ/sound_test" "$T/bin/sound_test"
 cp "$OBJ/record_test" "$T/bin/record_test"
 cp "$OBJ/hakios-vttest" "$T/bin/hakios-vttest"
+cp "$OBJ/hakios-install" "$T/bin/hakios-install"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
 # this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
 # refuses keys whose file or directory anyone but their owner may write: 600 and 700

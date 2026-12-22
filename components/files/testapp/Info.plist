@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+	Info.plist of HakiosInstallTest.app (main.m). The keys are the least installd and LaunchServices need of a
+	bundle: the same spelling as the triangle application's (userland/userland/src/triangle_app.plist). No
+	UISupportedDevices: a list that names only other models would be refused on this phone.
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>HakiosInstallTest</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.hakios.installtest</string>
+	<key>CFBundleName</key>
+	<string>HakiosInstallTest</string>
+	<key>CFBundleDisplayName</key>
+	<string>Install Test</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>MinimumOSVersion</key>
+	<string>16.0</string>
+	<key>UIDeviceFamily</key>
+	<array>
+		<integer>1</integer>
+	</array>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UIRequiresFullScreen</key>
+	<true/>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+	</array>
+</dict>
+</plist>

@@ -17,11 +17,13 @@
 
 #define SANDBOX_BLASTDOOR_NAME  "BlastDoo"
 
-/* the first three words of request 2's arguments (the rest -- the filter's type and its value -- does not matter here) */
+/* the first five words of request 2's arguments (the flags and the pid version after them are not read) */
 struct sandbox_check_args {
 	uint64_t result;        /* where the answer goes: a 64-bit word, not 0 for "sandboxed" */
 	uint64_t pid;           /* the process asked about */
 	uint64_t operation;     /* the operation's name; 0 (NULL) for "is it sandboxed at all" */
+	uint64_t filter_type;   /* the filter of an operation: its type, and its value (a string for a preference domain) */
+	uint64_t filter;
 };
 
 static inline int
@@ -49,6 +51,21 @@ sandbox_blastdoor_sandboxed(const struct sandbox_check_args *args, const char *n
 {
 	return enabled && args->operation == 0 && args->result != 0 && args->pid != 0 && args->pid <= 0x7fffffffULL &&
 	       sandbox_blastdoor_named(name);
+}
+
+/* The preference domain's filter type as the kernel gets it (libsystem_sandbox turns CoreFoundation's 6 into 0x1c; 6 is a Mach service) */
+#define SANDBOX_FILTER_PREFERENCE_DOMAIN 0x1c
+
+/*
+ * 1 when a check of OPERATION on FILTER_TYPE and DOMAIN is the one the container profile denies an app: user-preference-read
+ * or -write on its OWN domain, IDENTITY (its signing identifier), while it runs in its container (kern_minimac.c).
+ */
+static inline int
+sandbox_app_pref_denied(uint64_t filter_type, const char *operation, const char *domain, const char *identity, int in_container)
+{
+	return (filter_type & 0xffff) == SANDBOX_FILTER_PREFERENCE_DOMAIN && operation != NULL && domain != NULL && identity != NULL &&
+	       (strcmp(operation, "user-preference-read") == 0 || strcmp(operation, "user-preference-write") == 0) &&
+	       strcmp(identity, domain) == 0 && in_container;
 }
 
 #endif /* SANDBOX_BLASTDOOR_H */

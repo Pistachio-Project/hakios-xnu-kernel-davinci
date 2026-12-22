@@ -22,10 +22,26 @@
 extern "C" {
 struct proc;
 int cs_entitlements_blob_get(struct proc *p, void **out_start, size_t *out_length);
+int csproc_get_platform_binary(struct proc *p);
 
 kern_return_t miniamfi_entitlement_boolean(struct proc *proc, const char *name);
 kern_return_t miniamfi_entitlement_string(struct proc *proc, const char *name, const char *value);
 kern_return_t miniamfi_entitlement_object(struct proc *proc, const char *name, void **object);
+bool minimac_third_party_apps_enabled(void);   /* kern_minimac.c: boot-arg third_party_apps */
+}
+
+/*
+ * With third_party_apps=1 a third-party app (no platform binary: a team identifier, see kern_minimac.c) holds none of
+ * Apple's private entitlements nor platform-application, whatever its signature says: on a device AMFI would not sign
+ * them into an app. This is the kernel's answer only. Daemons that read the signature themselves (csops) still get the
+ * signature's own list, so tools/ipa.py leaves these keys out of what it signs.
+ */
+static bool
+restricted_for(struct proc *proc, const char *name)
+{
+	return proc != NULL && minimac_third_party_apps_enabled() && !csproc_get_platform_binary(proc) &&
+	    (strncmp(name, "com.apple.private.", sizeof("com.apple.private.") - 1) == 0 ||
+	    strcmp(name, "platform-application") == 0);
 }
 
 /* The entitlements of a process as a dictionary, or NULL; the caller releases it. */
@@ -66,7 +82,7 @@ copy_entitlements(struct proc *proc)
 kern_return_t
 miniamfi_entitlement_boolean(struct proc *proc, const char *name)
 {
-	OSDictionary *entitlements = copy_entitlements(proc);
+	OSDictionary *entitlements = restricted_for(proc, name) ? NULL : copy_entitlements(proc);
 	kern_return_t result = KERN_NOT_FOUND;
 
 	if (entitlements != NULL) {
@@ -82,7 +98,7 @@ miniamfi_entitlement_boolean(struct proc *proc, const char *name)
 kern_return_t
 miniamfi_entitlement_string(struct proc *proc, const char *name, const char *value)
 {
-	OSDictionary *entitlements = copy_entitlements(proc);
+	OSDictionary *entitlements = restricted_for(proc, name) ? NULL : copy_entitlements(proc);
 	kern_return_t result = KERN_NOT_FOUND;
 
 	if (entitlements != NULL) {
@@ -108,7 +124,7 @@ miniamfi_entitlement_string(struct proc *proc, const char *name, const char *val
 kern_return_t
 miniamfi_entitlement_object(struct proc *proc, const char *name, void **object)
 {
-	OSDictionary *entitlements = copy_entitlements(proc);
+	OSDictionary *entitlements = restricted_for(proc, name) ? NULL : copy_entitlements(proc);
 	OSObject *value = NULL;
 
 	if (entitlements != NULL) {

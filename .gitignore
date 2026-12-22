@@ -20,6 +20,8 @@ darwin/userland/obj27/
 /build/
 # the userland's own builds
 /userland/build/
+# components/files/testapp's build (the unsigned IPA it writes)
+/components/files/testapp/obj/
 # Metal's builds (components/metal/tools/air/mk-host.sh: Mesa for this machine; mk-mesa26-linux.sh, mk-metal-linux.sh)
 /components/metal/build
 # device packages brought in with tools/device.py: they are kept on the devices branch, not here
