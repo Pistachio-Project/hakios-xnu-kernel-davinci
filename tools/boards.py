@@ -91,7 +91,7 @@ SOC_SCHEMA = {
                  'cores': (int, True), 'core_shift': (int, True), 'small_cores': (int, False),
                  'psci': (('smc', 'hvc'), True), 'timeout_scale': (int, False),
                  'timer_intid': (int, False)},
-    'clocks': {'gcc': (int, True), 'gcc_disp_ahb_cbcr': (int, False), 'dispcc': (int, False),
+    'clocks': {'gcc': (int, True), 'camcc': (int, False), 'gcc_disp_ahb_cbcr': (int, False), 'dispcc': (int, False),
                'dispcc_mdss_gdscr': (int, False), 'dispcc_mdss_ahb_cbcr': (int, False),
                'dispcc_mdss_pclk0_cbcr': (int, False), 'dispcc_mdss_mdp_cbcr': (int, False)},
     'display': {'dsi0': (int, True), 'intf1': (int, False), 'pingpong': (int, False)},
@@ -181,6 +181,9 @@ BOARD_SCHEMA = {
     'mic': {'codec_reset': (int, True)},
     'camera': {'pmic_pins': ([int], True), 'pmic_reset': (int, True), 'sensors': ([CAMERA_SENSOR], True), 'test_sensor': (str, False),
                'darwin_sensor': (str, False), 'darwin_front': (str, False)},
+    'camera_probe': {'vio': (FOCUS_SUPPLY, True), 'vaux': (FOCUS_SUPPLY, True), 'vdig': (FOCUS_SUPPLY, True),
+                     'ov8856': ([int], True), 'ov8856_enable_pmic': (int, True),
+                     's5k3l6': ([int], True), 's5k3l6_enable': (int, True)},
     'screen': {'statusbar_leading_shift': (int, True)},
     'wifi': {'radio_model': (int, True), 'early_pool_mb': (int, False), 'dsp_memory': (int, False),
              'board_data': (str, False), 'regdb': (str, False),
@@ -200,6 +203,7 @@ KEY_WITH_UNDERSCORE = re.compile(r'(?<![\w.])(' + '|'.join(sorted(
 FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virtio': ('virtio',), 'cpufreq-scmi': ('scmi_perf',), 'cpufreq-epss': ('cpufreq',), 'display-scan': ('display',), 'buttons-pmic': ('spmi',),
                  'torch-pm8350c': ('spmi',), 'torch-pm6150l': ('spmi',), 'haptic-pmic-ldo': ('spmi',), 'ddr-rpmh': ('rpmh',),
                  'camera-sm7325': ('spmi', 'pins', 'clocks', 'rpmh', 'smmu', 'camera'),
+                 'camera-probe-sm7150': ('spmi', 'pins', 'clocks', 'rpmh'),
                  'gpu-a660': ('adreno', 'clocks', 'rpmh'),
                  # the part drivers that drive the SoC's pins, switch a bus's clocks on in the GCC, ask RPMh
                  # for a part's supply, and give a device its addresses in the SMMU
@@ -213,7 +217,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'adsp': ('rpmh', 'ipc'), 'adsp-sm7150': (), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
-WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'torch-pm6150l', 'haptic-pmic-ldo', 'camera-sm7325')    # ... these through the arbiter's channels as well
+WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'torch-pm6150l', 'haptic-pmic-ldo', 'camera-sm7325', 'camera-probe-sm7150')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
 # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
 FEATURE_BOOTARGS = {
@@ -243,6 +247,7 @@ FEATURE_BOOTARGS = {
     'torch-pm6150l': 'torch=1 looks; torch=3 is the light for Darwin',
     'camera-sm7325': 'cam=N',
     'wifi-wcn6750': 'wifi=1',
+    'camera-probe-sm7150': 'cam_probe=1',
     'mic-wcd938x': 'mic=N with adsp=1',
     'modem-sm7325': 'modem=1',
 }
@@ -251,7 +256,7 @@ PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'came
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch', 'torch-pm6150l': 'torch',
                           'haptic-aw86927': 'haptic', 'haptic-pmic-ldo': 'vibrator', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
-                          'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'touch-gt9889': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
+                          'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'touch-gt9889': 'touch_i2c', 'camera-sm7325': 'camera', 'camera-probe-sm7150': 'camera_probe', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu'}
 # ... and what a controller's driver uses of [touch] beyond what every one needs
 TOUCH_NEEDS = {'touch-goodix': ('analog_enable', 'vendor_pins', 'coordinates'), 'touch-ft3658u': ('analog_supply',)}
@@ -365,6 +370,8 @@ def feature_needs(feature, board, soc):
         needs.append(f'intf1 in [display] and [clocks] in {soc_file}')
     if feature == 'display-scan' and clocks_missing(soc):
         needs.append(f'{clocks_missing(soc)} in [clocks] of {soc_file}')
+    if feature == 'camera-probe-sm7150' and clocks_missing(soc, ('camcc',)):
+        needs.append(f'camcc in [clocks] of {soc_file}')
     if feature == 'gpu-a660' and clocks_missing(soc, ('gcc_disp_ahb_cbcr',)):
         needs.append(f'gcc_disp_ahb_cbcr in [clocks] of {soc_file}')
     radio = board.get('wifi')
@@ -389,6 +396,8 @@ def feature_requirements(feature):
         of_soc['clocks'] = list(DISPLAY_CLOCKS)
     if feature == 'gpu-a660':
         of_soc['clocks'].append('gcc_disp_ahb_cbcr')
+    if feature == 'camera-probe-sm7150':
+        of_soc['clocks'].append('camcc')
     of_board = {}
     section = FEATURE_NEEDS_OF_BOARD.get(feature)
     if section:
@@ -842,6 +851,16 @@ def load(problems=None):
                 if not 0 < torch[key] <= 0xfff or torch[key] & 0xff == 0:
                     problems.add(f'{rel} [torch]', f'{key} = {torch[key]:#x}: SPMI slave << 8 | the high byte of the '
                                  "peripheral's registers (0x2ee: slave 2, registers 0xee00)")
+        probe = data.get('camera_probe')
+        if probe is not None:
+            for key in ('ov8856', 's5k3l6'):
+                wires = probe[key]
+                if len(wires) != 5 or not 0 <= wires[3] <= 3 or any(not 0 <= n <= 255 for n in wires):
+                    problems.add(f'{rel} [camera-probe]', f'{key} is SDA, SCL, reset, MCLK (0 to 3), MCLK pin')
+            if not 0x100 <= probe['ov8856_enable_pmic'] <= 0xfff or probe['ov8856_enable_pmic'] & 0xff < 0x88:
+                problems.add(f'{rel} [camera-probe]', 'ov8856_enable_pmic is a PMIC GPIO as SPMI slave << 8 | its peripheral\'s high byte')
+            if not 0 <= probe['s5k3l6_enable'] <= 255:
+                problems.add(f'{rel} [camera-probe]', 's5k3l6_enable is a pin of the SoC, 0 to 255')
         ldo = data.get('vibrator')
         if ldo is not None:
             if not 0 < ldo['peripheral'] <= 0xfff or ldo['peripheral'] & 0xff == 0:
@@ -1088,7 +1107,8 @@ def table_text(socs, boards):
         if clocks:
             out += [
                 '\t\t.clocks = {',
-                f'\t\t\t.gcc = {clocks["gcc"]:#010x}, .gcc_disp_ahb_cbcr = {clocks.get("gcc_disp_ahb_cbcr", 0):#x},',
+                f'\t\t\t.gcc = {clocks["gcc"]:#010x}, .gcc_disp_ahb_cbcr = {clocks.get("gcc_disp_ahb_cbcr", 0):#x},'
+                + (f' .camcc = {clocks["camcc"]:#010x},' if "camcc" in clocks else ''),
                 f'\t\t\t.dispcc = {clocks.get("dispcc", 0):#010x}, .dispcc_mdss_gdscr = {clocks.get("dispcc_mdss_gdscr", 0):#x},',
                 f'\t\t\t.dispcc_mdss_ahb_cbcr = {clocks.get("dispcc_mdss_ahb_cbcr", 0):#x},',
             ]
@@ -1286,6 +1306,19 @@ def table_text(socs, boards):
                        f'.interrupt = {{ {amps["interrupts"][0]}, {amps["interrupts"][1]} }},\n\t\t\t'
                        f'.sound_pin = {{ {", ".join(str(pin) for pin in amps["sound_pins"])} }}, '
                        f'.sound_function = {amps["sound_function"]}, .tdm = {amps.get("tdm", 0)} }},')
+        probe = board.get('camera_probe')
+        if probe:
+            def rail(key):
+                name, mv = probe[key].split()
+                return f'.{key} = {{ .name = {c_string(name)}, .mv = {int(mv[:-2])} }}'
+            def wired(key, switch):
+                sda, scl, reset, mclk, mclk_pin = probe[key]
+                return (f'.{key} = {{ .sda = {sda}, .scl = {scl}, .reset = {reset}, .mclk = {mclk}, '
+                        f'.mclk_pin = {mclk_pin}, {switch} }}')
+            out.append('\t\t.camera_probe = {{ {}, {}, {},\n\t\t\t{},\n\t\t\t{} }},'.format(
+                rail('vio'), rail('vaux'), rail('vdig'),
+                wired('ov8856', f'.enable_pmic = {probe["ov8856_enable_pmic"]:#05x}'),
+                wired('s5k3l6', f'.enable = {probe["s5k3l6_enable"]}')))
         ldo = board.get('vibrator')
         if ldo:
             out.append(f'\t\t.vibrator = {{ .peripheral = {ldo["peripheral"]:#05x}, .volt_uv = {ldo["volt_uv"]} }},')
@@ -1791,7 +1824,7 @@ def new_board(name, soc_name, dts=None, panel=None, description=None, moved=Fals
         clocks = soc.get('clocks', {})
         if light.get('type') == 'dcs' or clocks:
             soc_section(out, 'clocks', clocks, above, after,
-                        ('gcc', 'gcc_disp_ahb_cbcr', 'dispcc', 'dispcc_mdss_gdscr', 'dispcc_mdss_ahb_cbcr'))
+                        ('gcc', 'camcc', 'gcc_disp_ahb_cbcr', 'dispcc', 'dispcc_mdss_gdscr', 'dispcc_mdss_ahb_cbcr'))
         for part in ('display', 'pins', 'spmi', 'rpmh', 'ipc', 'smmu', 'adreno', 'thermal', 'cpufreq'):
             if part in soc:
                 soc_section(out, part, soc[part], above, after)

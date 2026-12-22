@@ -25,7 +25,7 @@
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
 	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-gt9889, speaker-aw88261, haptic-aw86927, haptic-pmic-ldo, imu-lsm6dso, imu-bmi160, torch-pm8350c, torch-pm6150l,
-	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart
+	// camera-sm7325, camera-probe-sm7150, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
 	features = <>;
@@ -171,6 +171,18 @@
 		// tdm = <0>;                   // optional: which TDM interface of the audio DSP that port is: 0 the primary (the
 		//                              // default), 1 the secondary, 2 the tertiary, 3 the quaternary, 4 the quinary
 		//                              // (the sound card's dai-tdm node: qcom,msm-dai-tdm-pri-rx is 0, ...-tert-rx 2)
+	// };
+
+	// The rear cameras' wiring, for the feature "camera-probe-sm7150" (cam_probe=1: chip IDs only). Each sensor is
+	// SDA, SCL, reset, MCLK number, MCLK pin; supplies by their RPMh names.
+	// camera-probe {
+	// 	vio = "ldoa16 1800mV";
+	// 	vaux = "ldoc9 2950mV";
+	// 	vdig = "smpc8 1352mV";
+	// 	ov8856 = <19 20 24 3 16>;
+	// 	ov8856-enable-pmic = <0x4c7>;
+	// 	s5k3l6 = <27 28 25 1 14>;
+	// 	s5k3l6-enable = <29>;
 	// };
 
 	// The cameras, for the feature "camera-sm7325": the sensors on an SM7325's camera blocks, their

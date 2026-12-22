@@ -129,6 +129,7 @@ side to see it by.
 | `bsd/dev/board/haptic_ldo.c` | A vibration motor on a PMIC's vibrator LDO (`qcom,qpnp-vibrator-ldo`); Darwin's haptics through `/dev/hakios-haptic` as `haptic.c`'s. | `haptic-pmic-ldo` / `haptic_ldo=` | part; where the LDO is on the PMICs' bus and its voltage are data (`spmi { }`, `vibrator { }`) |
 | `bsd/dev/board/torch.c` | The flash LED module of a PM8350C, or of a PM6150L. | `torch-pm8350c` or `torch-pm6150l` / `torch=` | part; the arbiter and where the module is on the PMICs' bus are data (`spmi { }`, `torch { }`) |
 | `bsd/dev/board/camera.c` | cameras on an SM7325 as the board's `camera { }` wires them: sensors (four chips known), CSI, ISP. | `camera-sm7325` / `cam=` | part; each sensor's wiring and supplies, and which is Darwin's back and front camera, are data (`camera { }`), as are where the camera's clocks are in its clock controller and how its PLLs are configured (the SoC file's `camera { }`) |
+| `bsd/dev/board/camera_probe_sm7150.c` | An SM7150's rear camera sensors (OV8856, S5K3L6): each powered, its chip ID read, powered down. Not seen on a phone yet. | `camera-probe-sm7150` / `cam_probe=1` | part; wiring and supplies are data (`camera-probe { }`) |
 | `bsd/dev/board/virtio_sound.c` | QEMU's sound device as the sink. | QEMU only | any (QEMU) |
 
 ## Wi-Fi, network
