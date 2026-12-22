@@ -34,6 +34,7 @@ extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_battery_qg_init(void);      /* bsd/dev/board/battery_qg.c */
 extern void hakios_battery_pmic_init(void);    /* bsd/dev/board/battery_pmic.c */
+extern void hakios_cmdline_report(void);       /* bsd/dev/board/cmdline.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
@@ -79,6 +80,7 @@ hakios_drivers_init(void)
 	if (KCONFIG_OFF[0] != 0) {
 		hakios_say("kconfig: made of %s, without %s\n", KCONFIG_MADE_OF, KCONFIG_OFF);
 	}
+	hakios_cmdline_report();
 	/* what everything else reads */
 	hakios_input_init();           /* /dev/hakios-touch: the queue every source of touches and keys feeds */
 	hakios_board_init();            /* which board this is and what it has, in the log (board/board.c) */

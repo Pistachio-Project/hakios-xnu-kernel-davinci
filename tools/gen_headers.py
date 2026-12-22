@@ -6,6 +6,8 @@ Android's gen_headers are:
       into DIR (build/boards): the board tables of the device packages that are there (tools/boards.py gen:
       board_table.h for the kernel, platforms.h for the loader, user_boards.h for user space) and the kernel's
       configuration (tools/kconfig.py: kconfig.h, of FRAGMENT..., else of KCONFIG_FRAGMENTS, else every default).
+      And cmdline_builtin.h: the boot arguments built into the kernel, those of the defconfig KERNEL_DEFCONFIG names
+      (tools/defconfig.py: a name or a file), none without one.
       kernel/build.sh, the loader's build and the tests run this.
 
   tools/gen_headers.py --user [--out DIR]
@@ -18,6 +20,7 @@ A header is written only when it differs from what is there: a build with the sa
 recompiles nothing for it.
 """
 import argparse
+import os
 import re
 import shutil
 import subprocess
@@ -28,6 +31,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import defconfig  # noqa: E402
 import kconfig  # noqa: E402
 
 USER_SOURCES = ROOT / 'include/board'
@@ -154,6 +158,15 @@ def main(argv=None):
     written = write(out / 'kconfig.h', kconfig.header(configuration, values, paths))
     print(f'gen_headers: {out}/kconfig.h: {sum(values.values())} of {len(values)} symbols on '
           f'({", ".join(p.stem for p in paths) or "every default"}){"" if written else ", as it was"}')
+    preset = os.environ.get('KERNEL_DEFCONFIG', '')
+    line = ' '.join(defconfig.arguments(preset).values()) if preset else ''
+    if '"' in line or '\\' in line:
+        print(f'gen_headers: {preset}: a quote or a backslash in an argument', file=sys.stderr)
+        return 2
+    write(out / 'cmdline_builtin.h', '/* made by tools/gen_headers.py of KERNEL_DEFCONFIG: do not edit */\n'
+          f'#define HAKIOS_CMDLINE "{line}"\n#define HAKIOS_CMDLINE_MADE_OF "{Path(preset).name}"\n')
+    if preset:
+        print(f'gen_headers: {out}/cmdline_builtin.h: {len(line)} characters of {preset}')
     return 0
 
 

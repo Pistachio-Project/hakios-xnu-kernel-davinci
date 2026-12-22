@@ -71,6 +71,8 @@ mkdir -p "$XNUDEPS/boards"
 update "$XNU_SRC/bsd/dev/board/board_table.h" < "$XNUDEPS/boards/board_table.h"
 # ... and the kernel's configuration, of KCONFIG_FRAGMENTS (build.config.arm64): which drivers are started
 update "$XNU_SRC/bsd/dev/board/kconfig.h" < "$XNUDEPS/boards/kconfig.h"
+# ... and the boot arguments built into it, of KERNEL_DEFCONFIG
+update "$XNU_SRC/bsd/dev/board/cmdline_builtin.h" < "$XNUDEPS/boards/cmdline_builtin.h"
 
 # --- 2. the dependency directory --------------------------------------------------------------
 # Apple's open sources and the host tools (mig, tcsh, unifdef): a darwin-renoir checkout has them

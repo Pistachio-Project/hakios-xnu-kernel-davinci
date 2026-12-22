@@ -58,6 +58,27 @@ make kconfig FRAGMENTS=qemu                      # check every file, then list
 `tools/kconfig.py config` writes the whole configuration as a `.config` (`build/kconfig/.config`), `header` the
 `kconfig.h` alone; `tools/gen_headers.py` makes it with the board tables, which is what the builds and the tests run.
 
+## Boot arguments built into the kernel
+
+What Linux calls `CONFIG_CMDLINE`. The loader's line holds 607 characters, about 120 of them the loader's own, and most
+of a phone's arguments never change. `KERNEL_DEFCONFIG` names a defconfig (`tools/defconfig.py`: a name of
+`arch/arm64/configs/`, or a file, one argument a line) whose arguments the kernel carries itself:
+
+```sh
+KERNEL_DEFCONFIG=arch/arm64/boot/dts/NAME/kernel_defconfig \
+KCONFIG_FRAGMENTS=arch/arm64/boot/dts/NAME/kernel.config kernel/build.sh
+```
+
+- The kernel (`PE_parse_boot_argn`) and user space (`kern.bootargs`) both see the loader's line and then every
+  built-in argument it does not name: an argument of the run wins (`drivers/board/cmdline.h`).
+- The whole line is at most 1022 characters; what has no room is left out, and the log says so.
+- What the **loader** reads has to stay in the board's `bootargs`: `bootcpu`, `cpus`, `cpumask`, `battery`, `ufs`,
+  `ufs_write`, `ufs_native`, `ufs_probe`, `cam`, `gamut`, `rd`, `serial`, `identity`, `torch=0`.
+- `cmdline_builtin=0` leaves the built-in ones out for a run (`BENCH_PLAIN=1` adds it).
+- Without `KERNEL_DEFCONFIG` nothing is built in. Such a kernel can still be given the same arguments:
+  `BENCH_DEFCONFIG=FILE`.
+- A kernel with one is that phone's: on another board its arguments apply all the same.
+
 ## Adding a driver
 
 1. A `config` entry in `drivers/board/Kconfig`, in the menu it belongs to: `bool "what it is"`, `default y`, the

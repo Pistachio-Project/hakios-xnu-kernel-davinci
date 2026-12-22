@@ -111,6 +111,7 @@ echo "== APFS images (tools/apfs/mkapfs.py) read back by the kernel's reader, an
 echo "== qmi (drivers/board/qmi.c under the sanitizers)"
 "$HERE/qmi/run.sh" 2>&1 | grep -v "said once" || failed=1
 
+run cmdline_test "$HERE/cmdline_test.c"
 run backlight_test -I"$SRC" "$HERE/backlight_test.c"
 run thermal_test -I"$SRC" "$HERE/thermal_test.c"
 run synaptics_report_test -I"$SRC" "$HERE/synaptics_report_test.c"
