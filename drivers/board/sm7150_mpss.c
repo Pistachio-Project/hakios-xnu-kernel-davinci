@@ -8842,7 +8842,7 @@ sweet_wlfw_pump(void)
 }
 
 /*
- * Boot-arg dms_lpm (default 0): 1 = also from FTM (2), offline (3) if LPM is refused, then the mode logged again; once per modem boot.
+ * Boot-arg dms_lpm (default 1): 1 = also from FTM (2), offline (3) if LPM is refused, then the mode logged again; once per modem boot.
  * The modem's cellular side to low-power mode (boot-arg modem_lpm, default 1; 0: left online): with no SIM it otherwise
  * searches for any network to camp on for emergency calls, and the modem stays busy (~110 mA idle in the 2026-11-19
  * measurements, its largest single part). QMI DMS (service 2) SET_OPERATING_MODE (0x002E), TLV 0x01 = 1 (LPM), what
@@ -8861,10 +8861,11 @@ static bool g_dms_known;
 /*
  * Boot-arg cell_probe=1 (default 0): once per run, from 90 s of the modem's life, the services the modem announces, its
  * firmware revision (DMS Get Revision), its operating mode (the DMS read sweet_dms_send makes) and whether a SIM is there
- * (UIM Get Card Status: the first slot's state, yes or no), as one report. Only the requests of cell_probe_may_send() are
+ * (UIM Get Card Status: each slot's state), as one report. Only the requests of cell_probe_may_send() are
  * sent, and each asks: nothing is set on the radio or the SIM, nothing is stored, and no identity (IMEI, IMSI, ICCID,
  * phone number, cell) is asked for or logged. It runs only while the radio is kept in low power (modem_lpm or dms_lpm, both
- * 1 by default; both 0 refuses it) and only once the mode reads low power. The IPA version is not read: nothing here votes
+ * 1 by default; both 0 refuses it) and only once the mode is one cell_probe_mode_ready() accepts (a quiet mode, or factory
+ * test 2 after the low-power request). A failed revision request does not stop the SIM request. The IPA version is not read: nothing here votes
  * its clock, so it is not known to be on. The file system counts: RMTFS writes are dropped, TFTP writes stay in RAM.
  */
 #define CELL_UIM_CLIENT_PORT    104     /* our QRTR port for UIM: the ports in use here are 14, 64, 100, 102, 103 and 4096 */
@@ -8882,23 +8883,41 @@ static uint32_t g_cell_uim_node, g_cell_uim_port;
 static unsigned g_cell_step = CELL_STEP_WAIT;
 static uint32_t g_cell_asked;           /* the second the request in flight was sent */
 static int g_cell_mode = -1;            /* the DMS operating mode, -1: not read */
-static int g_cell_card = -1;            /* the first slot's card state, -1: not read */
+static int g_cell_slots = -1;           /* the SIM slots the modem reports, -1: not read */
+static int g_cell_card[CELL_SLOTS_MAX]; /* each slot's card state (0 absent, 1 present, 2 error), -1: not read */
 static char g_cell_rev[64];
 
 static void
 cell_probe_end(const char *why)
 {
-	char services[CELL_SERVICES_MAX * 12] = "";
+	char sim[CELL_SLOTS_MAX * 24] = "";
 	unsigned n = 0;
 
 	g_cell_step = CELL_STEP_DONE;
-	for (unsigned i = 0; i < g_cell_nservices; i++) {
-		n += (unsigned)snprintf(services + n, sizeof(services) - n, "%s%u", i ? "," : "", g_cell_services[i]);
-	}
 	hakios_say("mpss: cell_probe: %s\n", why);
-	hakios_say("mpss: cell_probe: report: radio mode %d (1 low power, 3 offline, 6 persistent; -1 not read), firmware \"%s\", "
-	    "SIM %s, services the modem announced (%u): %s\n", g_cell_mode, g_cell_rev[0] != 0 ? g_cell_rev : "not read",
-	    cell_sim_text(g_cell_card), g_cell_nservices, services[0] != 0 ? services : "none");
+	hakios_say("mpss: cell_probe: report: radio mode %d (0 online, 1 low power, 2 factory test, 3 offline, 6 persistent; -1 not read), "
+	    "firmware \"%s\"\n", g_cell_mode, g_cell_rev[0] != 0 ? g_cell_rev : "not read");
+	/* 16 ids to a line: a line is cut at 400 bytes (log.h) */
+	for (unsigned from = 0; from < g_cell_nservices; from += 16) {
+		char services[16 * 12] = "";
+		unsigned m = 0, to = from + 16 < g_cell_nservices ? from + 16 : g_cell_nservices;
+
+		for (unsigned i = from; i < to; i++) {
+			m += (unsigned)snprintf(services + m, sizeof(services) - m, "%s%u", i > from ? "," : "", g_cell_services[i]);
+		}
+		hakios_say("mpss: cell_probe: services the modem announced (%u in all), %u to %u: %s\n", g_cell_nservices, from + 1, to, services);
+	}
+	if (g_cell_nservices == 0) {
+		hakios_say("mpss: cell_probe: services the modem announced: none\n");
+	}
+	if (g_cell_slots < 0) {
+		hakios_say("mpss: cell_probe: SIM: not read\n");
+	} else {
+		for (int i = 0; i < g_cell_slots && i < CELL_SLOTS_MAX; i++) {
+			n += (unsigned)snprintf(sim + n, sizeof(sim) - n, "%sslot %d %s", i ? ", " : "", i + 1, cell_sim_text(g_cell_card[i]));
+		}
+		hakios_say("mpss: cell_probe: SIM: %d slot(s) reported: %s\n", g_cell_slots, g_cell_slots > 0 ? sim : "no card slot");
+	}
 	hakios_say("mpss: cell_probe: file system: RMTFS writes %u, dropped and not stored; TFTP files kept in RAM %u; "
 	    "IPA version not read (no clock vote here, so not known to be on)\n", g_cell_rmtfs_writes, g_cell_tftp_files);
 }
@@ -8934,20 +8953,19 @@ cell_probe_revision(const uint8_t *p, uint32_t len)
 	if (g_cell_step != CELL_STEP_REV_ASKED) {
 		return;
 	}
+	g_cell_step = CELL_STEP_REV_DONE;       /* a refused revision does not stop the SIM request */
 	if (!cell_result(p, len, &result, &error) || result != 0) {
-		hakios_say("mpss: cell_probe: DMS revision: result %u error %u\n", result, error);
-		cell_probe_end("DMS revision not read");
+		hakios_say("mpss: cell_probe: DMS revision not read: result %u error %u; the SIM is asked anyway\n", result, error);
 		return;
 	}
 	(void)cell_revision(p, len, g_cell_rev, sizeof(g_cell_rev));
-	g_cell_step = CELL_STEP_REV_DONE;
 }
 
 static void
 cell_probe_uim_handle(const uint8_t *p, uint32_t len)
 {
 	uint16_t result = 0xffff, error = 0;
-	int state;
+	int slots;
 
 	if (len < 7 || (uint16_t)(p[3] | p[4] << 8) != CELL_UIM_GET_CARD_STATUS || g_cell_step != CELL_STEP_CARD_ASKED) {
 		return;
@@ -8957,12 +8975,12 @@ cell_probe_uim_handle(const uint8_t *p, uint32_t len)
 		cell_probe_end("SIM not read");
 		return;
 	}
-	state = cell_card_state(p, len);
-	if (state < 0) {
+	slots = cell_card_states(p, len, g_cell_card, CELL_SLOTS_MAX);
+	if (slots < 0) {
 		cell_probe_end("SIM not read: no card status in the answer");
 		return;
 	}
-	g_cell_card = state;
+	g_cell_slots = slots;
 	cell_probe_end("done");
 }
 
@@ -8979,12 +8997,13 @@ cell_probe_tick(uint32_t sec)
 			cell_probe_end("refused: the radio is not kept in low power (modem_lpm=0 and dms_lpm=0)");
 		} else if (!g_dms_known) {
 			cell_probe_end("not run: no DMS service was announced");
-		} else if (!cell_probe_mode_quiet(g_cell_mode)) {
+		} else if (!cell_probe_mode_ready(g_cell_mode, g_dms_lpm, g_dms_lpm_phase)) {
 			if (sec > CELL_LAST_S) {
-				cell_probe_end("not run: the radio is not in low power by 100 s");
+				cell_probe_end("not run: the radio's mode is not one the probe reads at by 100 s");
 			}
 		} else if (!cell_probe_send(CELL_QMI_DMS, g_dms_node, g_dms_port, DMS_CLIENT_PORT, CELL_DMS_GET_REVISION)) {
-			cell_probe_end("not run: the revision request was not sent");
+			hakios_say("mpss: cell_probe: the revision request was not sent; the SIM is asked anyway\n");
+			g_cell_step = CELL_STEP_REV_DONE;
 		} else {
 			g_cell_step = CELL_STEP_REV_ASKED;
 			g_cell_asked = sec;
@@ -9076,7 +9095,7 @@ sweet_dms_handle(const uint8_t *p, uint32_t len)
 	}
 	if (msg == DMS_GET_OPERATING_MODE) {
 		g_cell_mode = result == 0 && mode != 0xff ? (int)mode : -1;
-		hakios_say("mpss: DMS: the cellular radio's operating mode is %u (0 online, 1 low power, 3 offline, 6 persistent low power), result %u error %u\n",
+		hakios_say("mpss: DMS: the cellular radio's operating mode is %u (0 online, 1 low power, 2 factory test, 3 offline, 6 persistent low power), result %u error %u\n",
 		    mode, result, error);
 		if (g_dms_lpm && g_dms_lpm_phase == 3) {
 			hakios_say("mpss: DMS: dms_lpm: mode after the change: %u (result %u error %u)\n", mode, result, error);
@@ -9951,6 +9970,16 @@ mpss_restart_cleanup(void)
 	g_crash_seen = false;
 	g_modem_crashed = false;
 	g_wlan_crashed = false;
+	/* the new modem is asked again: its DMS (dms_lpm: once per modem boot) and the probe, whose request in flight is gone */
+	g_dms_sent = 0;
+	g_dms_lpm_phase = 0;
+	g_dms_known = false;
+	g_cell_mode = -1;
+	g_cell_uim_known = false;
+	g_cell_nservices = 0;
+	if (g_cell_step != CELL_STEP_DONE) {
+		g_cell_step = CELL_STEP_WAIT;
+	}
 	g_events_length = 0;                    /* the 16 KB log was full: keep the story of this restart */
 	g_events[0] = 0;
 	if (g_wlan_probe >= 8) {

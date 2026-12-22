@@ -51,10 +51,19 @@ may_send(void)
 	CHECK(!cell_probe_may_send(CELL_QMI_DMS, CELL_UIM_GET_CARD_STATUS), "a message is only allowed on its own service");
 	CHECK(!cell_probe_may_send(CELL_QMI_UIM, CELL_DMS_GET_REVISION), "a message is only allowed on its own service");
 	CHECK(!cell_probe_may_send(16, CELL_DMS_GET_REVISION), "an unknown service is refused");
-	CHECK(!cell_probe_may_send(CELL_QMI_DMS, 0x0022), "DMS Get IDs (IMEI) is not sent");
+	CHECK(!cell_probe_may_send(CELL_QMI_DMS, 0x0022), "DMS Get Model (0x0022) is not sent");
+	CHECK(!cell_probe_may_send(CELL_QMI_DMS, 0x0025), "DMS Get IDs (IMEI, 0x0025) is not sent");
+	CHECK(!cell_probe_may_send(CELL_QMI_DMS, 0x0024), "DMS Get MSISDN (0x0024) is not sent");
 	CHECK(cell_probe_mode_quiet(1) && cell_probe_mode_quiet(3) && cell_probe_mode_quiet(6), "low power, offline and persistent low power are quiet");
 	CHECK(!cell_probe_mode_quiet(0) && !cell_probe_mode_quiet(2) && !cell_probe_mode_quiet(7) && !cell_probe_mode_quiet(-1),
 	    "online, factory test, mode-only LPM and not read are not quiet");
+	/* factory test is read at only with dms_lpm off, or once the low-power request has been read back (phase 4) */
+	CHECK(cell_probe_mode_ready(1, true, 0) && cell_probe_mode_ready(6, false, 0), "quiet modes are read at");
+	CHECK(cell_probe_mode_ready(2, false, 0) && cell_probe_mode_ready(2, true, 4), "factory test is read at with dms_lpm off or after the request");
+	CHECK(!cell_probe_mode_ready(2, true, 0) && !cell_probe_mode_ready(2, true, 3), "factory test waits for the request to be read back");
+	CHECK(!cell_probe_mode_ready(0, true, 4) && !cell_probe_mode_ready(0, false, 0) && !cell_probe_mode_ready(4, false, 0) &&
+	    !cell_probe_mode_ready(5, true, 4) && !cell_probe_mode_ready(7, true, 4) && !cell_probe_mode_ready(-1, false, 0),
+	    "online, resetting, shutting down, mode-only LPM and not read are refused");
 }
 
 static void
@@ -124,26 +133,57 @@ static void
 card(void)
 {
 	uint8_t msg[96], body[64];
-	/* four 16-bit indices, the slot count, then each slot's card state, UPIN state, retries, error, apps */
+	/* four 16-bit indices, the slot count, then per slot: card state, UPIN state, UPIN retries, PUK retries, error, applications;
+	 * per application: 7 bytes, its AID, 7 more */
 	uint8_t one_present[] = { 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 1, 1, 3, 3, 0, 0 };
 	uint8_t absent[] = { 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0, 0, 0, 0 };
-	uint8_t error[] = { 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 2, 0, 0, 0, 0, 0 };
+	uint8_t error[] = { 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 2, 0, 0, 0, 0, 0 };
+	uint8_t two_slots[] = { 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2,
+	    0, 1, 0, 0, 0, 0,                                   /* slot 1: absent, no applications */
+	    1, 1, 3, 3, 0, 1,                                   /* slot 2: present, one application */
+	    2, 7, 0, 0, 0, 0, 2, 0xaa, 0xbb, 1, 2, 3, 3, 3, 10, 10 };
 	uint8_t none[] = { 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0 };
-	uint8_t short_tlv[] = { 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1 };
+	uint8_t no_count[] = { 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+	int state[CELL_SLOTS_MAX];
 	unsigned b;
 
 	b = tlv(body, 0x10, one_present, sizeof(one_present));
-	CHECK(cell_card_state(msg, make(msg, 0x2f, body, b)) == 1, "a present card in slot 1 is 1");
+	CHECK(cell_card_states(msg, make(msg, 0x2f, body, b), state, CELL_SLOTS_MAX) == 1 && state[0] == 1 && state[1] == -1,
+	    "one present card in slot 1: %d", state[0]);
 	b = tlv(body, 0x10, absent, sizeof(absent));
-	CHECK(cell_card_state(msg, make(msg, 0x2f, body, b)) == 0, "an absent card is 0");
+	CHECK(cell_card_states(msg, make(msg, 0x2f, body, b), state, CELL_SLOTS_MAX) == 1 && state[0] == 0, "an absent card is 0");
 	b = tlv(body, 0x10, error, sizeof(error));
-	CHECK(cell_card_state(msg, make(msg, 0x2f, body, b)) == 2, "a card error is 2");
+	CHECK(cell_card_states(msg, make(msg, 0x2f, body, b), state, CELL_SLOTS_MAX) == 1 && state[0] == 2, "a card error is 2");
+	b = tlv(body, 0x10, two_slots, sizeof(two_slots));
+	CHECK(cell_card_states(msg, make(msg, 0x2f, body, b), state, CELL_SLOTS_MAX) == 2 && state[0] == 0 && state[1] == 1,
+	    "a card in slot 2, past slot 1 and its application, is read: %d %d", state[0], state[1]);
+	b = tlv(body, 0x10, two_slots, 20);
+	CHECK(cell_card_states(msg, make(msg, 0x2f, body, b), state, CELL_SLOTS_MAX) == 2 && state[0] == 0 && state[1] == -1,
+	    "slot 2 cut off: its state is not read");
+	b = tlv(body, 0x10, two_slots, 30);
+	CHECK(cell_card_states(msg, make(msg, 0x2f, body, b), state, CELL_SLOTS_MAX) == 2 && state[1] == 1,
+	    "slot 2 cut inside its application: its state is still there");
+	b = tlv(body, 0x10, two_slots, sizeof(two_slots));
+	CHECK(cell_card_states(msg, make(msg, 0x2f, body, b), state, 1) == 2 && state[0] == 0, "a cap of one slot keeps slot 1");
 	b = tlv(body, 0x10, none, sizeof(none));
-	CHECK(cell_card_state(msg, make(msg, 0x2f, body, b)) == -1, "no slots: nothing read");
-	b = tlv(body, 0x10, short_tlv, sizeof(short_tlv));
-	CHECK(cell_card_state(msg, make(msg, 0x2f, body, b)) == -1, "a slot's state cut off: nothing read");
+	CHECK(cell_card_states(msg, make(msg, 0x2f, body, b), state, CELL_SLOTS_MAX) == 0 && state[0] == -1, "no slots: none read");
+	b = tlv(body, 0x10, no_count, sizeof(no_count));
+	CHECK(cell_card_states(msg, make(msg, 0x2f, body, b), state, CELL_SLOTS_MAX) == -1 && state[0] == -1, "no slot count: nothing read");
 	b = tlv(body, 0x02, one_present, sizeof(one_present));
-	CHECK(cell_card_state(msg, make(msg, 0x2f, body, b)) == -1, "no card TLV: nothing read");
+	CHECK(cell_card_states(msg, make(msg, 0x2f, body, b), state, CELL_SLOTS_MAX) == -1 && state[0] == -1, "no card TLV: nothing read");
+
+	/* every cut of the two-slot answer, in a heap buffer of exactly its length: the sanitizers see any read past it */
+	for (unsigned k = 0; k <= sizeof(two_slots); k++) {
+		unsigned l = tlv(body, 0x10, two_slots, k), total = make(msg, 0x2f, body, l);
+		uint8_t *exact = malloc(total);
+
+		CHECK(exact != NULL, "no memory for the cut answer");
+		if (exact != NULL) {
+			memcpy(exact, msg, total);
+			(void)cell_card_states(exact, total, state, CELL_SLOTS_MAX);
+			free(exact);
+		}
+	}
 
 	CHECK(strcmp(cell_sim_text(0), "no") == 0 && strcmp(cell_sim_text(1), "yes") == 0, "absent is no, present is yes");
 	CHECK(strcmp(cell_sim_text(2), "card error") == 0 && strcmp(cell_sim_text(-1), "not read") == 0, "error and not read");
@@ -159,7 +199,7 @@ services(void)
 	n = cell_note_service(list, n, 64);
 	n = cell_note_service(list, n, 14);
 	CHECK(n == 2 && list[0] == 14 && list[1] == 64, "a service is kept once: %u", n);
-	for (i = 0; i < 40; i++) {
+	for (i = 0; i < 80; i++) {
 		n = cell_note_service(list, n, 1000 + i);
 	}
 	CHECK(n == CELL_SERVICES_MAX, "the list stops at its size: %u", n);
@@ -191,7 +231,11 @@ fuzz(void)
 			return;
 		}
 		(void)cell_revision(msg, len, out, sizeof(out));
-		(void)cell_card_state(msg, len);
+		{
+			int state[CELL_SLOTS_MAX];
+
+			(void)cell_card_states(msg, len, state, CELL_SLOTS_MAX);
+		}
 		{
 			uint16_t r, e;
 

@@ -11,7 +11,9 @@
  * each slot's card state first) are those drivers/board/mpss.c reads for the SM7325 (its UIM section). The Qualcomm
  * headers are not in this tree: all of it is UNCONFIRMED against them. The result TLV 0x02 (result, error) is read as
  * sweet_dms_handle in sm7150_mpss.c reads it. Operating modes that do not transmit: 1 low power, 3 offline, 6 persistent
- * low power (the numbering of the comment above sweet_dms_handle).
+ * low power (the numbering of the comment above sweet_dms_handle). Mode 2 (factory test, libqmi qmi-enums-dms.h:203) is what
+ * davinci reads, even after the low-power request; its meaning is UNCONFIRMED, so the probe reads at it only then (see
+ * cell_probe_mode_ready).
  *
  * Nothing here asks for an identity (IMEI, IMSI, ICCID, phone number, cell): the probe sends the three requests above.
  */
@@ -26,8 +28,10 @@
 #define CELL_DMS_GET_REVISION           0x0023
 #define CELL_DMS_GET_OPERATING_MODE     0x002d
 #define CELL_UIM_GET_CARD_STATUS        0x002f
-/* shortcut: the log lists 16 service ids; a 17th is not kept. Upgrade if a modem announces more. */
-#define CELL_SERVICES_MAX               16
+/* shortcut: the log keeps 64 service ids; a 65th is not kept (davinci announces 41). Upgrade if a modem announces more. */
+#define CELL_SERVICES_MAX               64
+/* shortcut: the log lists 8 SIM slots; a modem with more is cut there. Upgrade if a phone has more. */
+#define CELL_SLOTS_MAX                  8
 
 /* The only requests the probe may send: each one asks, none sets anything. */
 static inline bool
@@ -42,6 +46,15 @@ static inline bool
 cell_probe_mode_quiet(int mode)
 {
 	return mode == 1 || mode == 3 || mode == 6;
+}
+
+/* The modes the probe reads at: the quiet ones, and factory test (2) once the low-power request has been made and the mode
+ * read again (phase 4), or with dms_lpm off. Online (0), resetting (4), shutting down (5), mode-only LPM (7) and not read (-1)
+ * are refused. */
+static inline bool
+cell_probe_mode_ready(int mode, bool dms_lpm, unsigned lpm_phase)
+{
+	return cell_probe_mode_quiet(mode) || (mode == 2 && (!dms_lpm || lpm_phase == 4));
 }
 
 /* The value of the TLV of this type in a response (a 7-byte header, then type, 16-bit length, value), or NULL. A TLV that
@@ -103,18 +116,36 @@ cell_revision(const uint8_t *p, uint32_t len, char *out, unsigned cap)
 	return k;
 }
 
-/* UIM Get Card Status, TLV 0x10: the first slot's card state (0 absent, 1 present, 2 error), or -1 when the TLV is missing or
- * too short for a slot count of at least one and that slot's state (four 16-bit indices, the count, then the states). */
+/* UIM Get Card Status, TLV 0x10: the card state of each slot in order (0 absent, 1 present, 2 error) into state, up to cap
+ * entries; a slot the answer is cut before stays -1. Returns the slot count the modem reports, or -1 when the TLV is missing or
+ * has no count. Layout as drivers/board/mpss.c reads it: four 16-bit indices, the count (byte 8), then per slot 6 bytes (card
+ * state, UPIN state and retries, PUK retries, error, application count), and per application 7 bytes, its AID, then 7 more. */
 static inline int
-cell_card_state(const uint8_t *p, uint32_t len)
+cell_card_states(const uint8_t *p, uint32_t len, int *state, unsigned cap)
 {
-	uint32_t n = 0;
+	uint32_t n = 0, at = 9;
 	const uint8_t *v = cell_tlv(p, len, 0x10, &n);
+	unsigned slots;
 
-	if (v == NULL || n < 10 || v[8] == 0) {
+	for (unsigned i = 0; i < cap; i++) {
+		state[i] = -1;
+	}
+	if (v == NULL || n < 9) {
 		return -1;
 	}
-	return v[9];
+	slots = v[8];
+	for (unsigned slot = 0; slot < slots && at + 6 <= n; slot++) {
+		unsigned apps = v[at + 5];
+
+		if (slot < cap) {
+			state[slot] = v[at];
+		}
+		at += 6;
+		for (unsigned a = 0; a < apps && at + 7 <= n; a++) {
+			at += 7 + v[at + 6] + 7;
+		}
+	}
+	return (int)slots;
 }
 
 /* What the log says of the SIM: yes or no, and an error when the card reports one. Never the card's identity. */
