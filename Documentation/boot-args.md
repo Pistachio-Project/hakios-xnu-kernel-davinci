@@ -1323,9 +1323,9 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `venus` | venus=N runs steps 1 to N once, about venus_delay seconds after the kernel starts (default 60: after the modem and the audio DSP), and says what each did; venus=8 includes the opt-in H.264 encoder smoke test (ten synthetic NV12 frames). |
+| `venus` | venus=N runs steps 1 to N once, about venus_delay seconds after the kernel starts (default 60: after the modem and the audio DSP), and says what each did; venus=8 includes the opt-in encoder test (ten synthetic NV12 frames to H.264, then to HEVC). |
 | `venus_auto` | venus_auto=1 (with venus=7; off by default): the core is not started at the boot but at the first client's open, and shut down venus_idle seconds (default 10) after the last session closed: nothing of the video block runs, powered or voted, while no one decodes. |
-| `venus_delay` | Venus=N runs steps 1 to N once, about venus_delay seconds after the kernel starts (default 60: after the modem and the audio DSP), and says what each did; venus=8 includes the opt-in H.264 encoder smoke test (ten synthetic NV12 frames). |
+| `venus_delay` | Venus=N runs steps 1 to N once, about venus_delay seconds after the kernel starts (default 60: after the modem and the audio DSP), and says what each did; venus=8 includes the opt-in encoder test (ten synthetic NV12 frames to H.264, then to HEVC). |
 | `venus_idle` | venus_idle=N: with venus_auto=1, the seconds the core stays up after the last session closed (default 10, 1 to 3600) |
 
 ### `bsd/dev/board/tfa9874.h`
