@@ -1755,8 +1755,8 @@ alloc_outputs(uint32_t count)
 
 /*
  * The old outputs given back before the new ones are made (as Linux venus's vdec_stop_capture: flush, then
- * venus_helper_free_dpb_bufs): without it a 1080p session's arena is taken twice. Kept, as before, when the core still
- * holds one after the flush.
+ * venus_helper_free_dpb_bufs): without it a 1080p session's arena is taken twice. Kept, as before, when one is still
+ * marked the core's after the flush (one returned READONLY is not: freed too, the SMMU unmap contains a late use).
  */
 static void
 free_outputs(void)
@@ -1802,6 +1802,13 @@ reconfig(void)
 	}
 	/* (frames not yet taken are of the outputs about to be replaced: dropped, their buffers given back with the rest --
 	 * lent ones as unwritten -- so that no later take finds a stale address, perhaps a new surface's slot) */
+	for (int i = 0; i < dc.nready; i++) {
+		struct vb *b = find_vb(dc.opb, dc.nopb, dc.ready[i].iova);
+
+		if (b != NULL) {
+			b->fw = false;  /* (ours, not the core's: else free_outputs keeps every buffer) */
+		}
+	}
 	dc.nready = 0;
 	if (dc.rw != dc.w || dc.rh != dc.h) {
 		dc.w = dc.rw;

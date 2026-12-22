@@ -480,7 +480,7 @@ run_two(const char *path)
 static void
 run_change(const char *from, const char *to)
 {
-	struct clip a, b;
+	struct clip a = { 0 }, b = { 0 };
 	struct out o;
 	VTDecompressionSessionRef session = NULL;
 	bool hardware = false;
