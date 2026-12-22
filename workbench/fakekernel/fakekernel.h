@@ -34,6 +34,8 @@ typedef void *event_t;
 typedef struct fake_thread *thread_t;
 typedef void (*thread_continue_t)(void *, wait_result_t);
 #define KERN_SUCCESS            0
+#define KERN_RESOURCE_SHORTAGE  6
+#define KERN_NAME_EXISTS        13
 #define KERN_FAILURE            5
 #define THREAD_UNINT            0
 #define THREAD_CONTINUE_NULL    ((thread_continue_t)0)

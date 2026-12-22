@@ -141,6 +141,8 @@ BOARD_SCHEMA = {
     'haptic': {'sda': (int, True), 'scl': (int, True), 'reset': (int, True), 'interrupt': (int, True),
                'f0_calibration': (int, True)},
     'vibrator': {'peripheral': (int, True), 'volt_uv': (int, True)},
+    'nfc': {'sda': (int, True), 'scl': (int, True), 'irq': (int, True), 'enable': (int, True), 'firmware': (int, True),
+            'address': (int, True)},
     'imu': {'sda': (int, True), 'scl': (int, True), 'interrupt': (int, True), 'address': (int, True),
             'full_scale': (int, True), 'mount': ([str], True)},
     'touch': {'serial_engine': (int, True), 'clocks': ([int], True), 'vote_register': (int, True), 'votes': ([int], True),
@@ -199,6 +201,7 @@ KEY_WITH_UNDERSCORE = re.compile(r'(?<![\w.])(' + '|'.join(sorted(
 # what a feature needs of the SoC file: a board cannot list a feature its SoC has no addresses for
 FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virtio': ('virtio',), 'cpufreq-scmi': ('scmi_perf',), 'cpufreq-epss': ('cpufreq',), 'display-scan': ('display',), 'buttons-pmic': ('spmi',),
                  'torch-pm8350c': ('spmi',), 'torch-pm6150l': ('spmi',), 'haptic-pmic-ldo': ('spmi',), 'ddr-rpmh': ('rpmh',),
+                 'nfc-nq': ('pins',),
                  'camera-sm7325': ('spmi', 'pins', 'clocks', 'rpmh', 'smmu', 'camera'),
                  'gpu-a660': ('adreno', 'clocks', 'rpmh'),
                  # the part drivers that drive the SoC's pins, switch a bus's clocks on in the GCC, ask RPMh
@@ -237,6 +240,7 @@ FEATURE_BOOTARGS = {
     'speaker-aw88261': 'speaker_probe=N looks; sound=N with adsp=1',
     'haptic-aw86927': 'haptic=N',
     'haptic-pmic-ldo': 'haptic_ldo=1 looks; haptic_ldo=3 is the motor for Darwin',
+    'nfc-nq': 'nfc=1 reads the chip\'s version; nfc=2 polls for tags for 60 s',
     'imu-lsm6dso': 'sensors=1 looks; sensors=2 follows the orientation',
     'imu-bmi160': 'sensors=1 looks; sensors=2 follows the orientation',
     'torch-pm8350c': 'torch=1 looks; torch=3 is the light for Darwin',
@@ -247,12 +251,12 @@ FEATURE_BOOTARGS = {
     'modem-sm7325': 'modem=1',
 }
 # features that are a driver of one part as one phone has it wired, by the first word of their names
-PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
+PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem', 'nfc')
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch', 'torch-pm6150l': 'torch',
                           'haptic-aw86927': 'haptic', 'haptic-pmic-ldo': 'vibrator', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'touch-gt9889': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
-                          'imu-bmi160': 'imu'}
+                          'imu-bmi160': 'imu', 'nfc-nq': 'nfc'}
 # ... and what a controller's driver uses of [touch] beyond what every one needs
 TOUCH_NEEDS = {'touch-goodix': ('analog_enable', 'vendor_pins', 'coordinates'), 'touch-ft3658u': ('analog_supply',)}
 # the touch controllers' drivers, each a feature: a board has one controller (board/drivers.c starts one)
@@ -1286,6 +1290,9 @@ def table_text(socs, boards):
                        f'.interrupt = {{ {amps["interrupts"][0]}, {amps["interrupts"][1]} }},\n\t\t\t'
                        f'.sound_pin = {{ {", ".join(str(pin) for pin in amps["sound_pins"])} }}, '
                        f'.sound_function = {amps["sound_function"]}, .tdm = {amps.get("tdm", 0)} }},')
+        nfc = board.get('nfc')
+        if nfc:
+            out.append(f'\t\t.nfc = {{ {", ".join(f".{key} = {nfc[key]}" for key in ("sda", "scl", "irq", "enable", "firmware", "address"))} }},')
         ldo = board.get('vibrator')
         if ldo:
             out.append(f'\t\t.vibrator = {{ .peripheral = {ldo["peripheral"]:#05x}, .volt_uv = {ldo["volt_uv"]} }},')

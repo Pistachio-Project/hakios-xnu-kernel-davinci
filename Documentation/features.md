@@ -38,7 +38,8 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `haptic-pmic-ldo` | `spmi { }`: `channels` | `vibrator { }`: `peripheral`, `volt-uv` | `haptic_ldo=1 looks; haptic_ldo=3 is the motor for Darwin` |
 | `wifi-wcn3990` | `spmi { }` | nothing | `mpss=1 (wlanprobe=8: the Wi-Fi after the modem)` |
 | `gpu-a618` | nothing | nothing | `gpu=1 (adreno=N: steps 1..N only)` |
-| `adsp-sm7150` | nothing | nothing | `adsp=1 (adsp_step=N: steps 1..N only; the firmware in fw/ of the small image or of the root); with it sound=N / audio_tone=1 drive the TFA9874 speaker (board/tfa9874.h, fw/tfa9874.seq)` |
+| `adsp-sm7150` | nothing | nothing | `adsp=1 (adsp_step=N: steps 1..N only; the firmware in fw/ of the small image or of the root)` |
+| `nfc-nq` | `pins { }` | `nfc { }`: `sda`, `scl`, `irq`, `enable`, `firmware`, `address` | `nfc=1 reads the chip's version; nfc=2 polls for tags for 60 s` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not

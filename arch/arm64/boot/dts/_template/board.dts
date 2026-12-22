@@ -25,7 +25,7 @@
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
 	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-gt9889, speaker-aw88261, haptic-aw86927, haptic-pmic-ldo, imu-lsm6dso, imu-bmi160, torch-pm8350c, torch-pm6150l,
-	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart
+	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, nfc-nq
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
 	features = <>;
@@ -203,6 +203,17 @@
 			// upside-down;         // optional: its pictures come out turned half round from the way Darwin has that
 			//                      // camera's -- seen on the phone: add it when Darwin shows that camera upside down
 		// };
+	// };
+
+	// The NFC controller, for the feature "nfc-nq": an NXP part (Android's "qcom,nq-nci") on two of the SoC's pins
+	// as I2C (by hand), with its interrupt, VEN and firmware download pins (the last is only ever driven low).
+	// nfc {
+		// sda = <34>;                  // the I2C bus's data line
+		// scl = <35>;                  // ... and its clock
+		// irq = <37>;                  // qcom,nq-irq
+		// enable = <67>;               // qcom,nq-ven
+		// firmware = <36>;             // qcom,nq-firm
+		// address = <0x28>;            // reg
 	// };
 
 	// The vibration motor's chip, for the feature "haptic-aw86927": an Awinic AW86927 on two of the SoC's

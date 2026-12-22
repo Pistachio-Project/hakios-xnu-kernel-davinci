@@ -298,6 +298,14 @@ config HAPTIC_PMIC_LDO
 	help
 	  The vibrator LDO of a PMIC as the motor Darwin plays (board/haptic_ldo.c, haptic_ldo=).
 
+config NFC_NQ
+	bool "An NXP NFC controller: its version and a minute's tag polling"
+	default y
+	select QCOM_TLMM
+	help
+	  A diagnostic of the "qcom,nq-nci" NFC controller on I2C (board/nfc.c, nfc=, off by default): no firmware
+	  download, no stored configuration, no secure element.
+
 config IMU_LSM6DSO
 	bool "An LSM6DSO or BMI160 accelerometer on I2C: the phone's orientation"
 	default y

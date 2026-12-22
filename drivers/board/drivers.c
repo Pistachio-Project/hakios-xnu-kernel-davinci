@@ -158,6 +158,9 @@ hakios_drivers_init(void)
 	if (CONFIG_IMU_LSM6DSO) {
 		hakios_imu_init();  /* boot-arg sensors=N: the motion sensor, the phone's orientation */
 	}
+	if (CONFIG_NFC_NQ) {
+		hakios_nfc_init();  /* boot-arg nfc=N: a look at the NFC controller, or tags polled for a minute */
+	}
 	if (CONFIG_TORCH) {
 		hakios_torch_init();  /* boot-arg torch=N: the flashlight */
 	}
