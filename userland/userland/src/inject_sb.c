@@ -3112,7 +3112,9 @@ occlusion_update_defer(void)
 
 /*
  * Widget pages' icon views and widget stacks kept alive across swipes (boot-arg sb_keep_widgets=1; default off:
- * a workaround ported from telegdyd's fork, 293dc600 with the order of fa2e6ec6; not yet measured here). 27.2 only.
+ * a workaround ported from telegdyd's fork, 293dc600 with the order of fa2e6ec6). 27.2 only. Measured
+ * 2026-12-22, 3 boots a side: 1 halves the home swipes' frames of 33 ms or more, but Control Center and app opening lose;
+ * for Today View alone it gained nothing.
  * When Today View or a Home Screen page with widgets swipes off screen SpringBoardHome recycles its icon views
  * (-[SBIconListView setCellVisibility:visibleGridCellIndexes:prefetchedGridCellIndexes:] with a visibility of
  * not-visible or no visible cells), -[SBHWidgetStackViewController _updateWidgetViewsWithAnimationUpdateMode:] removes
