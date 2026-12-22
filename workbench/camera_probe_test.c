@@ -158,7 +158,7 @@ sensor_read(uint8_t at __unused)
 {
 	bool tele = id_address == 0x36;
 	unsigned n = ids_given++, reg = (unsigned)device.number << 8 | id_low;
-	bool powered = l16.enable && l16.mv == 1800 && l9.enable && l9.mv == 2950 && s8.mv == 1352 &&
+	bool powered = l16.enable && l16.mv == 1800 && l9.enable && l9.mv == 2950 && s8.mv == 1352 && s8.enable &&
 	    pin_high(tele ? 24 : 25) && (camcc_regs[MCLK_CBCR(tele ? 3 : 1) / 4] & CBCR_ENABLE) &&
 	    (tele ? spmi_get(&gpio8, 0x44) == 0x80 && spmi_get(&gpio8, 0x46) == 0x80 : pin_high(29));
 	static const uint8_t tele_id[3] = { 0x00, 0x88, 0x5a }, ultra_id[2] = { 0x30, 0xc6 };

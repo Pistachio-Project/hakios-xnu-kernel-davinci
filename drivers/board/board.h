@@ -75,6 +75,7 @@ enum {
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 	HAKIOS_HAS_HAPTIC_PMIC_LDO = 1u << 25,  /* a vibration motor on a PMIC's vibrator LDO, wired as vibrator { } says
 	                                         * (board/haptic_ldo.c) */
+	HAKIOS_HAS_CAMERA_PROBE_SM7150 = 1u << 26, /* an SM7150's rear sensors, chip IDs only (board/camera_probe_sm7150.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -82,7 +83,6 @@ enum {
 	HAKIOS_BACKLIGHT_NONE = 0,
 	HAKIOS_BACKLIGHT_DCS  = 1,              /* MIPI DCS 0x51 through the SoC's DSI controller */
 	HAKIOS_BACKLIGHT_SOFT = 2,              /* the display driver darkens the picture */
-	HAKIOS_HAS_CAMERA_PROBE_SM7150 = 1u << 30, /* an SM7150's rear sensors, chip IDs only (board/camera_probe_sm7150.c) */
 };
 
 /* board: camera-probe { }: a supply by its RPMh name, and a sensor's wiring */

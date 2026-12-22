@@ -23,7 +23,7 @@
  * (gcc-sdmmagpie.c:1302-1350). UNCONFIRMED: that no vote for MX is needed at this rate.
  *
  * The supplies are RPMh's (names and voltages: the board). An LDO is voted on at its voltage in high-power
- * mode and voted off afterwards. The buck (smpc8) feeds other rails: only its voltage is voted, never an
+ * mode and voted off afterwards. The buck (smpc8) feeds other rails: its voltage and enable are voted, never an
  * enable, and that vote stays -- it cannot be read back to be undone. The BOB (cam_vana) is the phone's system
  * rail and is not touched at all. The switch of each module's own regulators is a pin of the SoC or a GPIO of
  * the PM6150L (registers: pinctrl-spmi-gpio.c:35-57), put back as found.
@@ -140,7 +140,12 @@ rail_on(struct rail *r)
 	const uint32_t data[3] = { r->mv, LDO_HPM, 1 };
 
 	r->voted = true;                /* (an unanswered vote may still have been taken: it is taken back too) */
-	return rpmh(address, data, r->ldo ? 3 : 1);
+	if (!r->ldo) {                  /* the buck: its voltage and its enable, as Android has it on for the sensors; never voted off (other rails hang on it) */
+		const uint32_t buck[2] = { r->address, r->address + 4 }, set[2] = { r->mv, 1 };
+
+		return rpmh(buck, set, 2);
+	}
+	return rpmh(address, data, 3);
 }
 
 static void
@@ -272,7 +277,15 @@ gcc_on(uint32_t offset, uint32_t *was, bool *switched)
 		*switched = true;
 		wr(gcc + offset, *was | CBCR_ENABLE);
 	}
-	return wait_for(gcc + offset, CBCR_OFF, 0);
+	if (offset == GCC_CAMERA_AHB && (*was & (1u << 1))) {   /* gated by the hardware: no halt check (clk-branch.c:90, gcc-sdmmagpie.c) */
+		spin_us(10);
+		return true;
+	}
+	if (!wait_for(gcc + offset, CBCR_OFF, 0)) {
+		say("cameraprobe: GCC clock 0x%x stays off (%#x)\n", offset, rd(gcc + offset));
+		return false;
+	}
+	return true;
 }
 
 static bool
@@ -287,7 +300,7 @@ clocks_on(unsigned mclk)
 	gdscr = rd(camcc + TITAN_TOP_GDSCR);
 	if ((gdscr & GDSC_COLLAPSE) || !(gdscr & GDSC_ON)) {
 		on.gdsc = true;
-		wr(camcc + TITAN_TOP_GDSCR, gdscr & ~GDSC_COLLAPSE);
+		wr(camcc + TITAN_TOP_GDSCR, gdscr & ~7u);       /* (HW_CONTROL and SW_OVERRIDE too, gdsc-regulator.c:882) */
 		spin_us(1);
 		if (!wait_for(camcc + TITAN_TOP_GDSCR, GDSC_ON, GDSC_ON)) {
 			say("cameraprobe: the camera's power domain does not come on (%#x)\n", rd(camcc + TITAN_TOP_GDSCR));
