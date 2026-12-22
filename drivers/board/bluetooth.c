@@ -98,6 +98,7 @@ static uint32_t added_votes, saved_rcg[5], saved_pins[PIN_COUNT];
 static unsigned rails_voted;                    /* a bit per rail: asked for, whether or not RPMh answered */
 static bool shared_ours;                        /* Wi-Fi is not running: the shared rails are this run's too, and go off with it */
 static bool dfs_on;
+static bool rfr_hold;                           /* RFR held "not ready" by the baud change (baud_up): uart_init keeps it so */
 static int dfs_level;
 static bool pulse_asked, probe_asked;           /* bt_wcn_pulse; bt_wcn_probe */
 static unsigned pulse_sampling = 32;             /* the sampling the pulse sequence last used: the power-off pulse is sent with it */
@@ -439,7 +440,7 @@ uart_init(unsigned sampling, bool flow, unsigned baud)
 	wr(SE(0x294), 160);
 	wr(SE(0x2a4), 0);
 	wr(SE(0x2a8), 0);
-	wr(SE(0x2ac), 0);
+	wr(SE(0x2ac), rfr_hold ? (1u << 31) | (1u << 1) : 0);   /* manual RFR, not ready, while a baud change is made */
 	/* Linux's packing for a UART (msm_geni_serial.c: se_get_packing_config(8, 4, false)): start bits 0, 8, 16, 24 counting up, eight bits
 	 * each, stop on the fourth -- 0x4380e and 0xc3e0e. (The 0x7b8ee/0xfbeee written here before started at bit 7: every character
 	 * shifted by seven bits both ways, the loopback's bytes never the same, the chip sent 06 18 00 00 for HCI_Reset and the first byte
@@ -1736,10 +1737,34 @@ reset_answered(unsigned ms)
 	return transmit(reset, sizeof(reset)) && await(BTW_OP_RESET, ms, NULL) == 0;
 }
 
+/* RFR by the hardware again (send_pulse's and the baud change's hold ends here) */
+static void
+rfr_release(void)
+{
+	rfr_hold = false;
+	wr(SE(0x2ac), 0);
+}
+
+/* The controller may be at a baud the host is not at (the baud command was taken, the host could not follow, or no answer came at either): off and on
+ * again, at 115200 and with no firmware yet, as kiwiiiii-eth 9e82820's uart_go_fast does. true when HCI_Reset is answered at 115200. */
+static bool
+baud_cycle(void)
+{
+	hakios_say("bt-wcn: the controller off and on again, to be at %u baud\n", BTW_BAUD_INIT);
+	uart_stop_rx();
+	power_off();
+	waitms(100);
+	if (!power_on() || !uart_init(cur_sampling, true, BTW_BAUD_INIT)) {
+		return false;
+	}
+	return reset_answered(1500);
+}
+
 /* Linux's wcn399x order (qca_set_speed(QCA_OPER_SPEED) before qca_uart_setup, btqca.c qca_set_baudrate): the vendor command 0xfc48 with the baud's code, at the baud
- * the chip is at; the controller changes at once and its host follows (10 ms for a wcn399x); what the controller answers comes at the new baud. Checked here with an
- * HCI_Reset at the new baud; when that is not answered the UART goes back to 115200 and the same is asked there. 1: the controller answers at BAUD; 0: it did not
- * move (answers at 115200); -1: it answers at neither (nothing more is tried). */
+ * the chip is at; the controller changes at once and its host follows (10 ms for a wcn399x); what the controller answers comes at the new baud. The RFR line is held
+ * "not ready" from the command until the host is at the new baud, so the chip sends nothing at a speed the host is not at (kiwiiiii-eth 9e82820). Checked here with an
+ * HCI_Reset at the new baud; when that is not answered the UART goes back to 115200 and the same is asked there, and when that is not answered either the chip is
+ * powered off and on again (baud_cycle). 1: the controller answers at BAUD; 0: it answers at 115200; -1: it answers at neither. */
 static int
 baud_up(unsigned baud)
 {
@@ -1754,27 +1779,30 @@ baud_up(unsigned baud)
 	}
 	n = btw_baud_command(cmd, sizeof(cmd), (unsigned)code);
 	hakios_say("bt-wcn: baud %u -> %u: vendor command 0xfc48, code %#x, then the UART to %u baud on a %u Hz source\n", host_baud, baud, code, baud, btw_source_for(baud, cur_sampling)->hz);
+	rfr_hold = true;
+	wr(SE(0x2ac), (1u << 31) | (1u << 1));
 	if (!transmit(cmd, n)) {
+		rfr_release();
 		return -1;
 	}
 	(void)collect("at the old baud after the baud command", 20);
-	if (!uart_to_baud(baud, true)) {
-		return -1;
+	if (uart_to_baud(baud, true)) {
+		rfr_release();
+		(void)collect("at the new baud after the baud command", 30);
+		if (reset_answered(1500)) {
+			hakios_say("bt-wcn: the controller answers at %u baud\n", baud);
+			return 1;
+		}
+		hakios_say("bt-wcn: no answer at %u baud: the UART back to %u\n", baud, BTW_BAUD_INIT);
+	} else {
+		rfr_release();
+		hakios_say("bt-wcn: the UART did not follow to %u baud\n", baud);
 	}
-	(void)collect("at the new baud after the baud command", 30);
-	if (reset_answered(1500)) {
-		hakios_say("bt-wcn: the controller answers at %u baud\n", baud);
-		return 1;
-	}
-	hakios_say("bt-wcn: no answer at %u baud: the UART back to %u\n", baud, BTW_BAUD_INIT);
-	if (!uart_to_baud(BTW_BAUD_INIT, true)) {
-		return -1;
-	}
-	if (reset_answered(1500)) {
+	if (uart_to_baud(BTW_BAUD_INIT, true) && reset_answered(1500)) {
 		hakios_say("bt-wcn: the controller did not move: it answers at %u baud\n", BTW_BAUD_INIT);
 		return 0;
 	}
-	return -1;
+	return baud_cycle() ? 0 : -1;
 }
 
 /* HCI_Reset after the firmware, at the baud the host is at (Linux: qca_send_reset, HCI_INIT_TIMEOUT 10 s). When it is not answered the controller may have moved to

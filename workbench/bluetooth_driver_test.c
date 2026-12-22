@@ -126,6 +126,7 @@ hakios_rpmh_vreg_off(const char *res)
 int
 hakios_rpmh_rfclk_enable(const char *res)
 {
+	chip_rate = 115200;             /* a powered chip starts at 115200 (what a power cycle makes of baud_lost) */
 	rpmh_calls++;
 	rail_note("rfclk", res, 0);
 	return 0;
@@ -1557,10 +1558,11 @@ main(int argc, char **argv)
 				CHECK(logged("no answer at 3200000 baud: the UART back to 115200") && logged("the controller did not move: it answers at 115200 baud") && logged("stage firmware: ok") &&
 				    logged("stage address: ok") && nvm_got[t17 + 2] == 0, "back at 115200 and asked there; the configuration asks for 115200: %s", log_text);
 			} else if (!strcmp(scenario, "baud_lost")) {
-				CHECK(baud_cmds == 1 && chip_rate == 4800 && garbled == 2 && segments_seen == 0, "the chip went somewhere nobody can hear: asked at 3.2 Mbaud and 115200, no firmware sent: %u garbled", garbled);
+				/* the chip went to 4800 (nobody hears it): asked at 3.2 Mbaud and 115200 in vain, then off and on again (kiwiiiii-eth's fallback), at 115200 */
+				CHECK(baud_cmds == 1 && chip_rate == 115200 && garbled == 2 && segments_seen > 0, "the chip powered off and on, then the firmware sent at 115200: %u commands, %u garbled", baud_cmds, garbled);
 				garbled = 0;
-				CHECK(logged("stopped at: the controller answers at neither 115200 baud nor the baud asked for") && logged("bring-up stopped; powering down") && rail_was("off ldoc10 0") &&
-				    !logged("stage firmware"), "stopped, powered down: %s", log_text);
+				CHECK(logged("the controller off and on again, to be at 115200 baud") && logged("stage firmware: ok") && logged("stage address: ok") &&
+				    nvm_got[t17 + 2] == 0, "powered again at 115200; the configuration asks for 115200: %s", log_text);
 			} else if (!strcmp(scenario, "baud_unreachable")) {
 				CHECK(baud_cmds == 0 && chip_rate == 115200 && logged("bt_wcn_baud=720000: no code for it or not reachable here: the controller stays at 115200 baud") && logged("stage address: ok") &&
 				    nvm_got[t17 + 2] == 0, "720000 baud has no entry: the run stays at 115200: %s", log_text);
