@@ -188,6 +188,7 @@ driver's work (`cancel_work_sync`) as before.
 | `bsd/dev/board/apple80211.c` | Apple80211 requests of Darwin's Wi-Fi daemon, answered in the kernel. | — | any |
 | `bsd/dev/board/net.c` | `en0`, an Ethernet interface as far as Darwin can tell. | — | any |
 | `bsd/dev/board/mpss.c`, `board/ipa.c`, `board/nas.c`, `board/cell.c` | The modem: started through TrustZone, its file systems served from the flash, the SIM and the network's registration, the IPA's data path. | `modem-sm7325` / `modem=1` | part |
+| `board/loc_qmi.h`, the GPS part of `bsd/dev/board/sm7150_mpss.c` | GPS: the modem's QMI LOC service found and, for a test, a standalone session run: no XTRA, no server, nothing stored in the modem. The session logs its satellites, its first fix's accuracy and age, never a position. Host-tested (`workbench/gps_loc_test.c`); not yet run on a phone. | `gps=N` (2 with `gps_test=S`) | any |
 | `bsd/dev/board/virtio_net.c` | QEMU's network device behind `en0`. | `virtio` / `virtio_net=1` | any (QEMU) |
 
 ## Storage, file systems

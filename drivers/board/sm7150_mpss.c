@@ -46,6 +46,7 @@ extern kern_return_t kernel_thread_start_priority(thread_continue_t, void *, int
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
 #include "board.h"            /* hakios_board_has(): only on a board that lists wifi-wcn3990 */
+#include "loc_qmi.h"          /* QMI LOC for the GPS session: messages and steps (host-tested, workbench/gps_loc_test.c) */
 #include "fat_core.h"         /* firmware read out of the phone's own modem partition (wcn3990 { firmware-partition }) */
 #include "log.h"              /* hakios_say(): to the loader's log as well, read while the phone runs */
 #include <sys/sysctl.h>
@@ -8964,6 +8965,163 @@ sweet_dms_handle(const uint8_t *p, uint32_t len)
 }
 
 /*
+ * ---- GPS: the modem's QMI LOC service (drivers/board/loc_qmi.h holds the messages and the session's steps) ----
+ * Boot-arg gps=N (default 0): 1 finds the service and logs its version, and sends it nothing. 2 also runs a session.
+ * A session starts only for a test, boot-arg gps_test=S (seconds, default 0): when the service is found, and it is
+ * stopped S seconds later. Without a test none starts (a client asking for one is the next step, not done here).
+ * The session asks for the event mask, standalone mode and a start, and stops with a stop: nothing is asked of XTRA,
+ * the servers, the engine lock or the modem's storage, and no position is injected. The session is stopped when the
+ * modem's run ends, and only while the modem is alive (a GLINK send during a crash aborts the kernel). The log gives
+ * the satellites seen and used, the time to the first fix, its accuracy and age, and never a position.
+ * All of it runs on the mission thread (the QRTR dispatch and the 1 Hz tick): no lock.
+ */
+#define GPS_CLIENT_PORT         103     /* our QRTR port for LOC: the ports in use here are 14, 64, 69, 100, 102 and 4096 on */
+static uint32_t g_gps, g_gps_test, g_gps_sec, g_gps_started, g_gps_bad;
+static bool g_gps_asked;
+static struct loc_session g_loc;
+
+static void
+gps_send(uint16_t msg)
+{
+	uint8_t q[64];
+	unsigned n = loc_build_request(q, sizeof(q), g_loc.txn, msg);
+
+	if (n == 0 || !tftp_send_to(g_loc.node, g_loc.port, GPS_CLIENT_PORT, q, n)) {
+		hakios_say("gps: request %#x not sent\n", msg);
+		loc_abort(&g_loc);
+	}
+}
+
+static void
+gps_end(const char *why, bool send)
+{
+	uint16_t msg;
+
+	if (!g_gps_asked) {
+		return;
+	}
+	msg = send ? loc_stop(&g_loc) : 0;
+	if (msg != 0) {
+		gps_send(msg);
+	}
+	g_gps_asked = false;
+	hakios_say("gps: session ends (%s): %u position reports, %u fixes%s, %u SV reports, %u satellites used of %u seen\n",
+	    why, g_loc.reports, g_loc.fixes, g_loc.fixes == 0 ? " (no fix)" : "", g_loc.sv_reports, g_loc.sv_used, g_loc.sv_seen);
+}
+
+static void
+gps_begin(void)
+{
+	uint16_t msg = loc_step(&g_loc, NULL);
+
+	if (msg == 0) {
+		return;
+	}
+	g_gps_asked = true;
+	g_gps_started = g_gps_sec;
+	hakios_say("gps: a session is asked for: started (test of %u s)\n", g_gps_test);
+	gps_send(msg);
+}
+
+static void
+gps_server(uint32_t node, uint32_t port, uint32_t instance)
+{
+	if (g_gps == 0) {
+		return;
+	}
+	if (g_loc.phase != LOC_ABSENT || port == 0) {
+		hakios_say("gps: a location service at node %u port %u is not taken (one is there)\n", node, port);
+		return;
+	}
+	g_loc.node = node;
+	g_loc.port = port;
+	g_loc.version = instance & 0xff;
+	g_loc.phase = LOC_FOUND;
+	hakios_say("gps: the modem's location service is there (node %u port %u, version %u)\n", node, port, g_loc.version);
+	if (g_gps >= 2 && g_gps_test != 0) {
+		gps_begin();
+	}
+}
+
+static void
+gps_fix(const struct loc_reply *r)
+{
+	uint32_t cm = 0, age = 0;
+	clock_sec_t secs;
+	clock_usec_t usecs;
+	bool have_cm, have_age;
+
+	clock_get_calendar_microtime(&secs, &usecs);
+	have_cm = loc_metres_to_cm(r->accuracy_bits, &cm);
+	have_age = loc_age_ms(r->utc_ms, (uint64_t)secs * 1000 + usecs / 1000, &age);
+	hakios_say("gps: first fix %u s after the session was asked: accuracy %u cm%s, age %u ms%s, %u satellites used of %u seen\n",
+	    g_gps_sec - g_gps_started, have_cm ? cm : 0, have_cm ? "" : " (not a number)", have_age ? age : 0,
+	    have_age ? "" : " (no UTC, or the clock is not set)", g_loc.sv_used, g_loc.sv_seen);
+}
+
+/* One datagram of the LOC service, from the modem: a reply to the request in flight, or an indication. */
+static void
+gps_handle(const uint8_t *p, uint32_t len)
+{
+	struct loc_reply r;
+	unsigned flags;
+	uint16_t msg;
+
+	if (!loc_read(p, len, &r)) {
+		if (g_gps_bad++ < 4) {
+			hakios_say("gps: a datagram of %u bytes is not LOC: dropped\n", len);
+		}
+		return;
+	}
+	if (r.kind == 2) {
+		bool ours = g_loc.pending == r.message && g_loc.txn == r.txn;
+
+		if (ours) {
+			hakios_say("gps: %#x replied: result %u, error %u\n", r.message, r.code >> 16, r.code & 0xffff);
+		}
+		msg = loc_step(&g_loc, &r);
+		if (msg != 0) {
+			gps_send(msg);
+		} else if (ours && g_loc.phase == LOC_RUNNING) {
+			hakios_say("gps: session running: the modem searches for satellites\n");
+		}
+		return;
+	}
+	if (g_loc.phase != LOC_RUNNING) {
+		return;
+	}
+	flags = loc_indication(&g_loc, &r);
+	if ((flags & LOC_NEW_FIX) != 0) {
+		gps_fix(&r);
+	}
+	if ((flags & LOC_ENGINE_NEW) != 0) {
+		hakios_say("gps: engine state %u\n", g_loc.engine_state);
+	}
+	if (r.message == LOC_MSG_SV_INFO && r.sv != 0 && (g_loc.sv_reports <= 2 || g_loc.sv_reports % 30 == 0)) {
+		hakios_say("gps: %u satellites in view, report %u\n", g_loc.sv_seen, g_loc.sv_reports);
+	}
+}
+
+/* Called once a second by the mission loop: the test's end. */
+static void
+gps_tick(uint32_t sec)
+{
+	g_gps_sec = sec;
+	if (g_gps_asked && g_gps_test != 0 && sec - g_gps_started >= g_gps_test) {
+		gps_end("the test's time is up", true);
+	}
+}
+
+/* The modem's run has ended (after mpss_run): a session is stopped only while the modem can still be talked to. */
+static void
+gps_run_ended(void)
+{
+	gps_end("the modem run ends", !g_modem_crashed && g_glink.ready);
+	memset(&g_loc, 0, sizeof(g_loc));
+	g_gps_asked = false;
+}
+
+/*
  * The modem's inbound interrupts (sdmmagpie.dtsi: qcom,glink/modem SPI 449, qcom,smp2p-modem SPI 451, both edge rising) wake the
  * modem poll loop (sweet_poll_wait). The loop's tick (50 ms lit; the dark poll pace) is the backstop; until an interrupt has been
  * seen the loop keeps its old 5 ms looks. Log: "mpss: irq" every ~5 s, interrupts taken against ticks that ran out.
@@ -9286,6 +9444,9 @@ sweet_glink_poll(void)
 					if (cp->server.service == DMS_SERVICE) {
 						sweet_dms_server(cp->server.node, cp->server.port);
 					}
+					if (cp->server.service == LOC_SERVICE) {
+						gps_server(cp->server.node, cp->server.port, cp->server.instance);
+					}
 				} else if (qtype == QRTR_TYPE_DATA) {
 					if (qhdr->confirm_rx) {
 						sweet_qrtr_resume_tx(ch, qhdr);
@@ -9296,6 +9457,8 @@ sweet_glink_poll(void)
 						sweet_wlfw_handle(ch, qhdr, payload + sizeof(*qhdr), tdata.chunk_size - (uint32_t)sizeof(*qhdr));
 					} else if (qhdr->dst_port_id == DMS_CLIENT_PORT) {
 						sweet_dms_handle(payload + sizeof(*qhdr), tdata.chunk_size - (uint32_t)sizeof(*qhdr));
+					} else if (qhdr->dst_port_id == GPS_CLIENT_PORT) {
+						gps_handle(payload + sizeof(*qhdr), tdata.chunk_size - (uint32_t)sizeof(*qhdr));
 					} else if (qhdr->dst_port_id == SERVREG_LOC_PORT) {
 						sweet_servreg_loc_handle(ch, qhdr, payload + sizeof(*qhdr), tdata.chunk_size - (uint32_t)sizeof(*qhdr));
 					} else if (qhdr->dst_port_id >= TFTP_PORT && qhdr->dst_port_id <= TFTP_PORT + TFTP_XFERS) {
@@ -9543,6 +9706,7 @@ mpss_run(void)
 					if (sec == 90) {
 						sweet_dms_send();
 					}
+					gps_tick((uint32_t)sec);
 					/* boot-arg mpss_dump=N: every N seconds of the modem's life, the event ring one event a line (the
 					 * alive line above is cut after about 2 KB and the middle of a long run's log is dropped) */
 					if (g_ev_dump != 0 && sec % (int)g_ev_dump == 0) {
@@ -9623,6 +9787,7 @@ mpss_thread(void *arg, wait_result_t result)
 			break;
 		}
 		mpss_run();
+		gps_run_ended();
 		if (g_wlan_probe < 8) {
 			break;
 		}
@@ -9733,6 +9898,8 @@ hakios_mpss_sm7150_start(void)
 	PE_parse_boot_argn("awdl_listen", &g_awdl_listen, sizeof(g_awdl_listen));
 	PE_parse_boot_argn("modem_lpm", &g_modem_lpm, sizeof(g_modem_lpm));
 	PE_parse_boot_argn("dms_lpm", &g_dms_lpm, sizeof(g_dms_lpm));
+	PE_parse_boot_argn("gps", &g_gps, sizeof(g_gps));
+	PE_parse_boot_argn("gps_test", &g_gps_test, sizeof(g_gps_test));
 	PE_parse_boot_argn("wlan_kdhcp", &g_kdhcp, sizeof(g_kdhcp));
 	PE_parse_boot_argn("mpss_dump", &g_ev_dump, sizeof(g_ev_dump));
 	PE_parse_boot_argn("wlannoht", &swu_no_ht, sizeof(swu_no_ht));
