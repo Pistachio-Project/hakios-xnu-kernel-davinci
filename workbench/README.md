@@ -143,6 +143,7 @@ installed is left out, and said.
 | `place_kernel_test.py` | `kernel/host/llvm/place-kernel.py` on a Mach-O shaped as `ld64.lld` makes the kernel | The image moves to the kernel's address with its pointers, its symbols and nothing else; the segments get their names and protections back; the entry is a thread state; what only dyld reads is gone; what cannot be a kernel is refused. |
 | `kernel_tools_test.sh` | `kernel/assemble.sh`, `export.sh`, `verify.sh`, `import-patch.sh`, `syntax-check.sh`, on a small made-up release | A tree is what the repository says; work in a tree is never run over; an export brings it back. |
 | `bootargs_test.py` | `tools/bootargs.py` | Every boot argument the kernel reads is found and described; `Documentation/boot-args.md` is current. |
+| `ipa_test.py` | `tools/ipa.py` | The Mach-O reader agrees with `macho_check.h`'s rules; an encrypted app, a symbolic link or an entry that leaves the archive is refused before anything is sent; `UISupportedDevices` and `SC_Info` are taken out; `prepare` needs rcodesign. Nothing is signed or sent. |
 | `tools_test.py` | `tools/check-links.py`, `tools/components.py` | The repository's own checks find what they are for. |
 
 ## How a driver runs without a kernel

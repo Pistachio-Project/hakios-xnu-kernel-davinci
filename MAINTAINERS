@@ -414,6 +414,7 @@ F:	Makefile
 F:	tools/lint.sh
 F:	tools/check-links.py
 F:	tools/files.py
+F:	tools/ipa.py
 F:	tools/check-publishable.sh
 F:	tools/components.py
 F:	tools/heredoc-python.py
@@ -433,6 +434,7 @@ F:	.github/
 F:	MAINTAINERS
 T:	workbench/maintainers_test.py
 T:	workbench/tools_test.py
+T:	workbench/ipa_test.py
 T:	workbench/logcheck_test.py
 T:	workbench/logmerge_test.py
 T:	workbench/phone_day_test.py
