@@ -47,6 +47,19 @@
 
 void minimac_policy_init(void);
 
+/*
+ * boot-arg third_party_apps=1: a binary with a team identifier is an app of its own, not a platform binary; its
+ * container is its sandbox, and miniamfi_entitlements.cpp refuses it Apple's entitlements. Off: every ad hoc binary is
+ * a platform binary, and nothing below changes.
+ */
+static TUNABLE(uint32_t, minimac_third_party_apps, "third_party_apps", 0);
+
+bool
+minimac_third_party_apps_enabled(void)
+{
+	return minimac_third_party_apps != 0;
+}
+
 /* (csblob_parse_teamid() is ubc_subr.c's own; the CodeDirectory is already validated here) */
 static bool
 miniamfi_has_teamid(struct cs_blob *cs_blob)
@@ -74,9 +87,10 @@ miniamfi_vnode_check_signature(__unused struct vnode *vp, __unused struct label 
 	 * IPSW's ~3700 Mach-Os), an App Store or developer app always does. Taken for a platform
 	 * binary, an app gets the platform IPC restrictions (version 3) and is killed with
 	 * EXC_GUARD the first time it sets an exception port the way crash reporters do
-	 * (kGUARD_EXC_EXCEPTION_BEHAVIOR_ENFORCE). tools/ipa.py refuses an app whose signature has no team.
+	 * (kGUARD_EXC_EXCEPTION_BEHAVIOR_ENFORCE). tools/ipa.py refuses an app whose signature has no team. (Only with the
+	 * boot-arg third_party_apps=1: see minimac_third_party_apps.)
 	 */
-	if ((*cs_flags & CS_ADHOC) && !miniamfi_has_teamid(cs_blob)) {
+	if ((*cs_flags & CS_ADHOC) && (!minimac_third_party_apps || !miniamfi_has_teamid(cs_blob))) {
 		*cs_flags |= CS_PLATFORM_BINARY;
 	}
 	return 0;
@@ -437,7 +451,7 @@ minisandbox_in_app_container(proc_t p)
 	char *container;
 	bool in;
 
-	if (csproc_get_platform_binary(p)) {
+	if (!minimac_third_party_apps || csproc_get_platform_binary(p)) {
 		return false;
 	}
 	container = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO | Z_NOFAIL);
@@ -470,45 +484,51 @@ minisandbox_pid_in_app_container(int64_t pid)
  * are denied (__CFPrefsCopyFixedUpContainerForMessage); allowed, every app's settings went to
  * /var/mobile/Library/Preferences. Other domains -- .GlobalPreferences, Apple's -- stay allowed and shared.
  */
-static int
-minisandbox_check_operation(const struct sandbox_check_args *args)
+static bool
+minisandbox_pref_operation_denied(const struct sandbox_check_args *args)
 {
 	char operation[32], domain[256];
 	const char *identity;
 	size_t len;
-	bool denied = false;
+	bool denied;
 	proc_t p;
 
-	if (minisandbox_debug) {
-		char op[48] = "?", f[96] = "";
-
-		(void)copyinstr(args->operation, op, sizeof(op), &len);
-		if ((args->filter_type & 0xffff) != 0 && args->filter != 0) {
-			(void)copyinstr((user_addr_t)args->filter, f, sizeof(f), &len);
-		}
-		printf("minisandbox: check pid %lld by %s: %s type 0x%llx \"%s\"\n", (long long)args->pid,
-		    proc_best_name(current_proc()), op, (unsigned long long)args->filter_type, f);
-	}
 	if ((args->filter_type & 0xffff) != SANDBOX_FILTER_PREFERENCE_DOMAIN || args->result == 0 || args->pid <= 0 ||
 	    args->pid > 0x7fffffffLL || args->filter == 0 || copyinstr(args->operation, operation, sizeof(operation), &len) != 0 ||
 	    (strcmp(operation, "user-preference-read") != 0 && strcmp(operation, "user-preference-write") != 0) ||
 	    copyinstr((user_addr_t)args->filter, domain, sizeof(domain), &len) != 0) {
-		return 0;
+		return false;
 	}
 	p = proc_find((int)args->pid);
 	if (p == PROC_NULL) {
-		return 0;
+		return false;
 	}
 	identity = cs_identity_get(p);
 	denied = sandbox_app_pref_denied(args->filter_type, operation, domain, identity,
 	    identity != NULL && strcmp(identity, domain) == 0 && minisandbox_in_app_container(p));
 	proc_rele(p);
-	if (denied) {
-		const uint64_t one = 1;
+	return denied;
+}
 
-		return copyout(&one, (user_addr_t)args->result, sizeof(one));
+/* a check with an operation; sandbox_debug logs it with the answer the decision gave */
+static int
+minisandbox_check_operation(const struct sandbox_check_args *args)
+{
+	const uint64_t one = 1;
+	bool denied = minisandbox_pref_operation_denied(args);
+
+	if (minisandbox_debug) {
+		char op[48] = "?", f[96] = "";
+		size_t len;
+
+		(void)copyinstr(args->operation, op, sizeof(op), &len);
+		if ((args->filter_type & 0xffff) != 0 && args->filter != 0) {
+			(void)copyinstr((user_addr_t)args->filter, f, sizeof(f), &len);
+		}
+		printf("minisandbox: check pid %lld by %s: %s type 0x%llx \"%s\": %s\n", (long long)args->pid,
+		    proc_best_name(current_proc()), op, (unsigned long long)args->filter_type, f, denied ? "denied" : "allowed");
 	}
-	return 0;
+	return denied ? copyout(&one, (user_addr_t)args->result, sizeof(one)) : 0;
 }
 
 /*
@@ -667,10 +687,11 @@ minisandbox_priv_grant(kauth_cred_t cred, int priv)
 		return 0;
 	}
 	/*
-	 * (the entitlements are the current process's: only for a question about its own credential, and only for a platform
-	 * binary -- an app's own signature names the entitlements it asks for, and a third-party app may not have one of these)
+	 * (the entitlements are the current process's: only for a question about its own credential, and with third_party_apps
+	 * only for a platform binary -- an app's own signature names the entitlements it asks for, and an app may not have one)
 	 */
-	for (unsigned i = 0; minisandbox_by_entitlement && cred == kauth_cred_get() && csproc_get_platform_binary(proc) &&
+	for (unsigned i = 0; minisandbox_by_entitlement && cred == kauth_cred_get() &&
+	    (!minimac_third_party_apps || csproc_get_platform_binary(proc)) &&
 	    i < sizeof(minisandbox_privileges) / sizeof(minisandbox_privileges[0]); i++) {
 		if (minisandbox_privileges[i].priv == priv) {
 			if (miniamfi_entitlement_boolean(proc, minisandbox_privileges[i].entitlement) == KERN_SUCCESS) {
