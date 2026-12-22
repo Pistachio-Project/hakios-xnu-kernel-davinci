@@ -17,11 +17,13 @@
 
 #define SANDBOX_BLASTDOOR_NAME  "BlastDoo"
 
-/* the first three words of request 2's arguments (the rest -- the filter's type and its value -- does not matter here) */
+/* the first five words of request 2's arguments (the flags and the pid version after them are not read) */
 struct sandbox_check_args {
 	uint64_t result;        /* where the answer goes: a 64-bit word, not 0 for "sandboxed" */
 	uint64_t pid;           /* the process asked about */
 	uint64_t operation;     /* the operation's name; 0 (NULL) for "is it sandboxed at all" */
+	uint64_t filter_type;   /* the filter of an operation: its type, and its value (a string for a preference domain) */
+	uint64_t filter;
 };
 
 static inline int

@@ -218,18 +218,16 @@ SECURITY_READ_ONLY_LATE(static mac_policy_handle_t) miniamfi_handle;
 #define SANDBOX_HOME_VARIABLE           "HOME="
 #define SANDBOX_HOME_DEFAULT            "/private/var/mobile"
 
+/*
+ * The container P was started in: its CFFIXED_USER_HOME, looked up among the strings exec left at the top of its stack.
+ * 0 and the path in BUF (BUFSIZE bytes) when it has one; ENOENT when it has none (or cannot be read: the process is on
+ * its way out); ENAMETOOLONG when the path does not fit. P is held. APPEX_HOME: an application extension without one is
+ * answered with its HOME (or mobile's), see above.
+ */
 static int
-minisandbox_container_path(user_addr_t arg)
+minisandbox_container_of(proc_t p, char *buf, size_t bufsize, bool appex_home)
 {
-	struct {
-		int64_t     pid;
-		uint64_t    pidversion;
-		user_addr_t buffer;
-		user_size_t size;
-		uint64_t    check_pidversion;
-	} args;
 	const size_t prefix_len = sizeof(SANDBOX_CONTAINER_VARIABLE) - 1;
-	proc_t p;
 	task_t task;
 	vm_map_t map;
 	vm_map_copy_t copy = NULL;
@@ -238,34 +236,19 @@ minisandbox_container_path(user_addr_t arg)
 	user_addr_t user_stack;
 	size_t argslen, len, home_len = 0;
 	const char *s, *end, *home = NULL;
-	int error, appex = 0;
+	int error = ENOENT;
+	bool appex = false;
 
-	error = copyin(arg, &args, sizeof(args));
-	if (error) {
-		return error;
-	}
-	p = proc_find((int)args.pid);
-	if (p == PROC_NULL) {
-		return ESRCH;
-	}
-	if (args.check_pidversion && (uint64_t)proc_pidversion(p) != args.pidversion) {
-		proc_rele(p);
-		return ESRCH;
-	}
 	user_stack = p->user_stack;
 	argslen = p->p_argslen;
 	task = proc_task(p);
 	if (user_stack == 0 || argslen == 0 || task == TASK_NULL) {
-		proc_rele(p);
-		return 0;
+		return ENOENT;
 	}
-	/* the same way as sysctl_procargsx(): the task keeps the map alive once the process is let go */
-	task_reference(task);
-	proc_rele(p);
+	/* the same way as sysctl_procargsx(): the map is referenced while the task is, the copy is made from it */
 	map = get_task_map_reference(task);
-	task_deallocate(task);
 	if (map == VM_MAP_NULL) {
-		return 0;
+		return ENOENT;
 	}
 	strings_size = vm_map_round_page(argslen, vm_map_page_mask(map));
 	if (kmem_alloc(kernel_map, &strings, strings_size, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_BSD) != KERN_SUCCESS) {
@@ -281,7 +264,7 @@ minisandbox_container_path(user_addr_t arg)
 			vm_map_copy_discard(copy);
 		}
 		kmem_free(kernel_map, strings, strings_size);
-		return 0;                       /* the process is on its way out, or has unmapped its own stack */
+		return ENOENT;                  /* the process is on its way out, or has unmapped its own stack */
 	}
 
 	end = (const char *)(strings + strings_size);
@@ -290,12 +273,18 @@ minisandbox_container_path(user_addr_t arg)
 		if (len > prefix_len && s + len < end && strncmp(s, SANDBOX_CONTAINER_VARIABLE, prefix_len) == 0) {
 			s += prefix_len;
 			len -= prefix_len;
-			error = len < args.size ? copyout(s, args.buffer, len + 1) : ENAMETOOLONG;
-			appex = 0;      /* (answered) */
+			if (len < bufsize) {
+				memcpy(buf, s, len);
+				buf[len] = '\0';
+				error = 0;
+			} else {
+				error = ENAMETOOLONG;
+			}
+			appex = false;      /* (answered) */
 			break;
 		}
 		if (s == end - argslen && strncmp(s, SANDBOX_EXECUTABLE_VARIABLE, sizeof(SANDBOX_EXECUTABLE_VARIABLE) - 1) == 0) {
-			appex = strnstr(s, ".appex/", len) != NULL;
+			appex = appex_home && strnstr(s, ".appex/", len) != NULL;
 		} else if (home == NULL && len > sizeof(SANDBOX_HOME_VARIABLE) && s + len < end &&
 		    strncmp(s, SANDBOX_HOME_VARIABLE "/", sizeof(SANDBOX_HOME_VARIABLE)) == 0) {
 			home = s + sizeof(SANDBOX_HOME_VARIABLE) - 1;       /* (a path of more than "/": PlugInKit wants that) */
@@ -307,9 +296,55 @@ minisandbox_container_path(user_addr_t arg)
 			home = SANDBOX_HOME_DEFAULT;
 			home_len = sizeof(SANDBOX_HOME_DEFAULT) - 1;
 		}
-		error = home_len < args.size ? copyout(home, args.buffer, home_len + 1) : ENAMETOOLONG;
+		if (home_len < bufsize) {
+			memcpy(buf, home, home_len);
+			buf[home_len] = '\0';
+			error = 0;
+		} else {
+			error = ENAMETOOLONG;
+		}
 	}
 	kmem_free(kernel_map, strings, strings_size);
+	return error;
+}
+
+static int
+minisandbox_container_path(user_addr_t arg)
+{
+	struct {
+		int64_t     pid;
+		uint64_t    pidversion;
+		user_addr_t buffer;
+		user_size_t size;
+		uint64_t    check_pidversion;
+	} args;
+	char *container;
+	proc_t p;
+	int error;
+
+	error = copyin(arg, &args, sizeof(args));
+	if (error) {
+		return error;
+	}
+	p = proc_find((int)args.pid);
+	if (p == PROC_NULL) {
+		return ESRCH;
+	}
+	if (args.check_pidversion && (uint64_t)proc_pidversion(p) != args.pidversion) {
+		proc_rele(p);
+		return ESRCH;
+	}
+	container = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+	error = minisandbox_container_of(p, container, MAXPATHLEN, true);
+	proc_rele(p);
+	if (error == ENOENT) {
+		error = 0;                      /* no container: success and nothing written, as before */
+	} else if (error == 0) {
+		const size_t len = strlen(container);
+
+		error = len < args.size ? copyout(container, args.buffer, len + 1) : ENAMETOOLONG;
+	}
+	kfree_data(container, MAXPATHLEN);
 	return error;
 }
 
@@ -389,6 +424,98 @@ minisandbox_extension_consume(user_addr_t arg)
 #define SANDBOX_SYSCALL_CHECK                   2
 static TUNABLE(uint32_t, minisandbox_blastdoor, "sandbox_blastdoor", 1);
 
+/* The preference domain's filter as the kernel gets it (libsystem_sandbox turns CoreFoundation's 6 into 0x1c; 6 is a Mach service) */
+#define SANDBOX_FILTER_PREFERENCE_DOMAIN 0x1c
+/* boot-arg sandbox_debug=1: every check with an operation, and its answer, to the kernel log; off by default */
+static TUNABLE(uint32_t, minisandbox_debug, "sandbox_debug", 0);
+
+/*
+ * A third-party app (no platform binary: a team identifier, miniamfi) started in its container: what the Sandbox's
+ * "container" profile gives every App Store app. P is held.
+ */
+static bool
+minisandbox_in_app_container(proc_t p)
+{
+	char *container;
+	bool in;
+
+	if (csproc_get_platform_binary(p)) {
+		return false;
+	}
+	container = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+	in = minisandbox_container_of(p, container, MAXPATHLEN, false) == 0;
+	kfree_data(container, MAXPATHLEN);
+	return in;
+}
+
+static bool
+minisandbox_pid_in_app_container(int64_t pid)
+{
+	proc_t p;
+	bool in = false;
+
+	if (pid <= 0 || pid > 0x7fffffffLL) {
+		return false;
+	}
+	p = proc_find((int)pid);
+	if (p != PROC_NULL) {
+		in = minisandbox_in_app_container(p);
+		proc_rele(p);
+	}
+	return in;
+}
+
+/*
+ * A check with an operation: everything is allowed (nothing written, the answer stays 0) but one thing the container
+ * profile denies and cfprefsd asks about: an app's user-preference-read and -write on its OWN preference domain (its
+ * signing identifier is its bundle identifier). cfprefsd keeps an app's preferences in its container exactly when both
+ * are denied (__CFPrefsCopyFixedUpContainerForMessage); allowed, every app's settings went to
+ * /var/mobile/Library/Preferences. Other domains -- .GlobalPreferences, Apple's -- stay allowed and shared.
+ */
+static int
+minisandbox_check_operation(const struct sandbox_check_args *args)
+{
+	char operation[32], domain[256];
+	const char *identity;
+	size_t len;
+	bool denied = false;
+	proc_t p;
+
+	if (minisandbox_debug) {
+		char op[48] = "?", f[96] = "";
+
+		(void)copyinstr(args->operation, op, sizeof(op), &len);
+		if ((args->filter_type & 0xffff) != 0 && args->filter != 0) {
+			(void)copyinstr((user_addr_t)args->filter, f, sizeof(f), &len);
+		}
+		printf("minisandbox: check pid %lld by %s: %s type 0x%llx \"%s\"\n", (long long)args->pid,
+		    proc_best_name(current_proc()), op, (unsigned long long)args->filter_type, f);
+	}
+	if ((args->filter_type & 0xffff) != SANDBOX_FILTER_PREFERENCE_DOMAIN || args->result == 0 || args->pid <= 0 ||
+	    args->pid > 0x7fffffffLL || args->filter == 0 || copyinstr(args->operation, operation, sizeof(operation), &len) != 0 ||
+	    (strcmp(operation, "user-preference-read") != 0 && strcmp(operation, "user-preference-write") != 0) ||
+	    copyinstr((user_addr_t)args->filter, domain, sizeof(domain), &len) != 0) {
+		return 0;
+	}
+	p = proc_find((int)args->pid);
+	if (p == PROC_NULL) {
+		return 0;
+	}
+	identity = cs_identity_get(p);
+	denied = identity != NULL && strcmp(identity, domain) == 0 && minisandbox_in_app_container(p);
+	proc_rele(p);
+	if (denied) {
+		const uint64_t one = 1;
+
+		return copyout(&one, (user_addr_t)args->result, sizeof(one));
+	}
+	return 0;
+}
+
+/*
+ * A process asked about is sandboxed when BlastDoor is (above), or when it is a third-party app in its container.
+ * Boot-arg sandbox_blastdoor=0 answers no process, as before.
+ */
 static int
 minisandbox_check(user_addr_t arg)
 {
@@ -398,14 +525,26 @@ minisandbox_check(user_addr_t arg)
 	static uint32_t said;
 	int error;
 
-	if (!minisandbox_blastdoor || copyin(arg, &args, sizeof(args)) != 0 || args.operation != 0) {
+	if (copyin(arg, &args, sizeof(args)) != 0) {
+		return 0;
+	}
+	if (args.operation != 0) {
+		return minisandbox_check_operation(&args);
+	}
+	if (!minisandbox_blastdoor) {
 		return 0;
 	}
 	name[0] = '\0';
 	if (args.pid != 0 && args.pid <= 0x7fffffffULL) {
 		proc_name((int)args.pid, name, sizeof(name));
 	}
-	if (!sandbox_blastdoor_sandboxed(&args, name, minisandbox_blastdoor)) {
+	/*
+	 * A third-party app is sandboxed: on iOS no App Store app carries com.apple.security.app-sandbox (a macOS
+	 * entitlement); the Sandbox gives every one the "container" profile because it runs in its container. Told it was
+	 * not, CoreFoundation kept such an app's preferences in /var/mobile/Library/Preferences instead of its container's.
+	 */
+	if (!sandbox_blastdoor_sandboxed(&args, name, minisandbox_blastdoor) &&
+	    !(args.result != 0 && minisandbox_pid_in_app_container(args.pid))) {
 		return 0;
 	}
 	error = copyout(&sandboxed, (user_addr_t)args.result, sizeof(sandboxed));
@@ -528,8 +667,11 @@ minisandbox_priv_grant(kauth_cred_t cred, int priv)
 	if (priv == PRIV_WORK_INTERVAL) {
 		return 0;
 	}
-	/* (the entitlements are the current process's: only for a question about its own credential) */
-	for (unsigned i = 0; minisandbox_by_entitlement && cred == kauth_cred_get() &&
+	/*
+	 * (the entitlements are the current process's: only for a question about its own credential, and only for a platform
+	 * binary -- an app's own signature names the entitlements it asks for, and a third-party app may not have one of these)
+	 */
+	for (unsigned i = 0; minisandbox_by_entitlement && cred == kauth_cred_get() && csproc_get_platform_binary(proc) &&
 	    i < sizeof(minisandbox_privileges) / sizeof(minisandbox_privileges[0]); i++) {
 		if (minisandbox_privileges[i].priv == priv) {
 			if (miniamfi_entitlement_boolean(proc, minisandbox_privileges[i].entitlement) == KERN_SUCCESS) {
