@@ -31,33 +31,59 @@ registered_at(NSString *bundle_id)
 	return record != nil ? [((id (*)(id, SEL))objc_msgSend)(record, sel_registerName("URL")) path] : nil;
 }
 
-/* 0 when the bundle's executable may be installed; else prints why not and returns 1 */
+/* 0 when the file at PATH (called NAME) may be installed; else prints why not and returns 1. Only the main executable
+   must be an arm64 Mach-O: another file is judged only if it is one */
+static int
+refused_file(NSString *path, NSString *name, BOOL is_main)
+{
+	uint32_t cryptid = 0;
+
+	switch (macho_check([path UTF8String], &cryptid)) {
+	case MACHO_OK:
+		return 0;
+	case MACHO_ENCRYPTED:
+		fprintf(stderr, "hakios-install: %s is encrypted (cryptid %u): an App Store app's code is FairPlay-encrypted and does not\n"
+		    "run here. Install an app whose code is decrypted, or your own build.\n", [name UTF8String], cryptid);
+		return 1;
+	case MACHO_NO_TEAM:
+		fprintf(stderr, "hakios-install: %s is signed without a team identifier: the kernel would take it for a platform\n"
+		    "binary. Sign the bundle with a team (tools/ipa.py does).\n", [name UTF8String]);
+		return 1;
+	case MACHO_NOT_MACHO:
+		if (is_main) {
+			fprintf(stderr, "hakios-install: %s is not an arm64 Mach-O file\n", [name UTF8String]);
+			return 1;
+		}
+		return 0;
+	}
+	return 1;
+}
+
+/* 0 when the bundle may be installed; else prints why not and returns 1: its main executable first, then every other
+   file of the bundle that is an arm64 Mach-O (an appex without a team would be a platform binary too) */
 static int
 refused(NSString *app, NSDictionary *info)
 {
 	NSString *exe = info[@"CFBundleExecutable"];
-	uint32_t cryptid = 0;
+	NSFileManager *fm = [NSFileManager defaultManager];
 
 	if (exe == nil) {
 		fprintf(stderr, "hakios-install: no CFBundleExecutable in %s/Info.plist\n", [app UTF8String]);
 		return 1;
 	}
-	switch (macho_check([[app stringByAppendingPathComponent:exe] UTF8String], &cryptid)) {
-	case MACHO_OK:
-		return 0;
-	case MACHO_ENCRYPTED:
-		fprintf(stderr, "hakios-install: %s is encrypted (cryptid %u): an App Store app's code is FairPlay-encrypted and does not\n"
-		    "run here. Install an app whose code is decrypted, or your own build.\n", [exe UTF8String], cryptid);
-		return 1;
-	case MACHO_NO_TEAM:
-		fprintf(stderr, "hakios-install: %s is signed without a team identifier: the kernel would take it for a platform\n"
-		    "binary. Sign the bundle with a team (tools/ipa.py does).\n", [exe UTF8String]);
-		return 1;
-	case MACHO_NOT_MACHO:
-		fprintf(stderr, "hakios-install: %s is not an arm64 Mach-O file\n", [exe UTF8String]);
+	if (refused_file([app stringByAppendingPathComponent:exe], exe, YES)) {
 		return 1;
 	}
-	return 1;
+	for (NSString *rel in [fm enumeratorAtPath:app]) {
+		NSString *path = [app stringByAppendingPathComponent:rel];
+		BOOL is_dir = NO;
+
+		if (![rel isEqualToString:exe] && [fm fileExistsAtPath:path isDirectory:&is_dir] && !is_dir &&
+		    refused_file(path, rel, NO)) {
+			return 1;
+		}
+	}
+	return 0;
 }
 
 int
