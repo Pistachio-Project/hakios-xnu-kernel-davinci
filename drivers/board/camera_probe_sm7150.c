@@ -23,8 +23,8 @@
  * (gcc-sdmmagpie.c:1302-1350). UNCONFIRMED: that no vote for MX is needed at this rate.
  *
  * The supplies are RPMh's (names and voltages: the board). An LDO is voted on at its voltage in high-power
- * mode and voted off afterwards. The buck (smpc8) feeds other rails: its voltage and enable are voted, never an
- * enable, and that vote stays -- it cannot be read back to be undone. The BOB (cam_vana) is the phone's system
+ * mode and voted off afterwards. The buck (smpc8) feeds other rails: its voltage and enable are voted, never
+ * its off, and that vote stays -- it cannot be read back to be undone. The BOB (cam_vana) is the phone's system
  * rail and is not touched at all. The switch of each module's own regulators is a pin of the SoC or a GPIO of
  * the PM6150L (registers: pinctrl-spmi-gpio.c:35-57), put back as found.
  *
