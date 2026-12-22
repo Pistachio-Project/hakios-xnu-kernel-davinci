@@ -141,8 +141,7 @@ T:	workbench/camera_probe_test.c
 T:	workbench/camera_wiring_test.c
 T:	workbench/led_driver_test.c
 T:	workbench/torch_driver_test.c
-K:	camera-sm7325, torch-pm8350c, led-pm6150l; cam=, torch=, led=
- camera-probe-sm7150, torch-pm8350c; cam=, cam_probe=, torch=
+K:	camera-sm7325, camera-probe-sm7150, torch-pm8350c, led-pm6150l; cam=, cam_probe=, torch=, led=
 
 CLOCK AND THE TIME OF DAY
 F:	drivers/board/rtc.c

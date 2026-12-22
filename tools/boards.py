@@ -204,7 +204,6 @@ KEY_WITH_UNDERSCORE = re.compile(r'(?<![\w.])(' + '|'.join(sorted(
 # what a feature needs of the SoC file: a board cannot list a feature its SoC has no addresses for
 FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virtio': ('virtio',), 'cpufreq-scmi': ('scmi_perf',), 'cpufreq-epss': ('cpufreq',), 'display-scan': ('display',), 'buttons-pmic': ('spmi',),
                  'torch-pm8350c': ('spmi',), 'torch-pm6150l': ('spmi',), 'led-pm6150l': ('spmi',), 'haptic-pmic-ldo': ('spmi',), 'ddr-rpmh': ('rpmh',),
-                 'torch-pm8350c': ('spmi',), 'torch-pm6150l': ('spmi',), 'haptic-pmic-ldo': ('spmi',), 'ddr-rpmh': ('rpmh',),
                  'nfc-nq': ('pins',),
                  'camera-sm7325': ('spmi', 'pins', 'clocks', 'rpmh', 'smmu', 'camera'),
                  'camera-probe-sm7150': ('spmi', 'pins', 'clocks', 'rpmh'),

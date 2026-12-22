@@ -167,6 +167,7 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_LED) {
 		hakios_led_init();  /* boot-arg led=N: the notification light */
+	}
 	if (CONFIG_CAMERA_PROBE_SM7150) {
 		hakios_camera_probe_init();  /* boot-arg cam_probe=1: an SM7150's rear sensors' chip IDs */
 	}
