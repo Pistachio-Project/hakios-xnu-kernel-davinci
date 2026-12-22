@@ -302,6 +302,9 @@ option(const char *name)
  *                   that sensor never answered on the davinci (logs/134610-run.log: 514 sent, no event)
  *   adsp_see_mag_cal=N   1 (default): the magnetometer given to Darwin is the DSP's calibrated one ("mag_cal", from sns_mag_cal), the raw one
  *                   until that speaks; 0: the raw one only (it reads about 220 uT on the davinci: an offset, no Earth's field)
+ *   adsp_see_mag_fit=N   1: the compass (userland/userland/src/hid_sensors.h) finds the magnetometer's offset by a sphere fit and gives
+ *                   Darwin nothing until it locks (hw.sensors.mag_fit reads 1); 0 (default): the samples as they are. With see_trim=0
+ *                   the raw and the calibrated magnetometer are both fitted, which mixes them: use see_trim=1 with it
  *   adsp_see_hid_ms=N    the least time between two samples put out for Darwin, in milliseconds, 20 to 1000 (default 100: 10 a
  *                   second, which is what backboardd's library takes); every sample, 50 a second, still feeds the orientation
  *   adsp_see_hid_flip=MASK  turn the sign of one of the accelerometer's axes back, a bit each (1 x, 2 y, 4 z), if a tilt on the phone
@@ -315,7 +318,7 @@ static struct {
 	bool chan, qmi, tftp, smp2p;
 	uint32_t tftp_instance, restart, fastrpc, fastrpc_error;
 	uint32_t see, see_rate, see_types, see_stream, see_log, see_stats;      /* the sensors' client (adsp_see) */
-	uint32_t see_als_hz, see_mag_cal;                                       /* the light sensor's rate (0: on change), the calibrated magnetometer wanted */
+	uint32_t see_als_hz, see_mag_cal, see_mag_fit;                          /* the light sensor's rate (0: on change), the calibrated magnetometer wanted, the compass fit */
 	uint32_t see_env;                                                       /* ... and the other sensors (adsp_see_env) */
 	uint32_t see_dark, see_dark_batch_ms, see_trim;                         /* see_dark (0 off, 1 stop, 2 batch), its batch period, see_trim */
 	uint32_t see_hid, see_hid_ms, see_hid_flip;                             /* ... and what Darwin is given of it (adsp_see_hid) */
@@ -397,6 +400,8 @@ fixes_read(void)
 	PE_parse_boot_argn("adsp_see_als_hz", &fix.see_als_hz, sizeof(fix.see_als_hz));
 	fix.see_mag_cal = 1;
 	PE_parse_boot_argn("adsp_see_mag_cal", &fix.see_mag_cal, sizeof(fix.see_mag_cal));
+	fix.see_mag_fit = 0;
+	PE_parse_boot_argn("adsp_see_mag_fit", &fix.see_mag_fit, sizeof(fix.see_mag_fit));
 	fix.see_stream = 3 | ((fix.see_env & 1) ? 8 | (1u << 17) : 0) | ((fix.see_env & 2) ? 16 : 0) | ((fix.see_env & 4) ? 4 | (fix.see_mag_cal ? (1u << 16) : 0) : 0);
 	PE_parse_boot_argn("adsp_see_stream", &fix.see_stream, sizeof(fix.see_stream));
 	fix.see_trim = 1;                                       /* (default on: davinci 2026-12-13, light and brightness unchanged) */
@@ -3084,6 +3089,8 @@ SYSCTL_PROC(_hw_sensors, OID_AUTO, prox_hid, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_
     "1 while backboardd's library is to make a proximity service from hw.sensors.prox (adsp_see_env bit 1)");
 SYSCTL_PROC(_hw_sensors, OID_AUTO, mag_hid, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, SEE_ENV_MAG, sysctl_env_flag, "I",
     "1 while backboardd's library is to make a compass service from hw.sensors.mag (adsp_see_env bit 2)");
+SYSCTL_UINT(_hw_sensors, OID_AUTO, mag_fit, CTLFLAG_RD | CTLFLAG_LOCKED, &fix.see_mag_fit, 0,
+    "1 while the compass finds the magnetometer's offset by a sphere fit before it gives a heading (adsp_see_mag_fit)");
 
 /* (the motion state's: a spin lock's stores; the link's thread never waits for Darwin's side) */
 static void

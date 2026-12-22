@@ -125,6 +125,11 @@ run audio_clock_test -I"$HERE/../userland/userland/src" "$HERE/audio_clock_test.
 # the rules of XNU's mappings that drivers/iokit/BoardGPU.cpp dropUserMaps() depends on (an IOSurface's memory held after surface and buffer are gone), as a model
 run iosurface_maps_test "$HERE/iosurface_maps_test.c"
 run venus_hfi_encode_test "$HERE/venus_hfi_encode_test.c"
+# the magnetometer's hard-iron calibration (userland/userland/src/hid_sensors.h, between its "(begin)" and "(end)" lines), cut out unchanged
+mkdir -p "$WORK/compass"
+sed -n '/^\/\* ---- magnetometer calibration (begin)/,/^\/\* ---- magnetometer calibration (end)/p' \
+	"$HERE/../userland/userland/src/hid_sensors.h" > "$WORK/compass/mag_cal.h"
+run compass_cal_test -I"$WORK/compass" "$HERE/compass_cal_test.c" -lm
 
 # the loader's parts that are plain C, and the drivers themselves against models of the hardware, one scenario a process; on the host, then built for
 # aarch64 and run under qemu-aarch64 when both are there (apt: gcc-aarch64-linux-gnu qemu-user)
