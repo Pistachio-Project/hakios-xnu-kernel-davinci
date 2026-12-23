@@ -52,7 +52,8 @@ may_send(void)
 	CHECK(!cell_probe_may_send(CELL_QMI_UIM, CELL_DMS_GET_REVISION), "a message is only allowed on its own service");
 	CHECK(!cell_probe_may_send(16, CELL_DMS_GET_REVISION), "an unknown service is refused");
 	CHECK(!cell_probe_may_send(CELL_QMI_DMS, 0x0022), "DMS Get Model (0x0022) is not sent");
-	CHECK(!cell_probe_may_send(CELL_QMI_DMS, 0x0025), "DMS Get IDs (IMEI, 0x0025) is not sent");
+	CHECK(cell_probe_may_send(CELL_QMI_DMS, CELL_DMS_GET_IDS), "DMS Get IDs (the IMEI) asks only: allowed");
+	CHECK(!cell_probe_may_send(CELL_QMI_UIM, CELL_DMS_GET_IDS), "0x0025 to the SIM service is refused");
 	CHECK(!cell_probe_may_send(CELL_QMI_DMS, 0x0024), "DMS Get MSISDN (0x0024) is not sent");
 	CHECK(cell_probe_mode_quiet(1) && cell_probe_mode_quiet(3) && cell_probe_mode_quiet(6), "low power, offline and persistent low power are quiet");
 	CHECK(!cell_probe_mode_quiet(0) && !cell_probe_mode_quiet(2) && !cell_probe_mode_quiet(7) && !cell_probe_mode_quiet(-1),
@@ -103,30 +104,44 @@ revision(void)
 	unsigned b, k;
 
 	b = tlv(body, 0x01, (const uint8_t *)"MPSS.AT.4.0", 11);
-	k = cell_revision(msg, make(msg, 0x23, body, b), out, sizeof(out));
+	k = cell_string(msg, make(msg, 0x23, body, b), 0x01, out, sizeof(out));
 	CHECK(k == 11 && strcmp(out, "MPSS.AT.4.0") == 0, "the revision string is read as it is: '%s' %u", out, k);
 
 	/* a zero ends the string; what cannot be printed is shown as '?' */
 	b = tlv(body, 0x01, (const uint8_t *)"AB\0CD", 5);
-	k = cell_revision(msg, make(msg, 0x23, body, b), out, sizeof(out));
+	k = cell_string(msg, make(msg, 0x23, body, b), 0x01, out, sizeof(out));
 	CHECK(k == 2 && strcmp(out, "AB") == 0, "a zero ends the revision: '%s'", out);
 	b = tlv(body, 0x01, (const uint8_t *)"X\x01\xff" "Y", 4);
-	k = cell_revision(msg, make(msg, 0x23, body, b), out, sizeof(out));
+	k = cell_string(msg, make(msg, 0x23, body, b), 0x01, out, sizeof(out));
 	CHECK(k == 4 && strcmp(out, "X??Y") == 0, "what cannot be printed is '?': '%s'", out);
 
 	/* longer than the buffer: cut, zero-ended, the buffer never overrun */
 	b = tlv(body, 0x01, (const uint8_t *)"0123456789ABCDEFGHIJ", 20);
-	k = cell_revision(msg, make(msg, 0x23, body, b), out, sizeof(out));
+	k = cell_string(msg, make(msg, 0x23, body, b), 0x01, out, sizeof(out));
 	CHECK(k == sizeof(out) - 1 && out[k] == 0 && strcmp(out, "0123456789ABCDE") == 0, "a long revision is cut to the buffer");
-	CHECK(cell_revision(msg, make(msg, 0x23, body, b), out, 0) == 0, "a zero-size buffer takes nothing");
+	CHECK(cell_string(msg, make(msg, 0x23, body, b), 0x01, out, 0) == 0, "a zero-size buffer takes nothing");
 
 	/* a missing or empty TLV is nothing */
 	b = tlv(body, 0x02, (const uint8_t *)"\0\0\0\0", 4);
-	k = cell_revision(msg, make(msg, 0x23, body, b), out, sizeof(out));
+	k = cell_string(msg, make(msg, 0x23, body, b), 0x01, out, sizeof(out));
 	CHECK(k == 0 && out[0] == 0, "a missing revision is empty");
 	b = tlv(body, 0x01, (const uint8_t *)"", 0);
-	k = cell_revision(msg, make(msg, 0x23, body, b), out, sizeof(out));
+	k = cell_string(msg, make(msg, 0x23, body, b), 0x01, out, sizeof(out));
 	CHECK(k == 0 && out[0] == 0, "an empty revision is empty");
+}
+
+static void
+imei(void)
+{
+	/* the result, an empty ESN (0x10), then the IMEI (0x11); 15 made-up digits */
+	const uint8_t body[] = { 0x02, 4, 0, 0, 0, 0, 0, 0x10, 1, 0, '0', 0x11, 15, 0, '1','2','3','4','5','6','7','8','9','0','1','2','3','4','5' };
+	uint8_t msg[64];
+	char out[32];
+	unsigned len = make(msg, CELL_DMS_GET_IDS, body, sizeof(body));
+
+	CHECK(cell_string(msg, len, 0x11, out, sizeof(out)) == 15 && strcmp(out, "123456789012345") == 0, "the IMEI is read: %s", out);
+	CHECK(cell_string(msg, len - 1, 0x11, out, sizeof(out)) == 0 && out[0] == 0, "an IMEI cut short is not taken: %s", out);
+	CHECK(cell_string(msg, make(msg, CELL_DMS_GET_IDS, body, 11), 0x11, out, sizeof(out)) == 0, "no IMEI in the answer reads as none");
 }
 
 static void
@@ -230,7 +245,8 @@ fuzz(void)
 			fprintf(stderr, "FAIL: a TLV longer than the message was returned\n");
 			return;
 		}
-		(void)cell_revision(msg, len, out, sizeof(out));
+		(void)cell_string(msg, len, 0x01, out, sizeof(out));
+		(void)cell_string(msg, len, 0x11, out, sizeof(out));
 		{
 			int state[CELL_SLOTS_MAX];
 
@@ -248,7 +264,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "may_send", may_send }, { "tlvs", tlvs }, { "revision", revision }, { "card", card },
+		{ "may_send", may_send }, { "tlvs", tlvs }, { "revision", revision }, { "imei", imei }, { "card", card },
 		{ "services", services }, { "fuzz", fuzz },
 	};
 

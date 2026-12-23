@@ -8862,8 +8862,8 @@ static bool g_dms_known;
  * Boot-arg cell_probe=1 (default 0): once per run, from 90 s of the modem's life, the services the modem announces, its
  * firmware revision (DMS Get Revision), its operating mode (the DMS read sweet_dms_send makes) and whether a SIM is there
  * (UIM Get Card Status: each slot's state), as one report. Only the requests of cell_probe_may_send() are
- * sent, and each asks: nothing is set on the radio or the SIM, nothing is stored, and no identity (IMEI, IMSI, ICCID,
- * phone number, cell) is asked for or logged. It runs only while the radio is kept in low power (modem_lpm or dms_lpm, both
+ * sent, and each asks: nothing is set on the radio or the SIM and nothing is stored. The phone's IMEI is logged (DMS Get IDs;
+ * the user compares it with Android's); no IMSI, ICCID, phone number or cell is asked for. It runs only while the radio is kept in low power (modem_lpm or dms_lpm, both
  * 1 by default; both 0 refuses it) and only once the mode is one cell_probe_mode_ready() accepts (a quiet mode, or factory
  * test 2 after the low-power request). A failed revision request does not stop the SIM request. The IPA version is not read: nothing here votes
  * its clock, so it is not known to be on. The file system counts: RMTFS writes are dropped, TFTP writes stay in RAM.
@@ -8872,8 +8872,10 @@ static bool g_dms_known;
 #define CELL_STEP_WAIT          0       /* waiting for the mode to read low power */
 #define CELL_STEP_REV_ASKED     1
 #define CELL_STEP_REV_DONE      2
-#define CELL_STEP_CARD_ASKED    3
-#define CELL_STEP_DONE          4
+#define CELL_STEP_IDS_ASKED     3
+#define CELL_STEP_IDS_DONE      4
+#define CELL_STEP_CARD_ASKED    5
+#define CELL_STEP_DONE          6
 #define CELL_WAIT_S             10      /* an answer is waited for this long */
 #define CELL_LAST_S             100     /* a step that has not begun by this second of the modem's life is not run */
 static uint32_t g_cell_probe;
@@ -8885,7 +8887,7 @@ static uint32_t g_cell_asked;           /* the second the request in flight was 
 static int g_cell_mode = -1;            /* the DMS operating mode, -1: not read */
 static int g_cell_slots = -1;           /* the SIM slots the modem reports, -1: not read */
 static int g_cell_card[CELL_SLOTS_MAX]; /* each slot's card state (0 absent, 1 present, 2 error), -1: not read */
-static char g_cell_rev[64];
+static char g_cell_rev[64], g_cell_imei[32];
 
 static void
 cell_probe_end(const char *why)
@@ -8897,6 +8899,7 @@ cell_probe_end(const char *why)
 	hakios_say("mpss: cell_probe: %s\n", why);
 	hakios_say("mpss: cell_probe: report: radio mode %d (0 online, 1 low power, 2 factory test, 3 offline, 6 persistent; -1 not read), "
 	    "firmware \"%s\"\n", g_cell_mode, g_cell_rev[0] != 0 ? g_cell_rev : "not read");
+	hakios_say("mpss: cell_probe: IMEI as the modem reports it: %s\n", g_cell_imei[0] != 0 ? g_cell_imei : "none (empty or not read)");
 	/* 16 ids to a line: a line is cut at 400 bytes (log.h) */
 	for (unsigned from = 0; from < g_cell_nservices; from += 16) {
 		char services[16 * 12] = "";
@@ -8958,7 +8961,23 @@ cell_probe_revision(const uint8_t *p, uint32_t len)
 		hakios_say("mpss: cell_probe: DMS revision not read: result %u error %u; the SIM is asked anyway\n", result, error);
 		return;
 	}
-	(void)cell_revision(p, len, g_cell_rev, sizeof(g_cell_rev));
+	(void)cell_string(p, len, 0x01, g_cell_rev, sizeof(g_cell_rev));
+}
+
+static void
+cell_probe_ids(const uint8_t *p, uint32_t len)
+{
+	uint16_t result = 0xffff, error = 0;
+
+	if (g_cell_step != CELL_STEP_IDS_ASKED) {
+		return;
+	}
+	g_cell_step = CELL_STEP_IDS_DONE;       /* a refusal does not stop the SIM request */
+	if (!cell_result(p, len, &result, &error) || result != 0) {
+		hakios_say("mpss: cell_probe: IMEI not read: result %u error %u; the SIM is asked anyway\n", result, error);
+		return;
+	}
+	(void)cell_string(p, len, 0x11, g_cell_imei, sizeof(g_cell_imei));
 }
 
 static void
@@ -9010,12 +9029,22 @@ cell_probe_tick(uint32_t sec)
 		}
 		break;
 	case CELL_STEP_REV_ASKED:
+	case CELL_STEP_IDS_ASKED:
 	case CELL_STEP_CARD_ASKED:
 		if (sec - g_cell_asked > CELL_WAIT_S) {
 			cell_probe_end("no answer within 10 s: stopped");
 		}
 		break;
 	case CELL_STEP_REV_DONE:
+		if (!cell_probe_send(CELL_QMI_DMS, g_dms_node, g_dms_port, DMS_CLIENT_PORT, CELL_DMS_GET_IDS)) {
+			hakios_say("mpss: cell_probe: the IMEI request was not sent; the SIM is asked anyway\n");
+			g_cell_step = CELL_STEP_IDS_DONE;
+		} else {
+			g_cell_step = CELL_STEP_IDS_ASKED;
+			g_cell_asked = sec;
+		}
+		break;
+	case CELL_STEP_IDS_DONE:
 		if (!g_cell_uim_known) {
 			if (sec > CELL_LAST_S) {
 				cell_probe_end("not run: no UIM service was announced by 100 s");
@@ -9075,6 +9104,10 @@ sweet_dms_handle(const uint8_t *p, uint32_t len)
 
 	if (g_cell_probe != 0 && msg == CELL_DMS_GET_REVISION) {
 		cell_probe_revision(p, len);
+		return;
+	}
+	if (g_cell_probe != 0 && msg == CELL_DMS_GET_IDS) {
+		cell_probe_ids(p, len);
 		return;
 	}
 

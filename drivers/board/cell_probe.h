@@ -15,7 +15,9 @@
  * davinci reads, even after the low-power request; its meaning is UNCONFIRMED, so the probe reads at it only then (see
  * cell_probe_mode_ready).
  *
- * Nothing here asks for an identity (IMEI, IMSI, ICCID, phone number, cell): the probe sends the three requests above.
+ * The phone's own IMEI is asked for and logged at the user's wish (2026-12-23), to compare it with Android's before the radio
+ * is ever let online: DMS Get IDs 0x0025, output TLV 0x11, a string (libqmi, as above). No other identity (IMSI, ICCID, phone
+ * number, cell) is asked for: the probe sends these four requests.
  */
 #ifndef HAKIOS_CELL_PROBE_H
 #define HAKIOS_CELL_PROBE_H
@@ -26,6 +28,7 @@
 #define CELL_QMI_DMS                    2
 #define CELL_QMI_UIM                    11
 #define CELL_DMS_GET_REVISION           0x0023
+#define CELL_DMS_GET_IDS                0x0025
 #define CELL_DMS_GET_OPERATING_MODE     0x002d
 #define CELL_UIM_GET_CARD_STATUS        0x002f
 /* shortcut: the log keeps 64 service ids; a 65th is not kept (davinci announces 41). Upgrade if a modem announces more. */
@@ -37,7 +40,8 @@
 static inline bool
 cell_probe_may_send(uint32_t service, uint16_t msg)
 {
-	return (service == CELL_QMI_DMS && (msg == CELL_DMS_GET_OPERATING_MODE || msg == CELL_DMS_GET_REVISION)) ||
+	return (service == CELL_QMI_DMS && (msg == CELL_DMS_GET_OPERATING_MODE || msg == CELL_DMS_GET_REVISION ||
+	    msg == CELL_DMS_GET_IDS)) ||
 	    (service == CELL_QMI_UIM && msg == CELL_UIM_GET_CARD_STATUS);
 }
 
@@ -92,10 +96,10 @@ cell_result(const uint8_t *p, uint32_t len, uint16_t *result, uint16_t *error)
 	return true;
 }
 
-/* DMS Get Revision, TLV 0x01: the string up to its end or its first zero, anything that cannot be printed as '?'. It fills
+/* A string TLV (DMS Get Revision 0x01, Get IDs' IMEI 0x11): the string up to its end or its first zero, anything that cannot be printed as '?'. It fills
  * out (cap bytes, always zero-ended) and returns its length; 0 when the TLV is missing or empty. */
 static inline unsigned
-cell_revision(const uint8_t *p, uint32_t len, char *out, unsigned cap)
+cell_string(const uint8_t *p, uint32_t len, uint8_t type, char *out, unsigned cap)
 {
 	uint32_t n = 0;
 	const uint8_t *v;
@@ -105,7 +109,7 @@ cell_revision(const uint8_t *p, uint32_t len, char *out, unsigned cap)
 		return 0;
 	}
 	out[0] = 0;
-	v = cell_tlv(p, len, 0x01, &n);
+	v = cell_tlv(p, len, type, &n);
 	if (v == NULL) {
 		return 0;
 	}
