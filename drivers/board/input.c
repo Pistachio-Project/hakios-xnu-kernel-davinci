@@ -32,7 +32,7 @@
 #define TOUCH_QUEUE     512             /* records; a power of two */
 
 /*
- * Boot-arg touch_lat=1: for measuring how long a touch takes to reach the panel, a line for every
+ * Boot-arg touch_lat=2: for measuring how long a touch takes to reach the panel, a line for every
  * sample posted ("tl: p TYPE FINGER X Y at US", the time in microseconds of mach_absolute_time),
  * to be matched with the window server's lines about reading it (userland/src/inject.c), drawing
  * (eagl.c) and the display driver's about the frame (MiniIOMobileFramebuffer.cpp): see

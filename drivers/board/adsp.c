@@ -426,13 +426,15 @@ fixes_read(void)
 		    before == fix.see_stream ? "none, " : "", before, fix.see_stream);
 	}
 	fix.see_dark = 2;                                       /* (default batch: every stream back on wake; mode 1 lost the light) */
-	PE_parse_boot_argn("see_dark", &fix.see_dark, sizeof(fix.see_dark));
+	const bool dark_asked = PE_parse_boot_argn("see_dark", &fix.see_dark, sizeof(fix.see_dark));
 	fix.see_dark = fix.see_dark > 2 ? 2 : fix.see_dark;
 	fix.see_dark_batch_ms = 5000;
 	PE_parse_boot_argn("see_dark_batch_ms", &fix.see_dark_batch_ms, sizeof(fix.see_dark_batch_ms));
 	fix.see_dark_batch_ms = fix.see_dark_batch_ms < 100 ? 100 : fix.see_dark_batch_ms > 60000 ? 60000 : fix.see_dark_batch_ms;
 	if (fix.see_dark != 0 && fix.see < 2) {
-		printf("adsp: see: see_dark=%u is not taken: it needs adsp_see=2\n", fix.see_dark);
+		if (dark_asked) {
+			printf("adsp: see: see_dark=%u is not taken: it needs adsp_see=2\n", fix.see_dark);
+		}
 		fix.see_dark = 0;
 	}
 	if (fix.see_dark != 0) {

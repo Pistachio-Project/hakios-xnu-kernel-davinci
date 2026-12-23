@@ -550,6 +550,9 @@ torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		if ((error = uiomove((caddr_t)&value, sizeof(value), uio)) != 0) {
 			return error;
 		}
+		if (value != 0 && (hakios_battery_went_quiet() || hakios_battery_temperature() >= HOTTEST_BATTERY_C)) {
+			return ENXIO;   /* (what the thread would refuse: said to Darwin, not only to the log) */
+		}
 		wanted = value > 1000 ? 1000 : value;
 		asked++;
 		thread_wakeup((event_t)&asked);

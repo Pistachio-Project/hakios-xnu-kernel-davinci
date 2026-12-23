@@ -680,6 +680,48 @@ out_of_order(void)
 	never();
 }
 
+/* the radio is off, then goes online by itself: seen by the 30 s check, low power asked for in the same second */
+static void
+online_by_itself(void)
+{
+	uint32_t from;
+
+	setup(1, 1, 0, 0);
+	run_until(100);
+	CHECK(radio == 1 && count(MSG_SET_MODE, 1) == 1, "radio %u, low power asked %u times", radio, count(MSG_SET_MODE, 1));
+	CHECK(count(MSG_GET_MODE, -1) >= 4 && count(MSG_GET_MODE, -1) <= 6, "%u mode reads in 100 s", count(MSG_GET_MODE, -1));
+	from = online_s;
+	radio = 0;
+	run_until(200);
+	CHECK(radio == 1 && online_s - from <= 32, "radio %u, online for %u s", radio, online_s - from);
+	CHECK(count(MSG_SET_MODE, 1) == 2, "low power asked %u times, wanted twice", count(MSG_SET_MODE, 1));
+	never();
+}
+
+/* the radio is off, then DMS stops answering: the checks say so, and the mode is no longer taken for known */
+static void
+check_not_answered(void)
+{
+	setup(1, 1, 0, 0);
+	run_until(60);
+	modem.silent = true;
+	run_until(200);
+	CHECK(g_cell_mode == -1 && strstr(mlog, "NOT KNOWN TO BE OFF") != NULL, "mode %d after 140 s of silence", g_cell_mode);
+	never();
+}
+
+/* the Mi 9T: factory test after an accepted low-power request. Checked, and not asked for low power again and again. */
+static void
+factory_test_is_only_read(void)
+{
+	setup(1, 1, 0, 2);
+	modem.stays_factory = true;
+	run_until(300);
+	CHECK(count(MSG_SET_MODE, -1) == 1 && count(MSG_GET_MODE, -1) >= 10 && count(MSG_GET_MODE, -1) <= 13, "%u sets, %u reads in 300 s",
+	    count(MSG_SET_MODE, -1), count(MSG_GET_MODE, -1));
+	never();
+}
+
 /* the cell probe with the radio in low power: the reads it makes, and nothing that sets */
 static void
 probe_quiet_radio(void)
@@ -718,7 +760,8 @@ main(int argc, char **argv)
 		{ "late_answer", late_answer }, { "error_answers", error_answers }, { "silent_dms", silent_dms },
 		{ "set_request_lost", set_request_lost }, { "set_answer_lost", set_answer_lost },
 		{ "refused_then_offline", refused_then_offline }, { "set_never_answered", set_never_answered },
-		{ "out_of_order", out_of_order }, { "probe_quiet_radio", probe_quiet_radio }, { "probe_online_radio", probe_online_radio },
+		{ "out_of_order", out_of_order }, { "online_by_itself", online_by_itself },
+		{ "check_not_answered", check_not_answered }, { "factory_test_is_only_read", factory_test_is_only_read }, { "probe_quiet_radio", probe_quiet_radio }, { "probe_online_radio", probe_online_radio },
 	};
 
 	if (argc < 2) {

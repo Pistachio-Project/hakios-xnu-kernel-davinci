@@ -1969,7 +1969,7 @@ unpack_one(int make)
 		const size_t n = strlen(not_made_dir);
 
 		/* (what is under it, and its own times and flags at the end of it) */
-		if (strncmp(relative, not_made_dir, n) == 0 && relative[n] == '/') {
+		if (strncmp(relative, not_made_dir, n) == 0 && (relative[n] == '/' || relative[n] == 0)) {
 			make = 0;
 			skipped_load++;
 		}

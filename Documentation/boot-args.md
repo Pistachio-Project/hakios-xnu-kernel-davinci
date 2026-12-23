@@ -183,7 +183,7 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `touch_coalesce` | touch_coalesce=1: a MOVE of a finger whose earlier MOVE has not been read yet replaces that one (the newest position, the newest time); a DOWN or UP of the finger is never replaced or passed. |
-| `touch_lat` | touch_lat=1: for measuring how long a touch takes to reach the panel, a line for every sample posted ("tl: p TYPE FINGER X Y at US", the time in microseconds of mach_absolute_time), to be matched with the window server's lines about reading it (userland/src/inject.c), drawing (eagl.c) and the displa… |
+| `touch_lat` | touch_lat=2: for measuring how long a touch takes to reach the panel, a line for every sample posted ("tl: p TYPE FINGER X Y at US", the time in microseconds of mach_absolute_time), to be matched with the window server's lines about reading it (userland/src/inject.c), drawing (eagl.c) and the displa… |
 
 ### `bsd/dev/board/virtio_input.c`
 
@@ -1318,13 +1318,13 @@ beside the code, so the file named in each heading has the full explanation.
 | `awdl_tap` | awdl_tap=1: every AWDL action frame heard (802.11 management subtype 13, category 127, OUI 00:17:f2, OUI type 0x08; the subtype 0 is PSF, 3 is MIF) gets one line, at most 20 a second, and totals every 5 s; it is logged before the frame filters; the firmware's service map is logged once too (default… |
 | `cell_probe` | cell_probe=1 (default 0): once per run, from 90 s of the modem's life, the services the modem announces, its firmware revision (DMS Get Revision), its operating mode (the DMS read sweet_dms_send makes) and whether a SIM is there (UIM Get Card Status: each slot's state), as one report. |
 | `dark_pm` | dark_pm (default 0) bitmask shared by the drivers; bit 0x1 = radios: while dark the modem poll is at least 100 ms and the station loop wait at least 100 ms (mpss.c: link thread 250 ms); all as lit again on wake, nothing else changed |
-| `dms_lpm` | dms_lpm=1 (default 1; 0 off; davinci 2026-12-13: dark 1429 -> 1295/1300 mW, Wi-Fi unaffected, though the mode still reads 2): the modem in FTM (2) or online (0) is set to LPM (1), offline (3) if refused, then the mode read again; once per modem boot. g_dms_lpm_phase: 0 not started, 1 SET LPM asked,… |
+| `dms_lpm` | The modem's cellular side to low-power mode (boot-arg modem_lpm, default 1; left online only with modem_lpm=0 AND dms_lpm=0): with no SIM it otherwise searches for any network to camp on for emergency calls, and the modem stays busy (~110 mA idle in the 2026-11-19 measurements, its largest single pa… |
 | `glink_trace` | glink_trace=1: a line for every data packet of the modem's link and every QRTR packet in it (default: the first 16 packets, then a count) |
 | `gps` | gps=N (default 0): 1 finds the service and logs its version, and sends it nothing. 2 also runs a session. |
 | `gps_test` | A session starts only for a test, boot-arg gps_test=S (seconds, default 0): when the service is found, and it is stopped S seconds later. |
 | `lowdma` | lowdma=, 4 MiB on: RAM below 4 GiB that the kernel does not manage); with neither, there is no buffer and the modem is not started (the Pixel 4a's 0xfde01000 was RAM of the kernel's own on the Mi 9T: the modem DMAed into it). |
 | `lowdma_mb` | — |
-| `modem_lpm` | The modem's cellular side to low-power mode (boot-arg modem_lpm, default 1; 0: left online): with no SIM it otherwise searches for any network to camp on for emergency calls, and the modem stays busy (~110 mA idle in the 2026-11-19 measurements, its largest single part). |
+| `modem_lpm` | The modem's cellular side to low-power mode (boot-arg modem_lpm, default 1; left online only with modem_lpm=0 AND dms_lpm=0): with no SIM it otherwise searches for any network to camp on for emergency calls, and the modem stays busy (~110 mA idle in the 2026-11-19 measurements, its largest single pa… |
 | `mpss` | Nothing happens unless boot-arg mpss=1. |
 | `mpss_dark_poll_ms` | mpss_dark_poll_ms (default 25; lit: 5) the GLINK and TFTP look of mpss_thread wlan_dark_idle_ms (default 20; lit: 2) the longest wait of the station loop when no frame came (doubling from 2 ms) wlan_scan_dark_s (default 120; lit: 20) how old the scan cache may be before a scan request starts a real… |
 | `mpss_dump` | mpss_dump=N: the event ring every N seconds |

@@ -8843,7 +8843,7 @@ sweet_wlfw_pump(void)
 
 /*
  * Boot-arg dms_lpm (default 1): 1 = also from FTM (2), offline (3) if LPM is refused, then the mode logged again; once per modem boot.
- * The modem's cellular side to low-power mode (boot-arg modem_lpm, default 1; 0: left online): with no SIM it otherwise
+ * The modem's cellular side to low-power mode (boot-arg modem_lpm, default 1; left online only with modem_lpm=0 AND dms_lpm=0): with no SIM it otherwise
  * searches for any network to camp on for emergency calls, and the modem stays busy (~110 mA idle in the 2026-11-19
  * measurements, its largest single part). QMI DMS (service 2) SET_OPERATING_MODE (0x002E), TLV 0x01 = 1 (LPM), what
  * airplane mode does to the cellular radio. Wi-Fi runs on the WCN3990, not on this radio.
@@ -8854,9 +8854,9 @@ sweet_wlfw_pump(void)
 #define DMS_GET_OPERATING_MODE  0x002d
 static uint32_t g_modem_lpm = 1, g_dms_sent, g_dms_asked, g_dms_node, g_dms_port;
 /* boot-arg dms_lpm=1 (default 1; 0 off; davinci 2026-12-13: dark 1429 -> 1295/1300 mW, Wi-Fi unaffected, though the mode still reads 2): the modem in FTM (2) or online (0) is set to LPM (1), offline (3) if refused, then the mode read again; once per modem boot.
- * g_dms_lpm_phase: 0 not started, 1 SET LPM asked, 2 SET offline asked, 3 re-read asked, 4 done. WLAN is its own PD on the Q6; DMS only touches the cellular radio. */
+ * g_dms_lpm_phase: 0 not started, 1 SET LPM asked, 2 SET offline asked, 3 re-read asked, 4 done, 5 done but both were refused (asked again). WLAN is its own PD on the Q6; DMS only touches the cellular radio. */
 static uint32_t g_dms_lpm = 1, g_dms_lpm_phase;
-static bool g_dms_known;
+static bool g_dms_known, g_dms_refused, g_dms_unanswered;
 
 /*
  * Boot-arg cell_probe=1 (default 0): once per run, from 90 s of the modem's life, the services the modem announces, its
@@ -9083,9 +9083,11 @@ sweet_dms_server(uint32_t node, uint32_t port)
 /*
  * Once a second: the radio's mode is asked for as soon as DMS is there, and again every DMS_AGAIN_S until it is one that
  * does not transmit (sweet_dms_handle() asks for low power in between). A request or an answer that was lost is made up
- * for by the next. As long as the mode is not such a one, that is said every 30 s from 90 s on.
+ * for by the next. As long as the mode is not such a one, that is said every 30 s from 90 s on. Once it is, it is only read,
+ * every DMS_CHECK_S; a check without an answer makes the mode not known again.
  */
 #define DMS_AGAIN_S             5
+#define DMS_CHECK_S             30      /* a mode that was well is read again this often: the modem may change it by itself */
 
 static void
 sweet_dms_tick(uint32_t sec)
@@ -9093,10 +9095,21 @@ sweet_dms_tick(uint32_t sec)
 	uint8_t q[16];
 	uint32_t at, node = g_dms_node, port = g_dms_port;
 
-	if ((!g_modem_lpm && !g_dms_lpm) || cell_probe_mode_ready(g_cell_mode, g_dms_lpm, g_dms_lpm_phase)) {
+	bool check;
+
+	if (!g_modem_lpm && !g_dms_lpm) {
 		return;
 	}
-	if (sec >= 90 && sec % 30 == 0) {
+	check = cell_probe_mode_ready(g_cell_mode, g_dms_lpm, g_dms_lpm_phase);
+	if (check && g_dms_unanswered && sec - g_dms_asked >= DMS_AGAIN_S) {
+		hakios_say("mpss: DMS: the check of the radio's mode got no answer: asked again\n");
+		g_cell_mode = -1;
+		check = false;
+	}
+	if (check && sec - g_dms_asked < DMS_CHECK_S) {
+		return;
+	}
+	if (!check && sec >= 90 && sec % 30 == 0) {
 		hakios_say("mpss: DMS: THE CELLULAR RADIO IS NOT KNOWN TO BE OFF at %u s: %s, mode %d (-1: not read)\n", sec,
 		    g_dms_known ? "asked again" : "no DMS service announced", g_cell_mode);
 	}
@@ -9104,12 +9117,18 @@ sweet_dms_tick(uint32_t sec)
 		return;
 	}
 	g_dms_asked = sec;
-	g_dms_lpm_phase = 0;    /* (a change that got no answer is begun again) */
+	if (!check) {
+		g_dms_lpm_phase = 0;    /* (a change that got no answer, or was refused, is begun again) */
+	}
 	qmi_put_header(q, 1, DMS_GET_OPERATING_MODE);       /* first what it is in */
 	at = 7;
 	q[5] = (uint8_t)(at - 7);
 	q[6] = (uint8_t)((at - 7) >> 8);
 	g_dms_sent = tftp_send_to(node, port, DMS_CLIENT_PORT, q, at) ? 1 : 0;
+	g_dms_unanswered = true;
+	if (check && g_dms_sent) {
+		return;                 /* (said only if the answer is another mode) */
+	}
 	hakios_say("mpss: DMS at %u:%u: its operating mode asked: %s\n", node, port, g_dms_sent ? "sent" : "NOT sent");
 }
 
@@ -9145,12 +9164,22 @@ sweet_dms_handle(const uint8_t *p, uint32_t len)
 		at += 3 + n;
 	}
 	if (msg == DMS_GET_OPERATING_MODE) {
+		const int before = g_cell_mode;
+		const bool answer = g_dms_unanswered;   /* (to the tick's question: not an older one's, late, nor the read after a change) */
+
 		g_cell_mode = result == 0 && mode != 0xff ? (int)mode : -1;
+		g_dms_unanswered = false;
+		if (answer && g_cell_mode == before && cell_probe_mode_ready(before, g_dms_lpm, g_dms_lpm_phase)) {
+			return;         /* (the check: as it was) */
+		}
+		if (answer && g_dms_lpm_phase == 4 && g_cell_mode == 0) {
+			g_dms_lpm_phase = 0;    /* (online by itself since: low power asked for at once) */
+		}
 		hakios_say("mpss: DMS: the cellular radio's operating mode is %u (0 online, 1 low power, 2 factory test, 3 offline, 6 persistent low power), result %u error %u\n",
 		    mode, result, error);
 		if (g_dms_lpm && g_dms_lpm_phase == 3) {
 			hakios_say("mpss: DMS: dms_lpm: mode after the change: %u (result %u error %u)\n", mode, result, error);
-			g_dms_lpm_phase = 4;
+			g_dms_lpm_phase = g_dms_refused ? 5 : 4;
 		} else if (g_dms_lpm && g_dms_lpm_phase == 0 && result == 0 && (mode == 2 || mode == 0) && g_dms_known) {
 			uint8_t q[16], lpm = 1;
 			uint32_t at;
@@ -9187,6 +9216,7 @@ sweet_dms_handle(const uint8_t *p, uint32_t len)
 			q[6] = (uint8_t)((at - 7) >> 8);
 			hakios_say("mpss: DMS: dms_lpm: low power refused, offline (3): %s\n", tftp_send_to(g_dms_node, g_dms_port, DMS_CLIENT_PORT, q, at) ? "asked" : "NOT sent");
 		} else {
+			g_dms_refused = result != 0;
 			g_dms_lpm_phase = 3;
 			qmi_put_header(q, 5, DMS_GET_OPERATING_MODE);
 			at = 7;
@@ -10023,6 +10053,7 @@ mpss_restart_cleanup(void)
 	g_dms_sent = 0;
 	g_dms_lpm_phase = 0;
 	g_dms_known = false;
+	g_dms_unanswered = false;
 	g_cell_mode = -1;
 	g_cell_uim_known = false;
 	g_cell_nservices = 0;

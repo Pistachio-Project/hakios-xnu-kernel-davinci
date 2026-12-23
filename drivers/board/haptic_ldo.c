@@ -583,10 +583,10 @@ serve(void)
 			/* asleep until a waveform begins (the write wakes the thread; 100 ms, not 5, for the run's end and trouble:
 			 * 200 wakeups a second for nothing while the motor is idle) */
 			assert_wait_timeout((event_t)&wake_event, THREAD_UNINT, idle_ms, NSEC_PER_MSEC);
-			/* look again at once only for a waveform that has begun and is not stale; one that is stale is dropped above
+			/* look again at once only for a waveform not run yet that still plays (one begun in the rest has an old onset); one that is stale is dropped above
 			 * (it was a continue-loop without a sleep for as long as nothing new was written: tid 208, 3.5-4.8 s of a P core
 			 * in every 5 s), and never more than a few times in a row */
-			if (onset_us != handled && (int64_t)(now_us() - onset_us) < (int64_t)ACTIVE_US && spins < 4) {
+			if (onset_us != handled && (int64_t)(now_us() - heard_us) < (int64_t)ACTIVE_US && spins < 4) {
 				spins++;
 				clear_wait(current_thread(), THREAD_AWAKENED);
 				continue;

@@ -967,7 +967,8 @@ q_read(unsigned i)
 	}
 	size = q_ring(i)[r];
 	n = size / 4;
-	if (n == 0 || n > sizeof(pkt) / 4) {
+	/* (a size and a type at least, and no more than the firmware has finished writing) */
+	if (n < 2 || n > sizeof(pkt) / 4 || n > (wi + QWORDS - r) % QWORDS) {
 		h[QH_READ / 4] = wi;
 		return -1;
 	}
@@ -2095,6 +2096,8 @@ etb_tagged(struct vb *b, uint32_t len, uint64_t tag, bool eos)
 	return q_write(e);
 }
 
+static bool svc_dead;           /* the core stopped answering: a fresh one before the next session */
+
 static void
 dec_close(void)
 {
@@ -2104,14 +2107,15 @@ dec_close(void)
 
 	dc.stopping = true;
 	if (dc.started) {
-		ok &= q_write(flush) && q_wait(M_FLUSH_DONE, 1000);
-		ok &= sess_cmd(S_STOP) && q_wait(M_STOP_DONE, 1000);
-		ok &= sess_cmd(S_REL_RES) && q_wait(M_RELRES_DONE, 1000);
+		ok = q_write(flush) && q_wait(M_FLUSH_DONE, 1000);
+		ok = ok && sess_cmd(S_STOP) && q_wait(M_STOP_DONE, 1000);
+		ok = ok && sess_cmd(S_REL_RES) && q_wait(M_RELRES_DONE, 1000);
 	}
 	for (int i = dc.nintl; i-- > 0;) {
-		ok &= buf_cmd(dc.intl_type[i], dc.intl[i].iova, dc.intl[i].size, true) && q_wait(M_RELBUF_DONE, 1000);
+		ok = ok && buf_cmd(dc.intl_type[i], dc.intl[i].iova, dc.intl[i].size, true) && q_wait(M_RELBUF_DONE, 1000);
 	}
-	ok &= q_write(end) && q_wait(HFI_MSG_SYS_SESSION_END_DONE, 1000);
+	ok = ok && q_write(end) && q_wait(HFI_MSG_SYS_SESSION_END_DONE, 1000);
+	svc_dead |= !ok;        /* (one unanswered step is enough: nothing more is waited for, and a fresh core comes before the next session) */
 	on_packet = NULL;
 	(void)q_wait(0, 50);
 	say("venus: the session closed %s\n", ok ? "cleanly" : "with something unanswered");
@@ -2551,7 +2555,7 @@ done:
  */
 static LCK_GRP_DECLARE(svc_grp, "hakios-venus");
 static LCK_MTX_DECLARE(svc_lock, &svc_grp);
-static bool svc_up, svc_dead;
+static bool svc_up;
 static bool svc_auto;           /* venus_auto=1 */
 static bool core_on;            /* the firmware runs and the HFI answered (kept up from the boot unless svc_auto) */
 static uint32_t idle_s = 10;    /* venus_idle */
@@ -2669,7 +2673,8 @@ open_locked(uint32_t width, uint32_t height, int zc, uint32_t codec)
 	if (codec != HFI_CODEC_H264 && codec != HFI_CODEC_HEVC) {
 		return ENOTSUP;
 	}
-	if (width < 32 || height < 32 || width > 4096 || height > 2304) {
+	/* (either way up; the chroma is half the size each way, so an odd size has no frame) */
+	if (width < 32 || height < 32 || width > 4096 || height > 4096 || width * height > 4096 * 2304 || ((width | height) & 1) != 0) {
 		return EINVAL;
 	}
 	if ((error = session_admit()) != 0) {

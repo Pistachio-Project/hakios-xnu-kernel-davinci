@@ -609,7 +609,7 @@ hakios_thermal_init(void)
 	if (policy.clear < 0 || policy.clear >= policy.trip || policy.trip >= policy.critical || policy.critical > TH_THRESHOLD_MOST) {
 		say("thermal: 0 <= th_clear < th_trip < th_critical <= %d does not hold (%d, %d, %d): the defaults\n",
 		    TH_THRESHOLD_MOST, policy.clear, policy.trip, policy.critical);
-		policy = (struct th_policy){ 700, 620, 950 };
+		policy = (struct th_policy){ 800, 720, 950 };
 	}
 	in_force = policy;
 	{
