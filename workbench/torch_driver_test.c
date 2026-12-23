@@ -352,6 +352,31 @@ for_darwin(void)
 	dark_at_the_end();
 }
 
+/* switched on as iOS does it, its full level first and the one it means 20 ms later: only that one is lit */
+static void
+no_flash_at_the_start(void)
+{
+	phone("phone-video");
+	fake_delay_divisor = 1;
+	boot_args = "torch=3";
+	hakios_torch_init();
+	WAIT_FOR(logged("THE LIGHT IS DARWIN'S"), 20000);
+	for (unsigned turn = 1; turn <= 3; turn++) {
+		ask_for(1000);
+		usleep(20 * 1000);
+		CHECK(!lit_now(), "lit before the level that is meant");
+		ask_for(500);
+		WAIT_FOR(lit_now(), 3000);
+		CHECK(lit_now() && highest_target == 4 && times_lit == turn, "turn %u: the highest current code was %u", turn, highest_target);
+		ask_for(0);
+		WAIT_FOR(!lit_now(), 3000);
+	}
+	ask_for(1000);
+	ask_for(0);                             /* (on and off again at once: never lit) */
+	usleep(150 * 1000);
+	CHECK(!lit_now() && times_lit == 3, "lit for a touch taken back");
+}
+
 /* a transfer the arbiter drops has not been made: asked for again, the light is lit as asked all the same */
 static void
 dropped_and_asked_again(void)
@@ -969,7 +994,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "turned_off", turned_off }, { "look_only", look_only }, { "light_once", light_once }, { "another_chip", another_chip },
-		{ "for_darwin", for_darwin },
+		{ "for_darwin", for_darwin }, { "no_flash_at_the_start", no_flash_at_the_start },
 		{ "fault_while_lit", fault_while_lit }, { "module_fault", module_fault }, { "channel_fault", channel_fault },
 		{ "hotter_still", hotter_still }, { "supply_droops", supply_droops }, { "flags_not_readable", flags_not_readable },
 		{ "channel_changes_hands", channel_changes_hands }, { "pmic_hot", pmic_hot }, { "first_generation_alarm", first_generation_alarm },
