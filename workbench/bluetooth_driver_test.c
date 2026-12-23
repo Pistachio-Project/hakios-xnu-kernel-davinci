@@ -1426,7 +1426,7 @@ main(int argc, char **argv)
 		addr_vendor = !strcmp(scenario, "firmware_addr_vendor");
 		seg_refuse = !strcmp(scenario, "firmware_refused");
 		seg_silent = !strcmp(scenario, "firmware_unanswered");
-		baud_moves = !strcmp(scenario, "baud_230400") || !strcmp(scenario, "baud_3200000") || !strcmp(scenario, "baud_lost") || !strcmp(scenario, "stock_follow");
+		baud_moves = !strncmp(scenario, "handover", 8) || !strcmp(scenario, "baud_230400") || !strcmp(scenario, "baud_3200000") || !strcmp(scenario, "baud_lost") || !strcmp(scenario, "stock_follow");
 		baud_lost = !strcmp(scenario, "baud_lost");
 		moves_at_nvm = !strcmp(scenario, "stock_hunt") || !strcmp(scenario, "hunt_230400");
 		hunt_rate = !strcmp(scenario, "hunt_230400") ? 230400 : 0;

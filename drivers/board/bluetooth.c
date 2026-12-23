@@ -18,7 +18,7 @@
  *       configuration with every segment answered; its tags 17 (the baud code to 115200, the software flow control bit off), 27
  *       (in-band sleep off) changed in a RAM copy for a first run; HCI_Reset; the version asked again (the patch's own); the
  *       address (the loader's, /chosen mac-address-bluetooth0) written (0xfc14) and read back, also after another HCI_Reset.
- *       The UART stays at 115200 baud unless bt_wcn_baud=N asks for more: the engine's 7.3728 MHz source reaches 230400 at the most (32
+ *       At level 4 the link goes to 3 Mbaud (bt_wcn_baud=N: another, 0: stays at 115200): the engine's 7.3728 MHz source reaches 230400 at the most (32
  *       clocks a bit), the others come from entries of the clock generator's table (board/bluetooth.h btw_source_at: 102.4 MHz for the
  *       3.2 Mbaud the stock configuration asks for, 300 MHz x 128/375) and are put back at the end. The controller's SoC debug log (ACL
  *       packets of handle 0x2edc that logs/020117-run.log showed after the patch) is skipped as Linux does and turned off (0xfc17).
@@ -2421,7 +2421,9 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	PE_parse_boot_argn("bt_wcn", &level, sizeof(level));
 	PE_parse_boot_argn("bt_wcn_scan", &scan, sizeof(scan));
 	PE_parse_boot_argn("bt_wcn_nvm", &nvm, sizeof(nvm));
-	PE_parse_boot_argn("bt_wcn_baud", &baud_arg, sizeof(baud_arg));
+	if (!PE_parse_boot_argn("bt_wcn_baud", &baud_arg, sizeof(baud_arg)) && level == 4 && nvm == 0) {
+		baud_arg = 3000000;     /* Linux's own for a wcn399x; 115200 is too slow for audio. bt_wcn_baud=0: stay there */
+	}
 	if (!PE_parse_boot_argn("bt_wcn_pulse", &pulse, sizeof(pulse))) {
 		pulse = btw_pulse_default(level);
 	}
@@ -2549,7 +2551,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	if (!(steps & BTW_FIRMWARE)) {
 		goto done;
 	}
-	/* the baud the controller is taken to before the firmware: bt_wcn_baud=N (1: the stock file's own, with bt_wcn_nvm=1); the others and the default 115200 */
+	/* the baud the controller is taken to before the firmware: bt_wcn_baud=N (1: the stock file's own, with bt_wcn_nvm=1); any other N as given; 0 or no change: 115200 */
 	if (baud_arg == 1 && nvm == BTW_NVM_STOCK) {
 		target = nvm_file_baud(nvm_name);
 		if (target == 0) {
