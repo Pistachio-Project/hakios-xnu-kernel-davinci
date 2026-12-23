@@ -251,6 +251,11 @@ static unsigned button_presses;
 void hakios_pm_screen(bool off) { pm_screen_calls++; pm_screen_last_off = off; }
 void hakios_led_screen(bool off) { (void)off; }
 bool hakios_cmdpanel_dark(bool dark) { if (dark) { autorefresh_stops++; } else { autorefresh_restores++; } return true; }
+/* the same on the loader's way back (no lock): the same counters, and counted apart so dark_state can say which path ran */
+static unsigned quiesced_calls;
+bool hakios_cmdpanel_dark_quiesced(bool dark) { quiesced_calls++; return hakios_cmdpanel_dark(dark); }
+/* sleep_stats.c: the SoC's sleep counters, not this test's business */
+void hakios_sleep_stats_dark(bool dark) { (void)dark; }
 void hakios_display_dark(bool dark, bool kick) { (void)dark; (void)kick; }
 void hakios_buttons_dark(bool dark) { if (dark) { wakers_dark++; } else { wakers_lit++; } }
 void hakios_gt9889_dark(bool dark) { (void)dark; }
@@ -262,6 +267,7 @@ void hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y) {
 #include "board/backlight.c"
 
 /* ---- the scenarios ------------------------------------------------------------------------------ */
+/* (bl_auto=0 where a scenario sets the level by hand: the default is automatic since 943d397cd3) */
 
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; printf("FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
@@ -314,7 +320,7 @@ command_panel(void)
 
 	phone("phone-cmd", false);
 	ctrl0 = m.ctrl;
-	boot_args = "backlight=2 bl_level=500";
+	boot_args = "bl_auto=0 backlight=2 bl_level=500";
 	hakios_backlight_init();
 	CHECK(strcmp(get_string("backend"), "dcs") == 0, "%s", get_string("backend"));
 	CHECK(logged("version 2.5"), "the controller's version logged");
@@ -353,7 +359,7 @@ setup_put_back(void)
 
 	phone("phone-cmd", false);
 	m.dma_ctrl = left;
-	boot_args = "backlight=2 bl_level=500";
+	boot_args = "bl_auto=0 backlight=2 bl_level=500";
 	hakios_backlight_init();
 	WAIT_FOR(m.sent_n >= 1, 1000);
 	set("level", 900);
@@ -378,7 +384,7 @@ controller_2_2(void)
 {
 	phone("phone-cmd", false);
 	m.version = 0x20020000;
-	boot_args = "backlight=2 bl_level=500";
+	boot_args = "bl_auto=0 backlight=2 bl_level=500";
 	hakios_backlight_init();
 	WAIT_FOR(m.sent_n >= 1, 1000);
 	CHECK(m.sent_n >= 1 && !logged("not a DSI controller of 2.2"), "2.2: the level sent: %s", log_text);
@@ -389,7 +395,7 @@ controller_2_1(void)
 {
 	phone("phone-cmd", false);
 	m.version = 0x20010000;
-	boot_args = "backlight=2 bl_level=500";
+	boot_args = "bl_auto=0 backlight=2 bl_level=500";
 	hakios_backlight_init();
 	usleep(200000);
 	CHECK(logged("not a DSI controller of 2.2 or later") && m.sent_n == 0, "2.1: not touched: %s", log_text);
@@ -400,7 +406,7 @@ controller_not_usable(void)
 {
 	phone("phone-cmd", false);
 	m.version = 0x10030000;
-	boot_args = "backlight=2 bl_level=500";
+	boot_args = "bl_auto=0 backlight=2 bl_level=500";
 	hakios_backlight_init();
 	usleep(300000);
 	CHECK(logged("not a DSI controller of 2.2 or later"), "an old controller is said to be one: %s", log_text);
@@ -415,7 +421,7 @@ controller_off(void)
 {
 	phone("phone-cmd", false);
 	m.ctrl &= ~1u;
-	boot_args = "backlight=2 bl_level=500";
+	boot_args = "bl_auto=0 backlight=2 bl_level=500";
 	hakios_backlight_init();
 	usleep(300000);
 	CHECK(logged("the controller is off (the firmware did not leave the panel lit through it)"), "said: %s", log_text);
@@ -430,7 +436,7 @@ panel_of_the_other_mode(void)
 
 	phone("phone-cmd", true);
 	ctrl0 = m.ctrl;
-	boot_args = "backlight=2 bl_level=500";
+	boot_args = "bl_auto=0 backlight=2 bl_level=500";
 	hakios_backlight_init();
 	CHECK(logged("the controller runs a video-mode panel, the profile says command mode: going by the controller"), "said: %s", log_text);
 	WAIT_FOR(m.sent_n >= 1, 1000);
@@ -446,7 +452,7 @@ static void
 video_panel(void)
 {
 	phone("phone-video", true);
-	boot_args = "backlight=2 bl_level=1000";
+	boot_args = "bl_auto=0 backlight=2 bl_level=1000";
 	hakios_backlight_init();
 	WAIT_FOR(last_sent() == 2047, 2000);
 	settle();
@@ -462,7 +468,7 @@ look_only(void)
 	phone("phone-cmd", false);
 	c.gcc_disp_ahb |= 1;                    /* (the firmware's splash on the panel: the display's clocks running) */
 	c.ahb &= ~0x80000000u;
-	boot_args = "backlight=1";
+	boot_args = "bl_auto=0 backlight=1";
 	hakios_backlight_init();
 	usleep(200000);
 	CHECK(strcmp(get_string("backend"), "none") == 0, "%s", get_string("backend"));
@@ -479,7 +485,7 @@ look_only_clocks_off(void)
 
 	phone("phone-cmd", false);
 	gcc_found = c.gcc_disp_ahb, ahb_found = c.ahb;
-	boot_args = "backlight=1";
+	boot_args = "bl_auto=0 backlight=1";
 	hakios_backlight_init();
 	usleep(200000);
 	CHECK(c.gcc_disp_ahb == gcc_found, "GCC's display bus clock as found: %#x, not %#x", c.gcc_disp_ahb, gcc_found);
@@ -498,7 +504,7 @@ static void
 off_by_default(void)
 {
 	phone("phone-cmd", false);
-	boot_args = "";
+	boot_args = "bl_auto=0 ";
 	hakios_backlight_init();
 	usleep(100000);
 	CHECK(strcmp(get_string("backend"), "none") == 0, "%s", get_string("backend"));
@@ -511,7 +517,7 @@ display_unpowered(void)
 {
 	phone("phone-cmd", false);
 	c.gdsc = 0;
-	boot_args = "backlight=2";
+	boot_args = "bl_auto=0 backlight=2";
 	hakios_backlight_init();
 	usleep(100000);
 	CHECK(m.accesses == 0, "%u accesses to an unpowered block", m.accesses);
@@ -524,7 +530,7 @@ deaf_controller(void)
 {
 	phone("phone-cmd", false);
 	m.deaf = true;
-	boot_args = "backlight=2";
+	boot_args = "bl_auto=0 backlight=2";
 	hakios_backlight_init();
 	WAIT_FOR(logged("no more commands this run"), 2000);
 	CHECK(logged("NOT SENT"), "a command the controller did not send is said");
@@ -540,7 +546,7 @@ one_command_lost(void)
 {
 	phone("phone-cmd", false);
 	m.deaf_for = 1;
-	boot_args = "backlight=2 bl_level=500";
+	boot_args = "bl_auto=0 backlight=2 bl_level=500";
 	hakios_backlight_init();
 	EVENTUALLY(get("raw") == bl_level_to_raw(500, 1, 2047), 2000, "the boot level, at the second try: raw %u, %u sent",
 	    get("raw"), m.sent_n);
@@ -561,7 +567,7 @@ lit_again_after_a_failed_send(void)
 	uint32_t lit = bl_level_to_raw(500, 1, 2047);
 
 	phone("phone-cmd", false);
-	boot_args = "backlight=2 bl_level=500";
+	boot_args = "bl_auto=0 backlight=2 bl_level=500";
 	hakios_backlight_init();
 	WAIT_FOR(last_sent() == lit, 1000);
 	set("power", 0);
@@ -584,7 +590,7 @@ dark_once_told(void)
 	uint32_t lit = bl_level_to_raw(500, 1, 2047);
 
 	phone("phone-cmd", false);
-	boot_args = "backlight=2 bl_level=500";
+	boot_args = "bl_auto=0 backlight=2 bl_level=500";
 	hakios_backlight_init();
 	EVENTUALLY(last_sent() == lit && get("raw") == lit, 1000, "lit: %u", last_sent());
 	settle();
@@ -604,7 +610,7 @@ quiesce_after_broken(void)
 {
 	phone("phone-cmd", false);
 	m.deaf = true;
-	boot_args = "backlight=2";
+	boot_args = "bl_auto=0 backlight=2";
 	hakios_backlight_init();
 	WAIT_FOR(logged("no more commands this run"), 2000);
 	settle();
@@ -635,7 +641,7 @@ controller_error(void)
 {
 	phone("phone-cmd", false);
 	m.int_status = 0x1000000;               /* (latched before the kernel ran) */
-	boot_args = "backlight=2 bl_level=500";
+	boot_args = "bl_auto=0 backlight=2 bl_level=500";
 	hakios_backlight_init();
 	EVENTUALLY(get("raw") == bl_level_to_raw(500, 1, 2047), 1000, "lit: %u", get("raw"));
 	set("level", 900);
@@ -664,7 +670,7 @@ static void
 backend_from_boot_arg(void)
 {
 	phone("phone-cmd", false);
-	boot_args = "backlight=2 bl_backend=soft";
+	boot_args = "bl_auto=0 backlight=2 bl_backend=soft";
 	hakios_backlight_init();
 	usleep(100000);
 	CHECK(strcmp(get_string("backend"), "soft") == 0 && hakios_backlight_soft(), "%s", get_string("backend"));
@@ -676,7 +682,7 @@ static void
 incomplete_profile(void)
 {
 	phone("phone-cmd", false);
-	boot_args = "backlight=2 bl_bytes=3";
+	boot_args = "bl_auto=0 backlight=2 bl_bytes=3";
 	hakios_backlight_init();
 	usleep(100000);
 	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "none") == 0, "refused: %s", log_text);
@@ -688,7 +694,7 @@ static void
 no_controller(void)
 {
 	phone("phone-cmd", false);
-	boot_args = "backlight=2 bl_dsi=0";
+	boot_args = "bl_auto=0 backlight=2 bl_dsi=0";
 	hakios_backlight_init();
 	usleep(100000);
 	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "none") == 0, "refused: %s", log_text);
@@ -699,7 +705,7 @@ static void
 no_range(void)
 {
 	phone("phone-cmd", false);
-	boot_args = "backlight=2 bl_min=100 bl_max=100";
+	boot_args = "bl_auto=0 backlight=2 bl_min=100 bl_max=100";
 	hakios_backlight_init();
 	usleep(100000);
 	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "none") == 0, "refused: %s", log_text);
@@ -710,7 +716,7 @@ static void
 lowest_is_dark(void)
 {
 	phone("phone-cmd", false);
-	boot_args = "backlight=2 bl_min=0";
+	boot_args = "bl_auto=0 backlight=2 bl_min=0";
 	hakios_backlight_init();
 	usleep(100000);
 	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "none") == 0, "refused: %s", log_text);
@@ -722,7 +728,7 @@ static void
 one_byte_too_few(void)
 {
 	phone("phone-cmd", false);
-	boot_args = "backlight=2 bl_bytes=1";
+	boot_args = "bl_auto=0 backlight=2 bl_bytes=1";
 	hakios_backlight_init();
 	usleep(100000);
 	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "none") == 0, "refused: %s", log_text);
@@ -734,7 +740,7 @@ static void
 least_significant_first(void)
 {
 	phone("phone-cmd", false);
-	boot_args = "backlight=2 bl_le=1 bl_level=1000";
+	boot_args = "bl_auto=0 backlight=2 bl_le=1 bl_level=1000";
 	hakios_backlight_init();
 	WAIT_FOR(m.sent_n >= 1, 1000);
 	CHECK(m.sent_n >= 1 && last_sent() == ((2047 & 0xff) << 8 | 2047 >> 8), "2047 sent as ff 07: %#x", last_sent());
@@ -747,7 +753,7 @@ static void
 soft_unknown_board(void)
 {
 	board = "some-new-phone";
-	boot_args = "backlight=2 bl_level=1000";
+	boot_args = "bl_auto=0 backlight=2 bl_level=1000";
 	CHECK(hakios_backlight_soft(), "a board not in the table: the light in software");
 	hakios_backlight_set_redraw(redraw);
 	hakios_backlight_init();
@@ -780,7 +786,7 @@ static void
 asked_just_before_it_sleeps(void)
 {
 	phone("phone-cmd", false);
-	boot_args = "backlight=2 bl_level=500";
+	boot_args = "bl_auto=0 backlight=2 bl_level=500";
 	hakios_backlight_init();
 	WAIT_FOR(m.sent_n >= 1 && get("shown") == 500, 1000);
 	settle();
@@ -816,8 +822,13 @@ automatic_brightness(void)
 	CHECK(get("shown") > 60 && get("shown") < 1000, "brightening, not jumping: %u", get("shown"));
 	WAIT_FOR(get("shown") == 1000, 4000);
 	CHECK(get("shown") == 1000, "sun: %u", get("shown"));
-	set("lux", 27000000);                   /* a cloud: within the hysteresis */
-	usleep(300000);
+	/* a cloud: within the hysteresis, by the sensor's way in (hw.backlight.lux set by hand is acted on at once: 06d5a0c447) */
+	hakios_als_report(30000000, "test");
+	usleep(100000);
+	for (unsigned i = 0; i < 10; i++) {
+		hakios_als_report(27000000, "test");
+		usleep(500000);                 /* (5 s: longer than als_hold_down_ms, so the band holds it, not the hold) */
+	}
 	CHECK(get("shown") == 1000, "a flicker is not followed: %u", get("shown"));
 	set("lux", 300000);                     /* an office */
 	WAIT_FOR(get("shown") == 530, 10000);
@@ -841,7 +852,7 @@ display_power(void)
 	uint32_t lit;
 
 	phone("phone-cmd", false);
-	boot_args = "backlight=2 bl_level=600";
+	boot_args = "bl_auto=0 backlight=2 bl_level=600";
 	hakios_backlight_init();
 	lit = bl_level_to_raw(600, 1, 2047);
 	WAIT_FOR(last_sent() == lit, 1000);
@@ -875,7 +886,7 @@ dark_state(void)
 	bool order_ok = false;
 
 	phone("phone-cmd", false);
-	boot_args = "backlight=2 bl_level=600 panel_sleep=1";
+	boot_args = "bl_auto=0 backlight=2 bl_level=600 panel_sleep=1";
 	hakios_backlight_init();
 	WAIT_FOR(last_sent() == bl_level_to_raw(600, 1, 2047), 1000);
 	set("power", 0);
@@ -904,7 +915,8 @@ dark_state(void)
 	settle();
 	autorefresh_restores = 0;
 	hakios_backlight_quiesce();
-	CHECK(autorefresh_restores == 1, "the autorefresh restored at the run's end");
+	CHECK(autorefresh_restores == 1 && quiesced_calls == 1, "the autorefresh restored at the run's end, on the loader's way back: %u %u",
+	    autorefresh_restores, quiesced_calls);
 	CHECK(m.sent_n >= 3 && last_sent() == 0x133 && m.sent[m.sent_n - 2] == 0x10029 && m.sent[m.sent_n - 3] == 0x10011,
 	    "the loader gets an awake, lit panel: %#x %#x %#x", m.sent[m.sent_n - 3], m.sent[m.sent_n - 2], last_sent());
 	CHECK(m.errors == 0, "%s", m.error);
@@ -915,7 +927,7 @@ static void
 dark_state_default(void)
 {
 	phone("phone-cmd", false);
-	boot_args = "backlight=2 bl_level=600";
+	boot_args = "bl_auto=0 backlight=2 bl_level=600";
 	hakios_backlight_init();
 	WAIT_FOR(last_sent() == bl_level_to_raw(600, 1, 2047), 1000);
 	set("power", 0);
@@ -933,7 +945,7 @@ static void
 dark_state_switches(void)
 {
 	phone("phone-cmd", false);
-	boot_args = "backlight=2 bl_level=600 fb_dark=0 dark_wakers=0";
+	boot_args = "bl_auto=0 backlight=2 bl_level=600 fb_dark=0 dark_wakers=0";
 	hakios_backlight_init();
 	WAIT_FOR(last_sent() == bl_level_to_raw(600, 1, 2047), 1000);
 	set("power", 0);
@@ -948,7 +960,7 @@ static void
 off_test(void)
 {
 	phone("phone-cmd", false);
-	boot_args = "backlight=2 bl_level=600 screen_off_test=0:5";
+	boot_args = "bl_auto=0 backlight=2 bl_level=600 screen_off_test=0:5";
 	hakios_backlight_init();
 	WAIT_FOR(button_presses >= 1, 3000);
 	CHECK(button_presses == 1, "the side button pressed: %u", button_presses);
@@ -967,7 +979,7 @@ static void
 soft_power(void)
 {
 	board = "qemu-virt";
-	boot_args = "backlight=2 bl_level=1000";
+	boot_args = "bl_auto=0 backlight=2 bl_level=1000";
 	hakios_backlight_set_redraw(redraw);
 	hakios_backlight_init();
 	usleep(100000);
@@ -985,7 +997,7 @@ static void
 held_by_the_thermal_cap(void)
 {
 	phone("phone-cmd", false);
-	boot_args = "backlight=2 bl_level=1000";
+	boot_args = "bl_auto=0 backlight=2 bl_level=1000";
 	hakios_backlight_init();
 	WAIT_FOR(get("shown") == 1000, 2000);
 	hakios_backlight_set_cap(600);
@@ -1014,7 +1026,7 @@ static void
 soft_quiesce(void)
 {
 	phone("phone-cmd", false);
-	boot_args = "backlight=2 bl_backend=soft";
+	boot_args = "bl_auto=0 backlight=2 bl_backend=soft";
 	hakios_backlight_init();
 	usleep(100000);
 	hakios_backlight_quiesce();

@@ -10,6 +10,8 @@
  *   springboard_remote_test SCENARIO      one scenario a process
  */
 #define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -236,16 +238,85 @@ static struct test_class coordinator_class = { &coordinator_meta, "SBMainSwitche
 	{ { NULL, NULL, NULL } } };
 static bool coordinator_there;
 
+/* the lock screen's manager (asked whether the UI is locked) and the notification dispatcher (whose post the light hooks) */
+static struct test_class lock_class;
+static struct test_object lock_manager = { .isa = &lock_class };
+static id shared_lock_manager(id self, SEL s) { (void)self, (void)s; return &lock_manager; }
+static BOOL ui_is_locked;
+static BOOL is_ui_locked(id self, SEL s) { (void)self, (void)s; return ui_is_locked; }
+static int posts_original;
+static void post_original(id self, SEL s, id request) { (void)self, (void)s, (void)request; posts_original++; }
+
+static struct test_class lock_meta = { NULL, "SBLockScreenManager", NULL, { { "sharedInstance", "@16@0:8", (IMP)shared_lock_manager } } };
+static struct test_class lock_class = { &lock_meta, "SBLockScreenManager", NULL, { { "isUILocked", "B16@0:8", (IMP)is_ui_locked } } };
+static struct test_class dispatcher_class = { NULL, "NCNotificationDispatcher", NULL,
+	{ { "postNotificationWithRequest:", "v24@0:8@16", (IMP)post_original } } };
+static bool lock_there, dispatcher_there;
+
 static Class
 objc_getClass(const char *name)
 {
 	if (coordinator_there && strcmp(name, coordinator_class.name) == 0) {
 		return &coordinator_class;
 	}
+	if (lock_there && strcmp(name, lock_class.name) == 0) {
+		return &lock_class;
+	}
+	if (dispatcher_there && strcmp(name, dispatcher_class.name) == 0) {
+		return &dispatcher_class;
+	}
 	return NULL;
 }
 
+/* method_setImplementation() swaps the method's own pointer, which the lookup then finds; what it swapped out is returned */
+static IMP method_getImplementation(Method m) { return m->imp; }
+static IMP method_setImplementation(Method m, IMP imp) { IMP was = m->imp; m->imp = imp; return was; }
+
 /* ---- the rest of what that part of the file calls ------------------------------------------------------------ */
+
+/* the device (/dev/hakios-led) and what is written to it, and the lock state's notification with the handler it is given */
+static bool led_present;
+static uint32_t led_written[16];
+static int led_writes;
+static int led_fd_open = 7;
+static int access_led(const char *path, int mode) { (void)mode; return led_present && strcmp(path, "/dev/hakios-led") == 0 ? 0 : (errno = ENOENT, -1); }
+static int open_led(const char *path, int flags) { (void)flags; return led_present && strcmp(path, "/dev/hakios-led") == 0 ? led_fd_open : (errno = ENOENT, -1); }
+static ssize_t write_led(int fd, const void *buf, size_t n)
+{
+	if (fd != led_fd_open || n != sizeof(uint32_t) || led_writes >= 16) {
+		return -1;
+	}
+	memcpy(&led_written[led_writes++], buf, n);
+	return (ssize_t)n;
+}
+#define access(path, mode) access_led(path, mode)
+#define open(path, flags) open_led(path, flags)
+#define write(fd, buf, n) write_led(fd, buf, n)
+
+/* libdispatch's and notify(3)'s: a block on the main queue runs at once (the test's main thread is the main queue, and a
+ * scenario looks after the call returns); the lock state's handler is kept, for the scenario to call as the notification would */
+static void *dispatch_get_main_queue(void) { return NULL; }
+static void dispatch_async(void *queue, void (^block)(void)) { (void)queue; block(); }
+#define NOTIFY_STATUS_OK 0
+static int lock_token = 41, lock_registrations;
+static const char *lock_name;
+static int lock_state = 1;                      /* notify_get_state(): 1 locked, 0 unlocked */
+static void (^lock_handler)(int token);
+static uint32_t notify_register_dispatch(const char *name, int *token, void *queue, void (^handler)(int))
+{
+	(void)queue;
+	lock_name = name;
+	lock_handler = handler;
+	*token = lock_token;
+	lock_registrations++;
+	return NOTIFY_STATUS_OK;
+}
+static uint32_t notify_get_state(int token, uint64_t *state)
+{
+	(void)token;
+	*state = (uint64_t)lock_state;
+	return NOTIFY_STATUS_OK;
+}
 
 typedef const void *CFTypeRef;
 static CFTypeRef CFCopyDescription(CFTypeRef object) { (void)object; abort(); }
@@ -474,10 +545,45 @@ scenario_switcher_other_types(void)
 	CHECK(activated.calls == 0, "a method of three arguments called with two");
 }
 
+/*
+ * The light: installed where the device is and the dispatcher has the post, the post of a notification on a locked
+ * phone writes 1 to the device, and the lock state's notification writes 0 once the phone is unlocked; on an unlocked
+ * phone a post writes nothing, and without the device nothing is installed at all.
+ */
+static void
+scenario_notification_light(void)
+{
+	lock_there = dispatcher_there = true;
+	led_present = false;
+	install_notification_light();
+	CHECK(led_writes == 0 && lock_registrations == 0, "the light installed without its device");
+
+	led_present = true;
+	ui_is_locked = true;
+	install_notification_light();
+	CHECK(lock_registrations == 1 && strcmp(lock_name, "com.apple.springboard.lockstate") == 0,
+	    "the lock state registered %d times, as %s", lock_registrations, lock_name ? lock_name : "nothing");
+	CHECK(class_getInstanceMethod(&dispatcher_class, sel_registerName("postNotificationWithRequest:"))->imp == (IMP)post_notification,
+	    "the post is not the light's");
+	post_notification(NULL, sel_registerName("postNotificationWithRequest:"), NULL);
+	CHECK(posts_original == 1 && led_writes == 1 && led_written[0] == 1, "a post on a locked phone: %d posts, %d writes",
+	    posts_original, led_writes);
+
+	ui_is_locked = false;
+	post_notification(NULL, sel_registerName("postNotificationWithRequest:"), NULL);
+	CHECK(posts_original == 2 && led_writes == 1, "a post on an unlocked phone wrote the light: %d writes", led_writes);
+
+	lock_state = 0;
+	lock_handler(lock_token);
+	CHECK(led_writes == 2 && led_written[1] == 0, "unlocked: the light not written 0 (%d writes)", led_writes);
+	lock_there = dispatcher_there = false;
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
 } scenarios[] = {
+	{ "notification_light", scenario_notification_light },
 	{ "layers_whole", scenario_layers_whole },
 	{ "layers_deep", scenario_layers_deep },
 	{ "switcher_opens", scenario_switcher_opens },

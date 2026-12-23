@@ -19,6 +19,8 @@ F:	drivers/board/sparse.c
 F:	include/board/apfs_check.h
 F:	include/board/sparse.h
 F:	include/board/virtio_blk.h
+F:	tools/mkdatavol.py
+F:	tools/mkseed.py
 T:	workbench/apfs_image_test.sh
 T:	workbench/image_file_test.c (run by workbench/apfs_image_test.sh)
 T:	workbench/sparse_driver_test.c
@@ -36,6 +38,7 @@ F:	drivers/board/guard.c
 F:	drivers/board/adsp.c
 F:	components/audio/
 F:	include/board/audio.h
+F:	tools/dsp-files-pull.sh
 T:	workbench/audio_device_test.c
 T:	workbench/audio_plugin_test.c
 T:	workbench/record_analysis_test.c
@@ -43,6 +46,7 @@ T:	workbench/sound_driver_test.c
 T:	workbench/speaker_driver_test.c
 T:	workbench/tfa_driver_test.c
 T:	workbench/mic_driver_test.c
+T:	workbench/one_reader_test.c
 T:	workbench/adsp_driver_test.c
 T:	workbench/guard_test.c
 D:	Documentation/drivers.md
@@ -53,6 +57,7 @@ F:	drivers/board/backlight.c
 F:	drivers/board/backlight_core.h
 F:	components/brightness/
 T:	workbench/backlight_driver_test.c
+T:	workbench/screen_off_test.c
 T:	workbench/backlight_test.c
 T:	workbench/brightness_slider_test.c
 D:	Documentation/backlight.md
@@ -73,6 +78,7 @@ T:	workbench/battery_driver_test.c
 T:	workbench/battery_pmic_test.c
 T:	workbench/battery_soc_test.c
 T:	workbench/plug_watch_test.c
+T:	workbench/chg_hold_test.c
 K:	battery-uefi; battery=; battery_native=; qgauge { }; charger { }
 
 BLUETOOTH
@@ -141,6 +147,7 @@ T:	workbench/camera_probe_test.c
 T:	workbench/camera_wiring_test.c
 T:	workbench/led_driver_test.c
 T:	workbench/torch_driver_test.c
+T:	workbench/torch_battery_test.c
 K:	camera-sm7325, camera-probe-sm7150, torch-pm8350c, led-pm6150l; cam=, cam_probe=, torch=, led=
 
 CLOCK AND THE TIME OF DAY
@@ -180,12 +187,16 @@ F:	arch/arm64/configs/
 F:	tools/defconfig.py
 F:	tools/bootargs.py
 F:	samples/my_defconfig
+F:	drivers/board/cmdline.c
+F:	drivers/board/cmdline.h
 T:	make docs-check
 T:	workbench/bootargs_test.py
+T:	workbench/cmdline_test.c
 D:	Documentation/boot-args.md
 
 GPU AND METAL
 F:	drivers/board/adreno.c
+F:	drivers/board/adreno_a618.c
 F:	drivers/board/adreno_profile.h
 F:	drivers/board/gen8_regs.h
 F:	drivers/iokit/BoardGPU.cpp
@@ -193,9 +204,13 @@ F:	drivers/iokit/MiniIOSurface.cpp
 F:	drivers/iokit/MiniIOSurface.h
 F:	drivers/iokit/MiniIOMobileFramebuffer.cpp
 F:	components/metal/
+F:	drivers/board/adreno_space.h
+F:	drivers/board/cmdpanel.c
 T:	workbench/adreno_driver_test.c
+T:	workbench/adreno_a618_test.c
 T:	workbench/board_test.c
 T:	workbench/iosurface_maps_test.c
+T:	workbench/iosurface_owner_test.cpp
 T:	components/metal/plugin/Makefile (make -C components/metal/plugin test)
 D:	Documentation/metal-glass.md
 D:	Documentation/metal-plugin.md
@@ -261,7 +276,6 @@ LOADER
 F:	arch/arm64/boot/loader.c
 F:	arch/arm64/boot/efi.h
 F:	arch/arm64/boot/src/
-F:	arch/arm64/boot/uefi/
 F:	arch/arm64/boot/build.sh
 F:	bench
 F:	build.config.bench
@@ -283,6 +297,7 @@ F:	drivers/board/ddr.c
 F:	drivers/board/bench.c
 F:	drivers/board/cputop.c
 F:	drivers/board/sleep_stats.c
+F:	tools/waitprof.py
 T:	workbench/cpufreq_driver_test.c
 T:	workbench/scmi_perf_test.c
 T:	workbench/ddr_driver_test.c
@@ -297,8 +312,10 @@ F:	drivers/board/cell_probe.h
 F:	drivers/board/ipa.c
 F:	include/board/ipa.h
 F:	include/board/nas.h
+F:	drivers/board/sm7150_mpss.c
 T:	workbench/cell_driver_test.c
 T:	workbench/mpss_driver_test.c
+T:	workbench/sm7150_mpss_test.c
 T:	workbench/nas_test.c
 T:	workbench/gps_loc_test.c
 T:	workbench/cell_probe_test.c
@@ -332,6 +349,7 @@ T:	workbench/sensors_see_test.c
 T:	workbench/sensors_see_link_test.c
 T:	workbench/sensors_see_hid_test.c
 T:	workbench/backboard_input_test.c
+T:	workbench/compass_cal_test.c
 K:	orient_; imu-lsm6dso; imu-bmi160; sensors=; orientation_hid=; motion_hid=; gyro_hid=; adsp_see=; adsp_see_hid
 
 QEMU
@@ -369,6 +387,7 @@ F:	drivers/board/qrtr_frame.h
 F:	drivers/board/qmi.c
 F:	include/board/qmi.h
 F:	include/board/qrtr.h
+F:	drivers/board/sm7150_rpmh.c
 T:	workbench/geni_i2c_test.c
 T:	workbench/geni_spi_test.c
 T:	workbench/i2c_gpio_test.c
@@ -396,9 +415,12 @@ F:	drivers/board/ufs.c
 F:	drivers/board/ufshc.c
 F:	drivers/board/ufshc.h
 F:	drivers/board/virtio_blk.c
+F:	drivers/board/ufs_scratch.h
 T:	workbench/ufs_driver_test.c
 T:	workbench/ufs_whitelist_test.c
 T:	workbench/ufs_native_read_test.c
+T:	workbench/ufs_scratch_test.c
+T:	workbench/ufs_write_gate_test.c
 D:	Documentation/porting.md
 K:	ufs=, ufs_native=
 
@@ -412,6 +434,7 @@ F:	drivers/iokit/GenericARMPE.cpp
 F:	drivers/iokit/MiniDrivers.h
 F:	drivers/iokit/build_date.h
 F:	Documentation/examples/
+F:	drivers/board/one_reader.h
 T:	Documentation/examples/example_led_test.c
 D:	Documentation/writing-a-driver.md
 
@@ -469,6 +492,7 @@ F:	drivers/board/ft5x06_report.h
 F:	drivers/board/gt9889.c
 F:	drivers/board/gt9889_report.h
 F:	drivers/board/synaptics_report.h
+F:	drivers/board/gt9889_config.h
 T:	workbench/touch_goodix_wiring_test.c
 T:	workbench/touch_goodix_poll_test.c
 T:	workbench/touch_reports_test.c
@@ -485,9 +509,11 @@ VIDEO DECODER AND ENCODER (VENUS)
 F:	drivers/board/sm7150_venus.c
 F:	drivers/iokit/BoardVideo.cpp
 F:	components/video/
+F:	drivers/board/venus_hfi_encode.h
 T:	workbench/hevc_format_test.c
 T:	workbench/annexb_test.c
 T:	workbench/venus_hfi_encode_test.c
+T:	workbench/sm7150_venus_test.c
 K:	venus=, venus_auto, hakios_vdec, hakios_vhevc, hakios_venc, hakios_vhevcenc
 
 WI-FI AND THE NETWORK
@@ -506,6 +532,8 @@ F:	include/board/sta.h
 F:	kernel/lx/src/lx_80211.c
 F:	kernel/lx/src/lx_wpa.c
 F:	kernel/lx/src/lx_wpa.h
+F:	drivers/board/sm7150_wlan_util.c
+F:	tools/stage-wcn3990-fw.sh
 T:	workbench/wifi_driver_test.c
 T:	workbench/wlan_fast_test.c
 T:	workbench/apple80211_test.c

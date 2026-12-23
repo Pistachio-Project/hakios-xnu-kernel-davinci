@@ -95,6 +95,13 @@ static void rtclock_intr(int user) { (void)user; timer_ticks++; }
 static void cpu_signal_handler(void) { signals++; }
 static void psci_smp_stop_here(void) { stops++; }
 static unsigned ml_get_cpu_count(void) { return 2; }
+static int ml_get_max_cpu_number(void) { return (int)ml_get_cpu_count() - 1; }
+/* the per-core data an SPI is routed by (kern/cpu_data.h): core n's MPIDR is n << 8, as the phones number them */
+typedef struct { uint32_t cpu_phys_id; } cpu_data_t;
+static cpu_data_t cpu_datas[2] = { { 0 << 8 }, { 1 << 8 } };
+static cpu_data_t *cpu_datap(int cpu) { return cpu >= 0 && cpu <= ml_get_max_cpu_number() ? &cpu_datas[cpu] : NULL; }
+/* a boot-arg tunable with no boot-args given: its default (the kernel's TUNABLE reads the boot-arg of that name first) */
+#define TUNABLE(type, var, name, def)   type var = def
 static void ml_install_interrupt_handler(void *nub, int source, void *target, void (*handler)(void *, void *, void *, int),
     void *refcon) { (void)nub; (void)source; (void)target; (void)handler; (void)refcon; }
 
@@ -243,10 +250,10 @@ espi_ended(void)
 	CHECK(init(), "bring-up panicked: %s", panic_text);
 	nwrites = 0;
 	iar_queue[iar_count++] = 4096;
-	iar_queue[iar_count++] = GIC_INTID_VTIMER;
+	iar_queue[iar_count++] = GIC_INTID_VTIMER_USUAL;
 	take_interrupts();
 	CHECK(written("ICC_EOIR1_EL1", 4096), "the extended SPI was ended");
-	CHECK(written("ICC_EOIR1_EL1", GIC_INTID_VTIMER) && timer_ticks == 1, "the timer behind it was taken and ended");
+	CHECK(written("ICC_EOIR1_EL1", GIC_INTID_VTIMER_USUAL) && timer_ticks == 1, "the timer behind it was taken and ended");
 	CHECK(reg32(gicd_mem, ICENABLERE0) == 1, "masked in GICD_ICENABLER0E: 0x%x", reg32(gicd_mem, ICENABLERE0));
 	CHECK(gic_unhandled_count == 1 && gic_last_unhandled == 4096, "counted: %llu, last %u",
 	    (unsigned long long)gic_unhandled_count, gic_last_unhandled);
@@ -278,7 +285,7 @@ special_not_ended(void)
 		nwrites = 0;
 		iar_count = iar_next = 0;
 		iar_queue[iar_count++] = intid;
-		iar_queue[iar_count++] = GIC_INTID_VTIMER;
+		iar_queue[iar_count++] = GIC_INTID_VTIMER_USUAL;
 		take_interrupts();
 		CHECK(!written_at_all("ICC_EOIR1_EL1"), "%llu: no end written", (unsigned long long)intid);
 		CHECK(iar_next == 1, "%llu: the loop stopped there", (unsigned long long)intid);
@@ -304,7 +311,7 @@ restart_after_shutdown(void)
 	CHECK(init(), "the second bring-up panicked: %s", panic_text);
 	CHECK(written("ICC_IGRPEN1_EL1", 1), "Group 1 on again");
 	CHECK(written("ICC_PMR_EL1", 0xff), "every priority accepted again");
-	CHECK(reg32(gicr_mem, 0x20000 + GICR_ISENABLER0) & (1u << GIC_INTID_VTIMER), "the timer enabled again");
+	CHECK(reg32(gicr_mem, 0x20000 + GICR_ISENABLER0) & (1u << GIC_INTID_VTIMER_USUAL), "the timer enabled again");
 	CHECK(gicr_cpu_base[this_cpu] == (vm_offset_t)gicr_mem + 0x20000, "the same redistributor");
 }
 
@@ -341,6 +348,48 @@ distributor_too_small(void)
 	CHECK(gicd_base == 0, "nothing mapped");
 }
 
+/* a driver's SPI: attached level-triggered to this core, taken, masked, moved to the core asked for, and given back */
+static uint32_t spi_taken;
+static void
+spi_handler(void *context, uint32_t intid)
+{
+	CHECK(context == &spi_taken, "its context");
+	spi_taken = intid;
+	gic_v3_spi_mask(intid);
+}
+
+static int pick_core_0(uint32_t intid) { (void)intid; return 0; }
+
+static void
+spi_attached(void)
+{
+	const uint32_t intid = 100, bit = 1u << (intid % 32), enable = GICD_ISENABLER(intid / 32), disable = GICD_ICENABLER(intid / 32);
+	uint64_t *route = &gicd_mem[GICD_IROUTER(intid) / 8];
+	uint32_t moved;
+	int to;
+
+	controller(0x1f);
+	CHECK(init(), "bring-up panicked: %s", panic_text);
+	set32(gicd_mem, GICD_ICFGR(intid / 16), 0xffffffff);
+	CHECK(gic_v3_spi_attach(intid, false, spi_handler, &spi_taken) == KERN_SUCCESS, "attached");
+	CHECK(gic_v3_spi_attach(intid, false, spi_handler, &spi_taken) == KERN_NAME_EXISTS, "not twice");
+	CHECK((reg32(gicd_mem, GICD_ICFGR(intid / 16)) >> (intid % 16 * 2) & 3) == 0, "level");
+	CHECK(reg32(gicd_mem, enable) == bit, "enabled: %#x", reg32(gicd_mem, enable));
+	set32(gicd_mem, disable, 0);
+	iar_queue[iar_count++] = intid;
+	take_interrupts();
+	CHECK(spi_taken == intid && gic_v3_spi_count(intid) == 1 && written("ICC_EOIR1_EL1", intid), "taken once and ended: %u", spi_taken);
+	CHECK(reg32(gicd_mem, disable) == bit, "masked by its handler");
+	*route = cpu_datas[1].cpu_phys_id;
+	CHECK(gic_v3_spi_reroute(pick_core_0, &moved, &to, 1) == 1 && moved == intid && to == 0 && *route == cpu_datas[0].cpu_phys_id,
+	    "moved to core 0: %#llx", (unsigned long long)*route);
+	CHECK(gic_v3_spi_route_cpu(intid, 1) && *route == cpu_datas[1].cpu_phys_id, "to core 1, as asked: %#llx", (unsigned long long)*route);
+	CHECK(gic_v3_spi_reroute(pick_core_0, &moved, &to, 1) == 0, "and pinned there");
+	CHECK(!gic_v3_spi_route_cpu(intid, 2), "no core 2");
+	gic_v3_spi_detach(intid);
+	CHECK(gic_v3_spi_attach(intid, true, spi_handler, &spi_taken) == KERN_SUCCESS, "given back: another may have it");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -348,6 +397,7 @@ main(int argc, char **argv)
 		{ "espi_ended", espi_ended }, { "lpi_ended", lpi_ended }, { "special_not_ended", special_not_ended },
 		{ "restart_after_shutdown", restart_after_shutdown }, { "bad_stride_refused", bad_stride_refused },
 		{ "stride_past_the_end", stride_past_the_end }, { "distributor_too_small", distributor_too_small },
+		{ "spi_attached", spi_attached },
 	};
 
 	if (argc < 2) {

@@ -32,6 +32,7 @@
 #define settimeofday t_settimeofday
 #define gettimeofday t_gettimeofday
 #define mount t_mount
+#define fchown t_fchown
 #include "../init/init.c"
 #undef main
 #undef errno
@@ -52,6 +53,7 @@
 #undef settimeofday
 #undef gettimeofday
 #undef mount
+#undef fchown
 
 int init_errno;
 
@@ -66,6 +68,7 @@ int     system(const char *command);
 int     open(const char *path, int flags, ...);
 int     unlink(const char *path);
 int     chown(const char *path, unsigned uid, unsigned gid);
+int     fchown(int fd, unsigned uid, unsigned gid);
 int     chmod(const char *path, unsigned mode);
 int     mkdir(const char *path, unsigned mode);
 int     symlink(const char *target, const char *path);
@@ -74,6 +77,7 @@ int     waitpid(int pid, int *status, int options);
 unsigned alarm(unsigned seconds);
 void  (*signal(int number, void (*handler)(int)))(int);
 int     utimensat(int dirfd, const char *path, const struct timespec times[2], int flags);
+void    sync(void);
 
 #define HOST_ERRNO      (*__errno_location())
 #define A_DAY           86400           /* the longest sleep a job line gets, in seconds */
@@ -254,6 +258,14 @@ t_chown(const char *path, int uid, int gid)
 	return answer(chown(host_path(path), (unsigned)uid, (unsigned)gid));
 }
 
+/* the owner of a file made here: set when the test runs as root; otherwise the owner is not looked at, and the
+ * call is said to have worked (the host's refusal would say no for a file of mobile's, and nothing here checks it) */
+int
+t_fchown(int fd, int uid, int gid)
+{
+	return getuid() == 0 ? answer(fchown(fd, (unsigned)uid, (unsigned)gid)) : 0;
+}
+
 int
 t_chmod(const char *path, int mode)
 {
@@ -411,6 +423,38 @@ t_mount(const char *type, const char *dir, int flags, void *data)
 	(void)flags;
 	(void)data;
 	return 0;
+}
+
+/* libmini's syscalls: init makes number 36 (sync, which libmini has no call for) and the host's sync() is its answer;
+ * the other numbers are not asked for here. Counted, for a scenario that wants to look */
+static int syncs;
+
+long
+mini_syscall(long number, long a, long b, long c, long d, long e, long f)
+{
+	(void)a;
+	(void)b;
+	(void)c;
+	(void)d;
+	(void)e;
+	(void)f;
+	if (number != 36) {
+		printf("FAIL %s:%d: syscall %ld is not made by init\n", __FILE__, __LINE__, number);
+		t_failures++;
+		return -1;
+	}
+	sync();
+	syncs++;
+	return 0;
+}
+
+/* a file's access control list: none, on the host (the size the kernel gives for a file without one is 0) */
+int
+lstat_extended(const char *path, struct stat *st, void *sec, size_t *size)
+{
+	(void)sec;
+	*size = 0;
+	return t_lstat(path, st);
 }
 
 static void

@@ -124,6 +124,21 @@ static void CFRelease(CFTypeRef o);
 
 typedef void *dispatch_queue_t, *dispatch_semaphore_t;
 static dispatch_queue_t dispatch_queue_create(const char *name, void *attr) { (void)name; (void)attr; return (void *)cf_object; }
+/* QoS, as libdispatch and pthread give it: the input thread and its queue ask for user-interactive, and the class asked for is kept
+ * (run() checks it) -- the scheduler's answer is not modelled. DISPATCH_QUEUE_SERIAL is NULL, as in libdispatch */
+typedef unsigned int qos_class_t;
+typedef void *dispatch_queue_attr_t;
+#define QOS_CLASS_USER_INTERACTIVE 0x21u
+#define DISPATCH_QUEUE_SERIAL   ((dispatch_queue_attr_t)NULL)
+static qos_class_t thread_qos, queue_qos;
+int pthread_set_qos_class_self_np(qos_class_t qos, int relative_priority) { (void)relative_priority; thread_qos = qos; return 0; }
+static dispatch_queue_attr_t dispatch_queue_attr_make_with_qos_class(dispatch_queue_attr_t attr, qos_class_t qos, int relative_priority)
+{
+	(void)attr;
+	(void)relative_priority;
+	queue_qos = qos;
+	return (void *)cf_object;
+}
 static long dispatch_semaphore_signal(dispatch_semaphore_t s) { (void)s; return 0; }
 static dispatch_semaphore_t dispatch_semaphore_create(long n) { (void)n; return (void *)cf_object; }
 
@@ -344,6 +359,29 @@ struct __IOHIDEvent {
 	unsigned children;
 	struct __IOHIDEvent *child[16];
 };
+
+/*
+ * What the 16 image's part (through coremotion_fix.h) needs of Darwin beyond the above: the cache's invalidation, the
+ * task's memory and the program's name. That fix is inject.c's to make, not the part's, so these are declared and never
+ * run here; a call to one of them would be a test's own mistake, so each returns what the fix would have been told.
+ */
+typedef uintptr_t vm_address_t, vm_size_t;
+typedef int kern_return_t;
+#define KERN_SUCCESS    0
+#define FALSE           0
+#define VM_PROT_READ    0x1
+#define VM_PROT_WRITE   0x2
+#define VM_PROT_EXECUTE 0x4
+#define VM_PROT_COPY    0x10
+static const __unused vm_size_t vm_page_size = 4096;
+static __unused unsigned mach_task_self(void) { return 0; }
+static __unused kern_return_t vm_protect(unsigned task, vm_address_t address, vm_size_t size, int set_max, int protection)
+{
+	(void)task; (void)address; (void)size; (void)set_max; (void)protection;
+	return KERN_SUCCESS;
+}
+static __unused void sys_icache_invalidate(void *start, size_t length) { (void)start; (void)length; }
+static __unused const char *getprogname(void) { return "backboardd"; }
 
 /*
  * The part under test: inject26.c's, or the same part of another backboardd library of the same shape, which a test
@@ -762,6 +800,8 @@ run(void)
 	input_thread(NULL);
 	check_frames_agree();
 	CHECK(live_events == 0, "%d events never let go of", live_events);
+	CHECK(thread_qos == QOS_CLASS_USER_INTERACTIVE && queue_qos == QOS_CLASS_USER_INTERACTIVE,
+	    "the touches' thread and queue at QoS %#x and %#x, not user-interactive", thread_qos, queue_qos);
 }
 
 /* Two fingers down, moved and lifted; samples for no finger that is down, or for a finger past the ten, change nothing. */

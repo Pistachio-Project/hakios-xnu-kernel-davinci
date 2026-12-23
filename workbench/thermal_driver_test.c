@@ -131,6 +131,9 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
 void hakios_backlight_set_cap(uint32_t level) { cap = level; }
 uint32_t hakios_adreno_core_mhz(void) { return 550; }
+/* cpufreq.c's governor is not in charge in these (gov_thermal=0, pm_gov=0): the limiter writes the rows itself */
+bool hakios_cpufreq_pm_cap(uint32_t domain, uint32_t row) { (void)domain; (void)row; return false; }
+bool hakios_cpufreq_governed(uint32_t domain, uint32_t *top) { (void)domain; (void)top; return false; }
 /* the GPU's levels 1 to 5 (the A618's): up or not yet, and what it was asked */
 static bool gpu_up = true;
 static unsigned gpu_cap_calls, gpu_refusals;
@@ -291,7 +294,7 @@ heat_and_cool(void)
 	CHECK(get("most") == 5, "the small group from row 8 to its floor row 3: %u", get("most"));
 	usleep(300000);
 	CHECK(get("step") == 0 && writes == 0 && cap == 1000, "cool: nothing");
-	phone(720);
+	phone(810);
 	WAIT_FOR(get("step") >= 2, 2000);
 	CHECK(perf[0] <= ROWS - 3 && perf[0] >= 3, "a step a look: row %u", perf[0]);
 	/* (the step is counted, then the groups' rows and the panel's limit follow it: waited for all of them) */
@@ -299,10 +302,10 @@ heat_and_cool(void)
 	CHECK(perf[0] == 3 && perf[1] == 4 && perf[2] == 4, "at the floors: %u %u %u", perf[0], perf[1], perf[2]);
 	CHECK(cap == 600, "the panel held back too: %u", cap);
 	WAIT_FOR(logged("held back 5 of 5 (rows 3 4 4)"), 1000);
-	CHECK(logged("thermal: 72.0 C: held back 1 of 5 (rows 7 7 7)") && logged("held back 5 of 5 (rows 3 4 4)"), "each step is said: %s", log_text);
+	CHECK(logged("thermal: 81.0 C: held back 1 of 5 (rows 7 7 7)") && logged("held back 5 of 5 (rows 3 4 4)"), "each step is said: %s", log_text);
 	/* the two groups whose floor is a row higher are at it one step before the first: not written again */
 	CHECK(writes == 5 + 4 + 4 && same_again == 0, "a group is written when its row changes: %u writes, %u of the row it had", writes, same_again);
-	phone(660);                            /* between clear and trip */
+	phone(760);                            /* between clear and trip */
 	usleep(500000);
 	CHECK(get("step") == 5, "held: %u", get("step"));
 	phone(550);
@@ -327,7 +330,7 @@ osm_chip(void)
 	WAIT_FOR(strstr(tl_lines, "limit") != NULL, 1000);
 	CHECK(strstr(tl_lines, " hottest 600 sensor 3 limit 1920,11520 asked 1920,1920 ") != NULL, "the line: %.200s", tl_lines);
 	CHECK(get("most") == 5, "the small group from row 8 to its floor row 3: %u", get("most"));
-	temperature(0, 3, 720);
+	temperature(0, 3, 810);
 	WAIT_FOR(get("step") == 5 && perf[0] == 3 && perf[1] == 4, 3000);
 	CHECK(perf[0] == 3 && perf[1] == 4, "at the floors, written at 0x920 of each block: %u %u", perf[0], perf[1]);
 	temperature(0, 3, 550);
@@ -345,7 +348,7 @@ group_not_in_charge(void)
 	boot_args = "thermal=2 th_period_ms=100";
 	hakios_thermal_init();
 	CHECK(logged("thermal: group 1: the hardware is not in charge of its clock: looked at, never held back"), "said: %s", log_text);
-	phone(720);
+	phone(810);
 	enabled[1] = 0;
 	WAIT_FOR(get("step") == 5 && perf[0] == 3 && perf[2] == 4, 3000);
 	CHECK(perf[0] == 3 && perf[2] == 4, "the others held back: %u %u", perf[0], perf[2]);
@@ -381,7 +384,7 @@ scmi_heat_and_cool(void)
 	CHECK(get("most") == 9, "the second domain from its top 12 to 3: %u", get("most"));
 	usleep(300000);
 	CHECK(get("step") == 0 && scmi_asked == 0 && writes == 0, "cool: nothing asked");
-	scmi_phone(720);
+	scmi_phone(810);
 	WAIT_FOR(get("step") == 5 && scmi_level[0] == 2 && scmi_level[1] == 3, 4000);
 	CHECK(scmi_level[0] == 2 && scmi_level[1] == 3, "hot: each at the level it was found at: %u %u", scmi_level[0], scmi_level[1]);
 	scmi_phone(550);
@@ -398,7 +401,7 @@ scmi_refused(void)
 	boot_args = "thermal=2 th_period_ms=100";
 	hakios_thermal_init();
 	scmi_refusals = 3;
-	scmi_phone(720);
+	scmi_phone(810);
 	scmi_refusals = 3;
 	WAIT_FOR(get("step") == 5 && scmi_level[0] == 2 && scmi_level[1] == 3, 4000);
 	CHECK(scmi_level[0] == 2 && scmi_level[1] == 3, "refused three times, then taken: %u %u", scmi_level[0], scmi_level[1]);
@@ -491,7 +494,7 @@ silent_sensors(void)
 {
 	uint32_t held, rows[3];
 
-	phone(720);
+	phone(810);
 	boot_args = "thermal=2 th_period_ms=100";
 	hakios_thermal_init();
 	WAIT_FOR(get("step") >= 3, 2000);
@@ -524,7 +527,7 @@ hottest_sensor_silent(void)
 {
 	uint32_t held;
 
-	phone(720);                             /* 72.0 C, the other sensor 67.0 C */
+	phone(810);                             /* 81.0 C, the other sensor 76.0 C */
 	boot_args = "thermal=2 th_period_ms=100";
 	hakios_thermal_init();
 	WAIT_FOR(get("step") >= 3, 2000);
@@ -568,7 +571,7 @@ silence_said_once_each_time(void)
 {
 	const char *why = "1 sensor that answered before is silent: held back";
 
-	phone(720);
+	phone(810);
 	boot_args = "thermal=2 th_period_ms=100";
 	hakios_thermal_init();
 	WAIT_FOR(get("step") >= 3, 2000);
@@ -587,7 +590,7 @@ silence_said_once_each_time(void)
 	temperature(0, 3, 550);                 /* it answers: cool -- given back */
 	WAIT_FOR(get("step") == 0, 3000);
 	CHECK(get("step") == 0, "every one answers, cool: given back: %u", get("step"));
-	temperature(0, 3, 720);                 /* hot again, then silent again: a silence of its own, said again */
+	temperature(0, 3, 810);                 /* hot again, then silent again: a silence of its own, said again */
 	WAIT_FOR(get("step") >= 3, 2000);
 	sensor[0][3] = 0;
 	WAIT_FOR(times_logged(why) == 2, 1000);
@@ -618,10 +621,10 @@ thresholds_held_to_sense(void)
 	boot_args = "thermal=2 th_period_ms=100";
 	hakios_thermal_init();
 	CHECK(try_as_root("critical", 1500) == EINVAL && get("critical") == 950, "critical 150 C refused: %u", get("critical"));
-	CHECK(try_as_root("trip", -5) == EINVAL && get("trip") == 700, "a negative trip refused: %u", get("trip"));
+	CHECK(try_as_root("trip", -5) == EINVAL && get("trip") == 800, "a negative trip refused: %u", get("trip"));
 	CHECK(try_as_root("critical", 900) == 0 && get("critical") == 900, "a lower critical taken: %u", get("critical"));
 	/* 68.5 C; trip lowered to 68 C while clear is still over it at 69 C: until clear is moved too, the policy in
-	 * force is the last one in order (trip 70 C), and nothing is held back */
+	 * force is the last one in order (trip 80 C), and nothing is held back */
 	set_as_root("clear", 690);
 	set_as_root("trip", 680);
 	usleep(400000);
@@ -663,7 +666,7 @@ bad_policy(void)
 	boot_args = "thermal=2 th_trip=900 th_clear=950 th_period_ms=100";
 	hakios_thermal_init();
 	CHECK(logged("the defaults"), "a clear above the trip is refused");
-	CHECK((int32_t)get("trip") == 700 && (int32_t)get("clear") == 620, "%d %d", (int32_t)get("trip"), (int32_t)get("clear"));
+	CHECK((int32_t)get("trip") == 800 && (int32_t)get("clear") == 720, "%d %d", (int32_t)get("trip"), (int32_t)get("clear"));
 }
 
 /* a clear no lower than the trip: as bad */
@@ -673,7 +676,7 @@ clear_at_the_trip(void)
 	phone(500);
 	boot_args = "thermal=2 th_trip=800 th_clear=800 th_period_ms=100";
 	hakios_thermal_init();
-	CHECK(logged("the defaults") && (int32_t)get("trip") == 700, "a clear at the trip is refused: %s", log_text);
+	CHECK(logged("the defaults") && (int32_t)get("trip") == 800, "a clear at the trip is refused: %s", log_text);
 }
 
 /* thermal=0, said: as if not said */
@@ -785,14 +788,14 @@ domains_heat_and_cool(void)
 	lmh[1] = 600;
 	gpu_up = false;
 	temperature(0, 3, 500);                 /* group 0's */
-	temperature(0, 4, 720);                 /* group 1's (and not group 0's) */
+	temperature(0, 4, 810);                 /* group 1's (and not group 0's) */
 	temperature(0, 5, 500);                 /* the GPU's */
 	boot_args = "thermal=2 th_period_ms=100";
 	hakios_thermal_init();
 	WAIT_FOR(perf[1] == 4, 3000);
 	CHECK(perf[1] == 4, "group 1 follows its own hot sensor: row %u", perf[1]);
 	CHECK(perf[0] == ROWS - 1, "group 0, whose sensors are cool, is not held back: row %u", perf[0]);
-	CHECK(logged("thermal: group 1: 72.0 C: held back 1 of 4") && !logged("thermal: group 0:"), "said per group: %s", log_text);
+	CHECK(logged("thermal: group 1: 81.0 C: held back 1 of 4") && !logged("thermal: group 0:"), "said per group: %s", log_text);
 	/* the GPU: hot while not up: nothing asked until it is up */
 	temperature(0, 6, 800);
 	usleep(400000);
@@ -803,7 +806,7 @@ domains_heat_and_cool(void)
 	usleep(400000);
 	CHECK(gpu_cap_calls == 4, "asked only when the cap changes: %u calls", gpu_cap_calls);
 	CHECK(logged("thermal: gpu: 80.0 C: capped 1 of 4 levels") && logged("capped 4 of 4"), "said: %s", log_text);
-	CHECK(strstr(tl_lines, "cpuh 500,720 gpuh 800 gcap 100 glvl 4/4") != NULL, "the line: %.300s", tl_lines);
+	CHECK(strstr(tl_lines, "cpuh 500,810 gpuh 800 gcap 100 glvl 4/4") != NULL, "the line: %.300s", tl_lines);
 	/* between clear and trip: held; below clear: given back a level a look */
 	temperature(0, 6, 660);
 	usleep(400000);

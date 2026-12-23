@@ -111,6 +111,21 @@ void hakios_cpuload_start(void) { load_meters++; }
 void hakios_ddr_init(bool with_cpufreq) { memory_votes++; vote_with_cpufreq = with_cpufreq; }
 void hakios_membench(void) { benchmarks++; }
 void hakios_cpufreq_init(void);
+/* the neighbours of the governor and the parking (adreno, ddr, amp, thermal, ufs, input, sctrace, cpu_idle): cpu_gov=0 and no
+ * screen change in these, so each answers as its own driver does with nothing to say */
+uint32_t hakios_amp_enabled;                    /* amp=0 */
+uint64_t hakios_touch_last;              /* no touch */
+uint32_t hakios_adreno_idle_ms(void) { return 0; }
+void hakios_adreno_pm_screen(bool off) { (void)off; }
+bool hakios_ddr_pm_on(void) { return false; }
+void hakios_ddr_pm_look(uint32_t mean, uint32_t big, bool touch, bool gpu) { (void)mean; (void)big; (void)touch; (void)gpu; }
+void hakios_ddr_pm_screen(bool off) { (void)off; }
+void hakios_amp_start(void) { }
+void hakios_pm_idle_init(void) { }
+void hakios_sctrace_start(void) { }
+int32_t hakios_thermal_group_hottest(uint32_t d) { (void)d; return 0; }
+int32_t hakios_thermal_trip(void) { return 800; }      /* thermal.c's default trip, 80.0 C in tenths */
+bool hakios_ufs_native_active(void) { return false; }
 
 #pragma GCC diagnostic ignored "-Wformat"
 #define KERNEL 1
@@ -493,27 +508,33 @@ governor_quiesced(void)
 	CHECK(epss.writes[3] == 0 && epss.elsewhere == 0, "the fourth group and nothing else: %u, %u", epss.writes[3], epss.elsewhere);
 }
 
-/* a group with a core the kernel has not got (the loader's) is not governed */
+/*
+ * a group with a core the kernel has not got (the loader's) is not governed. gov_thermal=0 here: since 4c0f26c627 (gov_thermal=1
+ * by default) and 7e6041cb6a (pm_e_dark) such a group is in the governor too, held at its top row while lit
+ */
 static void
 governor_leaves_a_shared_group(void)
 {
 	phone("phone-cmd", 5);
 	boot_args = "cpufreq=1 cpu_gov=0";
 	hakios_cpufreq_init();
-	boot_args = "";
+	boot_args = "gov_thermal=0";
 	gov_start();
 	CHECK(gov[0].base != 0 && gov[1].base == 0 && gov[2].base == 0, "only the small group, all of whose cores are ours");
 	look(0);
 }
 
-/* thermal=2 holds the rows back itself, and cpu_gov=0 asks for none: no governor */
+/*
+ * thermal=2 holds the rows back itself, and cpu_gov=0 asks for none: no governor. gov_thermal=0: with the default gov_thermal=1
+ * (since 4c0f26c627) the governor runs under thermal=2 too, under thermal's ceiling
+ */
 static void
 governor_not_with_thermal(void)
 {
 	phone("phone-cmd", 8);
 	boot_args = "cpufreq=1 cpu_gov=0";
 	hakios_cpufreq_init();
-	boot_args = "thermal=2";
+	boot_args = "thermal=2 gov_thermal=0";
 	gov_start();
 	CHECK(!gov_on && gov[1].base == 0, "a group governed");
 }

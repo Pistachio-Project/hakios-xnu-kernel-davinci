@@ -31,6 +31,8 @@ typedef int wait_result_t;
 typedef void *event_t;
 #define THREAD_AWAKENED         0
 #define THREAD_TIMED_OUT        1
+#define THREAD_INTERRUPTIBLE    1
+#define THREAD_INTERRUPTED      2
 typedef struct fake_thread *thread_t;
 typedef void (*thread_continue_t)(void *, wait_result_t);
 #define KERN_SUCCESS            0
@@ -104,6 +106,10 @@ bool thread_call_cancel(thread_call_t call);
 #define os_atomic_inc(pointer, order)           __sync_add_and_fetch((pointer), 1)
 #define os_atomic_or_orig(pointer, value, order)        __sync_fetch_and_or((pointer), (value))
 #define os_atomic_cmpxchg(pointer, old, new, order)     __sync_bool_compare_and_swap((pointer), (old), (new))
+#define os_atomic_dec(pointer, order)           __sync_sub_and_fetch((pointer), 1)
+/* the drivers' flags and counters: sequentially consistent on the host, whatever order is asked */
+#define os_atomic_load(pointer, order)          __atomic_load_n((pointer), __ATOMIC_SEQ_CST)
+#define os_atomic_store(pointer, value, order)  __atomic_store_n((pointer), (value), __ATOMIC_SEQ_CST)
 typedef int boolean_t;
 #ifndef TRUE
 #define TRUE                            1
@@ -149,6 +155,7 @@ int csproc_get_platform_binary(struct proc *p);
 
 void assert_wait(void *event, int interruptible);
 void assert_wait_timeout(void *event, int interruptible, uint32_t interval, uint64_t scale);
+void assert_wait_deadline(void *event, int interruptible, uint64_t deadline);     /* (an absolute time: 0, none) */
 #define TIMEOUT_URGENCY_SYS_NORMAL      0x00
 #define TIMEOUT_URGENCY_LEEWAY          0x20
 void assert_wait_timeout_with_leeway(void *event, int interruptible, int urgency, uint32_t interval, uint32_t leeway, uint64_t scale);
@@ -191,6 +198,8 @@ void fake_sysctl_register(struct sysctl_oid *oid);
 int sysctl_io_number(struct sysctl_req *req, long long value, size_t size, void *pointer, int *changed);
 int fake_sysctl_out(struct sysctl_req *req, const void *data, size_t size);
 #define SYSCTL_OUT(req, p, l)   fake_sysctl_out(req, p, l)
+int fake_sysctl_in(struct sysctl_req *req, void *data, size_t size);
+#define SYSCTL_IN(req, p, l)    fake_sysctl_in(req, p, l)
 #define OID_AUTO (-1)
 #define CTLFLAG_RD 1
 #define CTLFLAG_WR 2
@@ -200,6 +209,7 @@ int fake_sysctl_out(struct sysctl_req *req, const void *data, size_t size);
 #define CTLTYPE_INT 0
 #define CTLTYPE_STRING 0
 #define CTLTYPE_QUAD 0
+#define CTLTYPE_OPAQUE 0
 #define FAKE_OID(parent, nm, k, a1, a2, h, fl) \
 	static struct sysctl_oid fake_oid_##parent##_##nm = { #parent "." #nm, k, a1, a2, h, fl }; \
 	__attribute__((constructor)) static void fake_reg_##parent##_##nm(void) { fake_sysctl_register(&fake_oid_##parent##_##nm); }

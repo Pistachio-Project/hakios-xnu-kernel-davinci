@@ -186,7 +186,6 @@ void loader_return(void) { }
 #pragma GCC diagnostic ignored "-Wformat"
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #define __offsetof offsetof
-#define os_atomic_load(pointer, order)          __atomic_load_n((pointer), __ATOMIC_SEQ_CST)
 #define VM_WIMG_IO 2
 #define KERNEL 1
 #define HAKIOS_MMIO_TEST 1
@@ -209,6 +208,26 @@ adsp_test_has(uint32_t feature)
 #include "board/adsp.c"
 #undef get
 #undef printf
+
+/*
+ * imu.c's sequence numbers and the interrupt controller's SPI attach, which adsp.c calls: counted here, and the attached
+ * handlers kept so a scenario can ring a line the way the controller would (the link thread's wake-up is the interrupt's)
+ */
+static unsigned sense_bumps[HAKIOS_SENSE_COUNT], sense_kicks;
+void hakios_sense_bump(enum hakios_sense sensor) { sense_bumps[sensor]++; }
+void hakios_sense_kick(void) { sense_kicks++; }
+struct test_spi { uint32_t intid; bool edge; void (*handler)(void *context, uint32_t intid); void *context; };
+static struct test_spi test_spis[8];
+static unsigned test_spi_n;
+kern_return_t
+gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context)
+{
+	if (test_spi_n == 8) {
+		return KERN_RESOURCE_SHORTAGE;
+	}
+	test_spis[test_spi_n++] = (struct test_spi){ intid, edge, handler, context };
+	return KERN_SUCCESS;
+}
 
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
@@ -555,6 +574,47 @@ dsp_gives_up(void)
 	    (unsigned long long)(mach_absolute_time() - began) / 1000000);
 	link_stop();
 	CHECK(!link_runs && !glink.up, "the link is down, its thread ended");
+}
+
+/*
+ * The link's thread attaches the GLINK and SMP2P interrupts (edge), and a GLINK one wakes it: the thread takes it as its
+ * wake-up, not a poll's look (the link's idle wait is the backstop)
+ */
+static void
+link_interrupts(void)
+{
+	thread_t thread;
+
+	phone();
+	shared_memory();
+	glink_queues();
+	link_taken_up();
+	link_wanted = link_runs = true;
+	CHECK(kernel_thread_start(link_thread, NULL, &thread) == KERN_SUCCESS, "the link's thread");
+	WAIT_FOR(test_spi_n == 2, 2000);
+	CHECK(test_spi_n == 2 && test_spis[0].intid == ADSP_IRQ_GLINK_SPI + 32 && test_spis[1].intid == ADSP_IRQ_SMP2P_SPI + 32 &&
+	    test_spis[0].edge && test_spis[1].edge, "GLINK and SMP2P attached, on the edge: %u", test_spi_n);
+	CHECK(link_irq_attached, "the link waits on them");
+	test_spis[0].handler(test_spis[0].context, ADSP_IRQ_GLINK_SPI + 32);
+	WAIT_FOR(link_irq_taken == 1, 2000);
+	CHECK(link_irq_taken == 1 && link_irq_glink == 1, "the GLINK line taken: %u", link_irq_taken);
+	link_stop();
+}
+
+/* the sensors' events bump the sequence numbers backboardd's waits block on (imu.c), and a change of the flags kicks them all */
+static void
+sense_wakes(void)
+{
+	const int32_t mag[3] = { 1, 2, 3 };
+
+	env_prox(NULL, true, true);
+	CHECK(sense_bumps[HAKIOS_SENSE_PROX] == 1 && sense_bumps[HAKIOS_SENSE_MAG] == 0, "a proximity change bumps its sensor only: %u",
+	    sense_bumps[HAKIOS_SENSE_PROX]);
+	env_mag(NULL, mag);
+	CHECK(sense_bumps[HAKIOS_SENSE_MAG] == 1, "a magnetometer sample bumps its sensor: %u", sense_bumps[HAKIOS_SENSE_MAG]);
+	see_flags_said = ~0u;                   /* (not what the flags say now: a change) */
+	see_flags_check();
+	CHECK(sense_kicks == 1, "a change of the flags kicks every sensor: %u", sense_kicks);
 }
 
 /* what the DSP writes -- its last words, its entries' names, the channels it opens -- reaches the log as text */
@@ -2065,6 +2125,8 @@ static const struct {
 	{ "fastrpc_serve_level3_unchanged", fastrpc_serve_level3_unchanged },
 	{ "fastrpc_serve_files", fastrpc_serve_files },
 	{ "fastrpc_serve_malformed", fastrpc_serve_malformed },
+	{ "link_interrupts", link_interrupts },
+	{ "sense_wakes", sense_wakes },
 };
 
 int

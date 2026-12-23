@@ -26,7 +26,8 @@ void hakios_input_init(void);
 /* (the loader's log, where the latency lines go, is the fake kernel's loader_log_line: kept where
  * logged() looks) */
 
-/* what the driver prints, kept where logged() looks too */
+/* what the driver prints, kept where logged() looks too (the fake kernel's loader_log_putc, declared before said() uses it) */
+void loader_log_putc(char c);
 static void
 said(const char *format, ...)
 {
@@ -325,11 +326,11 @@ latency_lines_off(const char *arguments)
 static void latency_lines_not_asked(void) { latency_lines_off(""); }
 static void latency_lines_zero(void) { latency_lines_off("touch_lat=0"); }
 
-/* touch_lat=1: a line for every sample, for the latency tool */
+/* touch_lat=2: a line for every sample, for the latency tool (b5974df71d made per-sample lines need 2, not 1) */
 static void
 latency_lines_on(void)
 {
-	boot_args = "touch_lat=1";
+	boot_args = "touch_lat=2";
 	hakios_input_init();
 	hakios_touch_post(HAKIOS_TOUCH_MOVE, 2, 300, 400);
 	CHECK(logged("tl: p 2 2 300 400 at "), "the line: %s", log_text);

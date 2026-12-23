@@ -39,18 +39,20 @@ typedef uint32_t CFStringEncoding;
 typedef const void *CFTypeRef, *CFAllocatorRef;
 typedef enum { kCFNumberFloatType = 5, kCFNumberDoubleType = 6 } CFNumberType;
 
-enum { TYPE_BOOLEAN = 1, TYPE_NUMBER, TYPE_STRING };
+enum { TYPE_BOOLEAN = 1, TYPE_NUMBER, TYPE_STRING, TYPE_DICTIONARY, TYPE_COPY };
 struct test_cf {
 	CFTypeID type;
 	double number;                  /* a boolean's value, a number's */
 	const char *string;
+	CFIndex count;                  /* a dictionary's entries: keys and values in order */
+	CFTypeRef const *keys, *values;
 };
 typedef const struct test_cf *CFStringRef, *CFBooleanRef, *CFNumberRef;
 
 #define kCFAllocatorDefault     NULL
 #define kCFStringEncodingUTF8   0x08000100
-#define CFSTR(s)                ((CFStringRef)&(const struct test_cf){ TYPE_STRING, 0, (s) })
-static const struct test_cf true_object = { TYPE_BOOLEAN, 1, NULL }, false_object = { TYPE_BOOLEAN, 0, NULL };
+#define CFSTR(s)                ((CFStringRef)&(const struct test_cf){ .type = TYPE_STRING, .string = (s) })
+static const struct test_cf true_object = { .type = TYPE_BOOLEAN, .number = 1 }, false_object = { .type = TYPE_BOOLEAN };
 #define kCFBooleanTrue          (&true_object)
 #define kCFBooleanFalse         (&false_object)
 
@@ -89,7 +91,10 @@ CFNumberCreate(CFAllocatorRef allocator, CFNumberType type, const void *value)
 static void
 CFRelease(CFTypeRef object)
 {
-	if (object != kCFBooleanTrue && object != kCFBooleanFalse && CFGetTypeID(object) == TYPE_NUMBER) {
+	if (CFGetTypeID(object) == TYPE_COPY) {          /* a description CFCopyDescription() made */
+		free((void *)((const struct test_cf *)object)->string);
+		free((void *)object);
+	} else if (object != kCFBooleanTrue && object != kCFBooleanFalse && CFGetTypeID(object) == TYPE_NUMBER) {
 		numbers_made--;
 		free((void *)object);
 	}
@@ -121,6 +126,64 @@ static struct test_cf *
 number(double value)
 {
 	return (struct test_cf *)CFNumberCreate(NULL, kCFNumberDoubleType, &value);
+}
+
+/* dictionaries as CoreFoundation answers them: a lookup by CFEqual(), and the applier called for each entry in order */
+typedef const struct test_cf *CFDictionaryRef;
+typedef long CFComparisonResult;
+#define kCFCompareEqualTo       0
+
+static CFTypeID CFDictionaryGetTypeID(void) { return TYPE_DICTIONARY; }
+
+static const void *
+CFDictionaryGetValue(CFDictionaryRef dictionary, CFTypeRef key)
+{
+	for (CFIndex i = 0; i < dictionary->count; i++) {
+		if (CFEqual(dictionary->keys[i], key)) {
+			return dictionary->values[i];
+		}
+	}
+	return NULL;
+}
+
+static void
+CFDictionaryApplyFunction(CFDictionaryRef dictionary, void (*applier)(const void *, const void *, void *), void *context)
+{
+	for (CFIndex i = 0; i < dictionary->count; i++) {
+		applier(dictionary->keys[i], dictionary->values[i], context);
+	}
+}
+
+static CFComparisonResult
+CFStringCompare(CFStringRef a, CFStringRef b, unsigned long options)
+{
+	int order;
+
+	(void)options;
+	order = strcmp(a->string, b->string);
+	return order < 0 ? -1 : order > 0 ? 1 : kCFCompareEqualTo;
+}
+
+/* what the object says, as a string the caller releases with CFRelease(); as CoreFoundation writes it, not exactly */
+static CFStringRef
+CFCopyDescription(CFTypeRef object)
+{
+	const struct test_cf *x = object;
+	struct test_cf *d = calloc(1, sizeof(*d));
+	char *text = malloc(64);
+
+	if (x->type == TYPE_STRING) {
+		snprintf(text, 64, "%s", x->string);
+	} else if (x->type == TYPE_BOOLEAN) {
+		snprintf(text, 64, "%s", x->number != 0 ? "true" : "false");
+	} else if (x->type == TYPE_NUMBER) {
+		snprintf(text, 64, "%g", x->number);
+	} else {
+		snprintf(text, 64, "a dictionary of %ld", (long)x->count);
+	}
+	d->type = TYPE_COPY;
+	d->string = text;
+	return (CFStringRef)d;
 }
 
 /* ---- the Objective-C runtime: CoreBrightness's two classes, with a method each that the library replaces ---- */
@@ -178,6 +241,18 @@ static struct test_class classes[] = {
 		{ "copyPropertyForKey:", "@24@0:8@16", (IMP)their_copy_property },
 	} },
 };
+
+/* the class of an object of the test's, named as CoreFoundation's classes are */
+static const char *
+object_getClassName(id object)
+{
+	static const char *const names[] = {
+		[TYPE_BOOLEAN] = "__NSCFBoolean", [TYPE_NUMBER] = "__NSCFNumber", [TYPE_STRING] = "__NSCFString",
+		[TYPE_DICTIONARY] = "__NSDictionaryI", [TYPE_COPY] = "__NSCFString",
+	};
+
+	return names[((const struct test_cf *)object)->type];
+}
 
 static Class
 objc_getClass(const char *name)
@@ -323,7 +398,26 @@ test_write(int fd, const void *data, size_t size)
 }
 #define write test_write
 
+/* MobileGestalt's own answers, which the library's hooks wrap: a device with no ambient-light sensor and no other key */
+Boolean
+MGGetBoolAnswer(CFStringRef key)
+{
+	(void)key;
+	return false;
+}
+
+CFTypeRef
+MGCopyAnswer(CFStringRef key)
+{
+	(void)key;
+	return NULL;
+}
+
+/* dyld's interpose table (__DATA,__interpose) is a Mach-O section name, which this host's assembler does not take: the table
+ * is only read by dyld, so here it is an ELF section of its own name, and the library is compiled as it is otherwise */
+#define section(name) section(".interpose")
 #include "../components/brightness/inject_brightness.c"
+#undef section
 
 /* ---- the scenarios ----------------------------------------------------------------------------------------- */
 
@@ -352,6 +446,41 @@ set_level(double value)
 
 	set("DisplayBrightness", v);
 	CFRelease(v);
+}
+
+/* Darwin 27's DisplayBrightness as a dictionary: its "Brightness", else the first number in it; none, and the level stays */
+static void
+scenario_dictionary(void)
+{
+	struct test_cf *a = number(0.6), *b = number(0.2);
+	CFTypeRef keys[] = { CFSTR("Other"), CFSTR("Brightness") }, values[] = { b, a };
+	CFTypeRef other_keys[] = { CFSTR("Other") }, other_values[] = { b };
+	CFTypeRef text_values[] = { CFSTR("none") };
+	struct test_cf named = { TYPE_DICTIONARY, 0, NULL, 2, keys, values };
+	struct test_cf first = { TYPE_DICTIONARY, 0, NULL, 1, other_keys, other_values };
+	struct test_cf none = { TYPE_DICTIONARY, 0, NULL, 1, other_keys, text_values };
+	int writes;
+
+	set("DisplayBrightness", &named);
+	CHECK(*sysctl_value("hw.backlight.level") == 600, "named: level %d, not 600", *sysctl_value("hw.backlight.level"));
+	set("DisplayBrightness", &first);
+	CHECK(*sysctl_value("hw.backlight.level") == 200, "the first number: level %d, not 200", *sysctl_value("hw.backlight.level"));
+	*sysctl_value("hw.backlight.level") = 640;
+	writes = sysctl_writes();
+	set("DisplayBrightness", &none);
+	CHECK(*sysctl_value("hw.backlight.level") == 640 && sysctl_writes() == writes, "no number: the kernel was told something");
+	CFRelease(a);
+	CFRelease(b);
+}
+
+/* the ambient-light answer Settings asks for is yes; any other key is MobileGestalt's own answer */
+static void
+scenario_gestalt(void)
+{
+	CHECK(als_MGGetBoolAnswer(CFSTR("ambient-light-sensor")), "the sensor is not there for Settings");
+	CHECK(!als_MGGetBoolAnswer(CFSTR("some-other-key")), "another key is not MobileGestalt's answer");
+	CHECK(als_MGCopyAnswer(CFSTR("ambient-light-sensor")) == kCFBooleanTrue, "the copy of the sensor's answer");
+	CHECK(als_MGCopyAnswer(CFSTR("some-other-key")) == NULL, "another key's copy is not MobileGestalt's answer");
 }
 
 /* the methods are ours where their types are the expected ones, and left alone elsewhere */
@@ -469,6 +598,8 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "hooked", scenario_hooked },
+		{ "dictionary", scenario_dictionary },
+		{ "gestalt", scenario_gestalt },
 		{ "level", scenario_level },
 		{ "not_a_number", scenario_not_a_number },
 		{ "auto", scenario_auto },

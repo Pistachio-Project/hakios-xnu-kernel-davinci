@@ -3,62 +3,187 @@
 # kernel's own source files (kernel/overlay), so it tests what the kernel compiles, built with the host's cc.
 #
 #   workbench/run.sh             all of them
+#   workbench/run.sh NAME...     only the named tests (a test's name is its file's name without the extension)
+#
+# Compiled tests are built and run in the background, at most 6 at a time. Each test's output is kept together, and the
+# outputs are printed in the order of this file. The last block names every failed test; the exit status is 1 if there is one.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CC=${CC:-cc}
+CLANG=${CLANG:-clang}
+JOBS=6
 WORK=$(mktemp -d)
-# the kernel's files of ours at their paths in its tree (drivers/board as bsd/dev/board, include/board as
-# bsd/sys/board, ...: tools/kernel-view.sh), and the drivers under test there, as the kernel compiles them
-"$HERE/../tools/kernel-view.sh" "$WORK/kernel"
-SRC=$WORK/kernel/bsd/dev
-# the iPhone identity with nothing of Apple's in it, for everything here that builds the loader or its parts:
-# identity.h is made from an IPSW, and one made on this machine must not decide what the tests see
-mkdir -p "$WORK/identity"
-python3 "$HERE/../arch/arm64/boot/mkidentity.py" --placeholder > "$WORK/identity/identity.h"
+OUT=$WORK/out
+mkdir -p "$OUT"
 trap 'rm -rf "$WORK"' EXIT
 
-failed=0
-run() {
-	local name=$1; shift
-	echo "== $name"
-	if "$CC" -std=c11 -Wall -Wextra -Werror -O2 "$@" -o "$WORK/$name" && "$WORK/$name"; then
-		:
-	else
-		failed=1
-	fi
+ONLY=()
+for name in "$@"; do
+	ONLY+=("${name%.*}")
+done
+FOUND=()
+FAILED=()
+PIDS=()
+SECTIONS=0
+PRINTED=0
+
+# ---- the sections: each test's output is a section of its own, kept in $OUT until it is printed in turn ----------------
+
+# selected NAME: whether the section NAME runs: setup always does, the others when no names are given or they are named
+selected() {
+	local name
+	[ "$1" = setup ] && return 0
+	[ "${#ONLY[@]}" -eq 0 ] && return 0
+	for name in "${ONLY[@]}"; do
+		if [ "$name" = "$1" ]; then
+			FOUND+=("$name")
+			return 0
+		fi
+	done
+	return 1
 }
 
-echo "== the repository's own checks (tools/check-links.py, tools/components.py)"
-python3 "$HERE/tools_test.py" 2>&1 | tail -3 || failed=1
-python3 "$HERE/maintainers_test.py" 2>&1 | tail -3 || failed=1
-python3 "$HERE/logcheck_test.py" 2>&1 | tail -3 || failed=1
-python3 "$HERE/phone_day_test.py" 2>&1 | tail -3 || failed=1
-python3 "$HERE/phone_ready_test.py" 2>&1 | tail -3 || failed=1
-python3 "$HERE/release_test.py" 2>&1 | tail -3 || failed=1
-python3 "$HERE/kconfig_test.py" 2>&1 | tail -3 || failed=1
-python3 "$HERE/bench_test.py" 2>&1 | tail -3 || failed=1
-python3 "$HERE/logmerge_test.py" 2>&1 | tail -3 || failed=1
+# run_section N NAME HEADING COMMAND...: the section's output and status, into its files (the status last, so a finished one has both)
+run_section() {
+	local n=$1 name=$2 heading=$3 rc=0
+	shift 3
+	{
+		if [ -n "$heading" ]; then
+			echo "== $heading"
+		fi
+		"$@"
+	} > "$OUT/$n.log" 2>&1 || rc=$?
+	echo "$name" > "$OUT/$n.name"
+	echo "$rc" > "$OUT/$n.rc.part"
+	mv "$OUT/$n.rc.part" "$OUT/$n.rc"       # (whole at once: drain looks for the file while this runs)
+}
 
-echo "== boards (arch/arm64/boot/dts/, tools/boards.py)"
-python3 "$HERE/boards_test.py" 2>&1 | tail -3 || failed=1
-"$HERE/../tools/boards.py" check || failed=1
-echo "== device packages (tools/device.py)"
-python3 "$HERE/device_test.py" 2>&1 | tail -3 || failed=1
-echo "== the boot image a phone is started with (arch/arm64/boot/mkboot.py)"
-python3 "$HERE/mkboot_test.py" 2>&1 | tail -3 || failed=1
-python3 "$HERE/image_test.py" 2>&1 | tail -3 || failed=1
-# The tables the code under test is built with: the repository's own boards and the tests' phones
-# (workbench/devices), which stand in for real ones -- device
-# packages are not part of this repository.
-BOARDS=$WORK/boards
-"$HERE/../tools/boards.py" --devices "$HERE/devices" check || failed=1
-"$HERE/../tools/gen_headers.py" --devices "$HERE/devices" --out "$BOARDS" hakios || failed=1
-# (one touch driver includes a controller's firmware, which is not ours to publish: the stub the kernel's build has without it)
-(source "$HERE/../kernel/lib.sh" && focaltech_stub > "$BOARDS/focaltech_fw.h") || failed=1
+# drain: prints the finished sections that come next in order, and notes the failed ones
+drain() {
+	local n name rc
+	while [ "$PRINTED" -lt "$SECTIONS" ]; do
+		n=$(printf %04d "$PRINTED")
+		[ -e "$OUT/$n.rc" ] || break
+		cat "$OUT/$n.log"
+		read -r rc < "$OUT/$n.rc"
+		read -r name < "$OUT/$n.name"
+		if [ "$rc" -ne 0 ]; then
+			FAILED+=("$name")
+		fi
+		PRINTED=$((PRINTED + 1))
+	done
+}
 
-# the loader with the generated platforms: it compiles without a warning and links (clang and lld, as
-# arch/arm64/boot/build.sh; left out where they are not installed)
-if command -v clang > /dev/null && command -v lld-link > /dev/null; then
+# serial NAME HEADING COMMAND...: a section run where it stands, its output printed at once
+serial() {
+	local name=$1 heading=$2 n
+	shift 2
+	selected "$name" || return 0
+	n=$(printf %04d "$SECTIONS")
+	SECTIONS=$((SECTIONS + 1))
+	run_section "$n" "$name" "$heading" "$@"
+	drain
+}
+
+# throttle: waits until fewer than JOBS background sections are running
+throttle() {
+	local alive p
+	while :; do
+		alive=0
+		for p in ${PIDS[@]+"${PIDS[@]}"}; do
+			if kill -0 "$p" 2> /dev/null; then
+				alive=$((alive + 1))
+			fi
+		done
+		[ "$alive" -lt "$JOBS" ] && return 0
+		wait -n || true
+	done
+}
+
+# parallel NAME HEADING COMMAND...: a section run in the background, at most JOBS at a time
+parallel() {
+	local name=$1 heading=$2 n
+	shift 2
+	selected "$name" || return 0
+	n=$(printf %04d "$SECTIONS")
+	SECTIONS=$((SECTIONS + 1))
+	throttle
+	run_section "$n" "$name" "$heading" "$@" &
+	PIDS+=("$!")
+	drain
+}
+
+# ---- what the tests are built from ------------------------------------------------------------------------------------
+
+# compiled NAME ARGUMENTS...: a test compiled with the host's compiler (the arguments are its source and flags), and run
+compiled() {
+	local name=$1
+	shift
+	"$CC" -std=c11 -Wall -Wextra -Werror -O2 "$@" -o "$WORK/$name" && "$WORK/$name"
+}
+
+# run NAME ARGUMENTS...: compiled, in the background
+run() {
+	local name=$1
+	shift
+	parallel "$name" "$name" compiled "$name" "$@"
+}
+
+# py_test FILE: a Python test. Its last three lines when it passes, all of its output when it does not
+py_test() {
+	local out status=0
+	out=$(python3 "$HERE/$1" 2>&1) || status=$?
+	if [ "$status" -eq 0 ]; then
+		printf '%s\n' "$out" | tail -3
+	else
+		printf '%s\n' "$out"
+	fi
+	return "$status"
+}
+
+# qmi_test: the QMI tests, without the lines the driver says once per run
+qmi_test() {
+	local out status=0
+	out=$("$HERE/qmi/run.sh" 2>&1) || status=1
+	printf '%s\n' "$out" | grep -v "said once" || true
+	return "$status"
+}
+
+# scenarios RUNNER BINARY: each scenario the binary lists, one process each; a test that names none fails
+scenarios() {
+	local runner=$1 binary=$2 scenario list status=0
+	list=$($runner "$binary") || status=1
+	# a test that names no scenario runs none, and would pass for that
+	if [ -z "$list" ]; then
+		echo "FAIL: $(basename "$binary") lists no scenario"
+		return 1
+	fi
+	for scenario in $list; do
+		timeout 120 $runner "$binary" "$scenario" || status=1
+	done
+	return $status
+}
+
+# setup_tables: the tables the code under test is built with (the repository's own boards and the tests' phones in
+# workbench/devices, which stand in for real ones -- device packages are not part of this repository), and the stub of
+# the touch firmware that is not ours to publish
+setup_tables() {
+	local status=0
+	"$HERE/../tools/boards.py" --devices "$HERE/devices" check || status=1
+	"$HERE/../tools/gen_headers.py" --devices "$HERE/devices" --out "$BOARDS" hakios || status=1
+	# (one touch driver includes a controller's firmware, which is not ours to publish: the stub the kernel's build has without it)
+	(source "$HERE/../kernel/lib.sh" && focaltech_stub > "$BOARDS/focaltech_fw.h") || status=1
+	return $status
+}
+
+# loader_section: the loader with the generated platforms, built and linked as arch/arm64/boot/build.sh does (clang and
+# lld, where they are installed), then booted by a UEFI in QEMU
+loader_section() {
+	local status=0
+	if ! command -v clang > /dev/null || ! command -v lld-link > /dev/null; then
+		echo "== (no clang or lld-link: the loader is not built)"
+		return 0
+	fi
 	echo "== loader (arch/arm64/boot/loader.c and its parts in arch/arm64/boot/src, with the generated platforms.h)"
 	# (in a directory of its own, with the identity that has nothing of Apple's: identity.h is made from an IPSW,
 	# and one made here must not decide whether this compiles)
@@ -71,46 +196,268 @@ if command -v clang > /dev/null && command -v lld-link > /dev/null; then
 		"/out:$WORK/loader.efi" "$WORK/loader.obj"; then
 		echo "loader.efi: $(stat -c %s "$WORK/loader.efi") bytes, ok"
 		echo "== the loader booted by a UEFI in QEMU (workbench/loader_boot_test.sh)"
-		"$HERE/loader_boot_test.sh" "$WORK/loader.efi" || failed=1
+		"$HERE/loader_boot_test.sh" "$WORK/loader.efi" || status=1
 	else
-		failed=1
+		status=1
 	fi
-else
-	echo "== (no clang or lld-link: the loader is not built)"
+	return $status
+}
+
+# driver_test NAME SOURCE: a driver's test on the host, under the sanitizers where there are, and on aarch64 under qemu-aarch64
+# where that is there; one scenario a process
+driver_test() {
+	local test=$1 source=$2 status=0
+	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
+	if "$CC" "${DRIVER_FLAGS[@]}" "${SANITIZE[@]}" "$source" -o "$WORK/$test"; then
+		scenarios "" "$WORK/$test" || status=1
+	else
+		status=1
+	fi
+	if command -v aarch64-linux-gnu-gcc > /dev/null && command -v qemu-aarch64 > /dev/null; then
+		echo "== $test (aarch64, qemu-aarch64)"
+		if aarch64-linux-gnu-gcc -static "${DRIVER_FLAGS[@]}" "$source" -o "$WORK/$test.a64"; then
+			scenarios qemu-aarch64 "$WORK/$test.a64" || status=1
+		else
+			status=1
+		fi
+	else
+		echo "== (no aarch64-linux-gnu-gcc or qemu-aarch64: the aarch64 run is left out)"
+	fi
+	return $status
+}
+
+# host_test NAME SOURCE FLAGS...: a plain C test on the host, under the sanitizers where there are, with the maths library;
+# one scenario a process
+host_test() {
+	local test=$1 source=$2 status=0
+	shift 2
+	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
+	if "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" "$source" "$@" -o "$WORK/$test" -lm; then
+		scenarios "" "$WORK/$test" || status=1
+	else
+		status=1
+	fi
+	return $status
+}
+
+# plain_test NAME SOURCE: host_test, and then the same for aarch64 under qemu-aarch64 where that is there
+plain_test() {
+	local test=$1 source=$2 status=0
+	host_test "$test" "$source" || status=1
+	if command -v aarch64-linux-gnu-gcc > /dev/null && command -v qemu-aarch64 > /dev/null; then
+		echo "== $test (aarch64, qemu-aarch64)"
+		if aarch64-linux-gnu-gcc -static -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "$source" -o "$WORK/$test.a64" -lm; then
+			scenarios qemu-aarch64 "$WORK/$test.a64" || status=1
+		else
+			status=1
+		fi
+	fi
+	return $status
+}
+
+# clang_test NAME SOURCE FLAGS...: a test with the blocks of clang (-fblocks: gcc has none), under the sanitizers clang has
+clang_test() {
+	local test=$1 source=$2
+	shift 2
+	echo "== $test (host, clang${CLANG_SANITIZE[0]:+, sanitizers})"
+	if "$CLANG" -std=gnu11 -fblocks -Wall -Wextra -Werror -O2 -pthread "${CLANG_SANITIZE[@]}" "$source" "$@" -o "$WORK/$test" -lm; then
+		TMPDIR=$WORK scenarios "" "$WORK/$test"
+	else
+		return 1
+	fi
+}
+
+# cxx_test NAME SOURCE FLAGS...: a C++ test on the host, under the sanitizers where there are; one scenario a process
+cxx_test() {
+	local test=$1 source=$2
+	shift 2
+	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
+	"${CXX:-c++}" -std=gnu++17 -Wall -Wextra -Werror -Wno-unused-parameter "${SANITIZE[@]}" "$@" "$source" -o "$WORK/$test" || return 1
+	scenarios "" "$WORK/$test"
+}
+
+# minicrypto_test: the host under the sanitizers, and aarch64 under qemu-aarch64 where it is there (the picture processor's
+# DIT register is left out of the aarch64 build: gcc has no builtin for it, and it would not run)
+minicrypto_test() {
+	local status=0
+	echo "== minicrypto_test (host${SANITIZE[0]:+, sanitizers})"
+	if "$CC" "${MINICRYPTO_FLAGS[@]}" "${SANITIZE[@]}" "${MINICRYPTO_SOURCES[@]}" -o "$WORK/minicrypto_test" && "$WORK/minicrypto_test"; then
+		:
+	else
+		status=1
+	fi
+	if command -v aarch64-linux-gnu-gcc > /dev/null && command -v qemu-aarch64 > /dev/null; then
+		echo "== minicrypto_test (aarch64, qemu-aarch64)"
+		if aarch64-linux-gnu-gcc -static "${MINICRYPTO_FLAGS[@]}" -DCC_DIT_MAYBE_SUPPORTED=0 "${MINICRYPTO_SOURCES[@]}" -o "$WORK/minicrypto_test.a64" &&
+		    qemu-aarch64 "$WORK/minicrypto_test.a64"; then
+			:
+		else
+			status=1
+		fi
+	fi
+	return $status
+}
+
+# mutate_checks: the helper that breaks a driver on purpose (workbench/mutate.sh), on the example driver: a change that
+# matters is caught, one that changes nothing is not, one that does not compile is said to be that
+mutate_checks() {
+	local status=0 got
+	mutation() {    # mutation WANTED-EXIT OLD NEW
+		local wanted=$1 got=0
+		"$HERE/mutate.sh" example_led_test example_led.c "$2" "$3" > "$WORK/mutation" 2>&1 || got=$?
+		if [ "$got" -ne "$wanted" ]; then
+			echo "FAIL: replacing \"$2\" by \"$3\": exit $got, wanted $wanted"
+			sed 's/^/    /' "$WORK/mutation"
+			status=1
+		fi
+	}
+	mutation 0 'if (((found_cfg >> 2) & 0xf) != 0) {' 'if (0) {'
+	mutation 1 'static bool taken;' 'static bool taken; '
+	mutation 2 'static bool taken;' 'static bool taken'
+	mutation 2 'text that is not there' ''
+	# ... and a file the test never sees cannot be broken through it
+	if "$HERE/mutate.sh" example_led_test board/ddr.c 'uint32_t level = 2;' 'uint32_t level = 3;' > "$WORK/mutation" 2>&1 ||
+		! grep -q "does not include board/ddr.c" "$WORK/mutation"; then
+		echo "FAIL: a file the test does not include was taken for one it does"
+		status=1
+	fi
+	if [ "$status" -eq 0 ]; then
+		echo "mutate.sh: 5 checks, ok"
+	fi
+	return $status
+}
+
+# ---- the tables and the kernel's files, made once ---------------------------------------------------------------------
+
+# the kernel's files of ours at their paths in its tree (drivers/board as bsd/dev/board, include/board as
+# bsd/sys/board, ...: tools/kernel-view.sh), and the drivers under test there, as the kernel compiles them
+"$HERE/../tools/kernel-view.sh" "$WORK/kernel"
+SRC=$WORK/kernel/bsd/dev
+# the iPhone identity with nothing of Apple's in it, for everything here that builds the loader or its parts:
+# identity.h is made from an IPSW, and one made on this machine must not decide what the tests see
+mkdir -p "$WORK/identity"
+python3 "$HERE/../arch/arm64/boot/mkidentity.py" --placeholder > "$WORK/identity/identity.h"
+BOARDS=$WORK/boards
+
+# the kernel's own parts the tests take out of the source files, unchanged
+mkdir -p "$WORK/a618"
+sed -n '/^\/\* False: the SMMU did not say/,/^}/p' "$HERE/../drivers/board/adreno_a618.c" > "$WORK/a618/unmap.h"
+mkdir -p "$WORK/compass"
+sed -n '/^\/\* ---- magnetometer calibration (begin)/,/^\/\* ---- magnetometer calibration (end)/p' \
+	"$HERE/../userland/userland/src/hid_sensors.h" > "$WORK/compass/mag_cal.h"
+
+# the headers of FreeBSD's and LinuxKPI's that lx_base.c includes are empty files of the same names here, made from the
+# file's own #include lines (the test has the little of them the file uses)
+LXKPI_STUBS=$WORK/lxkpi-headers
+for header in $(sed -n 's/^#include <\(.*\)>$/\1/p' "$HERE/../kernel/lx/src/lx_base.c"); do
+	mkdir -p "$LXKPI_STUBS/$(dirname "$header")"
+	: > "$LXKPI_STUBS/$header"
+done
+
+# Darwin's side of the sound, the files themselves included in a test that has what they need of Darwin's frameworks:
+# Darwin's headers they include are empty files of the same names here, and the HAL's four-character constants are no warning
+DARWIN_STUBS=$WORK/darwin-headers
+for header in CoreFoundation/CoreFoundation.h CoreFoundation/CFPlugInCOM.h CoreAudioTypes/CoreAudioTypes.h mach/mach_time.h \
+	mach/mach.h libkern/OSCacheControl.h sys/ioccom.h objc/message.h objc/runtime.h dispatch/dispatch.h sys/sysctl.h \
+	CoreMedia/CoreMedia.h CoreVideo/CoreVideo.h IOSurface/IOSurfaceRef.h; do
+	mkdir -p "$DARWIN_STUBS/$(dirname "$header")"
+	: > "$DARWIN_STUBS/$header"
+done
+
+# backboardd's touch screen and buttons on Darwin 26 (userland/userland/src/inject26.c): the part of the file between its
+# "---- backboardd" and "---- big thread stacks" lines, cut out unchanged (the rest is Objective-C runtime calls and
+# blocks), and the same part of the main Darwin 26/27 image's library (inject.c, darwin/userland/inj26.sh)
+mkdir -p "$WORK/inject26" "$WORK/inject"
+sed -n '/^\/\* ---- backboardd: the touch screen and the buttons/,/^\/\* ---- big thread stacks/p' \
+	"$HERE/../userland/userland/src/inject26.c" > "$WORK/inject26/inject26_input.c"
+sed -n '/^\/\* ---- backboardd: the touch screen and the buttons/,/^\/\* ---- containermanagerd/p' \
+	"$HERE/../userland/userland/src/inject.c" > "$WORK/inject/inject_input.c"
+
+# SpringBoard's remote control (userland/userland/src/inject_sb.c): the part of the file from its SEND macros to Control
+# Center's fades, cut out unchanged but for those two macros (the test's own call a method of its runtime with the types given)
+mkdir -p "$WORK/inject_sb"
+sed -n '/^#define SEND(type/,/^#define CC_FADE_MS/p' "$HERE/../userland/userland/src/inject_sb.c" |
+	sed -e '/^#define SEND(/d' -e '/^#define SEND1(/,/objc_msgSend/d' > "$WORK/inject_sb/inject_sb_remote.c"
+
+# the kernel's stand-in for corecrypto (crypto/, as osfmk/minicrypto) with the parts of XNU's own corecrypto it rests on,
+# from the kernel tree kernel/env.sh names (XNU_SRC): left out where that tree is not there
+XNU=$(source "$HERE/../kernel/env.sh" > /dev/null 2>&1 && echo "$XNU_SRC") || XNU=''
+
+# the sanitizers: where the compiler has them, the drivers are built with the address and undefined-behaviour sanitizers
+# (a read or a write past a buffer, or a load of a 64-bit number from an address that is not a multiple of 8, fails the
+# scenario; what the drivers leak on purpose -- a run's memory is never given back -- is not looked for)
+SANITIZE=()
+if echo 'int main(void) { return 0; }' | "$CC" -fsanitize=address,undefined -x c - -o "$WORK/sanitizers" 2> /dev/null; then
+	SANITIZE=(-O1 '-fsanitize=address,undefined' -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
+	export ASAN_OPTIONS=detect_leaks=0
+fi
+CLANG_SANITIZE=()
+if command -v "$CLANG" > /dev/null &&
+	echo 'int main(void) { return 0; }' | "$CLANG" -fsanitize=address,undefined -x c - -o "$WORK/sanitizers-clang" 2> /dev/null; then
+	CLANG_SANITIZE=(-O1 '-fsanitize=address,undefined' -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
 fi
 
-echo "== a serial engine's clocks out of Linux's clock driver (tools/qupclocks.py)"
-python3 "$HERE/qupclocks_test.py" 2>&1 | tail -3 || failed=1
+# the cellular radio's part of the Mi 9T's modem driver, cut out unchanged (sm7150_mpss_test.c)
+mkdir -p "$WORK/mpss"
+MPSS=$HERE/../drivers/board/sm7150_mpss.c
+{
+	grep '^#define QRTR_TYPE_DATA' "$MPSS"
+	sed -n '/^struct qrtr_hdr_v1 {/,/^}/p' "$MPSS"
+	awk 'prev ~ /^static (void|bool|uint32_t)$/ && $0 ~ /^(qmi_put_header|qmi_put_tlv|tftp_send_to)\(/ { p=1; print prev }
+		p { print } p && /^}/ { p=0 } { prev=$0 }' "$MPSS"
+	awk '/^#define DMS_SERVICE/ {p=1} p {print} p && /^sweet_dms_handle\(/ {h=1} p && h && /^}/ {exit}' "$MPSS"
+} > "$WORK/mpss/mpss_dms.h"
+sed -n '/the new modem is asked again/,/^	g_events_length = 0/p' "$MPSS" | sed '$d' > "$WORK/mpss/mpss_restart.h"
+# who may name a surface: two functions of the surfaces' C++, cut out unchanged (iosurface_owner_test.cpp)
+mkdir -p "$WORK/owner"
+{
+	echo '/*'
+	sed -n '/^ \* May the calling program name this surface/,/^}/p' "$HERE/../drivers/iokit/MiniIOSurface.cpp"
+	echo 'MiniIOSurface *'
+	sed -n '/^MiniIOSurfaceCopyForCaller(uint32_t sid)/,/^}/p' "$HERE/../drivers/iokit/MiniIOSurface.cpp"
+} > "$WORK/owner/callermay.inc"
 
-echo "== a phone's identity (tools/identity.py)"
-python3 "$HERE/identity_test.py" 2>&1 | tail -3 || failed=1
+# the loader's parts that are plain C, and the drivers themselves against models of the hardware, one scenario a process; on
+# the host, then built for aarch64 and run under qemu-aarch64 when both are there (apt: gcc-aarch64-linux-gnu qemu-user)
+DRIVER_FLAGS=(-std=gnu11 -Wall -Wextra -Wno-unknown-pragmas -Wno-unused-parameter -O2 -pthread
+	-I"$WORK/mpss" -I"$HERE" -I"$HERE/fakekernel" -I"$SRC" -I"$SRC/.." -I"$BOARDS" -I"$WORK/identity" -I"$HERE/../arch/arm64/boot" "$HERE/fakekernel/fakekernel.c")
+# (the last is the example driver of Documentation/writing-a-driver.md, which lives beside the guide)
+EXAMPLES=$HERE/../Documentation/examples
 
-echo "== the Darwin image tool's helpers (darwin/tools/mkimage26.py)"
-python3 "$HERE/darwin_tools_test.py" 2>&1 | tail -3 || failed=1
-python3 "$HERE/ipa_test.py" 2>&1 | tail -3 || failed=1
+serial setup "setup (the tables the code is built with: boards, the generated headers)" setup_tables
 
-echo "== the packages put into the prefix of tweaks (components/tweaks/tools/jb-preinstall.py)"
-python3 "$HERE/jb_preinstall_test.py" 2>&1 | tail -3 || failed=1
+# ---- the checks of the repository and of the tools ----------------------------------------------------------------------
 
-echo "== what the QEMU boot test judges with (workbench/tone_in_wav.py, workbench/screen_shows_draw.py)"
-python3 "$HERE/qemu_helpers_test.py" 2>&1 | tail -3 || failed=1
+serial tools_test "tools_test (the repository's own checks: tools/check-links.py, tools/components.py)" py_test tools_test.py
+serial maintainers_test "maintainers_test (MAINTAINERS and the readmes)" py_test maintainers_test.py
+serial logcheck_test "logcheck_test" py_test logcheck_test.py
+serial phone_day_test "phone_day_test" py_test phone_day_test.py
+serial phone_ready_test "phone_ready_test" py_test phone_ready_test.py
+serial release_test "release_test" py_test release_test.py
+serial kconfig_test "kconfig_test" py_test kconfig_test.py
+serial bench_test "bench_test" py_test bench_test.py
+serial logmerge_test "logmerge_test" py_test logmerge_test.py
 
-echo "== boot-args reference (tools/bootargs.py)"
-python3 "$HERE/bootargs_test.py" 2>&1 | tail -3 || failed=1
+serial boards_test "boards_test (arch/arm64/boot/dts/, tools/boards.py)" py_test boards_test.py
+serial boards_check "boards_check (tools/boards.py check)" "$HERE/../tools/boards.py" check
+serial device_test "device_test (device packages: tools/device.py)" py_test device_test.py
+serial mkboot_test "mkboot_test (the boot image a phone is started with: arch/arm64/boot/mkboot.py)" py_test mkboot_test.py
+serial image_test "image_test (the boot image a phone is started with: arch/arm64/boot/mkboot.py)" py_test image_test.py
+serial loader_boot_test "loader_boot_test (the loader: built and booted in QEMU)" loader_section
+serial qupclocks_test "qupclocks_test (a serial engine's clocks out of Linux's clock driver: tools/qupclocks.py)" py_test qupclocks_test.py
+serial identity_test "identity_test (a phone's identity: tools/identity.py)" py_test identity_test.py
+serial darwin_tools_test "darwin_tools_test (the Darwin image tool's helpers: darwin/tools/mkimage26.py)" py_test darwin_tools_test.py
+serial ipa_test "ipa_test (the Darwin image tool's helpers: darwin/tools/mkimage26.py)" py_test ipa_test.py
+serial jb_preinstall_test "jb_preinstall_test (the packages put into the prefix of tweaks: components/tweaks/tools/jb-preinstall.py)" py_test jb_preinstall_test.py
+serial qemu_helpers_test "qemu_helpers_test (what the QEMU boot test judges with: workbench/tone_in_wav.py, workbench/screen_shows_draw.py)" py_test qemu_helpers_test.py
+serial bootargs_test "bootargs_test (boot-args reference: tools/bootargs.py)" py_test bootargs_test.py
+serial porting_test "porting_test (Documentation/porting.md on a made-up phone)" "$HERE/porting_test.sh"
+serial kernel_tools_test "kernel_tools_test" "$HERE/kernel_tools_test.sh"
+serial place_kernel_test "place_kernel_test (kernel/host/llvm/place-kernel.py: the kernel ld64.lld links, laid out to boot)" py_test place_kernel_test.py
+serial apfs_image_test "apfs_image_test (APFS images: tools/apfs/mkapfs.py, read back by the kernel's reader)" "$HERE/apfs_image_test.sh"
+serial qmi "qmi (drivers/board/qmi.c under the sanitizers)" qmi_test
 
-echo "== porting_test (Documentation/porting.md on a made-up phone)"
-"$HERE/porting_test.sh" || failed=1
-
-echo "== kernel_tools_test"
-"$HERE/kernel_tools_test.sh" || failed=1
-echo "== place_kernel_test (kernel/host/llvm/place-kernel.py: the kernel ld64.lld links, laid out to boot)"
-python3 "$HERE/place_kernel_test.py" 2>&1 | tail -3 || failed=1
-
-echo "== APFS images (tools/apfs/mkapfs.py) read back by the kernel's reader, and the drivers' firmware lookup in them"
-"$HERE/apfs_image_test.sh" || failed=1
-
-echo "== qmi (drivers/board/qmi.c under the sanitizers)"
-"$HERE/qmi/run.sh" 2>&1 | grep -v "said once" || failed=1
+# ---- the compiled tests of the host: built and run in the background -------------------------------------------------------
 
 run cmdline_test "$HERE/cmdline_test.c"
 run backlight_test -I"$SRC" "$HERE/backlight_test.c"
@@ -125,83 +472,23 @@ run init_test -I"$HERE/../lib/libmini" "$HERE/init_test.c"
 run audio_clock_test -I"$HERE/../userland/userland/src" "$HERE/audio_clock_test.c"
 # the rules of XNU's mappings that drivers/iokit/BoardGPU.cpp dropUserMaps() depends on (an IOSurface's memory held after surface and buffer are gone), as a model
 run iosurface_maps_test "$HERE/iosurface_maps_test.c"
+parallel iosurface_owner_test "" cxx_test iosurface_owner_test "$HERE/iosurface_owner_test.cpp" -I"$WORK/owner"
 # the A618's unmap, cut out of its driver unchanged, with the page tables both GPU drivers share
-mkdir -p "$WORK/a618"
-sed -n '/^\/\* False: the SMMU did not say/,/^}/p' "$HERE/../drivers/board/adreno_a618.c" > "$WORK/a618/unmap.h"
 run adreno_a618_test -I"$WORK/a618" -I"$HERE/../drivers/board" "$HERE/adreno_a618_test.c"
 run venus_hfi_encode_test "$HERE/venus_hfi_encode_test.c"
 # the magnetometer's hard-iron calibration (userland/userland/src/hid_sensors.h, between its "(begin)" and "(end)" lines), cut out unchanged
-mkdir -p "$WORK/compass"
-sed -n '/^\/\* ---- magnetometer calibration (begin)/,/^\/\* ---- magnetometer calibration (end)/p' \
-	"$HERE/../userland/userland/src/hid_sensors.h" > "$WORK/compass/mag_cal.h"
 run compass_cal_test -I"$WORK/compass" "$HERE/compass_cal_test.c" -lm
 
-# the loader's parts that are plain C, and the drivers themselves against models of the hardware, one scenario a process; on the host, then built for
-# aarch64 and run under qemu-aarch64 when both are there (apt: gcc-aarch64-linux-gnu qemu-user)
-DRIVER_FLAGS=(-std=gnu11 -Wall -Wextra -Wno-unknown-pragmas -Wno-unused-parameter -O2 -pthread
-	-I"$HERE" -I"$HERE/fakekernel" -I"$SRC" -I"$SRC/.." -I"$BOARDS" -I"$WORK/identity" -I"$HERE/../arch/arm64/boot" "$HERE/fakekernel/fakekernel.c")
-# (the last is the example driver of Documentation/writing-a-driver.md, which lives beside the guide)
-EXAMPLES=$HERE/../Documentation/examples
-# On the host, under the address and undefined-behaviour sanitizers where the compiler has them: a read or
-# a write past a buffer, or a load of a 64-bit number from an address that is not a multiple of 8, fails
-# the scenario (what the drivers leak on purpose -- a run's memory is never given back -- is not looked for)
-SANITIZE=()
-if echo 'int main(void) { return 0; }' | "$CC" -fsanitize=address,undefined -x c - -o "$WORK/sanitizers" 2> /dev/null; then
-	SANITIZE=(-O1 '-fsanitize=address,undefined' -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
-	export ASAN_OPTIONS=detect_leaks=0
-fi
-scenarios() {
-	local runner=$1 binary=$2 scenario list
-	list=$($runner "$binary")
-	# a test that names no scenario runs none, and would pass for that
-	if [ -z "$list" ]; then
-		echo "FAIL: $(basename "$binary") lists no scenario"
-		failed=1
-	fi
-	for scenario in $list; do
-		timeout 120 $runner "$binary" "$scenario" || failed=1
-	done
-}
-for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bluetooth_test bluetooth_driver_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test fat_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test led_driver_test battery_driver_test battery_soc_test battery_pmic_test chg_hold_test plug_watch_test haptic_driver_test haptic_ldo_driver_test nfc_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test speaker_driver_test tfa_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test camera_probe_test sound_driver_test wifi_driver_test wlan_fast_test mic_driver_test adsp_driver_test sensors_see_test sensors_see_link_test sensors_see_hid_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_write_gate_test ufs_scratch_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test install_check_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test gps_loc_test cell_probe_test example_led_test; do
+# the drivers themselves, against models of the hardware: one section a driver (see driver_test)
+for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bluetooth_test bluetooth_driver_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test fat_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test led_driver_test battery_driver_test battery_soc_test battery_pmic_test chg_hold_test plug_watch_test haptic_driver_test haptic_ldo_driver_test nfc_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test speaker_driver_test tfa_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test camera_probe_test sound_driver_test wifi_driver_test wlan_fast_test mic_driver_test adsp_driver_test sensors_see_test sensors_see_link_test sensors_see_hid_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_write_gate_test ufs_scratch_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test install_check_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test gps_loc_test cell_probe_test sm7150_mpss_test torch_battery_test screen_off_test sm7150_venus_test one_reader_test example_led_test; do
 	source=$HERE/$test.c
 	[ -f "$source" ] || source=$EXAMPLES/$test.c
-	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
-	if "$CC" "${DRIVER_FLAGS[@]}" "${SANITIZE[@]}" "$source" -o "$WORK/$test"; then
-		scenarios "" "$WORK/$test"
-	else
-		failed=1
-	fi
-	if command -v aarch64-linux-gnu-gcc > /dev/null && command -v qemu-aarch64 > /dev/null; then
-		echo "== $test (aarch64, qemu-aarch64)"
-		if aarch64-linux-gnu-gcc -static "${DRIVER_FLAGS[@]}" "$source" -o "$WORK/$test.a64"; then
-			scenarios qemu-aarch64 "$WORK/$test.a64"
-		else
-			failed=1
-		fi
-	else
-		echo "== (no aarch64-linux-gnu-gcc or qemu-aarch64: the aarch64 run is left out)"
-	fi
+	parallel "$test" "" driver_test "$test" "$source"
 done
 
-# plain C without the fake kernel, a scenario a process, on the host under the sanitizers and under qemu-aarch64 as the
-# drivers' tests are, with the maths library: the cameras' picture processor of Darwin's capture device
-# (components/camera/src/camera_isp.c) as libhakios-media builds it, and the WPA2 handshake of the Wi-Fi driver's object
-# (kernel/lx/src/lx_wpa.c), which needs nothing of the kernel's outside it
+# the camera's picture processor and the WPA2 handshake: plain C, a scenario a process
 for test in camera_isp_test lx_wpa_test; do
-	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
-	if "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" "$HERE/$test.c" -o "$WORK/$test" -lm; then
-		scenarios "" "$WORK/$test"
-	else
-		failed=1
-	fi
-	if command -v aarch64-linux-gnu-gcc > /dev/null && command -v qemu-aarch64 > /dev/null; then
-		echo "== $test (aarch64, qemu-aarch64)"
-		if aarch64-linux-gnu-gcc -static -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "$HERE/$test.c" -o "$WORK/$test.a64" -lm; then
-			scenarios qemu-aarch64 "$WORK/$test.a64"
-		else
-			failed=1
-		fi
-	fi
+	parallel "$test" "" plain_test "$test" "$HERE/$test.c"
 done
 
 # components/video: which HEVC streams the hardware decoder takes
@@ -209,121 +496,41 @@ run hevc_format_test "$HERE/hevc_format_test.c"
 run annexb_test "$HERE/annexb_test.c"
 
 # the layer under the Wi-Fi driver (kernel/lx/src/lx_base.c): its work, timers, waits and memory on the host's threads, under
-# the sanitizers. The headers of FreeBSD's and LinuxKPI's it includes are empty files of the same names here, made from the
-# file's own #include lines (the test has the little of them the file uses)
-LXKPI_STUBS=$WORK/lxkpi-headers
-for header in $(sed -n 's/^#include <\(.*\)>$/\1/p' "$HERE/../kernel/lx/src/lx_base.c") linux/types.h; do
-	mkdir -p "$LXKPI_STUBS/$(dirname "$header")"
-	: > "$LXKPI_STUBS/$header"
-done
-echo "== lx_base_test (host${SANITIZE[0]:+, sanitizers})"
-if "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" -I"$LXKPI_STUBS" "$HERE/lx_base_test.c" -o "$WORK/lx_base_test"; then
-	scenarios "" "$WORK/lx_base_test"
-else
-	failed=1
-fi
+# the sanitizers. The glibc's <sched.h> takes linux/sched/types.h from the system, and its linux/types.h, which the stubs leave out
+parallel lx_base_test "" host_test lx_base_test "$HERE/lx_base_test.c" -I"$LXKPI_STUBS"
 
-# Darwin's side of the sound, the files themselves included in a test that has what they need of Darwin's frameworks
-# (the audio server's plug-in, components/audio/audio_plugin.c, and what the phone's recording test,
-# components/audio/record_test.c, makes of its file), and the brightness slider's library injected into SpringBoard,
-# backboardd and Settings (components/brightness/inject_brightness.c), on the host under the sanitizers: Darwin's headers they
-# include are empty files of the same names here, and the HAL's four-character constants are no warning
-DARWIN_STUBS=$WORK/darwin-headers
-for header in CoreFoundation/CoreFoundation.h CoreFoundation/CFPlugInCOM.h CoreAudioTypes/CoreAudioTypes.h mach/mach_time.h \
-	sys/ioccom.h objc/message.h objc/runtime.h dispatch/dispatch.h sys/sysctl.h CoreMedia/CoreMedia.h CoreVideo/CoreVideo.h \
-	IOSurface/IOSurfaceRef.h; do
-	mkdir -p "$DARWIN_STUBS/$(dirname "$header")"
-	: > "$DARWIN_STUBS/$header"
-done
+# Darwin's side of the sound, and the brightness slider's library injected into SpringBoard, backboardd and Settings
 for test in audio_plugin_test record_analysis_test brightness_slider_test; do
-	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
-	if "$CC" -std=gnu11 -Wall -Wextra -Werror -Wno-multichar -O2 -pthread "${SANITIZE[@]}" -I"$DARWIN_STUBS" "$HERE/$test.c" \
-		-o "$WORK/$test" -lm; then
-		scenarios "" "$WORK/$test"
-	else
-		failed=1
-	fi
+	parallel "$test" "" host_test "$test" "$HERE/$test.c" -I"$DARWIN_STUBS" -Wno-multichar
 done
 
 # Darwin's capture device in cameracaptured (components/camera/src/camera_device.c, with the picture processor it is built
-# with), the file itself included in a test that has what it needs of CoreFoundation, CoreMedia, CoreVideo and dlsym(), and a
-# /dev/hakios-camera of its own: with clang (CLANG), for the file's one block type, under the sanitizers where that clang
-# has them; left out where there is no clang
-CLANG=${CLANG:-clang}
+# with), with clang (CLANG), for the file's one block type, under the sanitizers where that clang has them; left out where
+# there is no clang
 if command -v "$CLANG" > /dev/null; then
-	CLANG_SANITIZE=()
-	if echo 'int main(void) { return 0; }' | "$CLANG" -fsanitize=address,undefined -x c - -o "$WORK/sanitizers-clang" 2> /dev/null; then
-		CLANG_SANITIZE=(-O1 '-fsanitize=address,undefined' -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
-	fi
-	echo "== camera_device_test (host, clang${CLANG_SANITIZE[0]:+, sanitizers})"
-	if "$CLANG" -std=gnu11 -fblocks -Wall -Wextra -Werror -O2 -pthread "${CLANG_SANITIZE[@]}" -I"$DARWIN_STUBS" \
-		"$HERE/camera_device_test.c" -o "$WORK/camera_device_test" -lm; then
-		TMPDIR=$WORK scenarios "" "$WORK/camera_device_test"
-	else
-		failed=1
-	fi
+	parallel camera_device_test "" clang_test camera_device_test "$HERE/camera_device_test.c" -I"$DARWIN_STUBS"
 else
 	echo "== (no clang: camera_device_test is left out)"
 fi
 
-# backboardd's touch screen and buttons on Darwin 26 (userland/userland/src/inject26.c): the part of the file between its
-# "---- backboardd" and "---- big thread stacks" lines, cut out unchanged (the rest is Objective-C runtime calls and
-# blocks), with what it needs of Darwin's frameworks and of the device in the test, on the host under the sanitizers;
-# the part includes the phone's orientation service and the accelerometer's from beside it
-# (userland/userland/src/hid_orientation.h, hid_motion.h)
-mkdir -p "$WORK/inject26"
-sed -n '/^\/\* ---- backboardd: the touch screen and the buttons/,/^\/\* ---- big thread stacks/p' \
-	"$HERE/../userland/userland/src/inject26.c" > "$WORK/inject26/inject26_input.c"
-echo "== backboard_input_test (host${SANITIZE[0]:+, sanitizers})"
-if ! grep -q '^input_thread(' "$WORK/inject26/inject26_input.c"; then
-	echo "FAIL: no input part between the two lines in userland/userland/src/inject26.c"
-	failed=1
-elif "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" -I"$WORK/inject26" -I"$HERE/../userland/userland/src" "$HERE/backboard_input_test.c" \
-	-o "$WORK/backboard_input_test" -lm; then
-	scenarios "" "$WORK/backboard_input_test"
+# backboardd's touch screen and buttons: the part of inject26.c, and of inject.c (the main Darwin 26/27 image), against the
+# test's own Darwin and the device; the same scenarios, in backboard_input_test.c
+parallel backboard_input_test "" host_test backboard_input_test "$HERE/backboard_input_test.c" -I"$WORK/inject26" \
+	-I"$HERE/../userland/userland/src"
+parallel backboard_input16_test "" host_test backboard_input16_test "$HERE/backboard_input16_test.c" -I"$WORK/inject" \
+	-I"$HERE/../userland/userland/src" -I"$DARWIN_STUBS"
+
+# SpringBoard's remote control, what any program's com.hakios.layers and com.hakios.switcher make it do: the file's blocks
+# need clang (CLANG, -fblocks; gcc has no blocks), so it is left out where there is no clang. Its SEND calls each have their
+# own anonymous struct for a frame, so the sanitizer's function-type check (-fno-sanitize=function) calls them a mismatch
+if command -v "$CLANG" > /dev/null; then
+	parallel springboard_remote_test "" clang_test springboard_remote_test "$HERE/springboard_remote_test.c" -I"$WORK/inject_sb" \
+		-fno-sanitize=function
 else
-	failed=1
+	echo "== (no clang: springboard_remote_test is left out: its blocks need clang -fblocks)"
 fi
 
-# the same on the main Darwin 26/27 image, where backboardd's library is libhakios.dylib from userland/userland/src/inject.c
-# (darwin/userland/inj26.sh), not inject26.c: its part between "---- backboardd: the touch screen and the buttons" and
-# "---- containermanagerd", cut out unchanged, in backboard_input_test.c's scenarios (backboard_input16_test.c)
-mkdir -p "$WORK/inject"
-sed -n '/^\/\* ---- backboardd: the touch screen and the buttons/,/^\/\* ---- containermanagerd/p' \
-	"$HERE/../userland/userland/src/inject.c" > "$WORK/inject/inject_input.c"
-echo "== backboard_input16_test (host${SANITIZE[0]:+, sanitizers})"
-if ! grep -q '^input_thread(' "$WORK/inject/inject_input.c"; then
-	echo "FAIL: no input part between the two lines in userland/userland/src/inject.c"
-	failed=1
-elif "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" -I"$WORK/inject" -I"$HERE/../userland/userland/src" "$HERE/backboard_input16_test.c" \
-	-o "$WORK/backboard_input16_test" -lm; then
-	scenarios "" "$WORK/backboard_input16_test"
-else
-	failed=1
-fi
-
-# SpringBoard's remote control (userland/userland/src/inject_sb.c), what any program's com.hakios.layers and
-# com.hakios.switcher make it do: the part of the file from its SEND macros to Control Center's fades, cut out unchanged
-# but for those two macros (the test's own call a method of its runtime with the types given), on the host under the sanitizers
-mkdir -p "$WORK/inject_sb"
-sed -n '/^#define SEND(type/,/^#define CC_FADE_MS/p' "$HERE/../userland/userland/src/inject_sb.c" |
-	sed -e '/^#define SEND(/d' -e '/^#define SEND1(/,/objc_msgSend/d' > "$WORK/inject_sb/inject_sb_remote.c"
-echo "== springboard_remote_test (host${SANITIZE[0]:+, sanitizers})"
-if ! grep -q '^layer_line(' "$WORK/inject_sb/inject_sb_remote.c" || ! grep -q '^switcher(' "$WORK/inject_sb/inject_sb_remote.c"; then
-	echo "FAIL: no layer_line() and switcher() between the two lines in userland/userland/src/inject_sb.c"
-	failed=1
-elif "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" -I"$WORK/inject_sb" "$HERE/springboard_remote_test.c" \
-	-o "$WORK/springboard_remote_test"; then
-	scenarios "" "$WORK/springboard_remote_test"
-else
-	failed=1
-fi
-
-# the kernel's stand-in for corecrypto (crypto/, as osfmk/minicrypto) with the parts of XNU's own corecrypto it rests on,
-# from the kernel tree kernel/env.sh names (XNU_SRC): on the host under the sanitizers, and under qemu-aarch64 as the
-# picture processor's (built there without the DIT register's code: gcc has no builtin for it, and it would not run).
-# Left out where that tree is not there.
-XNU=$(source "$HERE/../kernel/env.sh" > /dev/null 2>&1 && echo "$XNU_SRC") || XNU=''
+# the kernel's stand-in for corecrypto (see XNU above): left out where that tree is not there
 if [ -n "$XNU" ] && [ -f "$XNU/osfmk/corecrypto/cchmac.c" ] && [ -d "$XNU/EXTERNAL_HEADERS/corecrypto" ]; then
 	MINICRYPTO=$WORK/kernel/osfmk/minicrypto
 	MINICRYPTO_SOURCES=("$HERE/minicrypto_test.c" "$MINICRYPTO/mc_aes.c" "$MINICRYPTO/mc_digests.c")
@@ -332,47 +539,32 @@ if [ -n "$XNU" ] && [ -f "$XNU/osfmk/corecrypto/cchmac.c" ] && [ -d "$XNU/EXTERN
 	done
 	MINICRYPTO_FLAGS=(-std=gnu11 -Wall -Wextra -Werror -O2 -I"$MINICRYPTO" -I"$XNU/EXTERNAL_HEADERS" -I"$XNU/osfmk/corecrypto"
 		'-D__unused=__attribute__((unused))' -Wno-parentheses)
-	echo "== minicrypto_test (host${SANITIZE[0]:+, sanitizers})"
-	if "$CC" "${MINICRYPTO_FLAGS[@]}" "${SANITIZE[@]}" "${MINICRYPTO_SOURCES[@]}" -o "$WORK/minicrypto_test" && "$WORK/minicrypto_test"; then
-		:
-	else
-		failed=1
-	fi
-	if command -v aarch64-linux-gnu-gcc > /dev/null && command -v qemu-aarch64 > /dev/null; then
-		echo "== minicrypto_test (aarch64, qemu-aarch64)"
-		if aarch64-linux-gnu-gcc -static "${MINICRYPTO_FLAGS[@]}" -DCC_DIT_MAYBE_SUPPORTED=0 "${MINICRYPTO_SOURCES[@]}" -o "$WORK/minicrypto_test.a64" &&
-		    qemu-aarch64 "$WORK/minicrypto_test.a64"; then
-			:
-		else
-			failed=1
-		fi
-	fi
+	parallel minicrypto_test "" minicrypto_test
 else
 	echo "== (no kernel tree at ${XNU:-the place kernel/env.sh names}: minicrypto_test is left out)"
 fi
 
-# the helper that breaks a driver on purpose (workbench/mutate.sh), on the example driver: a change that
-# matters is caught, one that changes nothing is not, one that does not compile is said to be that
-echo "== mutate.sh (on Documentation/examples/example_led.c)"
-mutation() {    # mutation WANTED-EXIT OLD NEW
-	local wanted=$1 got=0
-	"$HERE/mutate.sh" example_led_test example_led.c "$2" "$3" > "$WORK/mutation" 2>&1 || got=$?
-	if [ "$got" -ne "$wanted" ]; then
-		echo "FAIL: replacing \"$2\" by \"$3\": exit $got, wanted $wanted"
-		sed 's/^/    /' "$WORK/mutation"
-		failed=1
-	fi
-}
-mutation 0 'if (((found_cfg >> 2) & 0xf) != 0) {' 'if (0) {'
-mutation 1 'static bool taken;' 'static bool taken; '
-mutation 2 'static bool taken;' 'static bool taken'
-mutation 2 'text that is not there' ''
-# ... and a file the test never sees cannot be broken through it
-if "$HERE/mutate.sh" example_led_test board/ddr.c 'uint32_t level = 2;' 'uint32_t level = 3;' > "$WORK/mutation" 2>&1 ||
-	! grep -q "does not include board/ddr.c" "$WORK/mutation"; then
-	echo "FAIL: a file the test does not include was taken for one it does"
-	failed=1
-fi
-[ "$failed" -ne 0 ] || echo "mutate.sh: 5 checks, ok"
+serial mutate "mutate (the helper that breaks a driver on purpose: workbench/mutate.sh, on Documentation/examples/example_led.c)" mutate_checks
 
-exit $failed
+# ---- the end: wait for the rest, name the failed tests, and exit ---------------------------------------------------------
+
+for pid in ${PIDS[@]+"${PIDS[@]}"}; do
+	wait "$pid" || true
+done
+drain
+for name in ${ONLY[@]+"${ONLY[@]}"}; do
+	found=0
+	for f in ${FOUND[@]+"${FOUND[@]}"}; do
+		[ "$f" = "$name" ] && found=1
+	done
+	if [ "$found" -eq 0 ]; then
+		echo "FAIL: no test named $name"
+		FAILED+=("$name (not a test)")
+	fi
+done
+if [ "${#FAILED[@]}" -gt 0 ]; then
+	echo "== failed: ${#FAILED[@]}"
+	printf '   %s\n' "${FAILED[@]}"
+	exit 1
+fi
+echo "== all the tests passed"
