@@ -435,6 +435,20 @@ gcc_clock_on(uint32_t offset, const char *name, bool quiet)
 	return false;
 }
 
+/* venus_slow=1: name a step and give the live log 4 s to leave the phone, for a lockup that takes its last lines along */
+static void
+slow(const char *next)
+{
+	int on = 0;
+
+	if (PE_parse_boot_argn("venus_slow", &on, sizeof(on)) && on != 0) {
+		say("venus: slow: next, %s\n", next);
+		for (int i = 0; i < 40; i++) {
+			sleep_ms(100);
+		}
+	}
+}
+
 static bool
 branch_on(const struct branch *b)
 {
@@ -602,6 +616,7 @@ power_off(void)
 		for (unsigned i = BRANCHES; i-- > 0;) {
 			branch_off(&branches[i]);
 		}
+		slow("GDSC mvs1 off");
 		gdsc_off(GDSC_MVS1, "mvs1");
 		gdsc_off(GDSC_MVS0, "mvs0");
 		gdsc_off(GDSC_MVSC, "mvsc");
@@ -644,12 +659,14 @@ power_on(void)
 		return false;
 	}
 	axi = gcc_clock_on(GCC_VIDEO_AXI, "gcc_video_axi", true);       /* may only show on once the GDSCs are */
+	slow("the PLL and the GDSCs");
 	if (!pll_on(l) || !iris_clock(1, 3) || !gdsc_on(GDSC_MVSC, "mvsc") || !gdsc_on(GDSC_MVS0, "mvs0") ||
 	    !gdsc_on(GDSC_MVS1, "mvs1") ||
 	    (!axi && !gcc_clock_on(GCC_VIDEO_AXI, "gcc_video_axi", false))) {
 		power_off();
 		return false;
 	}
+	slow("the branch clocks");
 	for (unsigned i = 0; i < BRANCHES; i++) {
 		if (!branch_on(&branches[i])) {
 			power_off();
@@ -661,6 +678,7 @@ power_on(void)
 		power_off();
 		return false;
 	}
+	slow("the first read of the core");
 	say("venus: POWERED: the wrapper's HW version %#010x\n", rd(core + WRAP_HW_VERSION));
 	return true;
 }
@@ -2287,6 +2305,7 @@ encode_test(bool hevc, bool *closed)
 	{
 		const uint32_t load[3] = { 12, S_LOAD_RES, SESSION_ID }, start[3] = { 12, S_START, SESSION_ID };
 
+		slow("encoder load and start");
 		if (!enc_send(load, "load resources", M_LOAD_DONE) || !enc_send(start, "start", M_START_DONE)) goto done;
 	}
 	for (unsigned i = 0; i < nout; i++) {
@@ -2313,6 +2332,9 @@ encode_test(bool hevc, bool *closed)
 		enc_picture(host(at), frame);
 		bflush(at, in_size);
 		venus_enc_etb(p, SESSION_ID, frame * 33333u, frame == ENC_FRAMES - 1 ? F_EOF | F_EOS : F_EOF, in_size, at);
+		if (frame < 3) {
+			slow("an input picture");
+		}
 		if (!enc_send(p, "input frame", 0)) goto done;
 	}
 	while (enc.done < ENC_FRAMES && !enc.eos) {
