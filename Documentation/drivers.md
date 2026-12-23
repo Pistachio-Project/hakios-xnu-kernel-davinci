@@ -55,6 +55,7 @@ global surfaces.
 | --- | --- | --- | --- |
 | `bsd/dev/board/backlight.c` | Panel brightness: MIPI DCS through a Qualcomm DSI controller, or software. Automatic brightness. | `backlight { }` / `backlight=` | data |
 | `bsd/dev/board/adreno.c` | Adreno 642/642L bring-up, step by step: clocks, GMU, zap shader, first frame. | `gpu-a660`, `gpu { }` / `gpu=1`, `adreno=` | data for a 642 or 642L (`gpu { }`, and `adreno { }` of the SoC file for where its blocks are); another Adreno generation: the driver |
+| `bsd/dev/board/adreno_a618.c` | The Adreno 618 of the SM7150, on its own: clocks, GMU, page tables, submits, power. | `gpu-a618` / `gpu=1` | Mi 9T only; its addresses are in the driver |
 | `bsd/dev/board/input.c` | `/dev/hakios-touch`: the queue of touches and button presses every source feeds. | — | any |
 | `bsd/dev/board/goodix.c` | Goodix GT9916 or FocalTech FT3680 touch controller on an SPI serial engine. | `touch-goodix` / `touchscreen=1`; `touchscreen=-1` only looks | part; which engine, its clocks, the pins and the supply are data (`touch { }`) |
 | `bsd/dev/board/fts.c` | FocalTech FT3658U touch controller on an SPI serial engine. | `touch-ft3658u` / `touchscreen=1`; `touchscreen=-1` only looks | part; which engine, its clocks, the pins and the supplies are data (`touch { }`) |
@@ -184,6 +185,7 @@ driver's work (`cancel_work_sync`) as before.
 | `bsd/dev/board/bt_uart.c` | Qualcomm Bluetooth power, H4 identification, and the controller's packets through the UART. | `bluetooth-wcn-uart` / `bt=-1`, `bt=1`, `bt=2` | data (`bluetooth { }`, `pins { }`, `clocks { }`, `rpmh { }`, `spmi { }`); shared SPMI v5/v6 |
 | `bsd/dev/board/bt_host.c`, `bt_hci.h`, `iokit/Kernel/BoardBluetooth.cpp` | Darwin's side of Bluetooth: bluetoothd's service, nodes, Skywalk channel and kernel control; what is answered or changed between it and the controller. | `bt=2`, `bt_quirks=` | any controller a driver hands over (`include/board/bt.h`) |
 | `bsd/dev/board/wifi.c`, `board/wlfw.c` | A WCN6750 on the SoC's Wi-Fi DSP: firmware load, bring-up. | `wifi-wcn6750` / `wifi=1` | part; the DSP's memory, the radio's pins and its supplies' names are data (`wifi { }`) |
+| `bsd/dev/board/sm7150_mpss.c`, `board/wlfw.c`, `board/sm7150_wlan_util.c` | A WCN3990 through the SM7150's modem: the modem started, its firmware and files served, the Wi-Fi after it; the cellular radio asked into low power. | `wifi-wcn3990` / `mpss=1` (`wlanprobe=8`: the Wi-Fi) | Mi 9T; what differs between phones is data (`wcn3990 { }`) |
 | `bsd/dev/board/lx.c`, `board/qmi.c`, `board/sta.c` | The kernel's side of the Linux Wi-Fi driver's object; QMI; the station boundary. | — | any |
 | `bsd/dev/board/apple80211.c` | Apple80211 requests of Darwin's Wi-Fi daemon, answered in the kernel. | — | any |
 | `bsd/dev/board/net.c` | `en0`, an Ethernet interface as far as Darwin can tell. | — | any |

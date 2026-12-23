@@ -233,5 +233,6 @@
 		firmware = "fw-bt";             // (the tests' firmware: workbench/bt_uart_test.c makes it)
 		rampatch = "msbtfw11.tlv";
 		nvm = "msnv11.bin";
+		interrupt = <300>;              // the serial engine's GIC SPI (not the first phone's: a number for the tests)
 	};
 };

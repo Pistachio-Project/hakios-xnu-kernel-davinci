@@ -33,6 +33,9 @@ first lines; `make` lists the common ones.
 | `identity.py` | A phone's identity: the seed the loader makes its serial numbers, ECID and addresses from (`identity=` among the boot arguments), kept per phone. |
 | `kernel-view.sh DIR` | The kernel's files of ours laid out at their paths in its tree, as links to the repository's: what the host tests include (`drivers/board` as `bsd/dev/board`, and so on). |
 | `mk-libdeflate.sh` | Puts the decompressing half of libdeflate into the kernel tree, for the APFS driver's compressed files. |
+| `dsp-files-pull.sh` | Takes the files the audio DSP's sensors read (boot-arg `adsp_fastrpc=4`) from the phone's Android into `firmware/BOARD/dsp/`. |
+| `stage-wcn3990-fw.sh` | Puts the modem's and the Wi-Fi's firmware, pulled from the phone, where `board/sm7150_mpss.c` reads it (`firmware/BOARD/fw/`). Nothing of it is committed. |
+| `waitprof.py` | Reads the wait profiler's buffer (boot-arg `waitprof=NAME`) out of a run's log: what each thread waited on, and where. |
 | `qupclocks.py` | The clocks of a serial engine, for `touch { }` of a board file, out of Linux's clock driver for the SoC. |
 | `recording.py` | A video of a screen recording the kernel's display driver left (`rec_secs=N`, `./bench recording`). |
 | `apfs/` | APFS on this machine, from the kernel's own sources: `mkapfs.py` makes images, `apfs-tool` reads and checks them, `mksparse.py` makes the sparse images `/dev/rsp0` stands for; their tests (`run-tests.sh`). |

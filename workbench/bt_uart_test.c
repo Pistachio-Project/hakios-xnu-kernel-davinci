@@ -424,6 +424,27 @@ vm_offset_t ml_io_map_wcomb(vm_offset_t phys __unused, vm_size_t size __unused) 
 #define KERNEL 1
 #define HAKIOS_MMIO_TEST 1
 #include "board/board.c"
+/*
+ * The interrupt controller (arch/arm64/kernel/gic_v3_irq.c) as the engine's line: attached, masked and unmasked, with the
+ * handler kept so a scenario can ring it. bt_host.c's kick and idle wait are not linked here: bt_uart sets them when it is
+ * the controller's way in, and they are plain variables for it to set.
+ */
+struct test_spi { uint32_t intid; bool edge; void (*handler)(void *context, uint32_t intid); void *context; };
+static struct test_spi test_line;
+static unsigned spi_attaches, spi_masks, spi_unmasks, spi_detaches;
+kern_return_t
+gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context)
+{
+	spi_attaches++;
+	test_line = (struct test_spi){ intid, edge, handler, context };
+	return KERN_SUCCESS;
+}
+void gic_v3_spi_detach(uint32_t intid __unused) { spi_detaches++; test_line.handler = NULL; }
+void gic_v3_spi_mask(uint32_t intid __unused) { spi_masks++; }
+void gic_v3_spi_unmask(uint32_t intid __unused) { spi_unmasks++; }
+void (*bt_host_kick)(void);
+volatile uint32_t bt_host_kicked;
+uint32_t bt_host_idle_ms = 5;
 /* Avoid collisions with the model headers' rsc/model variables. */
 #include "board/bt_uart.c"
 
@@ -607,6 +628,47 @@ controller_says(const uint8_t *bytes, unsigned length)
 	rx_pos = 0;
 }
 
+/* the controller speaks, or bt_host.c kicks, 20 ms after the receive began to wait */
+static bool late_kick;
+static void *
+later(void *argument)
+{
+	usleep(20000);
+	if (late_kick) {
+		bt_host_kicked = 1;
+		bt_host_kick();
+	} else {
+		controller_says(argument, 7);
+		test_line.handler(test_line.context, test_line.intid);
+	}
+	return NULL;
+}
+
+/* the engine's line: level-triggered, masked but while the receive waits; it and a kick end a wait long before its time */
+static void
+line_wakes(const uint8_t *event)
+{
+	uint8_t got[16];
+	unsigned masks = spi_masks, unmasks = spi_unmasks;
+	pthread_t thread;
+	uint64_t start;
+	int n;
+
+	CHECK(spi_attaches == 1 && test_line.intid == 32u + b->bluetooth.interrupt && !test_line.edge, "attached, level: %u", test_line.intid);
+	CHECK(bt_host_kick != NULL && bt_host_idle_ms == 100, "bt_host.c waits on it: %u ms", bt_host_idle_ms);
+	for (unsigned kick = 0; kick < 2; kick++) {
+		late_kick = kick != 0;
+		start = now_us();
+		CHECK(pthread_create(&thread, NULL, later, (void *)(uintptr_t)event) == 0, "a thread");
+		n = handed->receive(got, sizeof(got), 3000);
+		CHECK(now_us() - start < 1500000, "%s woke it: %llu us", kick ? "the kick" : "the line", (unsigned long long)(now_us() - start));
+		CHECK(kick ? n == 0 : n == 7 && memcmp(got, event, 7) == 0, "%d bytes", n);
+		pthread_join(thread, NULL);
+	}
+	bt_host_kicked = 0;
+	CHECK(spi_masks > masks && spi_unmasks > unmasks, "unmasked to wait, masked when it rang: %u %u", spi_unmasks, spi_masks);
+}
+
 /* bt=2: handed to Darwin's side once it has answered, and its packets through the UART either way */
 static void
 darwins(void)
@@ -618,6 +680,11 @@ darwins(void)
 	CHECK(handed != NULL && handed->send != NULL && handed->receive != NULL && logged("the controller is Darwin's from here on"),
 	    "handed to Darwin: %s", log_text);
 	darwins_turn = true;
+	if (irq_attached) {
+		line_wakes(complete);
+	} else {
+		CHECK(spi_attaches == 0 && bt_host_kick == NULL && bt_host_idle_ms == 5, "bt_irq=0: polled, not kicked: %u", spi_attaches);
+	}
 	/* a packet longer than the FIFO (16 words): all of it, in order, once there is room */
 	packet[0] = 2;
 	packet[1] = 0x01;
@@ -684,7 +751,7 @@ main(int argc, char **argv)
 	static const char *const scenarios[] = { "off", "zero", "no_feature", "invalid_mode", "look", "wrong_protocol", "unsupported_arbiter", "full",
 	    "silent", "quiesce", "clock_timeout", "rcg_timeout", "tx_timeout", "bad_reset", "short_version", "cc_version", "rx_error", "coalesced", "old_wrapper",
 	    "loopback_garbled", "not_vrm", "missing_resource", "enable_not_ours", "enable_not_gpio", "mv_gpio", "tx_fifo_busy",
-	    "not_an_event", "darwins", "not_darwins", "firmware", "firmware_elf", "firmware_refused", "firmware_missing", "firmware_rom",
+	    "not_an_event", "darwins", "darwins_polled", "not_darwins", "firmware", "firmware_elf", "firmware_refused", "firmware_missing", "firmware_rom",
 	    "firmware_junk", "firmware_no_reset",
 	    "fifo_narrow", "fifo_shallow", "fifo_four", "rx_shallow", "rx_four", "shortest_version", "short_complete", "other_first",
 	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus" };
@@ -778,6 +845,7 @@ main(int argc, char **argv)
 		if (!strcmp(scenario, "look") || !strcmp(scenario, "look_clocks_off")) { boot_args = "bt=-1"; }
 		clocks_off_until_voted = !strcmp(scenario, "clocks_off") || !strcmp(scenario, "look_clocks_off");
 		if (!strcmp(scenario, "darwins") || !strcmp(scenario, "not_darwins")) { boot_args = "bt=2 bt_fw=0"; }
+		if (!strcmp(scenario, "darwins_polled")) { boot_args = "bt=2 bt_fw=0 bt_irq=0"; }
 		firmware_files();
 		if (!strncmp(scenario, "firmware", 8)) {
 			boot_args = !strcmp(scenario, "firmware_rom") ? "bt=2 bt_fw=0" : "bt=2";
@@ -821,6 +889,7 @@ main(int argc, char **argv)
 		} else if (start_error != 0) {
 			CHECK(logged("not handed to Darwin (6)") && logged("bring-up stopped; powering down") && !en.reg[0x44],
 			    "Darwin's side refusing it: the controller powered down: %s", log_text);
+			CHECK(spi_attaches == 1 && spi_detaches == 1 && bt_host_kick == NULL, "the line given back: %u of %u", spi_detaches, spi_attaches);
 		} else if (!strcmp(scenario, "no_mapping")) {
 			CHECK(logged("bt-uart: mapping failed") && !en.writes && !rsc.writes && !model.writes && !tx_commands,
 			    "a block not mapped: nothing done: %s", log_text);
@@ -847,6 +916,8 @@ main(int argc, char **argv)
 		} else {
 			CHECK(logged("product id 0x7750, patch version 0x1234, ROM version 0x5678, SoC id 0x11223344"), "decoded version: %s", log_text);
 			CHECK(logged("identification complete") && tx_commands == 2, "both commands completed");
+			CHECK(spi_attaches == (handed != NULL && strcmp(scenario, "darwins_polled") != 0), "the line taken for Darwin only, and not at bt_irq=0: %u",
+			    spi_attaches);
 			CHECK(!strncmp(scenario, "firmware", 8) || segments_seen == 0, "no firmware sent but at bt=2 (%u segments)", segments_seen);
 			CHECK(!other_first || !logged("too short"), "another command's answer passed over, not taken for the version's: %s", log_text);
 			CHECK(loopbacks == 1 && read_starts == 2 && rx_cancels == 1, "first configuration succeeds after loopback RX restart");
@@ -870,6 +941,8 @@ main(int argc, char **argv)
 			packing_and_clock();
 			unsigned count = rpmh_count;
 			quiesce();
+			CHECK(spi_detaches == spi_attaches && bt_host_kick == NULL && bt_host_idle_ms == 5, "the line given back: %u of %u",
+			    spi_detaches, spi_attaches);
 			CHECK(rpmh_count == count + 7, "RF and six rail enable votes dropped");
 			for (unsigned i = 0; i < 7 && count + i < rpmh_count; i++) {
 				CHECK(votes[count + i].address == 0x40004 + (6 - i) * 0x100 && votes[count + i].value == 0, "reverse-order vote release");

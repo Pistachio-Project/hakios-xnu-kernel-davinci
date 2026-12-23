@@ -96,6 +96,16 @@ assert_wait_timeout(void *event, int interruptible __unused, uint32_t interval, 
 }
 
 void
+assert_wait_deadline(void *event, int interruptible __unused, uint64_t deadline)
+{
+	pthread_mutex_lock(&big);
+	wait_event = event;
+	wait_until_ns = deadline;
+	wait_generation = wake_generation;
+	pthread_mutex_unlock(&big);
+}
+
+void
 assert_wait_timeout_with_leeway(void *event, int interruptible, int urgency __unused, uint32_t interval, uint32_t leeway __unused, uint64_t scale)
 {
 	assert_wait_timeout(event, interruptible, interval, scale);
@@ -1066,6 +1076,20 @@ fake_sysctl_out(struct sysctl_req *req, const void *data, size_t size)
 		memcpy(req->oldptr, data, size);
 	}
 	req->oldidx = size;
+	return 0;
+}
+
+/* a sysctl's new value (sysctl_new_kernel): none when the caller gave none, else exactly the size asked for */
+int
+fake_sysctl_in(struct sysctl_req *req, void *data, size_t size)
+{
+	if (req->newptr == NULL) {
+		return 0;
+	}
+	if (req->newlen != size) {
+		return EINVAL;
+	}
+	memcpy(data, req->newptr, size);
 	return 0;
 }
 

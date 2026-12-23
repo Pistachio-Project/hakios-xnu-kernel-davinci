@@ -11,5 +11,7 @@
  *   backboard_input16_test SCENARIO    one scenario a process
  */
 #define INPUT_PART      "inject_input.c"
+/* (coremotion_fix.h's function is inject.c's to call: the part only includes the header) */
+#pragma GCC diagnostic ignored "-Wunused-function"
 #define TEST_NAME       "backboard_input16_test"
 #include "backboard_input_test.c"

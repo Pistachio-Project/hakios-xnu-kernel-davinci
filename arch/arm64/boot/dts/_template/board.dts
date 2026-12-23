@@ -25,7 +25,7 @@
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
 	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-gt9889, speaker-aw88261, haptic-aw86927, haptic-pmic-ldo, imu-lsm6dso, imu-bmi160, torch-pm8350c, torch-pm6150l, led-pm6150l,
-	// camera-sm7325, camera-probe-sm7150, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, nfc-nq
+	// camera-sm7325, camera-probe-sm7150, wifi-wcn6750, wifi-wcn3990, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, nfc-nq, gpu-a618, adsp-sm7150
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
 	features = <>;
@@ -52,7 +52,9 @@
 		// cpu-sensors = <0x7e 0x1e00>; // optional, with gpu-sensors: each group of cores is held back by ITS OWN sensors, a
 		//                              // mask each (bit N: sensor N % 16 of TSENS controller N / 16). Without: one hottest of all
 		// gpu-sensors = <0x6000>;      // optional: the GPU's frequency is capped from these (A618 only), its own thresholds:
-		// gpu-trip = <700>; gpu-clear = <620>; gpu-critical = <950>; // tenths of a degree (these are the defaults)
+		// gpu-trip = <700>;            // tenths of a degree (these are the defaults)
+		// gpu-clear = <620>;
+		// gpu-critical = <950>;
 	// };
 
 	// The keys, for the feature "buttons-pmic". A peripheral is SPMI slave << 8 | the high byte of its
@@ -64,6 +66,32 @@
 		// volume-up = <0x18d>;         // the GPIO of gpio_keys' volume-up: GPIO n of pinctrl@8800 is 0x88 + n - 1,
 		//                              // on the slave its PMIC is (qcom,pm8350@1: 1)
 		// volume-up-name = "GPIO6 of the PM8350";
+	// };
+
+	// The battery's fuel gauge and charger in the PMIC, read directly (board/battery_pmic.c, battery_native=0 leaves them
+	// alone). Nothing is written to either.
+	// qgauge {
+		// peripheral = <0x048>;        // qcom,qpnp-qg: slave << 8 | the high byte of its registers
+		// name = "the PM6150's QGauge"; // for the log
+		// sdam = <0x0b6>;              // optional: qcom,qg-sdam, what Android's gauge driver saved
+	// };
+	// charger {
+		// base = <0x010>;              // the SMB5 charger's first peripheral, written the same way
+		// name = "the PM6150's SMB5 charger";
+	// };
+
+	// A WCN3990 behind an SM7150's modem, for the feature "wifi-wcn3990" (board/sm7150_mpss.c). Every key is optional: without
+	// it the Pixel 4a's value holds. The addresses are the device tree's reserved-memory; a wrong one is another's memory.
+	// wcn3990 {
+		// mpss-size = <0x8400000>;     // the modem's reserved memory at 0x8b000000
+		// msa = <0x97D00000>;          // the Wi-Fi's MSA region, and its size
+		// msa-size = <0x100000>;
+		// rmtfs = <0xfde00000>;        // the buffer of the modem's file requests (without it: from the loader's lowdma=), its size
+		// rmtfs-size = <0x200000>;
+		// bdf = "bdwlan.b%02x", "bdwlan.bin"; // board data files, tried in order; %02x is the chip's board id
+		// rails = "ldoa9", "ldoc1", "ldoc2", "ldoc10"; // the chip's supplies ...
+		// rail-mv = <640 1800 1304 3312>; // ... and the voltage of each
+		// firmware-partition = "modem"; // read the modem's files from this partition (read only); /hakios/fw/ wins
 	// };
 
 	// The PMIC's real-time clock: a count of seconds that runs on while the phone is off, read once at boot
@@ -176,13 +204,13 @@
 	// The rear cameras' wiring, for the feature "camera-probe-sm7150" (cam_probe=1: chip IDs only). Each sensor is
 	// SDA, SCL, reset, MCLK number, MCLK pin; supplies by their RPMh names.
 	// camera-probe {
-	// 	vio = "ldoa16 1800mV";
-	// 	vaux = "ldoc9 2950mV";
-	// 	vdig = "smpc8 1352mV";
-	// 	ov8856 = <19 20 24 3 16>;
-	// 	ov8856-enable-pmic = <0x4c7>;
-	// 	s5k3l6 = <27 28 25 1 14>;
-	// 	s5k3l6-enable = <29>;
+		// vio = "ldoa16 1800mV";
+		// vaux = "ldoc9 2950mV";
+		// vdig = "smpc8 1352mV";
+		// ov8856 = <19 20 24 3 16>;
+		// ov8856-enable-pmic = <0x4c7>;
+		// s5k3l6 = <27 28 25 1 14>;
+		// s5k3l6-enable = <29>;
 	// };
 
 	// The cameras, for the feature "camera-sm7325": the sensors on an SM7325's camera blocks, their

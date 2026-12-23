@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "macho_check.h"
+#include "../components/files/macho_check.h"
 
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \

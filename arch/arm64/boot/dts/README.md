@@ -114,6 +114,9 @@ were present: bring the package in, then build. The tests make their own, with t
 
 `sysctl hw.board` shows what the running kernel found: `name`, `soc`, `description`, `features`.
 
+The PMIC's fuel gauge and charger are `qgauge { }` and `charger { }`, a WCN3990 behind an SM7150's modem is `wcn3990 { }`,
+and what the camera probe switches on is `camera-probe { }`.
+
 Bluetooth H4 wiring is `bluetooth { }`: the UART SE and wrapper pages, explicit GCC halt/RCG/vote
 offsets, CTS/RTS/TX/RX pins and function, PMIC enable PPID, sw-ctrl input, ordered VRM supplies and
 millivolts, and the RF VRM clock name. `bt=-1` inspects first; `bt=1` powers and identifies only.
