@@ -314,6 +314,8 @@ if [ -f "$OBJ/HakiosVideo" ]; then
 		echo "  no $VD: no videodecoders/ (hakios_vdec=1 leaves the system's VideoDecoders)"
 	fi
 fi
+# ... and its encoder, which libhakios-heic.dylib loads into videocodecd (hakios_venc=1)
+[ ! -f "$OBJ/HakiosVideoEncoder" ] || cp "$OBJ/HakiosVideoEncoder" "$T/lib/HakiosVideoEncoder"
 # the Metal plug-in (darwin/userland/metal.sh), when it has been built: Metal opens it with boot-arg metal=1 through the
 # system image's /System/Library/Extensions/HakiosMetal.bundle (mkimage26.py)
 if [ -f "$OBJ/HakiosMetal" ]; then

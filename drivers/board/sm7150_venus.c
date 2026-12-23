@@ -26,6 +26,8 @@
  *              boot but at the first client's open, and shut down venus_idle seconds (default 10) after the last session
  *              closed: nothing of the video block runs, powered or voted, while no one decodes.
  *
+ *              The same service encodes for VideoToolbox's encoder of ours (components/video/video_encoder.c; boot-arg
+ *              hakios_venc=1 as well): one session at a time of either kind.
  *   8  ENCODE  ten synthetic 320x240 NV12 frames submitted to an H.264 encoder; output sizes, prefix bytes and CRC32.
  *              HFI 1.x property IDs/layouts follow msm_vidc hfi_helper.h; every firmware reply is logged verbatim.
  *
@@ -36,6 +38,7 @@
  * MX/CX vote.
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/startup.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
@@ -53,6 +56,9 @@
 #include "venus_hfi_encode.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_unmask(uint32_t intid);
 extern void loader_log_line(const char *line);
 extern kern_return_t thread_terminate(thread_t);
 extern int hakios_rpmh_bcm_votes(const char *const *names, unsigned n, uint32_t vote);       /* sm7150_rpmh.c */
@@ -120,10 +126,16 @@ extern void hakios_sm7150_smmu_space_fault(const struct hakios_smmu_space *sp, u
 #define CORE_SIZE               0x000e4000u
 #define WRAP_HW_VERSION         0xe0000u
 #define WRAP_INTR_STATUS        0xe000cu
+#define WRAP_INTR_MASK          0xe0010u        /* a 1 keeps it from us; bit 2 the firmware's messages, bit 4 its watchdog */
+#define WRAP_INTR_CLEAR         0xe0014u
+#define INTR_WATCHDOG           0x10u
+#define INTR_OURS               (0x4u | INTR_WATCHDOG)
+#define VENUS_IRQ_SPI           174u            /* level (msm_vidc: "PDC-GIC 206 Level" in Android's /proc/interrupts, 32 more) */
 #define WRAP_CPU_CLKCFG         0xe2000u        /* clock_config_on_enable_vpu5 (venus_hfi.c) */
 #define WRAP_CPU_CGCDIS         0xe2010u
 #define WRAP_CPU_STATUS         0xe2014u
 #define CPU_CS                  0xd2000u
+#define CS_A2H_CLEAR            (CPU_CS + 0x1c) /* the firmware's soft interrupt to us taken back */
 #define CS_DSP_QTBL_ADDR        (CPU_CS + 0x34) /* setup_dsp_uc_memmap_vpu5 */
 #define CS_DSP_UC_ADDR          (CPU_CS + 0x38)
 #define CS_DSP_UC_SIZE          (CPU_CS + 0x3c)
@@ -884,7 +896,7 @@ fw_start(void)
 
 static struct hakios_smmu_space *space;
 static void say_codecs(void);
-static uint32_t codec_dec_mask;         /* what the firmware decodes (SYS_INIT_DONE), 0: not known */
+static uint32_t codec_dec_mask, codec_enc_mask;         /* what the firmware decodes and encodes (SYS_INIT_DONE), 0: not known */
 static volatile uint32_t *qb;           /* the queue block, write-combined */
 static uint64_t qb_pa;
 static uint32_t pkt[1024];
@@ -943,8 +955,13 @@ q_read(unsigned i)
 
 	if (r == wi) {
 		h[QH_RX_REQ / 4] = i == 1;
-		return 0;
+		__asm__ volatile ("dsb sy" ::: "memory");       /* (asked for the interrupt, then looked: as __read_queue) */
+		wi = h[QH_WRITE / 4];
+		if (r == wi) {
+			return 0;
+		}
 	}
+	__asm__ volatile ("dmb sy" ::: "memory");       /* (the packet not before its index) */
 	if (r >= QWORDS || wi >= QWORDS) {
 		return -1;
 	}
@@ -1012,11 +1029,106 @@ say_fault(void)
 static void (*on_packet)(int n);       /* step 6: sees every message (buffers done, events) before the `want' check */
 static bool stop_on_session_error;     /* the encoder test only: the decoder tolerates some (dec_packet) */
 
+/*
+ * The firmware's interrupt: it has written a message. As venus_hfi_isr/venus_hfi_core_work_handler: the handler only masks
+ * the line and wakes the waiter, which clears the core's registers itself (the handler may run when the core is off) and
+ * looks at the queues again. There is one waiter at a time (svc_lock, gVideoLock, or the boot test's thread).
+ */
+static bool irq_on;                             /* attached, and not given up */
+static volatile bool irq_here;                  /* taken, masked, not yet cleared in the core */
+static uint64_t irq_count;
+static unsigned irq_missed, irq_missed_row;     /* messages found without it: in all, and since the last interrupt */
+static bool core_dead;                          /* its watchdog has bitten: nothing more comes until it is started again */
+
+static void
+core_irq(__unused void *context, uint32_t intid)
+{
+	gic_v3_spi_mask(intid);
+	irq_count++;
+	irq_here = true;
+	thread_wakeup((event_t)&irq_here);
+}
+
+/* before the firmware starts (each time: the register is lost with the power) */
+static void
+irq_start(void)
+{
+	static bool tried, attached;
+
+	core_dead = false;
+	irq_missed_row = 0;
+	wr(core + WRAP_INTR_CLEAR, rd(core + WRAP_INTR_STATUS));
+	wr(core + WRAP_INTR_MASK, rd(core + WRAP_INTR_MASK) & ~INTR_OURS);
+	if (!tried) {
+		tried = true;
+		attached = gic_v3_spi_attach(VENUS_IRQ_SPI + 32, false, core_irq, NULL) == KERN_SUCCESS;
+		say("venus: the core's interrupt (SPI %u) %s\n", VENUS_IRQ_SPI, attached ? "wakes the waits" : "could not be attached: the waits look every ms");
+	}
+	irq_on = attached;      /* (given up for the last start, not for this one) */
+	irq_here = true;        /* (the first wait lets the line through again: a dead core's stays masked) */
+}
+
+static uint64_t
+ms_from_now(uint32_t ms)
+{
+	uint64_t t;
+
+	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &t);
+	return t;
+}
+
+/* the queues are empty: sleep until the firmware has written or `until' (mach time); the caller looks at them again */
+static void
+answer_wait(uint64_t until)
+{
+	if (!irq_on || !core_ok()) {
+		sleep_ms(1);
+		return;
+	}
+	if (irq_here) {         /* cleared, and the queues looked at once more: a message in between has no other interrupt */
+		uint32_t status;
+
+		irq_here = false;
+		irq_missed_row = 0;
+		status = rd(core + WRAP_INTR_STATUS);
+		wr(core + CS_A2H_CLEAR, 1);
+		wr(core + WRAP_INTR_CLEAR, status);
+		(void)rd(core + WRAP_INTR_STATUS);      /* (the line is down before it is let through again) */
+		__asm__ volatile ("dsb sy" ::: "memory");       /* (and before the queues are read: they are ordinary memory) */
+		if (status & INTR_WATCHDOG) {           /* (left masked, as venus_hfi_core_work_handler does) */
+			core_dead = true;
+			say("venus: the firmware's watchdog has bitten (INTR_STATUS %#x)\n", status);
+			say_sfr();
+			return;
+		}
+		gic_v3_spi_unmask(VENUS_IRQ_SPI + 32);
+		return;
+	}
+	assert_wait_deadline((event_t)&irq_here, THREAD_UNINT, MIN(until, ms_from_now(20)));
+	if (irq_here || q_hdr(1)[QH_READ / 4] != q_hdr(1)[QH_WRITE / 4]) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	}
+	if (thread_block(THREAD_CONTINUE_NULL) != THREAD_TIMED_OUT || irq_here ||
+	    q_hdr(1)[QH_READ / 4] == q_hdr(1)[QH_WRITE / 4]) {
+		return;
+	}
+	sleep_ms(2);            /* (the message may have come just now, its interrupt a moment behind) */
+	if (!irq_here) {
+		irq_missed++;
+		if (++irq_missed_row == 5) {
+			irq_on = false;
+			say("venus: 5 messages in a row came without the interrupt (%llu taken): the waits look every ms from here\n", irq_count);
+		}
+	}
+}
+
 /* the debug queue drained, then the message queue until a packet of type `want' (0: only drained) */
 static bool
 q_wait(uint32_t want, uint32_t ms)
 {
-	for (uint32_t t = 0; t <= ms; t++) {
+	const uint64_t until = ms_from_now(ms);
+
+	for (;;) {
 		int n;
 
 		while ((n = q_read(2)) > 0) {
@@ -1048,10 +1160,16 @@ q_wait(uint32_t want, uint32_t ms)
 			say("venus: a queue is broken\n");
 			return false;
 		}
-		if (want == 0 && t >= ms) {
-			return true;
+		if (core_dead) {
+			return false;
 		}
-		sleep_ms(1);
+		if (ms == 0 || mach_absolute_time() >= until) {
+			if (want == 0) {
+				return true;
+			}
+			break;
+		}
+		answer_wait(until);
 	}
 	say("venus: no message %#x in %u ms\n", want, ms);
 	return false;
@@ -1113,6 +1231,7 @@ hfi_start(void)
 	wr(core + CS_DSP_QTBL_ADDR, q_iova(0));
 	wr(core + CS_DSP_UC_ADDR, q_iova(0));
 	wr(core + CS_DSP_UC_SIZE, QSHARED);
+	irq_start();
 	wr(core + CTRL_INIT, 1);
 	for (waited = 0; waited < 1000; waited++) {
 		status = rd(core + CTRL_STATUS);
@@ -1192,6 +1311,7 @@ say_codecs(void)
 	}
 	if (at == 4) {
 		codec_dec_mask = pkt[at + 1];   /* (only from the layout that is verified) */
+		codec_enc_mask = pkt[at + 2];
 	}
 	say("venus: codecs: decode %#x, encode %#x, max sessions %u%s%s\n", pkt[at + 1], pkt[at + 2], sessions,
 	    have_sessions ? "" : " (property not found)", at == 4 ? "" : " (found by scan, not first: layout unverified)");
@@ -1677,6 +1797,37 @@ lent_layout(uint32_t size, uint32_t n, uint32_t dpb_size)
 	return dc.nslots > 0;
 }
 
+/* `bytes' of the kernel's wired memory at `va' (both of the SMMU's pages) shown to the core at `iova', of the lent ones;
+ * the caller syncs */
+static bool
+lent_map(uint32_t iova, uint64_t va, uint32_t bytes)
+{
+	for (uint32_t o = 0; o < bytes;) {
+		uint64_t pa = kvtophys((vm_offset_t)va + o);
+		uint32_t run = SMMU_PG;
+
+		while (o + run < bytes && kvtophys((vm_offset_t)va + o + run) == pa + run) {
+			run += SMMU_PG;
+		}
+		if (pa == 0 || !hakios_sm7150_smmu_space_set(space, iova + o, pa, run)) {
+			hakios_sm7150_smmu_space_set(space, iova, ~0ull, o);
+			hakios_sm7150_smmu_space_sync(space);
+			return false;
+		}
+		o += run;
+	}
+	return true;
+}
+
+/* ... and the rest of the `slot' bytes the core asked for: the tail, shared */
+static void
+tail_map(uint32_t iova, uint32_t mapped, uint32_t slot)
+{
+	for (uint32_t o = mapped; o < slot; o += SMMU_PG) {
+		hakios_sm7150_smmu_space_set(space, iova + o, kvtophys((vm_offset_t)host(dc.tail_iova) + (o - mapped)), SMMU_PG);
+	}
+}
+
 /*
  * A surface of the client's (BoardVideo.cpp) to decode into: its NV12 at `va' (`bytes' of it from there in the kernel,
  * wired), rows of `ystride' bytes, chroma `coff' bytes after. Shown to the core in a slot of its own and given to it;
@@ -1687,7 +1838,7 @@ int hakios_venus_lend(uint32_t sid, uint64_t va, uint64_t bytes, uint32_t ystrid
 int
 hakios_venus_lend(uint32_t sid, uint64_t va, uint64_t bytes, uint32_t ystride, uint64_t coff)
 {
-	uint32_t need = dc.ystride * dc.yscan * 3 / 2, slot, iova, mapped, o;
+	uint32_t need = dc.ystride * dc.yscan * 3 / 2, slot, iova, mapped;
 	int i;
 
 	if (!dc.service || !dc.started || !dc.zc) {
@@ -1710,23 +1861,10 @@ hakios_venus_lend(uint32_t sid, uint64_t va, uint64_t bytes, uint32_t ystride, u
 		return ENOSPC;
 	}
 	iova = LENT_IOVA + slot * dc.slot_bytes;
-	for (o = 0; o < mapped;) {
-		uint64_t pa = kvtophys((vm_offset_t)va + o);
-		uint32_t run = SMMU_PG;
-
-		while (o + run < mapped && kvtophys((vm_offset_t)va + o + run) == pa + run) {
-			run += SMMU_PG;
-		}
-		if (pa == 0 || !hakios_sm7150_smmu_space_set(space, iova + o, pa, run)) {
-			hakios_sm7150_smmu_space_set(space, iova, ~0ull, o);
-			hakios_sm7150_smmu_space_sync(space);
-			return EFAULT;
-		}
-		o += run;
+	if (!lent_map(iova, va, mapped)) {
+		return EFAULT;
 	}
-	for (; o < dc.slot_bytes; o += SMMU_PG) {     /* (the rest of what the core asked for: the tail, shared) */
-		hakios_sm7150_smmu_space_set(space, iova + o, kvtophys((vm_offset_t)host(dc.tail_iova) + (o - mapped)), SMMU_PG);
-	}
+	tail_map(iova, mapped, dc.slot_bytes);
 	hakios_sm7150_smmu_space_sync(space);
 	/* (nothing of the processor's may be written back over the core's frame: the zeros a new surface was made with) */
 	flush_dcache64(va, need, 0);
@@ -2088,9 +2226,18 @@ static struct {
 	uint32_t total, crc, dumped, out_size;
 	unsigned done;
 	bool eos;
-	uint32_t in[ENC_INPUTS_MAX];
-	bool busy[ENC_INPUTS_MAX];      /* the firmware's until its EBD */
+	uint32_t in[ENC_INPUTS_MAX + 1];
+	bool busy[ENC_INPUTS_MAX + 1];  /* the firmware's until its EBD */
+	/* a session of VideoToolbox's (hakios_venus_enc_open): quiet, its outputs kept in `got' until they are copied out */
+	bool service;
+	struct venus_enc_cfg cfg;
+	struct venus_enc_fbd got[ENC_INPUTS_MAX];
+	unsigned ngot;
+	uint32_t in_size;
+	uint32_t level;                                 /* the stream says it */
+	uint64_t frames, bytes, abs, copied, ts;        /* ts: the next picture's time, us */
 } enc;
+#define ENC_LENT                ENC_INPUTS_MAX  /* enc.in[]: the client's surface, shown at LENT_IOVA */
 
 static bool
 enc_ftb(uint32_t at)
@@ -2134,6 +2281,15 @@ enc_packet(int n)
 		if (f.error != 0) {
 			say("venus: encoder output %#x came back with error %#x\n", f.iova, f.error);
 		}
+		if (enc.service) {
+			if (f.error != 0) {
+				dc.err = f.error;
+			}
+			if (p != NULL && !(f.flags & F_EOS) && enc.ngot < ENC_INPUTS_MAX) {
+				enc.got[enc.ngot++] = f;
+			}
+			return;
+		}
 		if (p != NULL && f.filled != 0 && f.offset <= enc.out_size && f.filled <= enc.out_size - f.offset) {
 			bflush(f.iova, enc.out_size);
 			say("venus: encoded buffer: %u bytes, flags %#x, picture type %#x, crc32 %08x\n", f.filled, f.flags,
@@ -2155,15 +2311,17 @@ enc_packet(int n)
 			say("venus: encoder input came back with error %#x\n", pkt[3]);
 			dc.err = pkt[3];
 		}
-		for (unsigned i = 0; n > 7 && i < ENC_INPUTS_MAX; i++) {
+		for (unsigned i = 0; n > 7 && i <= ENC_INPUTS_MAX; i++) {
 			if (enc.in[i] == pkt[7]) {      /* (packet_buffer, vidc_hfi.h:602-615) */
 				enc.busy[i] = false;
 			}
 		}
 	} else if (pkt[1] != M_PROP_INFO) {
-		say("venus: encoder reply");
-		for (int i = 0; i < MIN(n, 16); i++) say(" %#x", pkt[i]);
-		say("\n");
+		if (!enc.service || pkt[1] == HFI_MSG_EVENT_NOTIFY) {
+			say("venus: encoder reply");
+			for (int i = 0; i < MIN(n, 16); i++) say(" %#x", pkt[i]);
+			say("\n");
+		}
 		if (pkt[1] == HFI_MSG_EVENT_NOTIFY && n > 4 && pkt[3] == EV_SESSION_ERR) {
 			dc.err = pkt[4];
 		}
@@ -2174,7 +2332,8 @@ enc_packet(int n)
 static bool
 enc_send(const uint32_t *p, const char *what, uint32_t want)
 {
-	bool ok = q_write(p) && q_wait(want, want != 0 ? 1000 : 20);
+	/* (the test waits after each command, so a refusal names it; VideoToolbox's session does not: it shows at the next answer) */
+	bool ok = q_write(p) && q_wait(want, want != 0 ? 1000 : enc.service ? 0 : 20);
 
 	if (ok && dc.err == 0 && (want == 0 || pkt[0] < 16 || pkt[3] == 0)) {
 		return true;
@@ -2227,46 +2386,43 @@ enc_picture(uint8_t *nv12, uint32_t frame)
 	}
 }
 
-/* *closed: the firmware confirmed the session's end (or none was opened), so another may follow */
+/*
+ * A session of `c' started, its output buffers the firmware's; *nin: how many input buffers it asks for, of enc.in_size
+ * each. *opened: there is a session to end (enc_end), also when it failed.
+ */
 static bool
-encode_test(bool hevc, bool *closed)
+enc_start(const struct venus_enc_cfg *c, uint32_t *nin, bool *opened)
 {
 	static const uint32_t internal[] = { 6, 7, 8, 4, 5 };       /* scratch, scratch_1, scratch_2, persist, persist_1 */
-	const char *name = hevc ? "HEVC" : "H.264";
 	struct venus_enc_prop prop[VENUS_ENC_PROPS];
-	uint32_t init[5], p[16], out[ENC_INPUTS_MAX], in_size, nin, nout, *ri, *ro;
-	const uint32_t end[3] = { 12, HFI_CMD_SYS_SESSION_END, SESSION_ID };
-	/* SYS_SET_PROPERTY, SYS_DEBUG_CONFIG {medium|high|error|fatal, to the queue} (hfi_packetization.c:268) */
-	const uint32_t debug[7] = { 28, 0x10005u, 1, 1, 0x1e, 1, 0 };
-	bool opened = false, ok = false;
+	uint32_t init[5], nout, *ri, *ro;
+	const uint32_t need = align_up(c->w, 128) * align_up(c->h, 32) * 3 / 2;
+	const uint32_t load[3] = { 12, S_LOAD_RES, SESSION_ID }, start[3] = { 12, S_START, SESSION_ID };
 
-	*closed = true;
-	memset(&dc, 0, sizeof(dc));
-	memset(&enc, 0, sizeof(enc));
-	bfree_all();
+	*opened = false;
 	on_packet = enc_packet;
 	stop_on_session_error = true;
-	say("venus: encoder %s: %ux%u, %u frames\n", name, ENC_W, ENC_H, ENC_FRAMES);
-	(void)q_write(debug);
-	venus_enc_session_init(init, SESSION_ID, HFI_DOMAIN_ENCODER, hevc ? HFI_CODEC_HEVC : HFI_CODEC_H264);
-	if (!enc_send(init, "session init", HFI_MSG_SYS_SESSION_INIT_DONE)) goto done;
-	opened = true;
-	/* CAVLC {mode, model}, before the profile: the firmware dies on baseline with CABAC, on when nothing is said (host_driver.c:1490) */
-	if (!hevc && !enc_property("entropy CAVLC", 0x2005002u, (const uint32_t[]){ 1, 1 }, 2)) goto done;
-	venus_enc_props(prop, ENC_W, ENC_H, 30, 512000, hevc);
+	pkt[1] = 0;             /* (an old answer is not this one's) */
+	venus_enc_session_init(init, SESSION_ID, HFI_DOMAIN_ENCODER, c->hevc ? HFI_CODEC_HEVC : HFI_CODEC_H264);
+	if (!enc_send(init, "session init", HFI_MSG_SYS_SESSION_INIT_DONE)) return false;
+	*opened = true;
+	/* {mode, model}, before the profile: the firmware dies on baseline with CABAC, on when nothing is said (host_driver.c:1490) */
+	if (!c->hevc && !enc_property("entropy", 0x2005002u, c->profile == 1 ? (const uint32_t[]){ 1, 1 } /* CAVLC */ :
+	    (const uint32_t[]){ 2, 1 } /* CABAC */, 2)) return false;
+	venus_enc_props(prop, c);
 	for (unsigned i = 0; i < VENUS_ENC_PROPS; i++) {
-		if (!enc_property(prop[i].name, prop[i].id, prop[i].v, prop[i].n)) goto done;
+		if (!enc_property(prop[i].name, prop[i].id, prop[i].v, prop[i].n)) return false;
 	}
-	if (!get_bufreq() || (ri = req_of(B_INPUT)) == NULL || (ro = req_of(B_OUTPUT)) == NULL) goto done;
-	nin = MIN(MAX(ri[5], 1u), ENC_INPUTS_MAX);
+	if (!get_bufreq() || (ri = req_of(B_INPUT)) == NULL || (ro = req_of(B_OUTPUT)) == NULL) return false;
+	*nin = MIN(MAX(ri[5], 1u), ENC_INPUTS_MAX);
 	nout = MIN(MAX(ro[5], 1u), ENC_INPUTS_MAX);
 	{
-		const uint32_t ci[3] = { B_INPUT, nin, nin }, co[3] = { B_OUTPUT, nout, nout };
+		const uint32_t ci[3] = { B_INPUT, *nin, *nin }, co[3] = { B_OUTPUT, nout, nout };
 
 		if (!enc_property("input buffer count", P_BUF_COUNT, ci, 3) ||
-		    !enc_property("output buffer count", P_BUF_COUNT, co, 3) || !get_bufreq()) goto done;
+		    !enc_property("output buffer count", P_BUF_COUNT, co, 3) || !get_bufreq()) return false;
 	}
-	for (int i = 0; i < dc.nreq; i++) {
+	for (int i = 0; i < dc.nreq && !enc.service; i++) {
 		const uint32_t *r = dc.req[i];
 
 		say("venus: encoder requirement: type %u, %u bytes, count_min %u, count_min_host %u, actual %u, align %#x\n", r[0], r[1], r[3],
@@ -2279,31 +2435,63 @@ encode_test(bool hevc, bool *closed)
 			uint32_t at = balloc(r[1]);
 			const uint32_t set[9] = { 36, S_SET_BUFS, SESSION_ID, internal[t], r[1], 0, r[1], 1, at };
 
-			if (at == 0 || !enc_send(set, "set internal buffer", 0)) goto done;
+			if (at == 0 || !enc_send(set, "set internal buffer", 0)) return false;
 		}
 	}
 	ri = req_of(B_INPUT);
 	ro = req_of(B_OUTPUT);
-	if (ri == NULL || ro == NULL || ri[1] < ENC_STRIDE * ENC_SCAN * 3 / 2 || ro[1] == 0) {
+	if (ri == NULL || ro == NULL || ri[1] < need || ro[1] == 0) {
 		say("venus: encoder: the buffer requirements are not the expected NV12 ones\n");
-		goto done;
+		return false;
 	}
-	in_size = ri[1];
+	enc.in_size = ri[1];
 	enc.out_size = ro[1];
-	for (unsigned i = 0; i < nin; i++) {
-		if ((enc.in[i] = balloc(in_size)) == 0) goto done;
-	}
+	if (!enc.service) slow("encoder load and start");
+	if (!enc_send(load, "load resources", M_LOAD_DONE) || !enc_send(start, "start", M_START_DONE)) return false;
 	for (unsigned i = 0; i < nout; i++) {
-		if ((out[i] = balloc(enc.out_size)) == 0) goto done;
-	}
-	{
-		const uint32_t load[3] = { 12, S_LOAD_RES, SESSION_ID }, start[3] = { 12, S_START, SESSION_ID };
+		uint32_t at = balloc(enc.out_size);
 
-		slow("encoder load and start");
-		if (!enc_send(load, "load resources", M_LOAD_DONE) || !enc_send(start, "start", M_START_DONE)) goto done;
+		if (at == 0 || !enc_ftb(at)) return false;
 	}
-	for (unsigned i = 0; i < nout; i++) {
-		if (!enc_ftb(out[i])) goto done;
+	return true;
+}
+
+/* true: the firmware confirmed the session's end, so another may follow */
+static bool
+enc_end(void)
+{
+	const uint32_t flush[4] = { 16, S_FLUSH, SESSION_ID, FLUSH_ALL };
+	const uint32_t stop[3] = { 12, S_STOP, SESSION_ID };
+	const uint32_t rel[3] = { 12, S_REL_RES, SESSION_ID };
+	const uint32_t end[3] = { 12, HFI_CMD_SYS_SESSION_END, SESSION_ID };
+
+	stop_on_session_error = false;  /* (a late error must not end the teardown's waits) */
+	(void)q_write(flush); (void)q_wait(M_FLUSH_DONE, 500);
+	(void)q_write(stop); (void)q_wait(M_STOP_DONE, 500);
+	(void)q_write(rel); (void)q_wait(M_RELRES_DONE, 500);
+	return q_write(end) && q_wait(HFI_MSG_SYS_SESSION_END_DONE, 1000);
+}
+
+/* *closed: the firmware confirmed the session's end (or none was opened), so another may follow */
+static bool
+encode_test(bool hevc, bool *closed)
+{
+	const char *name = hevc ? "HEVC" : "H.264";
+	const struct venus_enc_cfg cfg = { ENC_W, ENC_H, 30, 512000, 30, 1, hevc };
+	uint32_t p[16], nin = 0;
+	/* SYS_SET_PROPERTY, SYS_DEBUG_CONFIG {medium|high|error|fatal, to the queue} (hfi_packetization.c:268) */
+	const uint32_t debug[7] = { 28, 0x10005u, 1, 1, 0x1e, 1, 0 };
+	bool opened = false, ok = false;
+
+	*closed = true;
+	memset(&dc, 0, sizeof(dc));
+	memset(&enc, 0, sizeof(enc));
+	bfree_all();
+	say("venus: encoder %s: %ux%u, %u frames\n", name, ENC_W, ENC_H, ENC_FRAMES);
+	(void)q_write(debug);
+	if (!enc_start(&cfg, &nin, &opened)) goto done;
+	for (unsigned i = 0; i < nin; i++) {
+		if ((enc.in[i] = balloc(enc.in_size)) == 0) goto done;
 	}
 	for (uint32_t frame = 0; frame < ENC_FRAMES; frame++) {
 		uint32_t i, at;
@@ -2324,8 +2512,8 @@ encode_test(bool hevc, bool *closed)
 		at = enc.in[i];
 		enc.busy[i] = true;
 		enc_picture(host(at), frame);
-		bflush(at, in_size);
-		venus_enc_etb(p, SESSION_ID, frame * 33333u, frame == ENC_FRAMES - 1 ? F_EOF | F_EOS : F_EOF, in_size, at);
+		bflush(at, enc.in_size);
+		venus_enc_etb(p, SESSION_ID, frame * 33333u, frame == ENC_FRAMES - 1 ? F_EOF | F_EOS : F_EOF, enc.in_size, at);
 		if (frame < 3) {
 			slow("an input picture");
 		}
@@ -2341,16 +2529,9 @@ encode_test(bool hevc, bool *closed)
 	    enc.crc);
 	ok = enc.done == ENC_FRAMES && enc.total != 0 && dc.err == 0;
 done:
-	stop_on_session_error = false;  /* (a late error must not end the teardown's waits) */
+	stop_on_session_error = false;
 	if (opened) {
-		const uint32_t flush[4] = { 16, S_FLUSH, SESSION_ID, FLUSH_ALL };
-		const uint32_t stop[3] = { 12, S_STOP, SESSION_ID };
-		const uint32_t rel[3] = { 12, S_REL_RES, SESSION_ID };
-
-		(void)q_write(flush); (void)q_wait(M_FLUSH_DONE, 500);
-		(void)q_write(stop); (void)q_wait(M_STOP_DONE, 500);
-		(void)q_write(rel); (void)q_wait(M_RELRES_DONE, 500);
-		*closed = q_write(end) && q_wait(HFI_MSG_SYS_SESSION_END_DONE, 1000);
+		*closed = enc_end();
 	}
 	on_packet = NULL;
 	bfree_all();
@@ -2450,20 +2631,15 @@ idle_arm(void)
 	}
 }
 
+/* (with svc_lock held) no session there and the core up (with venus_auto brought up): 0, else why not */
 static int
-open_locked(uint32_t width, uint32_t height, int zc, uint32_t codec)
+session_admit(void)
 {
 	if (!svc_up || (svc_dead && !svc_auto) || bringups_failed >= BRINGUPS_MAX) {
 		return ENODEV;
 	}
 	if (dc.started || dc.service) {
 		return EBUSY;
-	}
-	if (codec != HFI_CODEC_H264 && codec != HFI_CODEC_HEVC) {
-		return ENOTSUP;
-	}
-	if (width < 32 || height < 32 || width > 4096 || height > 2304) {
-		return EINVAL;
 	}
 	if (svc_auto) {
 		idle_deadline = 0;
@@ -2481,6 +2657,23 @@ open_locked(uint32_t width, uint32_t height, int zc, uint32_t codec)
 		if (svc_dead) {
 			return ENODEV;
 		}
+	}
+	return 0;
+}
+
+static int
+open_locked(uint32_t width, uint32_t height, int zc, uint32_t codec)
+{
+	int error;
+
+	if (codec != HFI_CODEC_H264 && codec != HFI_CODEC_HEVC) {
+		return ENOTSUP;
+	}
+	if (width < 32 || height < 32 || width > 4096 || height > 2304) {
+		return EINVAL;
+	}
+	if ((error = session_admit()) != 0) {
+		return error;
 	}
 	if (codec == HFI_CODEC_HEVC && codec_dec_mask != 0 && !(codec_dec_mask & HFI_CODEC_HEVC)) {
 		say("venus: the firmware has no HEVC decoder (decode mask %#x)\n", codec_dec_mask);
@@ -2523,6 +2716,221 @@ hakios_venus_open(uint32_t width, uint32_t height, int zc, uint32_t codec)
 	return r;
 }
 
+/* (with svc_lock held) the encoder's session ended, all of it given back */
+static void
+enc_close(void)
+{
+	if (!enc_end()) {
+		svc_dead = true;        /* (it may still hold the session and its buffers: a fresh core before the next one) */
+	}
+	on_packet = NULL;
+	(void)hakios_sm7150_smmu_space_set(space, LENT_IOVA, ~0ull, (uint32_t)round_page(enc.in_size));
+	hakios_sm7150_smmu_space_sync(space);
+	bfree_all();
+	memset(&dc, 0, sizeof(dc));
+	memset(&enc, 0, sizeof(enc));
+	idle_arm();
+}
+
+/* an encoder session (for VideoToolbox's encoder of ours, components/video/video_encoder.c); *out_size: the most one frame's stream takes */
+int hakios_venus_enc_open(const struct venus_enc_cfg *cfg, uint32_t *out_size);
+int
+hakios_venus_enc_open(const struct venus_enc_cfg *cfg, uint32_t *out_size)
+{
+	uint32_t nin = 0;
+	bool opened = false;
+	int error;
+
+	if (!venus_enc_cfg_ok(cfg)) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&svc_lock);
+	if ((error = session_admit()) != 0) {
+		lck_mtx_unlock(&svc_lock);
+		return error;
+	}
+	if (codec_enc_mask != 0 && !(codec_enc_mask & (cfg->hevc ? HFI_CODEC_HEVC : HFI_CODEC_H264))) {
+		idle_arm();
+		lck_mtx_unlock(&svc_lock);
+		return ENOTSUP;
+	}
+	bfree_all();
+	memset(&dc, 0, sizeof(dc));
+	memset(&enc, 0, sizeof(enc));
+	dc.service = true;      /* (not dc.started: every decoder call is refused) */
+	dc.zc = true;           /* (the buffers below LENT_IOVA) */
+	enc.service = true;
+	enc.cfg = *cfg;
+	enc.level = venus_enc_level(cfg);
+	if (!enc_start(cfg, &nin, &opened) || dc.err != 0 || (dc.tail_iova = balloc(TAIL_BYTES)) == 0) {
+		say("venus: a %ux%u %s encoder session did not start\n", cfg->w, cfg->h, cfg->hevc ? "HEVC" : "H.264");
+		if (opened) {
+			enc_close();
+		} else {
+			on_packet = NULL;
+			stop_on_session_error = false;
+			svc_dead = pkt[1] != HFI_MSG_SYS_SESSION_INIT_DONE && dc.err == 0;      /* (a refusal is an answer: the firmware is well) */
+			bfree_all();
+			memset(&dc, 0, sizeof(dc));
+			memset(&enc, 0, sizeof(enc));
+			idle_arm();
+		}
+		lck_mtx_unlock(&svc_lock);
+		return EIO;
+	}
+	*out_size = enc.out_size;
+	say("venus: a %ux%u %s encoder session for VideoToolbox, %u frames/s, %u bit/s, an IDR every %u, profile %u, level %#x\n",
+	    cfg->w, cfg->h, cfg->hevc ? "HEVC" : "H.264", cfg->fps, cfg->bitrate, cfg->gop, cfg->profile, venus_enc_level(cfg));
+	lck_mtx_unlock(&svc_lock);
+	return 0;
+}
+
+/* the running session's bitrate and frame rate changed */
+int hakios_venus_enc_rate(uint32_t bitrate, uint32_t fps);
+int
+hakios_venus_enc_rate(uint32_t bitrate, uint32_t fps)
+{
+	struct venus_enc_cfg c = enc.cfg;
+	const uint32_t rate[2] = { bitrate, 0xffu }, frames[2] = { 2, fps << 16 };
+
+	if (!dc.service || !enc.service) {
+		return ENXIO;
+	}
+	c.bitrate = bitrate;
+	c.fps = fps;
+	if (!venus_enc_cfg_ok(&c)) {
+		return EINVAL;
+	}
+	if (venus_enc_level(&c) > enc.level) {
+		return ENOTSUP;         /* (the stream has said its level: a new session's) */
+	}
+	if ((fps != enc.cfg.fps && !enc_property("frame rate", 0x2001u, frames, 2)) ||
+	    (bitrate != enc.cfg.bitrate && !enc_property("bitrate", 0x2006001u, rate, 2))) {
+		return EIO;
+	}
+	enc.cfg = c;
+	return 0;
+}
+
+/* a picture to encode: its two planes in the kernel's view of a surface, `bytes' of it from `y' on */
+struct hakios_venus_src {
+	uint8_t *y, *c;
+	uint64_t bytes;
+	uint32_t y_stride, c_stride;
+};
+
+/*
+ * One picture encoded, waited for: its stream (Annex B, SPS and PPS before an IDR's) copied to the caller's `out' (user
+ * space, `room' bytes), *len bytes: 0 when the rate control dropped the picture. The surface is read in place where it is
+ * laid out as the core reads it, else copied. key: an IDR.
+ */
+int hakios_venus_encode(const struct hakios_venus_src *src, int key, uint64_t out, uint32_t room, uint32_t *len);
+int
+hakios_venus_encode(const struct hakios_venus_src *src, int key, uint64_t out, uint32_t room, uint32_t *len)
+{
+	const uint32_t stride = align_up(enc.cfg.w, 128), scan = align_up(enc.cfg.h, 32), need = stride * scan * 3 / 2;
+	const uint32_t slot = (uint32_t)round_page(enc.in_size);
+	uint64_t t0 = mach_absolute_time();
+	uint32_t p[16], at, i;
+	bool lent, done = false;
+	int error = 0;
+
+	*len = 0;
+	if (!dc.service || !enc.service) {
+		return ENXIO;
+	}
+	if (svc_dead || dc.err != 0) {
+		return EIO;
+	}
+	lent = ((uintptr_t)src->y & (SMMU_PG - 1)) == 0 && src->y_stride == stride && src->c_stride == stride &&
+	    src->c == src->y + (size_t)stride * scan && src->bytes >= need;
+	if (lent) {
+		uint32_t mapped = (uint32_t)MIN(src->bytes & ~(uint64_t)(SMMU_PG - 1), (uint64_t)slot);
+
+		lent = mapped >= need && slot - mapped <= TAIL_BYTES && lent_map(LENT_IOVA, (uint64_t)(uintptr_t)src->y, mapped);
+		if (lent) {
+			tail_map(LENT_IOVA, mapped, slot);
+		}
+	}
+	if (lent) {
+		hakios_sm7150_smmu_space_sync(space);
+		flush_dcache64((uint64_t)(uintptr_t)src->y, need, 0);
+		i = ENC_LENT;
+		enc.in[i] = LENT_IOVA;
+	} else {
+		uint8_t *to;
+
+		i = 0;
+		if (enc.in[0] == 0 && (enc.in[0] = balloc(enc.in_size)) == 0) {
+			return ENOMEM;
+		}
+		to = host(enc.in[0]);
+		for (uint32_t r = 0; r < enc.cfg.h; r++) {
+			memcpy(to + (size_t)r * stride, src->y + (size_t)r * src->y_stride, enc.cfg.w);
+		}
+		for (uint32_t r = 0; r < enc.cfg.h / 2; r++) {
+			memcpy(to + (size_t)(scan + r) * stride, src->c + (size_t)r * src->c_stride, enc.cfg.w);
+		}
+		bflush(enc.in[0], need);
+		enc.copied++;
+	}
+	at = enc.in[i];
+	enc.busy[i] = true;
+	venus_enc_etb(p, SESSION_ID, enc.ts, F_EOF, enc.in_size, at);
+	enc.ts += 1000000u / enc.cfg.fps;
+	if ((key && !enc_property("a key frame", 0x2006004u, NULL, 0)) || !q_write(p)) {
+		error = EIO;
+	}
+	/* low latency, no B frames: the picture's stream comes before another picture is given */
+	for (const uint64_t until = ms_from_now(1000); error == 0 && !(done && !enc.busy[i]);) {
+		if (!q_wait(0, 0) || dc.err != 0) {
+			error = EIO;
+			break;
+		}
+		for (unsigned g = 0; g < enc.ngot && error == 0; g++) {
+			const struct venus_enc_fbd *f = &enc.got[g];
+
+			if (f->offset > enc.out_size || f->filled > enc.out_size - f->offset) {
+				error = EIO;
+			} else if (f->filled > room - *len) {
+				error = E2BIG;
+			} else if (f->filled != 0) {
+				bflush(f->iova, enc.out_size);
+				if (copyout(host(f->iova) + f->offset, (user_addr_t)(out + *len), f->filled) != 0) {
+					error = EFAULT;
+				}
+				*len += f->filled;
+			}
+			done |= !(f->flags & 0x80u);    /* (HFI_BUFFERFLAG_CODECCONFIG: parameter sets alone are no frame) */
+			if (!enc_ftb(f->iova)) {
+				error = EIO;
+			}
+		}
+		enc.ngot = 0;
+		if (error == 0 && !(done && !enc.busy[i])) {
+			if (mach_absolute_time() >= until) {
+				say("venus: encoder: no stream for a picture\n");
+				enc_stall();
+				error = EIO;
+			} else {
+				answer_wait(until);
+			}
+		}
+	}
+	if (error != 0) {
+		dc.err = dc.err != 0 ? dc.err : (uint32_t)error;       /* (what was sent is not known: no more pictures in this session) */
+	}
+	if (lent) {
+		hakios_sm7150_smmu_space_set(space, LENT_IOVA, ~0ull, slot);
+		hakios_sm7150_smmu_space_sync(space);
+		enc.in[i] = 0;
+	}
+	enc.frames++;
+	enc.bytes += *len;
+	enc.abs += mach_absolute_time() - t0;
+	return error;
+}
+
 void hakios_venus_close(void);
 void
 hakios_venus_close(void)
@@ -2534,10 +2942,19 @@ hakios_venus_close(void)
 		lck_mtx_unlock(&svc_lock);
 		return;
 	}
+	if (enc.service) {
+		absolutetime_to_nanoseconds(enc.abs, &ns_f);
+		say("venus: the encoder session: %llu frames, %llu bytes in %llu ms, %llu pictures copied; %llu interrupts since boot, %u missed\n", enc.frames, enc.bytes,
+		    ns_f / 1000000, enc.copied, irq_count, irq_missed);
+		enc_close();
+		lck_mtx_unlock(&svc_lock);
+		return;
+	}
 	absolutetime_to_nanoseconds(st.decode_abs, &ns_d);
 	absolutetime_to_nanoseconds(st.frame_abs, &ns_f);
 	say("venus: the session: %u decodes in %llu ms (%u waited for an input buffer), %u frames taken in %llu ms, "
-	    "%u asks found none\n", st.decodes, ns_d / 1000000, st.input_waits, st.frames, ns_f / 1000000, st.empty);
+	    "%u asks found none; %llu interrupts since boot, %u missed\n", st.decodes, ns_d / 1000000, st.input_waits, st.frames, ns_f / 1000000, st.empty,
+	    irq_count, irq_missed);
 	dec_close();
 	while (dc.zc && dc.nopb > 0) {  /* (after the core stopped: unshown before the client lets them go) */
 		lent_drop(dc.nopb - 1, false);
@@ -2575,10 +2992,7 @@ hakios_venus_decode(uint64_t data, uint32_t len, uint64_t tag, int eos)
 	if (!dc.service || !dc.started) {
 		return ENXIO;
 	}
-	for (uint32_t waited = 0; b == NULL; waited++) {
-		if (waited == 1) {
-			st.input_waits++;
-		}
+	for (uint64_t until = 0; b == NULL;) {
 		if (!svc_pump(0)) {
 			return EIO;
 		}
@@ -2588,10 +3002,14 @@ hakios_venus_decode(uint64_t data, uint32_t len, uint64_t tag, int eos)
 			}
 		}
 		if (b == NULL) {
-			if (waited >= 200) {
+			if (until == 0) {
+				until = ms_from_now(200);
+				st.input_waits++;
+			}
+			if (mach_absolute_time() >= until) {
 				return EAGAIN;
 			}
-			sleep_ms(1);
+			answer_wait(until);
 		}
 	}
 	if (!eos && (len == 0 || len > b->size || copyin((user_addr_t)data, host(b->iova), len) != 0)) {
@@ -2627,19 +3045,19 @@ hakios_venus_frame(uint32_t ms, const struct hakios_venus_dst *dst, uint64_t *ta
 	if (!dc.service || !dc.started || dc.zc) {
 		return ENXIO;
 	}
-	for (uint32_t t = 0; dc.nready == 0; t++) {
+	for (const uint64_t until = ms_from_now(ms); dc.nready == 0;) {
 		if (!svc_pump(0)) {
 			return EIO;
 		}
 		if (dc.nready != 0) {
 			break;
 		}
-		if (dc.eos || t >= ms) {
+		if (dc.eos || mach_absolute_time() >= until) {
 			st.empty++;
 			st.frame_abs += mach_absolute_time() - t0;
 			return dc.eos ? ENOENT : EAGAIN;
 		}
-		sleep_ms(1);
+		answer_wait(until);
 	}
 	iova = dc.ready[0].iova;
 	*tag = dc.ready[0].tag;
@@ -2691,19 +3109,19 @@ hakios_venus_take(uint32_t ms, uint32_t *sid, uint64_t *tag, uint32_t *flags, ui
 	if (!dc.service || !dc.started || !dc.zc) {
 		return ENXIO;
 	}
-	for (uint32_t t = 0; dc.nready == 0 && dc.nempty == 0; t++) {
+	for (const uint64_t until = ms_from_now(ms); dc.nready == 0 && dc.nempty == 0;) {
 		if (!svc_pump(0)) {
 			return EIO;
 		}
 		if (dc.nready != 0 || dc.nempty != 0) {
 			break;
 		}
-		if (dc.eos || t >= ms) {
+		if (dc.eos || mach_absolute_time() >= until) {
 			st.empty++;
 			st.frame_abs += mach_absolute_time() - t0;
 			return dc.eos ? ENOENT : EAGAIN;
 		}
-		sleep_ms(1);
+		answer_wait(until);
 	}
 	*size = (dc.w << 16) | dc.h;
 	if (dc.nempty != 0) {

@@ -202,6 +202,7 @@ done
 
 # components/video: which HEVC streams the hardware decoder takes
 run hevc_format_test "$HERE/hevc_format_test.c"
+run annexb_test "$HERE/annexb_test.c"
 
 # the layer under the Wi-Fi driver (kernel/lx/src/lx_base.c): its work, timers, waits and memory on the host's threads, under
 # the sanitizers. The headers of FreeBSD's and LinuxKPI's it includes are empty files of the same names here, made from the

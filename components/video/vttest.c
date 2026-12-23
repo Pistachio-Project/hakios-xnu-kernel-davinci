@@ -19,6 +19,12 @@
  * Then, with HEVC clips (--boot; the biggest one, venus-test-1080p.hevc where the image's fw/ has it: 1920x1080 with B
  * frames): a flush and a seek back to the start in one session; two sessions at once (the second is the software
  * decoder's: the hardware has one); a new format in a running session.
+ *
+ * vttest=2 instead: the encoder (components/video/video_encoder.c). Moving pictures made here are encoded as an application
+ * would, then decoded again and compared with what they were: for every size and profile a "vttest: PASS" or "FAIL encode"
+ * line. PASS: the hardware did it, every picture came back in order, 30 dB or better in luma and chroma, key frames where
+ * asked for and nowhere else. The bitrates are only said. The pictures are of the encoder's own pool, at
+ * 320x240 ones made here; the hardware read all of them in place (the kernel's "0 pictures copied"), so its copy path is not tested.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -513,6 +519,246 @@ run_change(const char *from, const char *to)
 	unload(&b);
 }
 
+/* ---- vttest=2: the encoder ---- */
+
+extern const CFStringRef kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder;
+
+#define ENC_N           60
+#define ENC_FORCED      20      /* a key frame is asked for here */
+#define ENC_RATE        40      /* from here on half the bitrate */
+
+struct encoded {
+	CMSampleBufferRef sample[ENC_N];
+	int n, errors, dropped;
+	int32_t w, h;
+	int compared;
+	double worst_y, worst_c;
+};
+
+/* picture i: a ramp, a bright square moving over it, a chroma ramp moving the other way; the same bytes each time */
+static void
+paint(uint8_t *y, size_t ys, uint8_t *c, size_t cs, int32_t w, int32_t h, int i)
+{
+	const int side = h / 4, sx = (i * 8) % (w - side), sy = h / 3;
+
+	for (int r = 0; r < h; r++) {
+		for (int x = 0; x < w; x++) {
+			y[(size_t)r * ys + (size_t)x] = x >= sx && x < sx + side && r >= sy && r < sy + side ? 220 :
+			    (uint8_t)(40 + (x * 100 / w) + (r * 60 / h));
+		}
+	}
+	for (int r = 0; r < h / 2; r++) {
+		for (int x = 0; x < w / 2; x++) {
+			c[(size_t)r * cs + 2 * (size_t)x] = (uint8_t)(90 + (x * 2 + w - i * 4) % w * 70 / w);
+			c[(size_t)r * cs + 2 * (size_t)x + 1] = (uint8_t)(100 + r * 100 / h);
+		}
+	}
+}
+
+static double
+psnr(const uint8_t *a, size_t as, const uint8_t *b, size_t bs, int32_t w, int32_t h)
+{
+	uint64_t sum = 0;
+
+	for (int r = 0; r < h; r++) {
+		for (int x = 0; x < w; x++) {
+			int d = (int)a[(size_t)r * as + (size_t)x] - b[(size_t)r * bs + (size_t)x];
+
+			sum += (uint64_t)(d * d);
+		}
+	}
+	return sum == 0 ? 99 : 10 * __builtin_log10(255.0 * 255 * w * h / (double)sum);
+}
+
+static void
+encoded(void *ref, void *frame_ref, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sample)
+{
+	struct encoded *e = ref;
+
+	(void)frame_ref;
+	if (status != 0) {
+		printf("vttest: encode: frame error %d\n", (int)status);
+		e->errors++;
+	} else if (sample == NULL || (flags & kVTEncodeInfo_FrameDropped) != 0) {
+		e->dropped++;
+	} else if (e->n < ENC_N) {
+		e->sample[e->n++] = (CMSampleBufferRef)CFRetain(sample);
+	}
+}
+
+static void
+compared(void *ref, void *frame_ref, OSStatus status, VTDecodeInfoFlags flags, CVImageBufferRef image, CMTime pts, CMTime duration)
+{
+	struct encoded *e = ref;
+	size_t ys = (size_t)e->w, cs = (size_t)e->w;
+	uint8_t *want = malloc(ys * (size_t)e->h * 3 / 2);
+	double y, c;
+
+	(void)frame_ref, (void)flags, (void)duration;
+	if (status != 0 || image == NULL || want == NULL || CVPixelBufferGetWidth(image) != (size_t)e->w ||
+	    CVPixelBufferGetHeight(image) != (size_t)e->h) {
+		e->errors++;
+		free(want);
+		return;
+	}
+	paint(want, ys, want + ys * (size_t)e->h, cs, e->w, e->h, (int)pts.value);
+	CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+	y = psnr(want, ys, CVPixelBufferGetBaseAddressOfPlane(image, 0), CVPixelBufferGetBytesPerRowOfPlane(image, 0), e->w, e->h);
+	c = psnr(want + ys * (size_t)e->h, cs, CVPixelBufferGetBaseAddressOfPlane(image, 1), CVPixelBufferGetBytesPerRowOfPlane(image, 1),
+	    e->w, e->h / 2);
+	CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+	free(want);
+	e->worst_y = y < e->worst_y ? y : e->worst_y;
+	e->worst_c = c < e->worst_c ? c : e->worst_c;
+	e->compared++;
+}
+
+static void
+set_number(VTCompressionSessionRef s, CFStringRef key, int32_t value)
+{
+	CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt32Type, &value);
+	OSStatus status = VTSessionSetProperty(s, key, n);
+
+	if (status != 0) {
+		printf("vttest: encode: a property was not taken: %d\n", (int)status);
+	}
+	CFRelease(n);
+}
+
+static bool
+is_key(CMSampleBufferRef sample)
+{
+	CFArrayRef a = CMSampleBufferGetSampleAttachmentsArray(sample, false);
+
+	return a == NULL || CFArrayGetCount(a) == 0 ||
+	    CFDictionaryGetValue(CFArrayGetValueAtIndex(a, 0), kCMSampleAttachmentKey_NotSync) != kCFBooleanTrue;
+}
+
+/* ENC_N pictures of w x h at 30 a second encoded with `profile' at `bitrate', decoded and compared */
+static void
+run_encode(CMVideoCodecType codec, CFStringRef profile, int32_t w, int32_t h, int32_t bitrate)
+{
+	const void *keys[2] = { kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferIOSurfacePropertiesKey };
+	const int32_t nv12 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+	CFNumberRef format = CFNumberCreate(NULL, kCFNumberSInt32Type, &nv12);
+	CFDictionaryRef none = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	const void *values[2] = { format, none };
+	CFDictionaryRef attributes = CFDictionaryCreate(NULL, keys, values, 2, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	const void *force_key[1] = { kVTEncodeFrameOptionKey_ForceKeyFrame }, *yes[1] = { kCFBooleanTrue };
+	CFDictionaryRef force = CFDictionaryCreate(NULL, force_key, yes, 1, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	struct encoded e = { .w = w, .h = h, .worst_y = 99, .worst_c = 99 };
+	VTCompressionSessionRef session = NULL;
+	VTDecompressionSessionRef decoder = NULL;
+	VTDecompressionOutputCallbackRecord callback = { compared, &e };
+	CFTypeRef hardware = NULL;
+	char name[64] = "", key_list[80] = "";
+	size_t bytes[2] = { 0, 0 };
+	bool keys_right = true, in_order = true;
+	double seconds = 0;
+	mach_timebase_info_data_t base;
+	OSStatus status;
+
+	mach_timebase_info(&base);
+	CFStringGetCString(profile, name, sizeof(name), kCFStringEncodingUTF8);
+	status = VTCompressionSessionCreate(NULL, w, h, codec, NULL, attributes, NULL, encoded, &e, &session);
+	if (status == 0) {
+		status = VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, profile);
+		set_number(session, kVTCompressionPropertyKey_AverageBitRate, bitrate);
+		set_number(session, kVTCompressionPropertyKey_ExpectedFrameRate, 30);
+		set_number(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, 1000);
+		(void)VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+		(void)VTSessionCopyProperty(session, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, NULL, &hardware);
+	}
+	for (int i = 0; i < ENC_N && status == 0 && e.errors < 8; i++) {
+		CVPixelBufferRef b = NULL;
+		uint64_t t;
+
+		CVPixelBufferPoolRef pool = w != 320 ? VTCompressionSessionGetPixelBufferPool(session) : NULL;
+
+		status = pool != NULL ? CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &b) :
+		    CVPixelBufferCreate(NULL, (size_t)w, (size_t)h, nv12, attributes, &b);
+		if (status != 0) {
+			break;
+		}
+		CVPixelBufferLockBaseAddress(b, 0);
+		paint(CVPixelBufferGetBaseAddressOfPlane(b, 0), CVPixelBufferGetBytesPerRowOfPlane(b, 0), CVPixelBufferGetBaseAddressOfPlane(b, 1),
+		    CVPixelBufferGetBytesPerRowOfPlane(b, 1), w, h, i);
+		CVPixelBufferUnlockBaseAddress(b, 0);
+		if (i == ENC_RATE) {
+			set_number(session, kVTCompressionPropertyKey_AverageBitRate, bitrate / 2);
+		}
+		t = mach_absolute_time();
+		status = VTCompressionSessionEncodeFrame(session, b, CMTimeMake(i, 30), CMTimeMake(1, 30), i == ENC_FORCED ? force : NULL, NULL,
+		    NULL);
+		if (status == 0) {
+			status = VTCompressionSessionCompleteFrames(session, CMTimeMake(i, 30));
+		}
+		seconds += (double)(mach_absolute_time() - t) * base.numer / base.denom / 1e9;
+		CVPixelBufferRelease(b);
+	}
+	if (session != NULL) {
+		VTCompressionSessionInvalidate(session);        /* (the hardware is free for the decoder) */
+		CFRelease(session);
+	}
+	for (int i = 0; i < e.n; i++) {
+		int64_t at = CMSampleBufferGetPresentationTimeStamp(e.sample[i]).value;
+
+		bytes[at >= ENC_RATE] += CMSampleBufferGetTotalSampleSize(e.sample[i]);
+		in_order = in_order && at == i;
+		if (is_key(e.sample[i])) {
+			snprintf(key_list + strlen(key_list), sizeof(key_list) - strlen(key_list), " %lld", at);
+		}
+		keys_right = keys_right && is_key(e.sample[i]) == (at == 0 || at == ENC_FORCED);
+	}
+	if (status == 0 && e.n > 0) {
+		status = VTDecompressionSessionCreate(NULL, CMSampleBufferGetFormatDescription(e.sample[0]), NULL, attributes, &callback,
+		    &decoder);
+		for (int i = 0; i < e.n && status == 0; i++) {
+			status = VTDecompressionSessionDecodeFrame(decoder, e.sample[i], 0, NULL, NULL);
+		}
+		if (decoder != NULL) {
+			VTDecompressionSessionWaitForAsynchronousFrames(decoder);
+			VTDecompressionSessionInvalidate(decoder);
+			CFRelease(decoder);
+		}
+	}
+	printf("vttest: %s encode %s %dx%d: status %d, the %s encoder, %d of %d frames (%d dropped, %d errors), %d compared, worst %.1f dB "
+	    "luma %.1f dB chroma, keys%s, %.0f then %.0f kbit/s of %d and %d, %.1f ms a frame\n",
+	    status == 0 && hardware == kCFBooleanTrue && e.n == ENC_N && e.compared == ENC_N && e.errors == 0 && in_order && keys_right &&
+	    e.worst_y >= 30 && e.worst_c >= 30 ? "PASS" : "FAIL", name, w, h, (int)status,
+	    hardware == kCFBooleanTrue ? "HARDWARE" : "software", e.n, ENC_N, e.dropped, e.errors, e.compared, e.worst_y, e.worst_c, key_list,
+	    bytes[0] * 8.0 * 30 / ENC_RATE / 1000, bytes[1] * 8.0 * 30 / (ENC_N - ENC_RATE) / 1000, bitrate / 1000, bitrate / 2000,
+	    seconds * 1000 / ENC_N);
+	for (int i = 0; i < e.n; i++) {
+		CFRelease(e.sample[i]);
+	}
+	if (hardware != NULL) {
+		CFRelease(hardware);
+	}
+	CFRelease(force);
+	CFRelease(attributes);
+	CFRelease(none);
+	CFRelease(format);
+}
+
+static void
+run_encoder(bool with_hevc)
+{
+	run_encode(kCMVideoCodecType_H264, kVTProfileLevel_H264_Baseline_AutoLevel, 320, 240, 1000000);
+	run_encode(kCMVideoCodecType_H264, kVTProfileLevel_H264_Main_AutoLevel, 640, 360, 2000000);
+	run_encode(kCMVideoCodecType_H264, kVTProfileLevel_H264_High_AutoLevel, 1280, 720, 5000000);
+	run_encode(kCMVideoCodecType_H264, kVTProfileLevel_H264_High_AutoLevel, 1920, 1080, 10000000);
+	run_encode(kCMVideoCodecType_H264, kVTProfileLevel_H264_High_AutoLevel, 1080, 2340, 12000000);
+	if (with_hevc) {
+		run_encode(kCMVideoCodecType_HEVC, kVTProfileLevel_HEVC_Main_AutoLevel, 320, 240, 1000000);
+		run_encode(kCMVideoCodecType_HEVC, kVTProfileLevel_HEVC_Main_AutoLevel, 1920, 1080, 8000000);
+		run_encode(kCMVideoCodecType_HEVC, kVTProfileLevel_HEVC_Main_AutoLevel, 1080, 2340, 10000000);
+	}
+	printf("vttest: encoder tests done\n");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -520,7 +766,16 @@ main(int argc, char **argv)
 		char args[1024] = "";
 		size_t size = sizeof(args) - 1;
 
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 || strstr(args, "vttest=1") == NULL) {
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+			return 0;
+		}
+		if (strstr(args, "vttest=2") != NULL) {         /* (the encoder, see run_encode) */
+			sleep(90);
+			setvbuf(stdout, NULL, _IOLBF, 0);
+			run_encoder(strstr(args, "hakios_vhevcenc=1") != NULL);
+			return 0;
+		}
+		if (strstr(args, "vttest=1") == NULL) {
 			return 0;
 		}
 		sleep(120);
