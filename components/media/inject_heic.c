@@ -17,7 +17,7 @@
  * codec itself (CoreMedia/SeparateCodecProcess) runs in videocodecd, so both processes are named in inject.conf.
  *
  * On by default (heic_sw=1; heic_sw=0 leaves chronod as iOS has it; heic_sw=2 also lists the HEVC encoders VideoToolbox then has, "hakios: heic: ...").
- * videocodecd also gets the phone's own video encoder here (components/video/video_encoder.c; boot-arg hakios_venc=1, which it reads).
+ * videocodecd also gets the phone's own video encoder here (components/video/video_encoder.c; on by default, boot-arg hakios_venc=0 turns it off: it reads that).
  * A process that is neither chronod nor videocodecd, or a boot without the argument, is left alone.
  */
 #include <CoreFoundation/CoreFoundation.h>

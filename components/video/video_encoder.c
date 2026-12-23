@@ -19,7 +19,7 @@
  * firmware's low latency mode, no B frames: one picture in, its stream out). The stream comes as Annex B with the parameter
  * sets before each IDR; they become the format description, the slices a sample with 4-byte lengths.
  *
- * boot-arg hakios_venc=1 (off by default; with venus=7): H.264 is registered. hakios_vhevcenc=1 as well: HEVC (Main, 8-bit) too;
+ * boot-arg hakios_venc=0: not used (on by default; with venus=7): H.264 is registered. hakios_vhevcenc=1 as well: HEVC (Main, 8-bit) too;
  * without it HEIC images, which are HEVC encodes, stay VideoToolbox's software encoder's.
  */
 #include <CoreFoundation/CoreFoundation.h>
@@ -598,8 +598,8 @@ hakios_video_encoder_register(void)
 	size_t size = sizeof(args) - 1;
 	OSStatus status;
 
-	/* hakios_venc=1 (off by default; with venus=7): H.264 is encoded by the hardware */
-	enabled = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && boot_arg(args, "hakios_venc=1");
+	/* hakios_venc=0 turns it off (on by default; with venus=7): H.264 is encoded by the hardware */
+	enabled = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && !boot_arg(args, "hakios_venc=0");
 	if (!enabled) {
 		return 0;
 	}
@@ -619,7 +619,7 @@ hakios_video_encoder_register(void)
 	vtable.encoder = &encoder_class;
 	info = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	status = VTRegisterVideoEncoderWithInfo(CODEC_H264, info, create_instance);
-	/* hakios_vhevcenc=1 (with hakios_venc=1; off by default): HEVC (Main, 8-bit) too; HEIC images are HEVC encodes and stay software without it */
+	/* hakios_vhevcenc=1 (not with hakios_venc=0; off by default): HEVC (Main, 8-bit) too; HEIC images are HEVC encodes and stay software without it */
 	if (status == 0 && boot_arg(args, "hakios_vhevcenc=1")) {
 		status = VTRegisterVideoEncoderWithInfo(CODEC_HVC1, info, create_instance);
 	}

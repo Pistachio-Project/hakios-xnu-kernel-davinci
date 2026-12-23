@@ -22,12 +22,12 @@
  *   7  SERVICE the HakiosVideo IOKit service (drivers/iokit/BoardVideo.cpp) for VideoToolbox's decoder of ours
  *              (components/video/video_decoder.c; boot-arg hakios_vdec=1 as well, it is off without): the core stays
  *              running, one H.264 or HEVC (Main, 8-bit) session at a time, decoded into VideoToolbox's own surfaces
- *              (hakios_vzc=0: copied). Boot-arg venus_auto=1 (with venus=7; off by default): the core is not started at the
+ *              (hakios_vzc=0: copied). Boot-arg venus_auto=1 (with venus=7; on by default on davinci): the core is not started at the
  *              boot but at the first client's open, and shut down venus_idle seconds (default 10) after the last session
  *              closed: nothing of the video block runs, powered or voted, while no one decodes.
  *
  *              The same service encodes for VideoToolbox's encoder of ours (components/video/video_encoder.c; boot-arg
- *              hakios_venc=1 as well): one session at a time of either kind.
+ *              hakios_venc=0 turns it off): one session at a time of either kind.
  *   8  ENCODE  ten synthetic 320x240 NV12 frames submitted to an H.264 encoder; output sizes, prefix bytes and CRC32.
  *              HFI 1.x property IDs/layouts follow msm_vidc hfi_helper.h; every firmware reply is logged verbatim.
  *
@@ -3156,12 +3156,21 @@ extern void HakiosVideoStart(void);    /* iokit/Kernel/BoardVideo.cpp */
 
 /* ---- the run ---- */
 
+/* venus=N; without it 7, the service for VideoToolbox, on davinci, and nothing elsewhere */
+static uint32_t
+venus_steps(void)
+{
+	uint32_t steps = strcmp(hakios_board()->name, "davinci") == 0 ? 7 : 0;
+
+	(void)PE_parse_boot_argn("venus", &steps, sizeof(steps));
+	return steps;
+}
+
 static void
 venus_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	uint32_t steps = 0, wait_s = 60;
+	uint32_t steps = venus_steps(), wait_s = 60;
 
-	PE_parse_boot_argn("venus", &steps, sizeof(steps));
 	PE_parse_boot_argn("venus_delay", &wait_s, sizeof(wait_s));
 	sleep_ms(wait_s * 1000);
 	gcc = ml_io_map(GCC_BASE, GCC_SIZE);
@@ -3177,7 +3186,7 @@ venus_thread(__unused void *parameter, __unused wait_result_t result)
 	say("venus: the video engine, steps 1 to %u\n", steps);
 	step_probe();
 	if (steps == 7) {
-		uint32_t autostart = 0;
+		uint32_t autostart = strcmp(hakios_board()->name, "davinci") == 0;
 
 		/* venus_idle=N: with venus_auto=1, the seconds the core stays up after the last session closed (default 10, 1 to 3600) */
 		(void)PE_parse_boot_argn("venus_auto", &autostart, sizeof(autostart));
@@ -3250,12 +3259,11 @@ static void
 venus_go(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
 	thread_t thread;
-	uint32_t steps = 0;
 
 	if (!hakios_board_has(HAKIOS_HAS_WIFI_WCN3990)) {
 		return;         /* the SM7150 boards with the modem Wi-Fi feature only: the Pixel 4a and davinci */
 	}
-	if (PE_parse_boot_argn("venus", &steps, sizeof(steps)) && steps != 0 &&
+	if (venus_steps() != 0 &&
 	    kernel_thread_start(venus_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
