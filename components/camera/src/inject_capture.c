@@ -106,7 +106,8 @@ types_are(Method m, const char *want)
 	return strcmp(out, want) == 0;
 }
 
-static void
+/* false: the kernel refuses it (too hot, or no temperature of the battery's: drivers/board/torch.c) */
+static bool
 torch_set(uint32_t level)
 {
 	ssize_t written = write(torch, &level, sizeof(level));
@@ -116,6 +117,7 @@ torch_set(uint32_t level)
 		say("hakios: cameracaptured: the flashlight at %u of 1000%s\n", level,
 		    written == (ssize_t)sizeof(level) ? "" : " (NOT TAKEN by /dev/hakios-torch)");
 	}
+	return written == (ssize_t)sizeof(level);
 }
 
 /* ---- our device and stream ------------------------------------------------------------------------ */
@@ -143,7 +145,9 @@ stream_set(__unused id self, __unused SEL selector, id key, id value)
 			CFNumberGetValue((CFNumberRef)value, kCFNumberFloatType, &level);
 		}
 		level = level < 0 ? 0 : level > 1 ? 1 : level;
-		torch_set((uint32_t)(level * 1000 + 0.5f));
+		if (!torch_set((uint32_t)(level * 1000 + 0.5f))) {
+			return -12780;          /* (any error: the program is told its light is not on) */
+		}
 	}
 	return 0;
 }

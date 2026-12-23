@@ -652,6 +652,7 @@ run_encode(CMVideoCodecType codec, CFStringRef profile, int32_t w, int32_t h, in
 	struct encoded e = { .w = w, .h = h, .worst_y = 99, .worst_c = 99 };
 	VTCompressionSessionRef session = NULL;
 	VTDecompressionSessionRef decoder = NULL;
+	CFTypeRef read_by = NULL;       /* kCFBooleanTrue: the hardware decoder reads them back */
 	VTDecompressionOutputCallbackRecord callback = { compared, &e };
 	CFTypeRef hardware = NULL;
 	char name[64] = "", key_list[80] = "";
@@ -720,20 +721,24 @@ run_encode(CMVideoCodecType codec, CFStringRef profile, int32_t w, int32_t h, in
 			status = VTDecompressionSessionDecodeFrame(decoder, e.sample[i], 0, NULL, NULL);
 		}
 		if (decoder != NULL) {
+			(void)VTSessionCopyProperty(decoder, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &read_by);
 			VTDecompressionSessionWaitForAsynchronousFrames(decoder);
 			VTDecompressionSessionInvalidate(decoder);
 			CFRelease(decoder);
 		}
 	}
 	printf("vttest: %s encode %s %dx%d at %d/s: status %d, the %s encoder, %d of %d frames (%d dropped, %d errors), %d compared, worst %.1f dB "
-	    "luma %.1f dB chroma, keys%s, %.0f then %.0f kbit/s of %d and %d, %.1f ms a frame\n",
+	    "luma %.1f dB chroma, keys%s, %.0f then %.0f kbit/s of %d and %d, %.1f ms a frame, read back by the %s decoder\n",
 	    status == 0 && (hardware == kCFBooleanTrue) == by_hardware && e.n == ENC_N && e.compared == ENC_N && e.errors == 0 && in_order && keys_right &&
 	    e.worst_y >= 30 && e.worst_c >= 30 ? "PASS" : "FAIL", name, w, h, fps, (int)status,
 	    hardware == kCFBooleanTrue ? "HARDWARE" : "software", e.n, ENC_N, e.dropped, e.errors, e.compared, e.worst_y, e.worst_c, key_list,
 	    bytes[0] * 8.0 * fps / ENC_RATE / 1000, bytes[1] * 8.0 * fps / (ENC_N - ENC_RATE) / 1000, bitrate / 1000, bitrate / 2000,
-	    seconds * 1000 / ENC_N);
+	    seconds * 1000 / ENC_N, read_by == kCFBooleanTrue ? "HARDWARE" : "software");
 	for (int i = 0; i < e.n; i++) {
 		CFRelease(e.sample[i]);
+	}
+	if (read_by != NULL) {
+		CFRelease(read_by);
 	}
 	if (hardware != NULL) {
 		CFRelease(hardware);
