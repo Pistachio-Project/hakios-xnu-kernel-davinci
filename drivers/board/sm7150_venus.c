@@ -107,7 +107,7 @@ extern void hakios_sm7150_smmu_space_fault(const struct hakios_smmu_space *sp, u
 #define IRIS_CFG                (IRIS_RCG + 4)
 #define GDSC_MVSC               0x814u
 #define GDSC_MVS0               0x874u
-#define GDSC_MVS1               0x8b4u          /* CVP: not used */
+#define GDSC_MVS1               0x8b4u          /* CVP: the encoder's motion search runs on it */
 #define GDSC_SW_COLLAPSE        (1u << 0)
 #define GDSC_HW_CONTROL         (1u << 1)
 #define GDSC_PWR_ON             (1u << 31)
@@ -201,12 +201,14 @@ struct branch {
 	bool voted;             /* BRANCH_VOTED in videocc-sdmmagpie.c: no CLK_OFF wait when it is turned off */
 };
 
-/* turned on in this order, off in the opposite one; the CVP's (mvs1) are left alone */
+/* turned on in this order, off in the opposite one (sdmmagpie-vidc.dtsi clock-names) */
 static const struct branch branches[] = {
 	{ "mvsc_ctl_axi", 0x9cc, false },
 	{ "mvs0_axi", 0x9ec, false },
+	{ "mvs1_axi", 0xa0c, false },
 	{ "mvsc_core", 0x850, false },
 	{ "mvs0_core", 0x890, true },
+	{ "mvs1_core", 0x8d0, true },
 	{ "venus_ahb", 0xa6c, false },
 	{ "iris_ahb", 0x8f4, true },
 };
@@ -327,7 +329,8 @@ core_ok(void)
 	if (!ahb_on() || (rd(gcc + GCC_VIDEO_AXI) & CLK_OFF)) {
 		return false;
 	}
-	if (!vcc_rd(GDSC_MVSC, &v) || !(v & GDSC_PWR_ON) || !vcc_rd(GDSC_MVS0, &v) || !(v & GDSC_PWR_ON)) {
+	if (!vcc_rd(GDSC_MVSC, &v) || !(v & GDSC_PWR_ON) || !vcc_rd(GDSC_MVS0, &v) || !(v & GDSC_PWR_ON) ||
+	    !vcc_rd(GDSC_MVS1, &v) || !(v & GDSC_PWR_ON)) {
 		return false;
 	}
 	for (unsigned i = 0; i < BRANCHES; i++) {
@@ -599,6 +602,7 @@ power_off(void)
 		for (unsigned i = BRANCHES; i-- > 0;) {
 			branch_off(&branches[i]);
 		}
+		gdsc_off(GDSC_MVS1, "mvs1");
 		gdsc_off(GDSC_MVS0, "mvs0");
 		gdsc_off(GDSC_MVSC, "mvsc");
 		if (vcc_rd(IRIS_CFG, &cfg) && ((cfg >> 8) & 7) == 1) {
@@ -641,6 +645,7 @@ power_on(void)
 	}
 	axi = gcc_clock_on(GCC_VIDEO_AXI, "gcc_video_axi", true);       /* may only show on once the GDSCs are */
 	if (!pll_on(l) || !iris_clock(1, 3) || !gdsc_on(GDSC_MVSC, "mvsc") || !gdsc_on(GDSC_MVS0, "mvs0") ||
+	    !gdsc_on(GDSC_MVS1, "mvs1") ||
 	    (!axi && !gcc_clock_on(GCC_VIDEO_AXI, "gcc_video_axi", false))) {
 		power_off();
 		return false;
@@ -2178,6 +2183,19 @@ enc_property(const char *what, uint32_t id, const uint32_t *value, unsigned n)
 	return enc_send(p, what, 0);
 }
 
+/* the encoder stopped answering: what the queues, the SMMU, the failure record and, last, the core's registers say */
+static void
+enc_stall(void)
+{
+	volatile uint32_t *c = q_hdr(0), *m = q_hdr(1);
+
+	say("venus: encoder stall: commands read %u write %u rx_req %u, messages read %u write %u\n", c[QH_READ / 4],
+	    c[QH_WRITE / 4], c[QH_RX_REQ / 4], m[QH_READ / 4], m[QH_WRITE / 4]);
+	say_fault();
+	say_sfr();
+	core_status("encoder stall");   /* (INTR_STATUS bit 4: the firmware's watchdog) */
+}
+
 /* a synthetic picture the host can make again: a diagonal ramp, a white square 24 pixels further on each frame */
 static void
 enc_picture(uint8_t *nv12, uint32_t frame)
@@ -2206,6 +2224,8 @@ encode_test(bool hevc, bool *closed)
 	struct venus_enc_prop prop[VENUS_ENC_PROPS];
 	uint32_t init[5], p[16], out[ENC_INPUTS_MAX], in_size, nin, nout, *ri, *ro;
 	const uint32_t end[3] = { 12, HFI_CMD_SYS_SESSION_END, SESSION_ID };
+	/* SYS_SET_PROPERTY, SYS_DEBUG_CONFIG {medium|high|error|fatal, to the queue} (hfi_packetization.c:268) */
+	const uint32_t debug[7] = { 28, 0x10005u, 1, 1, 0x1e, 1, 0 };
 	bool opened = false, ok = false;
 
 	*closed = true;
@@ -2215,6 +2235,7 @@ encode_test(bool hevc, bool *closed)
 	on_packet = enc_packet;
 	stop_on_session_error = true;
 	say("venus: encoder %s: %ux%u, %u frames\n", name, ENC_W, ENC_H, ENC_FRAMES);
+	(void)q_write(debug);
 	venus_enc_session_init(init, SESSION_ID, HFI_DOMAIN_ENCODER, hevc ? HFI_CODEC_HEVC : HFI_CODEC_H264);
 	if (!enc_send(init, "session init", HFI_MSG_SYS_SESSION_INIT_DONE)) goto done;
 	opened = true;
@@ -2283,6 +2304,7 @@ encode_test(bool hevc, bool *closed)
 			}
 			if (!q_wait(M_EBD, 1000) || dc.err != 0) {
 				say("venus: encoder: no input buffer came back for frame %u\n", frame);
+				enc_stall();
 				goto done;
 			}
 		}
@@ -2294,7 +2316,10 @@ encode_test(bool hevc, bool *closed)
 		if (!enc_send(p, "input frame", 0)) goto done;
 	}
 	while (enc.done < ENC_FRAMES && !enc.eos) {
-		if (!q_wait(M_FBD, 1000)) break;
+		if (!q_wait(M_FBD, 1000)) {
+			enc_stall();
+			break;
+		}
 	}
 	say("venus: encoder %s: %u frames, %u bytes (%u said), stream crc32 %08x\n", name, enc.done, enc.total, enc.dumped,
 	    enc.crc);
