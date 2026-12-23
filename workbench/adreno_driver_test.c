@@ -217,6 +217,46 @@ in_memory(const void *table)
 #undef get
 #undef set
 
+/* the A618's driver, the panel's and the interrupt controller: not in this test, and not called on its phone (a call would crash it) */
+__asm__ (	".weak a618_adreno_init\n"
+	".weak a618_adreno_minute\n"
+	".weak a618_adreno_quiesce\n"
+	".weak a618_adreno_stop\n"
+	".weak a618_gpu_address\n"
+	".weak a618_gpu_address_free\n"
+	".weak a618_gpu_cap_mhz\n"
+	".weak a618_gpu_cap_range\n"
+	".weak a618_gpu_done\n"
+	".weak a618_gpu_fence_times\n"
+	".weak a618_gpu_idle_ms\n"
+	".weak a618_gpu_irq_on\n"
+	".weak a618_gpu_last\n"
+	".weak a618_gpu_map\n"
+	".weak a618_gpu_mapped\n"
+	".weak a618_gpu_note_enter\n"
+	".weak a618_gpu_noticed\n"
+	".weak a618_gpu_parameter\n"
+	".weak a618_gpu_pm_screen\n"
+	".weak a618_gpu_ready\n"
+	".weak a618_gpu_recover\n"
+	".weak a618_gpu_report\n"
+	".weak a618_gpu_ring_wait\n"
+	".weak a618_gpu_sample\n"
+	".weak a618_gpu_set_cap\n"
+	".weak a618_gpu_space\n"
+	".weak a618_gpu_stop\n"
+	".weak a618_gpu_submit\n"
+	".weak a618_gpu_to_memory\n"
+	".weak a618_gpu_unmap\n"
+	".weak a618_gpu_watchdog\n"
+	".weak a618_gpu_worked\n"
+	".weak gic_v3_spi_attach\n"
+	".weak gic_v3_spi_mask\n"
+	".weak hakios_cmdpanel_is_dark\n"
+	".weak hakios_cmdpanel_lock\n"
+	".weak hakios_cmdpanel_te_level\n"
+	".weak hakios_cmdpanel_unlock\n");
+
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
 	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
@@ -520,7 +560,7 @@ display_probe_bounded(void)
 	*reg(DISPCC + DISPCC_MDSS_CORE_GDSCR) = GDSC_POWER_ON;
 	*reg(DISPCC + DISPCC_MDSS_AHB_CBCR) = CBCR_ENABLE;
 	frames_run = true;
-	display_probe();
+	display_probe(1);
 	CHECK(frame_reads < 1000, "the frame counter was read %u times", frame_reads);
 	CHECK(logged("the interface's counters"), "and the probe got to its end: %s", log_text);
 }

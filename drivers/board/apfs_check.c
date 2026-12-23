@@ -1238,11 +1238,9 @@ apfs_check_concurrent(void)
  * device is opened for writing here and nowhere else: every mount of this driver leaves
  * dev.write NULL, and without it apfs_write_in_place refuses everything.
  *
- * Where this can reach, which is the point: a block device.  The phone's flash is not one under
- * this kernel -- it is read through the loader's mailbox and, on the branch that writes to it at
- * all, through a character device of its own with its own bounds (bsd/dev/board/ufs.c) -- so
- * nothing here can touch it.  In QEMU and on the phone alike the only block devices are RAM
- * disks.  And it happens at all only when asked for twice over: apfs_check=7 and a path.
+ * Where this can reach, which is the point: a block device.  The phone's flash is one too
+ * (bsd/dev/board/ufs.c makes /dev/ufs_...), so a device of that name is refused here: this is for
+ * RAM disks.  And it happens at all only when asked for twice over: apfs_check=7 and a path.
  */
 #define APFS_WRITE_MAX (1u << 20)
 
@@ -1387,6 +1385,10 @@ apfs_write_check(const char *devname)
 
 	if (!PE_parse_boot_arg_str("apfs_write_path", path, sizeof(path)) || path[0] != '/') {
 		printf("apfs-write: apfs_write_path=/some/file says which file to write\n");
+		return;
+	}
+	if (strnstr(devname, "ufs_", 64) != NULL) {
+		printf("apfs-write: %s is the phone's flash: not written to\n", devname);
 		return;
 	}
 	PE_parse_boot_argn("apfs_write_at", &at, sizeof(at));

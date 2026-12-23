@@ -130,7 +130,7 @@ void a618_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned 
     uint32_t *refused);
 bool a618_gpu_map(uint64_t address, uint64_t phys, bool read_only);
 void a618_gpu_mapped(void);
-void a618_gpu_unmap(uint64_t address, uint64_t size);
+bool a618_gpu_unmap(uint64_t address, uint64_t size);
 void a618_gpu_to_memory(void *start, uint64_t size);
 bool a618_gpu_done(uint32_t fence);
 bool a618_gpu_irq_on(void);
@@ -1188,136 +1188,7 @@ to_memory(vm_offset_t start, vm_size_t size)
 
 #define SPACE_TABLES            1024            /* 2 GB of addresses, were they all in use */
 
-struct gpu_space {
-	const char *name;
-	uint32_t context;               /* which of the SMMU's */
-	uint32_t control;               /* bits of its control register besides the usual */
-	uint32_t table_count;
-	uint64_t *root;
-	struct {
-		uint64_t phys;
-		uint64_t *table;
-		bool changed;           /* since it was last written out of this processor's cache (space_commit()) */
-	} tables[SPACE_TABLES];
-	uint64_t *last_entry, *last_table;      /* the level 2 entry looked up last, and its table */
-	uint32_t last_changed;                  /* the table an entry was written in last */
-};
-
-static uint64_t *
-space_new_table(struct gpu_space *space)
-{
-	static vm_offset_t spare;
-	static unsigned spare_left;
-	uint64_t *table;
-
-	if (space->table_count == SPACE_TABLES) {
-		return NULL;
-	}
-	if (spare_left == 0) {
-		if (kmem_alloc(kernel_map, &spare, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
-		    KERN_SUCCESS) {
-			return NULL;
-		}
-		spare_left = PAGE_SIZE / 4096;
-	}
-	table = (uint64_t *)(spare + PAGE_SIZE - 4096 * spare_left--);
-	space->tables[space->table_count].phys = kvtophys((vm_offset_t)table);
-	/*
-	 * (zeroed in this processor's cache: memory under it holds whatever was there before. Once an entry leads here
-	 * the SMMU reads that, so it goes out with the next commit even if nothing is ever written into it -- a mapping
-	 * that fails at the level below leaves it so)
-	 */
-	space->tables[space->table_count].changed = true;
-	space->tables[space->table_count++].table = table;
-	return table;
-}
-
-/* The table an entry of a higher table leads to; made if the entry is empty. */
-/* An entry of one of the tables has been written: that table is to go out to memory. */
-static void
-space_changed(struct gpu_space *space, const uint64_t *entry)
-{
-	if ((uintptr_t)entry - (uintptr_t)space->tables[space->last_changed].table < 4096) {
-		space->tables[space->last_changed].changed = true;      /* page after page of one buffer */
-		return;
-	}
-	for (uint32_t i = space->table_count; i-- > 0;) {
-		if ((uintptr_t)entry - (uintptr_t)space->tables[i].table < 4096) {
-			space->tables[i].changed = true;
-			space->last_changed = i;
-			return;
-		}
-	}
-}
-
-/* The SMMU reads the tables from memory, not from this processor's cache. */
-static void
-space_commit(struct gpu_space *space)
-{
-	for (uint32_t i = 0; i < space->table_count; i++) {
-		if (space->tables[i].changed) {
-			to_memory((vm_offset_t)space->tables[i].table, 4096);
-			space->tables[i].changed = false;
-		}
-	}
-}
-
-static uint64_t *
-space_next(struct gpu_space *space, uint64_t *entry, bool make)
-{
-	uint64_t *table;
-
-	if (*entry & 1) {
-		for (uint32_t i = 0; i < space->table_count; i++) {
-			if (space->tables[i].phys == (*entry & PTE_ADDRESS)) {
-				return space->tables[i].table;
-			}
-		}
-		return NULL;
-	}
-	if (!make) {
-		return NULL;
-	}
-	table = space_new_table(space);
-	if (table != NULL) {
-		*entry = kvtophys((vm_offset_t)table) | PTE_TABLE;
-		space_changed(space, entry);
-	}
-	return table;
-}
-
-/* One 4K page; with phys and attributes 0, none there any more (an address without tables had none: none are made for it). */
-static bool
-space_map(struct gpu_space *space, uint64_t address, uint64_t phys, uint64_t attributes)
-{
-	bool unmap = phys == 0 && attributes == 0;
-	uint64_t *level2, *level3;
-
-	if (address >> 39) {
-		return false;
-	}
-	if (space->root == NULL && (unmap || (space->root = space_new_table(space)) == NULL)) {
-		return unmap;
-	}
-	level2 = space_next(space, &space->root[address >> 30 & 0x1ff], !unmap);
-	if (level2 == NULL) {
-		return unmap;
-	}
-	if (space->last_entry == &level2[address >> 21 & 0x1ff]) {
-		level3 = space->last_table;             /* page after page of one buffer: the same table */
-	} else {
-		level3 = space_next(space, &level2[address >> 21 & 0x1ff], !unmap);
-		space->last_entry = &level2[address >> 21 & 0x1ff];
-		space->last_table = level3;
-	}
-	if (level3 == NULL) {
-		space->last_entry = NULL;
-		return unmap;
-	}
-	level3[address >> 12 & 0x1ff] = unmap ? 0 : phys | attributes | PTE_PAGE;
-	space_changed(space, level3);
-	return true;
-}
+#include "adreno_space.h"
 
 /* Memory of ours that the GPU block sees at an address of its own. */
 struct gpu_block {
@@ -3687,8 +3558,7 @@ bool
 hakios_gpu_unmap(uint64_t address, uint64_t size)
 {
 	if (gpu_is_a618()) {
-		a618_gpu_unmap(address, size);
-		return true;
+		return a618_gpu_unmap(address, size);
 	}
 	uint32_t context = smmu_context(&core_space);
 
@@ -4786,7 +4656,7 @@ scanout_kick_ar(void)
 
 		wr(te_intf + TE_INTF_SYNC_CONFIG, cfg & ~(1u << 20));   /* connect_te(false) */
 		wr(te_intf + TE_INTF_AUTOREFRESH, 0);                   /* setup_autorefresh(0) */
-		__asm__ volatile ("dsb sy" ::: "memory");
+		hakios_barrier();
 		while ((line = rd(te_intf + TE_INTF_TEAR_LINE_COUNT) & 0xffff) > 0 && line < vdisplay && waited < TE_DRAIN_LIMIT_US) {
 			spin_us(50);                                    /* (a transfer is at most a frame: 17 ms) */
 			waited += 50;
@@ -4800,7 +4670,7 @@ scanout_kick_ar(void)
 	scanout_kick();
 	if (trigger) {
 		wr(te_intf + TE_INTF_AUTOREFRESH, 0x80000001u);         /* trigger_start: the autorefresh again, with the frame count */
-		__asm__ volatile ("dsb sy" ::: "memory");
+		hakios_barrier();
 	}
 	hakios_cmdpanel_unlock();
 }
@@ -4811,7 +4681,7 @@ scanout_kick(void)
 {
 	uint32_t n = ++scanout.seq ? scanout.seq : ++scanout.seq;
 
-	__asm__ volatile ("dsb sy" ::: "memory");
+	hakios_barrier();
 	scanout.kick_at = mach_absolute_time();
 	wr(scanout.mdp.base + DPU_CTL0 + DPU_CTL_FLUSH, DPU_FLUSH_VIG0);
 	__atomic_store_n(&scanout.pend, n, __ATOMIC_SEQ_CST);
@@ -5216,7 +5086,7 @@ scanout_qos_program(uint32_t size, uint32_t format)
 	/* (sde_vbif_set_qos_remap: the pipe's clock forced on while the VBIF is written, and as it was after) */
 	force = rd(scanout.mdp.base + DPU_TOP + TOP_CLK_FORCE_VIG0);
 	wr(scanout.mdp.base + DPU_TOP + TOP_CLK_FORCE_VIG0, force | 1u);
-	__asm__ volatile ("dsb sy" ::: "memory");
+	hakios_barrier();
 	for (uint32_t level = 0; level < 8; level++) {
 		uint32_t at = level * 8 + ((QOS_VIG0_XIN & 8) >> 3) * 4, mask = 0x7u << shift, value;
 
@@ -5225,7 +5095,7 @@ scanout_qos_program(uint32_t size, uint32_t format)
 		value = (rd(scanout_vbif.base + VBIF_LVL_REMAP_000 + at) & ~mask) | ((uint32_t)qos_rt_remap[level] << shift);
 		wr(scanout_vbif.base + VBIF_LVL_REMAP_000 + at, value);
 	}
-	__asm__ volatile ("dsb sy" ::: "memory");
+	hakios_barrier();
 	if (!(force & 1u)) {
 		wr(scanout.mdp.base + DPU_TOP + TOP_CLK_FORCE_VIG0, force);
 	}
@@ -5710,7 +5580,7 @@ hakios_display_te_start(void (*callback)(uint64_t at))
 		wr(te_itear + TE_ITEAR_CLEAR, 0xffffffffu);
 		wr(te_itear + TE_ITEAR_EN, rd(te_itear + TE_ITEAR_EN) | TE_ITEAR_RD_PTR);
 	}
-	__asm__ volatile ("dsb sy" ::: "memory");
+	hakios_barrier();
 	te_on = true;
 	printf("adreno: te: ping-pong 0's RD_PTR interrupt on (SPI %d, level): once a refresh\n", TE_MDSS_SPI);
 	return true;

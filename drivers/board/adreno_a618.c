@@ -1207,87 +1207,7 @@ to_memory(vm_offset_t start, vm_size_t size)
 #define SPACE_TABLES            2064           /* 4 GB of addresses: 2048 2 MB tables, the 4 they hang off, and the root (the
                                                * whole 32-bit window; 1024 = 2 GB ran out under Maps on thyme, 7ee01dd) */
 
-struct gpu_space {
-	const char *name;
-	uint32_t context;               /* which of the SMMU's */
-	uint32_t control;               /* bits of its control register besides the usual */
-	uint32_t table_count;
-	uint64_t *root;
-	struct {
-		uint64_t phys;
-		uint64_t *table;
-	} tables[SPACE_TABLES];
-};
-
-static uint64_t *
-space_new_table(struct gpu_space *space)
-{
-	static vm_offset_t spare;
-	static unsigned spare_left;
-	uint64_t *table;
-
-	if (space->table_count == SPACE_TABLES) {
-		return NULL;
-	}
-	if (spare_left == 0) {
-		if (kmem_alloc(kernel_map, &spare, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
-		    KERN_SUCCESS) {
-			return NULL;
-		}
-		spare_left = PAGE_SIZE / 4096;
-	}
-	table = (uint64_t *)(spare + PAGE_SIZE - 4096 * spare_left--);
-	space->tables[space->table_count].phys = kvtophys((vm_offset_t)table);
-	space->tables[space->table_count++].table = table;
-	return table;
-}
-
-static uint64_t *
-space_next(struct gpu_space *space, uint64_t *entry)
-{
-	uint64_t *table;
-
-	if (*entry & 1) {
-		for (uint32_t i = 0; i < space->table_count; i++) {
-			if (space->tables[i].phys == (*entry & PTE_ADDRESS)) {
-				return space->tables[i].table;
-			}
-		}
-		return NULL;
-	}
-	table = space_new_table(space);
-	if (table != NULL) {
-		*entry = kvtophys((vm_offset_t)table) | PTE_TABLE;
-	}
-	return table;
-}
-
-/* One 4K page. */
-static bool
-space_map(struct gpu_space *space, uint64_t address, uint64_t phys, uint64_t attributes)
-{
-	uint64_t *level2, *level3;
-
-	if (address >> 39 || (space->root == NULL && (space->root = space_new_table(space)) == NULL)) {
-		return false;
-	}
-	level2 = space_next(space, &space->root[address >> 30 & 0x1ff]);
-	level3 = level2 == NULL ? NULL : space_next(space, &level2[address >> 21 & 0x1ff]);
-	if (level3 == NULL) {
-		return false;
-	}
-	level3[address >> 12 & 0x1ff] = phys == 0 && attributes == 0 ? 0 : phys | attributes | PTE_PAGE;
-	return true;
-}
-
-/* The SMMU reads the tables from memory, not from this processor's cache. */
-static void
-space_commit(struct gpu_space *space)
-{
-	for (uint32_t i = 0; i < space->table_count; i++) {
-		to_memory((vm_offset_t)space->tables[i].table, 4096);
-	}
-}
+#include "adreno_space.h"
 
 /* Memory of ours, in one piece, that the GPU block sees at an address of its own. */
 struct gpu_block {
@@ -3133,7 +3053,7 @@ uint64_t a618_gpu_address(uint64_t size);
 void a618_gpu_address_free(uint64_t address, uint64_t size);
 bool a618_gpu_map(uint64_t address, uint64_t phys, bool read_only);
 void a618_gpu_mapped(void);
-void a618_gpu_unmap(uint64_t address, uint64_t size);
+bool a618_gpu_unmap(uint64_t address, uint64_t size);
 void a618_gpu_to_memory(void *start, uint64_t size);
 bool a618_gpu_done(uint32_t fence);
 uint32_t a618_gpu_last(void);
@@ -3254,7 +3174,8 @@ a618_gpu_mapped(void)
 	space_commit(&core_space);
 }
 
-void
+/* False: the SMMU did not say it had forgotten them, and the pages must stay the GPU's. */
+bool
 a618_gpu_unmap(uint64_t address, uint64_t size)
 {
 	uint32_t context = smmu_context(&core_space);
@@ -3263,10 +3184,21 @@ a618_gpu_unmap(uint64_t address, uint64_t size)
 		space_map(&core_space, address + offset, 0, 0);
 	}
 	space_commit(&core_space);
+	if (!gpu_kept) {
+		return true;            /* (the GPU given back: its SMMU's registers are not to be touched) */
+	}
 	wr(smmu.base + context + SMMU_CB_TLBIASID, core_space.context);
 	wr(smmu.base + context + SMMU_CB_TLBSYNC, 1);
+	/* (the pages go back to the system once this returns: what the TLB held of them is gone first, 10 ms at most) */
 	for (int i = 0; i < 1000 && (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1); i++) {
+		delay(10);
 	}
+	if (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1) {
+		printf("adreno: gpu: the SMMU's TLB did not say it had forgotten %#llx..%#llx: the 3D core may yet reach them, and they "
+		    "stay its own\n", address, address + size);
+		return false;
+	}
+	return true;
 }
 
 /* Memory that the 3D core and a program both see: out of this processor's cache. */

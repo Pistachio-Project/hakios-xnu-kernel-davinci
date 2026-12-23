@@ -217,6 +217,16 @@ option(const char *name)
 	return PE_parse_boot_argn(name, &value, sizeof(value)) && value != 0;
 }
 
+/* modem_data=0 (or modem_data_off=1): no mobile data */
+static bool
+data_off(void)
+{
+	uint32_t data = 1;
+
+	(void)PE_parse_boot_argn("modem_data", &data, sizeof(data));
+	return data == 0 || option("modem_data_off");
+}
+
 /*
  * Text the modem or the network sends (names, paths, its last words, an error's message), made fit for the log
  * and a sysctl: at most `size` bytes of `from`, up to a zero, into `to`, every byte that is not printable ASCII
@@ -6028,19 +6038,19 @@ wds_server(__unused void *context, bool arrived, uint32_t service, __unused uint
 static void
 wds_open(void)
 {
-	if (wds_port == NULL && !option("modem_data_off")) {
+	if (wds_port == NULL && !data_off()) {
 		wds_port = qrtr_open(wds_receive, wds_server, NULL);
 		if (wds_port != NULL) {
 			qrtr_lookup(wds_port, QMI_WDS, 0, 0);
 		}
 	}
-	if (dpm_port == NULL && !option("modem_dpm_off") && !option("modem_data_off")) {
+	if (dpm_port == NULL && !option("modem_dpm_off") && !data_off()) {
 		dpm_port = qrtr_open(dpm_receive, dpm_server, NULL);
 		if (dpm_port != NULL) {
 			qrtr_lookup(dpm_port, QMI_DPM, 0, 0);
 		}
 	}
-	if (wda_port == NULL && !option("modem_wda_off") && !option("modem_data_off")) {
+	if (wda_port == NULL && !option("modem_wda_off") && !data_off()) {
 		wda_port = qrtr_open(wda_receive, wda_server, NULL);
 		if (wda_port != NULL) {
 			qrtr_lookup(wda_port, QMI_WDA, 0, 0);
@@ -6523,7 +6533,7 @@ step_nas(void)
 				tell("mpss: nas: registered; the data session is given up to %u s to come up\n", data_wait);
 			}
 			/* stay in the loop until the data session is up or the data deadline passes */
-			if (wds_up || option("modem_data_off") || now_us() > data_deadline) {
+			if (wds_up || data_off() || now_us() > data_deadline) {
 				break;
 			}
 		}

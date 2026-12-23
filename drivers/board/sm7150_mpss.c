@@ -8852,7 +8852,7 @@ sweet_wlfw_pump(void)
 #define DMS_CLIENT_PORT         102
 #define DMS_SET_OPERATING_MODE  0x002e
 #define DMS_GET_OPERATING_MODE  0x002d
-static uint32_t g_modem_lpm = 1, g_dms_sent, g_dms_node, g_dms_port;
+static uint32_t g_modem_lpm = 1, g_dms_sent, g_dms_asked, g_dms_node, g_dms_port;
 /* boot-arg dms_lpm=1 (default 1; 0 off; davinci 2026-12-13: dark 1429 -> 1295/1300 mW, Wi-Fi unaffected, though the mode still reads 2): the modem in FTM (2) or online (0) is set to LPM (1), offline (3) if refused, then the mode read again; once per modem boot.
  * g_dms_lpm_phase: 0 not started, 1 SET LPM asked, 2 SET offline asked, 3 re-read asked, 4 done. WLAN is its own PD on the Q6; DMS only touches the cellular radio. */
 static uint32_t g_dms_lpm = 1, g_dms_lpm_phase;
@@ -9061,7 +9061,7 @@ cell_probe_tick(uint32_t sec)
 	}
 }
 
-/* (noted when the modem announces it; asked at 90 s of the modem's life, by the 1 Hz loop, where the log keeps it) */
+/* (noted when the modem announces it; asked by the next turn of the 1 Hz loop, sweet_dms_tick()) */
 static void
 sweet_dms_server(uint32_t node, uint32_t port)
 {
@@ -9071,23 +9071,32 @@ sweet_dms_server(uint32_t node, uint32_t port)
 	hakios_say("mpss: DMS (service 2) at %u:%u\n", node, port);
 }
 
+/*
+ * Once a second: the radio's mode is asked for as soon as DMS is there, and again every DMS_AGAIN_S until it is one that
+ * does not transmit (sweet_dms_handle() asks for low power in between). A request or an answer that was lost is made up
+ * for by the next. As long as the mode is not such a one, that is said every 30 s from 90 s on.
+ */
+#define DMS_AGAIN_S             5
+
 static void
-sweet_dms_send(void)
+sweet_dms_tick(uint32_t sec)
 {
 	uint8_t q[16];
-	uint8_t lpm = 1;
 	uint32_t at, node = g_dms_node, port = g_dms_port;
 
-	if ((!g_modem_lpm && !g_dms_lpm) || g_dms_sent) {
+	if ((!g_modem_lpm && !g_dms_lpm) || cell_probe_mode_ready(g_cell_mode, g_dms_lpm, g_dms_lpm_phase)) {
 		return;
 	}
-	if (!g_dms_known) {
-		hakios_say("mpss: no DMS service announced by 90 s: the cellular radio left as it is\n");
-		g_dms_sent = 2;
+	if (sec >= 90 && sec % 30 == 0) {
+		hakios_say("mpss: DMS: THE CELLULAR RADIO IS NOT KNOWN TO BE OFF at %u s: %s, mode %d (-1: not read)\n", sec,
+		    g_dms_known ? "asked again" : "no DMS service announced", g_cell_mode);
+	}
+	if (!g_dms_known || (g_dms_sent != 0 && sec - g_dms_asked < DMS_AGAIN_S)) {
 		return;
 	}
-	(void)lpm;
-	qmi_put_header(q, 1, DMS_GET_OPERATING_MODE);       /* first what it is in; SET follows only from online (0) */
+	g_dms_asked = sec;
+	g_dms_lpm_phase = 0;    /* (a change that got no answer is begun again) */
+	qmi_put_header(q, 1, DMS_GET_OPERATING_MODE);       /* first what it is in */
 	at = 7;
 	q[5] = (uint8_t)(at - 7);
 	q[6] = (uint8_t)((at - 7) >> 8);
@@ -9944,9 +9953,7 @@ mpss_run(void)
 					if (sec <= 30 || sec % 10 == 0) {
 						hakios_say("mpss: alive %d s: %s\n", sec, report);
 					}
-					if (sec == 90) {
-						sweet_dms_send();
-					}
+					sweet_dms_tick((uint32_t)sec);
 					gps_tick((uint32_t)sec);
 					cell_probe_tick((uint32_t)sec);
 					/* boot-arg mpss_dump=N: every N seconds of the modem's life, the event ring one event a line (the
@@ -10152,7 +10159,7 @@ hakios_mpss_sm7150_start(void)
 	PE_parse_boot_argn("dms_lpm", &g_dms_lpm, sizeof(g_dms_lpm));
 	PE_parse_boot_argn("gps", &g_gps, sizeof(g_gps));
 	PE_parse_boot_argn("gps_test", &g_gps_test, sizeof(g_gps_test));
-	PE_parse_boot_argn("cell_probe", &g_cell_probe, sizeof(g_cell_probe));   /* cell_probe=1: the read-only report of the cell probe (above sweet_dms_send); default 0 */
+	PE_parse_boot_argn("cell_probe", &g_cell_probe, sizeof(g_cell_probe));   /* cell_probe=1: the read-only report of the cell probe (above sweet_dms_tick); default 0 */
 	PE_parse_boot_argn("wlan_kdhcp", &g_kdhcp, sizeof(g_kdhcp));
 	PE_parse_boot_argn("mpss_dump", &g_ev_dump, sizeof(g_ev_dump));
 	PE_parse_boot_argn("wlannoht", &swu_no_ht, sizeof(swu_no_ht));

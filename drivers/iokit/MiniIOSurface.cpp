@@ -30,6 +30,8 @@
 #include <kern/thread_call.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
+#include <sys/kauth.h>
+#include <sys/codesign.h>
 #include <sys/sysctl.h>
 
 #include "MiniIOSurface.h"
@@ -1548,6 +1550,7 @@ class IOSurfaceRootUserClient : public IOUserClient
 	struct minisurf_client_ref *    fRefs;
 	uint32_t                        fRefCount;
 	uint32_t                        fRefCapacity;
+	IOSurfaceRootUserClient *       fNext;          /* gClients */
 	IOExternalTrap                  fTraps[kSurfaceTrapCount];
 	/* Under gEventLock. */
 	struct {
@@ -1561,6 +1564,7 @@ class IOSurfaceRootUserClient : public IOUserClient
 	}                               fListeners[16];
 	OSArray *                       fEventMaps;     /* the event pages mapped into the task */
 
+	void forgetClient(void);
 	struct minisurf_client_ref * findRef(uint32_t sid, bool detached);
 	struct minisurf_client_ref * addRef(MiniIOSurface * surface);
 	void dropRef(struct minisurf_client_ref * ref);
@@ -1612,7 +1616,69 @@ public:
 	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
 	virtual IOExternalTrap * getTargetAndTrapForIndex(IOService ** targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
 	static mach_port_name_t makeSendRight(task_t task, MiniIOSurface * surface);
+	static bool callerMayUse(uint32_t sid);
 };
+
+static IOSurfaceRootUserClient * gClients;      /* the open ones, under gSurfaceLock */
+
+/*
+ * May the calling program name this surface? The numbers are small and can be guessed: an app only gets at the ones it
+ * holds (it made them, or was handed their port); the system's own programs and root at any. Boot-arg surf_lookup=0: what
+ * would be refused is only said. With gSurfaceLock held.
+ */
+bool
+IOSurfaceRootUserClient::callerMayUse(uint32_t sid)
+{
+	static uint32_t refuse = 1;
+	static bool asked;
+	static unsigned said;
+	char procname[32] = "?";
+
+	if (csproc_get_platform_binary(current_proc()) || kauth_cred_issuser(kauth_cred_get())) {
+		return true;
+	}
+	for (IOSurfaceRootUserClient * c = gClients; c != NULL; c = c->fNext) {
+		if (c->fTask == current_task() && (c->findRef(sid, false) != NULL || c->findRef(sid, true) != NULL)) {
+			return true;
+		}
+	}
+	if (!asked) {
+		asked = true;
+		PE_parse_boot_argn("surf_lookup", &refuse, sizeof(refuse));
+	}
+	if (said++ < 64) {
+		proc_selfname(procname, sizeof(procname));
+		IOLog("MiniIOSurface: %s[%d] names surface %u, which it does not hold: %s\n", procname, proc_selfpid(), sid,
+		    refuse != 0 ? "refused" : "let through (surf_lookup=0)");
+	}
+	return refuse == 0;
+}
+
+MiniIOSurface *
+MiniIOSurfaceCopyForCaller(uint32_t sid)
+{
+	bool may;
+
+	if (gSurfaceLock == NULL) {
+		return NULL;
+	}
+	IOLockLock(gSurfaceLock);
+	may = IOSurfaceRootUserClient::callerMayUse(sid);
+	IOLockUnlock(gSurfaceLock);
+	return may ? MiniIOSurfaceCopy(sid) : NULL;
+}
+
+/* (with gSurfaceLock held; again: nothing) */
+void
+IOSurfaceRootUserClient::forgetClient(void)
+{
+	for (IOSurfaceRootUserClient ** at = &gClients; *at != NULL; at = &(*at)->fNext) {
+		if (*at == this) {
+			*at = fNext;
+			break;
+		}
+	}
+}
 
 OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
 
@@ -1659,6 +1725,10 @@ IOSurfaceRootUserClient::start(IOService * provider)
 	for (unsigned i = 0; i < kSurfaceTrapCount; i++) {
 		fTraps[i].object = this;
 	}
+	IOLockLock(gSurfaceLock);
+	fNext = gClients;
+	gClients = this;
+	IOLockUnlock(gSurfaceLock);
 	return true;
 }
 
@@ -1668,6 +1738,7 @@ IOSurfaceRootUserClient::clientClose(void)
 	/* (first: whoever else has the connection -- it was handed on -- is not served in the place of the program that is gone) */
 	IOLockLock(gSurfaceLock);
 	fClosed = true;
+	forgetClient();
 	IOLockUnlock(gSurfaceLock);
 	forgetEventWaits();
 	IOLockLock(gSurfaceLock);
@@ -1684,6 +1755,11 @@ IOSurfaceRootUserClient::clientClose(void)
 void
 IOSurfaceRootUserClient::free(void)
 {
+	if (gSurfaceLock != NULL) {
+		IOLockLock(gSurfaceLock);
+		forgetClient();
+		IOLockUnlock(gSurfaceLock);
+	}
 	if (fRefs != NULL) {
 		if (gSurfaceLock != NULL) {
 			IOLockLock(gSurfaceLock);
@@ -2088,7 +2164,7 @@ IOSurfaceRootUserClient::methodLookup(IOExternalMethodArguments * args)
 	sid = (uint32_t) args->scalarInput[0];
 	IOLockLock(gSurfaceLock);
 	ref = findRef(sid, false);
-	if (ref == NULL && sid != 0 && sid < MINISURF_TABLE_SIZE && gSurfaceTable[sid] != NULL) {
+	if (ref == NULL && sid != 0 && sid < MINISURF_TABLE_SIZE && gSurfaceTable[sid] != NULL && callerMayUse(sid)) {
 		ref = addRef(gSurfaceTable[sid]);
 		if (ref == NULL) {
 			ret = kIOReturnNoMemory;
@@ -2207,7 +2283,7 @@ IOSurfaceRootUserClient::methodCreatePort(IOExternalMethodArguments * args)
 	if (args->scalarInputCount < 1 || args->scalarOutputCount < 1) {
 		return kIOReturnBadArgument;
 	}
-	s = MiniIOSurfaceCopy((uint32_t) args->scalarInput[0]);
+	s = MiniIOSurfaceCopyForCaller((uint32_t) args->scalarInput[0]);
 	if (s == NULL) {
 		static unsigned missed;
 

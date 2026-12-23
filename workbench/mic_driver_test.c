@@ -2524,6 +2524,24 @@ davinci_level_3_failed_step_listens_on(void)
 	CHECK(*cell(MIC937_TX_MACRO + 0x400) == 0 && !(swr.device_reg[4][0x3022] & 0xc0), "down");
 }
 
+/* who may open the microphone (one_reader.h): the system's programs, one at a time, and root; no app */
+static void
+who_may_open(void)
+{
+	fake_uid = 501;
+	fake_platform = 0;
+	CHECK(mic_dev_open(0, 0, 0, NULL) == EPERM && !darwin_wants, "an app is refused, and nothing records");
+	fake_platform = 1;
+	CHECK(mic_dev_open(0, 0, 0, NULL) == 0 && darwin_wants, "the audio server opens it");
+	CHECK(mic_dev_open(0, 0, 0, NULL) == 0, "and once more");
+	fake_other_pid = fake_pid;      /* (alive still, as another asks) */
+	fake_pid = 200;
+	CHECK(mic_dev_open(0, 0, 0, NULL) == EBUSY, "another program meanwhile: busy");
+	fake_other_pid = 0;             /* the first is gone without a close */
+	CHECK(mic_dev_open(0, 0, 0, NULL) == 0, "once the first is gone it may");
+	CHECK(mic_dev_close(0, 0, 0, NULL) == 0 && !darwin_wants && reader_pid == 0, "closed");
+}
+
 /* level 4: Darwin has the device open: the path up, the samples in the ring, the first lines said, down at the run's end */
 static void
 davinci_level_4(void)
@@ -2604,7 +2622,7 @@ main(int argc, char **argv)
 		{ "davinci_level_3_up_and_down", davinci_level_3_up_and_down }, { "davinci_level_3_stops_half_way", davinci_level_3_stops_half_way },
 		{ "davinci_level_3_supply", davinci_level_3_supply }, { "davinci_level_3_without_adc", davinci_level_3_without_adc },
 		{ "davinci_level_3_listens", davinci_level_3_listens }, { "davinci_level_3_no_motor", davinci_level_3_no_motor },
-		{ "davinci_level_3_nothing_heard", davinci_level_3_nothing_heard }, { "davinci_level_4", davinci_level_4 },
+		{ "davinci_level_3_nothing_heard", davinci_level_3_nothing_heard }, { "davinci_level_4", davinci_level_4 }, { "who_may_open", who_may_open },
 	};
 
 	if (argc < 2) {

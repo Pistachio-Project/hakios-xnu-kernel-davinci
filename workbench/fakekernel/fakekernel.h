@@ -142,6 +142,10 @@ extern int fake_uid;
 typedef struct fake_cred *kauth_cred_t;
 kauth_cred_t kauth_cred_get(void);
 int suser(kauth_cred_t cred, unsigned short *acflag);   /* 0 for root, else EPERM */
+/* ... and whether it is one of the system's programs (sys/codesign.h): fake_platform, 1 unless a test says otherwise */
+extern int fake_platform;
+struct proc *current_proc(void);
+int csproc_get_platform_binary(struct proc *p);
 
 void assert_wait(void *event, int interruptible);
 void assert_wait_timeout(void *event, int interruptible, uint32_t interval, uint64_t scale);

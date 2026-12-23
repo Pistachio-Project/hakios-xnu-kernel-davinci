@@ -688,13 +688,29 @@ no_tables_no_frames(void)
 	    (unsigned long long)((mach_absolute_time() - from) / 1000000));
 }
 
+/* a picture handed in with fewer bytes than it says (HAKIOS_CAMERA_KEEP): refused, and the one before is left whole */
+static void
+short_picture(void)
+{
+	static uint8_t room[65536] __attribute__((aligned(16384)));
+	static struct { struct hakios_camera_command c; uint8_t pixels[4096]; } w;
+
+	keep = (vm_offset_t)room;
+	keep_bytes = sizeof(room);
+	memset(room, 0x55, sizeof(room));
+	w.c = (struct hakios_camera_command){ .command = HAKIOS_CAMERA_KEEP, .a = 64, .b = 64, .c = 64, .d = 2, .bytes = 4096 };
+	camdev_make();
+	CHECK(fake_dev_write(NODE, &w, sizeof(w) - 1) == EINVAL && room[0] == 0x55, "one byte short: refused, nothing written");
+	CHECK(fake_dev_write(NODE, &w, sizeof(w)) == 0 && memcmp(room, "RWCAM001", 8) == 0, "whole: taken");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "long_frame_asked", long_frame_asked }, { "smmu_found_not_taken", smmu_found_not_taken },
 		{ "two_switched_supplies", two_switched_supplies }, { "no_tables_no_frames", no_tables_no_frames },
-		{ "second_bus", second_bus },
+		{ "second_bus", second_bus }, { "short_picture", short_picture },
 	};
 
 	if (argc < 2) {

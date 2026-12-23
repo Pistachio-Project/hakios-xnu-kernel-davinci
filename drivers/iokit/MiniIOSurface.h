@@ -228,6 +228,8 @@ public:
  * A surface found or made here is held until MiniIOSurfaceDrop().
  */
 MiniIOSurface * MiniIOSurfaceCopy(uint32_t sid);
+/* The same for a number the calling program gives: NULL too where it is an app that does not hold that surface. */
+MiniIOSurface * MiniIOSurfaceCopyForCaller(uint32_t sid);
 /*
  * What making and freeing surfaces has cost since this was last asked: how many, microseconds
  * each; how many got memory that was kept from one before.

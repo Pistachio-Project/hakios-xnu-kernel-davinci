@@ -89,6 +89,7 @@
 #include <sys/board/input.h>
 
 #include "kernel.h"
+#include "one_reader.h"
 #include "smmu.h"
 #include "cache.h"
 #include "board.h"
@@ -3779,8 +3780,13 @@ darwin_res(void)
 static int
 camdev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
+	int error;
+
 	if (broken) {
 		return EIO;
+	}
+	if ((error = reader_open("hakios-camera")) != 0) {
+		return error;
 	}
 	darwin_open = true;
 	return 0;
@@ -3793,6 +3799,7 @@ camdev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused
 	darwin_open = false;
 	darwin_wanted = false;
 	wakeup(DARWIN_OPEN_CHANNEL);
+	reader_close();
 	return 0;
 }
 
@@ -3920,6 +3927,9 @@ keep_picture(const struct hakios_camera_command *c, struct uio *uio)
 	if (c->bytes == 0 || c->d < 1 || c->d > 3 || (uint64_t)c->c * c->b > (uint64_t)c->bytes * 2) {
 		return EINVAL;
 	}
+	if ((uint64_t)uio_resid(uio) < c->bytes) {
+		return EINVAL;                  /* (a part of a picture: the rest of it would be the one before) */
+	}
 	if (keep == 0 || keep_bytes < want) {
 		return ENOSPC;                  /* (the piece is made when the device is, while there is memory in one piece) */
 	}
@@ -3935,7 +3945,7 @@ keep_picture(const struct hakios_camera_command *c, struct uio *uio)
 	h->frame_bytes = c->bytes;
 	h->source = 2;
 	strlcpy(h->sensor, "Darwin", sizeof(h->sensor));
-	error = uiomove((caddr_t)(keep + CAM_HEADER_BYTES), (int)MIN((uint64_t)c->bytes, (uint64_t)uio_resid(uio)), uio);
+	error = uiomove((caddr_t)(keep + CAM_HEADER_BYTES), (int)c->bytes, uio);
 	h->frames = error == 0 ? 1 : 0;
 	hakios_cache_clean(keep, keep + want);
 	loader_recording[0] = kvtophys(keep);

@@ -1880,7 +1880,7 @@ HakiosGPUUserClient::hostBuffer(struct hakios_host * request)
 IOReturn
 HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 {
-	MiniIOSurface * s = MiniIOSurfaceCopy(request->surface);
+	MiniIOSurface * s = MiniIOSurfaceCopyForCaller(request->surface);
 	struct gpu_buffer * b = NULL;
 	IOMemoryDescriptor * memory;
 	uint64_t size, began = mach_absolute_time();
@@ -1893,11 +1893,6 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	}
 	size = round_page_64(s->info.allocSize);
 	memory = IOSubMemoryDescriptor::withSubRange(s->memory, PAGE_SIZE, size, kIODirectionInOut);
-	if (memory == NULL || size == 0 || size > GPU_BUFFER_MAX) {
-		OSSafeReleaseNULL(memory);
-		MiniIOSurfaceDrop(s);
-		return kIOReturnNoMemory;
-	}
 	/*
 	 * (the GPU's buffer runs past the surface: freedreno lays an image out with its height aligned to four
 	 * rows, and SpringBoard's 2622x1206 surfaces -- 1208 rows of 10496 bytes -- were refused for wanting
@@ -1905,6 +1900,12 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	 */
 	uint64_t mapped = round_page_64(size + 4 * (uint64_t)s->info.bytesPerRow) + PAGE_SIZE;
 
+	/* (`mapped', not `size': the length of a row is the program's word, and four of them could take the whole address space) */
+	if (memory == NULL || size == 0 || mapped > GPU_BUFFER_MAX) {
+		OSSafeReleaseNULL(memory);
+		MiniIOSurfaceDrop(s);
+		return kIOReturnNoMemory;
+	}
 	request->size = mapped;
 	request->offset = s->info.offset;
 	request->rowBytes = s->info.bytesPerRow;
@@ -2971,7 +2972,9 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		break;
 	case kMsmSubmitQueueQuery:                      /* how often the GPU has faulted on this client's commands */
 		if (r.query.data != 0 && r.query.len >= sizeof(zero)) {
-			copyout(&zero, (user_addr_t) r.query.data, sizeof(zero));
+			if (copyout(&zero, (user_addr_t) r.query.data, sizeof(zero)) != 0) {
+				ret = kIOReturnVMError;
+			}
 		}
 		break;
 	case kDrmGemClose:

@@ -125,6 +125,10 @@ run init_test -I"$HERE/../lib/libmini" "$HERE/init_test.c"
 run audio_clock_test -I"$HERE/../userland/userland/src" "$HERE/audio_clock_test.c"
 # the rules of XNU's mappings that drivers/iokit/BoardGPU.cpp dropUserMaps() depends on (an IOSurface's memory held after surface and buffer are gone), as a model
 run iosurface_maps_test "$HERE/iosurface_maps_test.c"
+# the A618's unmap, cut out of its driver unchanged, with the page tables both GPU drivers share
+mkdir -p "$WORK/a618"
+sed -n '/^\/\* False: the SMMU did not say/,/^}/p' "$HERE/../drivers/board/adreno_a618.c" > "$WORK/a618/unmap.h"
+run adreno_a618_test -I"$WORK/a618" -I"$HERE/../drivers/board" "$HERE/adreno_a618_test.c"
 run venus_hfi_encode_test "$HERE/venus_hfi_encode_test.c"
 # the magnetometer's hard-iron calibration (userland/userland/src/hid_sensors.h, between its "(begin)" and "(end)" lines), cut out unchanged
 mkdir -p "$WORK/compass"

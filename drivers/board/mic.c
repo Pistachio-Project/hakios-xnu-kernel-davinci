@@ -122,6 +122,7 @@
 #include <sys/uio.h>
 
 #include "kernel.h"
+#include "one_reader.h"
 #include "cache.h"
 #include "board.h"
 #include "time.h"
@@ -2416,6 +2417,11 @@ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 static int
 mic_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
+	int error = reader_open("hakios-mic");
+
+	if (error != 0) {
+		return error;
+	}
 	darwin_wants = 1;
 	return 0;
 }
@@ -2425,6 +2431,7 @@ static int
 mic_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
 	darwin_wants = 0;
+	reader_close();
 	return 0;
 }
 

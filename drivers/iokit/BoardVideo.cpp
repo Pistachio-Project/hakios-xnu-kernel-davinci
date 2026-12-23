@@ -236,7 +236,7 @@ HakiosVideoUserClient::frame(uint32_t sid, uint32_t ms, uint64_t * out)
 	int error;
 
 	if (sid != 0) {
-		s = MiniIOSurfaceCopy(sid);
+		s = MiniIOSurfaceCopyForCaller(sid);
 		if (s == NULL) {
 			return kIOReturnNotFound;
 		}
@@ -273,7 +273,7 @@ HakiosVideoUserClient::frame(uint32_t sid, uint32_t ms, uint64_t * out)
 IOReturn
 HakiosVideoUserClient::lend(uint32_t sid)
 {
-	MiniIOSurface * s = MiniIOSurfaceCopy(sid);
+	MiniIOSurface * s = MiniIOSurfaceCopyForCaller(sid);
 	unsigned slot;
 	int error;
 
@@ -383,7 +383,7 @@ HakiosVideoUserClient::encode(const uint64_t * in, uint64_t * out)
 	if (in[0] > UINT32_MAX || in[3] > UINT32_MAX) {
 		return kIOReturnBadArgument;
 	}
-	s = MiniIOSurfaceCopy((uint32_t)in[0]);
+	s = MiniIOSurfaceCopyForCaller((uint32_t)in[0]);
 	if (s == NULL) {
 		return kIOReturnNotFound;
 	}

@@ -56,6 +56,7 @@
  * drivers/thermal/qcom/qcom-spmi-temp-alarm.c.
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -551,6 +552,7 @@ torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		}
 		wanted = value > 1000 ? 1000 : value;
 		asked++;
+		thread_wakeup((event_t)&asked);
 	}
 	return 0;
 }
@@ -605,7 +607,7 @@ serve(void)
 	say("torch: THE LIGHT IS DARWIN'S (/dev/hakios-torch) from here on, until the run ends: at most Android's %u mA, at most %u s "
 	    "at a time\n", lay->ma, max_secs);
 	while (!broken) {
-		uint32_t want = wanted;
+		uint32_t seen = asked, want = wanted;
 		uint64_t now = now_ms();
 
 		__atomic_store_n(&writing, true, __ATOMIC_SEQ_CST);
@@ -660,7 +662,17 @@ serve(void)
 			}
 		}
 		__atomic_store_n(&writing, false, __ATOMIC_SEQ_CST);
-		wait_ms(20);
+		if (applied != 0) {
+			wait_ms(20);            /* (lit: its limit and its troubles are looked for) */
+			continue;
+		}
+		/* dark: nothing to look at until a level is written (declared first, then looked again: a write in between wakes it) */
+		assert_wait((event_t)&asked, THREAD_UNINT);
+		if (asked != seen) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+			continue;
+		}
+		thread_block(THREAD_CONTINUE_NULL);
 	}
 	if (lit && !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
 		(void)dark();
