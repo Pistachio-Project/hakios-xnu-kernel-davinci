@@ -1145,9 +1145,9 @@ extern uint32_t hakios_tfa_soft_below(void);    /* board/speaker.c (tfa9874.h) *
 
 /*
  * The Mi 9T's amplifier has no volume of ours (its script names no field): the samples are turned down instead, as far
- * under full scale as hakios_tfa_soft_below() says -- never less than 30 dB. Whole 6 dB steps are exact shifts (30 dB is
+ * under full scale as hakios_tfa_soft_below() says -- never less than 18 dB. Whole 6 dB steps are exact shifts (30 dB is
  * 5 of them: a gain of 1/32, -30.1 dB); inside a step 2^(-x) is taken as 1 - x/2, which is up to 0.5 dB LOUDER than the
- * true curve (at half a step: 0.75 against 0.707) -- never louder than the 30 dB floor, since the floor is a whole step.
+ * true curve (at half a step: 0.75 against 0.707) -- never louder than the 18 dB floor, since the floor is a whole step.
  * With the tone at -20 dBFS (3277 peak) the speaker gets at most -50 dBFS (a peak of 102).
  */
 static void
@@ -1159,8 +1159,8 @@ soft_attenuate(int16_t *samples, uint32_t count)
 		return;
 	}
 	eighths = hakios_tfa_soft_below();
-	if (eighths < 240) {
-		eighths = 240;
+	if (eighths < HAKIOS_TFA_LEAST_BELOW) {
+		eighths = HAKIOS_TFA_LEAST_BELOW;
 	}
 	if (eighths >= 8 * 90) {
 		bzero(samples, count * 4);
@@ -1671,6 +1671,9 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 static void
 guard_level(uint32_t level_below)
 {
+	if (mi2s) {
+		level_below = level_below > HAKIOS_TFA_GUARD_LOWER ? level_below - HAKIOS_TFA_GUARD_LOWER : 0;
+	}
 	hakios_guard_attenuation(level_below < guard_as ? level_below : guard_as);
 }
 
@@ -2073,7 +2076,7 @@ hakios_sound_dsp_up(void)
 	if (mi2s) {
 		PE_parse_boot_argn("sound_clk_attr", &mi2s_clock_attribute, sizeof(mi2s_clock_attribute));
 		say("sound: the Mi 9T: the primary MI2S (AFE port %#x) to a TFA9874 (board/tfa9874.h); the amplifier is never louder than "
-		    "30 dB under its volume field's zero\n", MI2S_PORT);
+		    "18 dB under its volume field's zero\n", MI2S_PORT);
 	}
 	if (hakios_board()->pins.tlmm == 0 || hakios_board()->smmu.apps == 0) {
 		say("sound: disabled: the SoC file does not say where the pins and the SMMU are (pins { }, smmu { })\n");

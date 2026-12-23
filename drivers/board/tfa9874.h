@@ -55,7 +55,7 @@
  * (it powers the amplifier up) and must leave the volume field alone; [stop] powers it down (run on any failure, best
  * effort); [ok] is read as often as the sound's watch asks, and every "expect" in it must hold (the fault bits). The
  * volume is set only through "vol": the field is at its maximum (the quietest) before [start] runs and again whenever
- * anything fails, and it is faded down to at most as loud as TFA_MIN_BELOW says -- 30 dB under the field's zero -- whatever
+ * anything fails, and it is faded down to at most as loud as TFA_MIN_BELOW says -- 18 dB under the field's zero -- whatever
  * sound_below or Darwin's own volume ask: the DSP's speaker protection here runs from the container's speaker model,
  * which this driver does not load, so the amplifier's loudness is limited by that fixed floor and the guard (board/guard.c).
  *
@@ -71,7 +71,7 @@
 #define TFA_RESET               12
 #define TFA_IRQ                 56
 #define TFA_REVISION            0x03
-#define TFA_MIN_BELOW           240             /* eighths of a dB: never louder than 30 dB under the volume field's zero */
+#define TFA_MIN_BELOW           HAKIOS_TFA_LEAST_BELOW  /* never louder than 18 dB under the volume field's zero */
 #define TFA_MAX_OPS             256
 #define TFA_FADE_STEP           48              /* eighths of a dB a fade step (6 dB), as the Awinic's */
 
@@ -97,7 +97,7 @@ static struct {
 	volatile uint32_t soft_below;   /* with no volume field in the script: eighths of a dB the sound is attenuated in software (sound.c) */
 	bool loaded, prepared, started, reset_released;
 	bool restartable;               /* set up once without fault: a start after a stop may set it up again (tfa_bring_up()) */
-} tfa = { .id_reg = TFA_REVISION, .id_mask = 0x00ff, .id_value = 0x0074, .soft_below = TFA_MIN_BELOW };
+} tfa = { .id_reg = TFA_REVISION, .id_mask = 0x00ff, .id_value = 0x0074, .soft_below = 240 };
 
 /* For board/sound.c: how far under full scale its samples are put before they go to the DSP (the amplifier has no volume of ours). */
 uint32_t hakios_tfa_soft_below(void);   /* (a prototype before the definition, for -Wmissing-prototypes; sound.c declares it too) */

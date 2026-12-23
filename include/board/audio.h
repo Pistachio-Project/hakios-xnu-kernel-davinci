@@ -110,6 +110,13 @@ struct hakios_guard_report {
 	uint64_t rms, fast, slow;       /* the averages now, the louder speaker's: Q30 of a full-scale square wave at Android's level */
 };
 #define HAKIOS_GUARD_MAX_GAIN  (12 * 8)        /* the most gain before the guard: 12 dB */
+/*
+ * The TFA9874 (Mi 9T): Android has its speaker watched by a program on the audio DSP, which does not run here, so it is never driven
+ * nearer than this to full scale (18 dB: at 10 V and 8 ohm, both assumed, 0.1 W of a sine, 0.2 W at the very worst), and the guard's
+ * limits are this much lower. sound_below=N says how far under it really is (240, 30 dB, by default).
+ */
+#define HAKIOS_TFA_LEAST_BELOW  144             /* eighths of a dB */
+#define HAKIOS_TFA_GUARD_LOWER  72
 void hakios_guard_configure(bool hpf, uint32_t gain);         /* the high-pass filter; `gain' before everything */
 void hakios_guard_attenuation(uint32_t below);                 /* the amplifiers' level under Android's (or HAKIOS_GUARD_SILENT):
                                                                  * what the limits are reckoned from */

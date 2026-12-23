@@ -12,7 +12,7 @@
  *   - the chip is held in reset (gpio12 high) at once on: nobody answering, the wrong chip, a register of [check] that is
  *     not what Android's was (nothing is powered up then: the only write is [prepare]'s power-down), a fault bit of [ok]
  *     while it plays, the run's end, and a panic's way out -- also one that comes while [prepare] runs;
- *   - with no volume field the samples are turned down at least 30 dB (hakios_tfa_soft_below()), whatever is asked;
+ *   - with no volume field the samples are turned down at least 18 dB (hakios_tfa_soft_below()), whatever is asked;
  *   - the script's parser refuses a write in [check] or [ok] (sections run while nothing may change) and a script with
  *     no [stop].
  *
@@ -247,7 +247,7 @@ played(void)
 	CHECK(write_count == base + 4 && written(base, 0x00, 0x0010) && written(base + 1, 0x00, 0x0018) &&
 	    written(base + 2, 0xee, 0x0001) && written(base + 3, 0xef, 0x0001), "[start]'s writes, in its order: %u writes", write_count);
 	CHECK(hakios_speaker_volume(0, 0), "a volume");
-	CHECK(hakios_tfa_soft_below() == 240, "asked for Android's full level, the samples stay 30 dB down: %u", hakios_tfa_soft_below());
+	CHECK(hakios_tfa_soft_below() == 144, "asked for Android's full level, the samples stay 18 dB down: %u", hakios_tfa_soft_below());
 	CHECK(hakios_speaker_volume(400, 0) && hakios_tfa_soft_below() == 400, "quieter is allowed: %u", hakios_tfa_soft_below());
 	CHECK(hakios_speaker_healthy(), "[ok] holds while it plays");
 	hakios_speaker_stop();

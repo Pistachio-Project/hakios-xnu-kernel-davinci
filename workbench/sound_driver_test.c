@@ -111,7 +111,8 @@ void kmem_free(void *map __unused, vm_offset_t address __unused, vm_size_t size 
 struct fake_lock hakios_smmu_lock = { PTHREAD_MUTEX_INITIALIZER };
 /* (board/speaker.c's, for the Mi 9T's amplifier: how far its samples are turned down; only an MI2S board asks) */
 uint32_t hakios_tfa_soft_below(void);
-uint32_t hakios_tfa_soft_below(void) { return 240; }
+static uint32_t tfa_below = 240;
+uint32_t hakios_tfa_soft_below(void) { return tfa_below; }
 
 #pragma GCC diagnostic ignored "-Wformat"
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
@@ -915,6 +916,29 @@ far_under_and_darwin_under_that(void)
 	pthread_join(thread, NULL);
 }
 
+/* the Mi 9T's speaker: never nearer than 18 dB to full scale, whatever is asked, and the guard reckons it 9 dB louder than it is */
+static void
+the_mi9ts_floor(void)
+{
+	int16_t s[4] = { 32767, -32768, 8, 0 };
+
+	mi2s = true;
+	tfa_below = 0;
+	soft_attenuate(s, 2);
+	CHECK(s[0] == 4095 && s[1] == -4096 && s[2] == 1 && s[3] == 0, "an eighth of it: %d %d %d", s[0], s[1], s[2]);
+	s[0] = 32767;
+	tfa_below = 240;
+	soft_attenuate(s, 2);
+	CHECK(s[0] == 1023, "30 dB: %d", s[0]);
+	guard_level(144);
+	CHECK(guard_attenuation == 72, "the guard at the loudest: %u", guard_attenuation);
+	guard_level(40);
+	CHECK(guard_attenuation == 0, "never past its loudest: %u", guard_attenuation);
+	mi2s = false;
+	guard_level(144);
+	CHECK(guard_attenuation == 144, "other phones' as it was: %u", guard_attenuation);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -935,6 +959,7 @@ main(int argc, char **argv)
 		{ "smmu_taken_meanwhile", smmu_taken_meanwhile, 1 }, { "a_write_not_sent_is_tried_again", a_write_not_sent_is_tried_again, 1 },
 		{ "a_write_as_the_watcher_looks", a_write_as_the_watcher_looks, 1 },
 		{ "far_under_and_darwin_under_that", far_under_and_darwin_under_that, 1 },
+		{ "the_mi9ts_floor", the_mi9ts_floor, 1 },
 	};
 	char name[64];
 	const char *colon;
