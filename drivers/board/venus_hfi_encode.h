@@ -34,7 +34,9 @@ venus_enc_property_packet(uint32_t packet[8], uint32_t session, uint32_t propert
 /*
  * The encoder's configuration, in msm_vidc's order: the formats (msm_venc.c:2705-2830, mainline venc.c venc_init_session),
  * the rate settings (mainline venc.c:661-860), then work route, work mode and core (msm_vidc_clocks.c:1197-1270,
- * 1340-1420: H.264/HEVC VBR is route 2 mode 2; one core, mask 1). Ids: vidc_hfi_helper.h.
+ * 1340-1420; one core, mask 1). CBR, not VBR: with VBR the firmware runs a motion pass on the CVP, which froze the phone; CBR
+ * skips it (venus.b02 0x56a34). With CBR msm_vidc.c:920-952 also sets the HRD buffer and low latency, which makes it mode 1;
+ * route 1 up to 720p30. Ids: vidc_hfi_helper.h.
  */
 struct venus_enc_prop {
 	const char *name;
@@ -42,11 +44,12 @@ struct venus_enc_prop {
 	unsigned n;
 	uint32_t v[3];
 };
-#define VENUS_ENC_PROPS 13
+#define VENUS_ENC_PROPS 15
 
 static inline void
 venus_enc_props(struct venus_enc_prop out[VENUS_ENC_PROPS], uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate, int hevc)
 {
+	const int small = ((w + 15) / 16) * ((h + 15) / 16) * fps <= 80 * 45 * 30;      /* CBR_MB_LIMIT */
 	const struct venus_enc_prop list[VENUS_ENC_PROPS] = {
 		{ "output frame size", 0x1001u, 3, { 2, w, h } },
 		{ "input frame size", 0x1001u, 3, { 1, w, h } },
@@ -54,13 +57,15 @@ venus_enc_props(struct venus_enc_prop out[VENUS_ENC_PROPS], uint32_t w, uint32_t
 		{ "frame rate", 0x2001u, 2, { 2, fps << 16 } },
 		{ "intra period", 0x2006003u, 2, { 29, 0 } },           /* {pframes, bframes} */
 		{ "IDR period", 0x2006002u, 1, { 1 } },
-		{ "rate control VBR CFR", 0x2005004u, 1, { 0x1000003u } },
+		{ "rate control CBR CFR", 0x2005004u, 1, { 0x1000005u } },
 		{ "bitrate", 0x2006001u, 2, { bitrate, 0xffu } },       /* layer: MSM_VIDC_ALL_LAYER_ID */
 		/* {profile, level}: H.264 baseline 3.0; HEVC main, main tier 3.0 (HAL_HEVC_MAIN_TIER_LEVEL_3) */
 		{ "profile/level", 0x1005u, 2, { 1, hevc ? 0x10000008u : 0x100u } },
 		{ "SPS/PPS with each IDR", 0x2006008u, 1, { 1 } },
-		{ "work route", 0x1017u, 1, { 2 } },
-		{ "work mode", 0x1015u, 1, { 2 } },
+		{ "HRD buffer, ms", 0x200600du, 1, { small ? 500 : 1000 } },
+		{ "low latency", 0x2005022u, 1, { 1 } },
+		{ "work route", 0x1017u, 1, { small ? 1 : 2 } },
+		{ "work mode", 0x1015u, 1, { 1 } },
 		{ "video core", 0x2002u, 1, { 1 } },
 	};
 

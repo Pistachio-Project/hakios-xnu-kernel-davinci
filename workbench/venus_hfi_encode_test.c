@@ -30,7 +30,8 @@ static int check_vendor_layouts(void)
 	/* {id, payload words}: ids from vidc_hfi_helper.h, payload structs' sizes from the same file */
 	static const struct { u32 id, words; } want[VENUS_ENC_PROPS] = {
 		{ 0x1001, 3 }, { 0x1001, 3 }, { 0x1003, 2 }, { 0x2001, 2 }, { 0x2006003, 2 }, { 0x2006002, 1 }, { 0x2005004, 1 },
-		{ 0x2006001, 2 }, { 0x1005, 2 }, { 0x2006008, 1 }, { 0x1017, 1 }, { 0x1015, 1 }, { 0x2002, 1 } };
+		{ 0x2006001, 2 }, { 0x1005, 2 }, { 0x2006008, 1 }, { 0x200600d, 1 },
+		{ 0x2005022, 1 }, { 0x1017, 1 }, { 0x1015, 1 }, { 0x2002, 1 } };
 
 	venus_enc_etb(p, 7, 33333, 0x11, 147456, 0x40400000);
 	CHECK(sizeof(e) == 64 && memcmp(p, &e, sizeof(e)) == 0);
@@ -56,6 +57,8 @@ static int check_vendor_layouts(void)
 		CHECK(prop[0].v[0] == 2 && prop[1].v[0] == 1 && prop[0].v[1] == 320 && prop[0].v[2] == 240);
 		/* frame rate is the output's, in Q16; {bitrate, all layers}; {profile, level} */
 		CHECK(prop[3].v[0] == 2 && prop[3].v[1] == 30u << 16);
+		/* CBR with its low latency, one route, work mode 1: VBR would use the CVP */
+		CHECK(prop[6].v[0] == 0x1000005u && prop[10].v[0] == 500 && prop[11].v[0] == 1 && prop[12].v[0] == 1 && prop[13].v[0] == 1);
 		CHECK(prop[7].v[0] == 512000 && prop[7].v[1] == 0xff);
 		CHECK(prop[8].v[0] == 1 && prop[8].v[1] == (hevc ? 0x10000008u : 0x100u));
 	}

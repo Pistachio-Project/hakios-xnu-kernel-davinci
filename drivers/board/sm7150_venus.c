@@ -107,7 +107,7 @@ extern void hakios_sm7150_smmu_space_fault(const struct hakios_smmu_space *sp, u
 #define IRIS_CFG                (IRIS_RCG + 4)
 #define GDSC_MVSC               0x814u
 #define GDSC_MVS0               0x874u
-#define GDSC_MVS1               0x8b4u          /* CVP: the encoder's motion search runs on it */
+#define GDSC_MVS1               0x8b4u          /* CVP: left off. VBR encoding runs a motion pass on it, and powered, its first picture froze the whole phone (logs/105913) */
 #define GDSC_SW_COLLAPSE        (1u << 0)
 #define GDSC_HW_CONTROL         (1u << 1)
 #define GDSC_PWR_ON             (1u << 31)
@@ -201,14 +201,12 @@ struct branch {
 	bool voted;             /* BRANCH_VOTED in videocc-sdmmagpie.c: no CLK_OFF wait when it is turned off */
 };
 
-/* turned on in this order, off in the opposite one (sdmmagpie-vidc.dtsi clock-names) */
+/* turned on in this order, off in the opposite one; the CVP's (mvs1_axi 0xa0c, mvs1_core 0x8d0) are left alone */
 static const struct branch branches[] = {
 	{ "mvsc_ctl_axi", 0x9cc, false },
 	{ "mvs0_axi", 0x9ec, false },
-	{ "mvs1_axi", 0xa0c, false },
 	{ "mvsc_core", 0x850, false },
 	{ "mvs0_core", 0x890, true },
-	{ "mvs1_core", 0x8d0, true },
 	{ "venus_ahb", 0xa6c, false },
 	{ "iris_ahb", 0x8f4, true },
 };
@@ -329,8 +327,7 @@ core_ok(void)
 	if (!ahb_on() || (rd(gcc + GCC_VIDEO_AXI) & CLK_OFF)) {
 		return false;
 	}
-	if (!vcc_rd(GDSC_MVSC, &v) || !(v & GDSC_PWR_ON) || !vcc_rd(GDSC_MVS0, &v) || !(v & GDSC_PWR_ON) ||
-	    !vcc_rd(GDSC_MVS1, &v) || !(v & GDSC_PWR_ON)) {
+	if (!vcc_rd(GDSC_MVSC, &v) || !(v & GDSC_PWR_ON) || !vcc_rd(GDSC_MVS0, &v) || !(v & GDSC_PWR_ON)) {
 		return false;
 	}
 	for (unsigned i = 0; i < BRANCHES; i++) {
@@ -616,8 +613,6 @@ power_off(void)
 		for (unsigned i = BRANCHES; i-- > 0;) {
 			branch_off(&branches[i]);
 		}
-		slow("GDSC mvs1 off");
-		gdsc_off(GDSC_MVS1, "mvs1");
 		gdsc_off(GDSC_MVS0, "mvs0");
 		gdsc_off(GDSC_MVSC, "mvsc");
 		if (vcc_rd(IRIS_CFG, &cfg) && ((cfg >> 8) & 7) == 1) {
@@ -661,7 +656,6 @@ power_on(void)
 	axi = gcc_clock_on(GCC_VIDEO_AXI, "gcc_video_axi", true);       /* may only show on once the GDSCs are */
 	slow("the PLL and the GDSCs");
 	if (!pll_on(l) || !iris_clock(1, 3) || !gdsc_on(GDSC_MVSC, "mvsc") || !gdsc_on(GDSC_MVS0, "mvs0") ||
-	    !gdsc_on(GDSC_MVS1, "mvs1") ||
 	    (!axi && !gcc_clock_on(GCC_VIDEO_AXI, "gcc_video_axi", false))) {
 		power_off();
 		return false;
