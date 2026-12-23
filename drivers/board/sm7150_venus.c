@@ -2218,6 +2218,8 @@ encode_test(bool hevc, bool *closed)
 	venus_enc_session_init(init, SESSION_ID, HFI_DOMAIN_ENCODER, hevc ? HFI_CODEC_HEVC : HFI_CODEC_H264);
 	if (!enc_send(init, "session init", HFI_MSG_SYS_SESSION_INIT_DONE)) goto done;
 	opened = true;
+	/* CAVLC {mode, model}, before the profile: the firmware dies on baseline with CABAC, on when nothing is said (host_driver.c:1490) */
+	if (!hevc && !enc_property("entropy CAVLC", 0x2005002u, (const uint32_t[]){ 1, 1 }, 2)) goto done;
 	venus_enc_props(prop, ENC_W, ENC_H, 30, 512000, hevc);
 	for (unsigned i = 0; i < VENUS_ENC_PROPS; i++) {
 		if (!enc_property(prop[i].name, prop[i].id, prop[i].v, prop[i].n)) goto done;
