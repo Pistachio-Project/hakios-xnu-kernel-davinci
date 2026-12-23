@@ -8973,6 +8973,15 @@ cell_probe_ids(const uint8_t *p, uint32_t len)
 		return;
 	}
 	g_cell_step = CELL_STEP_IDS_DONE;       /* a refusal does not stop the SIM request */
+	for (uint32_t from = 0; from < len && from < 256; from += 32) {        /* as it came: is the IMEI's TLV (0x11) missing, or empty? */
+		char hex[32 * 3 + 1] = "";
+		unsigned n = 0;
+
+		for (uint32_t i = from; i < len && i < from + 32; i++) {
+			n += (unsigned)snprintf(hex + n, sizeof(hex) - n, " %02x", p[i]);
+		}
+		hakios_say("mpss: cell_probe: the IDs' answer, %u bytes, from %u:%s\n", len, from, hex);
+	}
 	if (!cell_result(p, len, &result, &error) || result != 0) {
 		hakios_say("mpss: cell_probe: IMEI not read: result %u error %u; the SIM is asked anyway\n", result, error);
 		return;

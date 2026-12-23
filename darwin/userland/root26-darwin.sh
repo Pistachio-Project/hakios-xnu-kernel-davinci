@@ -75,6 +75,9 @@ pac_strip "$OBJ/mem_test"
 # the flashlight as an application reaches it, through AVFlashlight (rc.jobs.torch; darwin/userland/torch_test.c)
 $DYN -framework CoreFoundation -lobjc -o "$OBJ/torch_test" "$RN/userland/torch_test.c"
 pac_strip "$OBJ/torch_test"
+# what a program that is not the system's is refused (darwin/userland/refusal_test.c, rc.jobs.hardware; signed as one below)
+$DYN -framework CoreFoundation -framework IOSurface -o "$OBJ/refusal_test" "$RN/userland/refusal_test.c"
+pac_strip "$OBJ/refusal_test"
 # Darwin playing sound the way a program does (audio queue, system sounds, the route), for a job list (RC_JOBS): components/audio/sound_test.c
 $DYN -framework CoreFoundation -framework AudioToolbox -framework AVFoundation -lobjc -o "$OBJ/sound_test" "$RN/../components/audio/sound_test.c"
 pac_strip "$OBJ/sound_test"
@@ -123,6 +126,7 @@ done
 cp "$OBJ/rwtouch" "$T/bin/rwtouch"
 cp "$OBJ/mem_test" "$T/bin/mem_test"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
+cp "$OBJ/refusal_test" "$T/bin/refusal_test"
 cp "$OBJ/sound_test" "$T/bin/sound_test"
 cp "$OBJ/record_test" "$T/bin/record_test"
 cp "$OBJ/hakios-vttest" "$T/bin/hakios-vttest"
@@ -355,7 +359,8 @@ for d, _, names in os.walk(sys.argv[1]):
             print(p)
 PY
 	"$LDID" -e "$f" > "$ENT" 2>/dev/null || : > "$ENT"
-	if [ -s "$ENT" ]; then "$LDID" -Cadhoc -S"$ENT" "$f"; else "$LDID" -Cadhoc -S "$f"; fi
+	if [ "$f" = "$T/bin/refusal_test" ]; then "$LDID" -Cadhoc -tHKIOSTEST0 -S "$f"          # (a team identifier: not the system's)
+	elif [ -s "$ENT" ]; then "$LDID" -Cadhoc -S"$ENT" "$f"; else "$LDID" -Cadhoc -S "$f"; fi
 	echo "  signed ad hoc: ${f#$T/}"
 done
 rm -f "$ENT"

@@ -23,7 +23,7 @@
  * vttest=2 instead: the encoder (components/video/video_encoder.c). Moving pictures made here are encoded as an application
  * would, then decoded again and compared with what they were: for every size and profile a "vttest: PASS" or "FAIL encode"
  * line. PASS: the hardware did it, every picture came back in order, 30 dB or better in luma and chroma, key frames where
- * asked for and nowhere else. The bitrates are only said. The pictures are of the encoder's own pool, at
+ * asked for and nowhere else. Also 1080p at 60 a second, and two sessions at once (the second must be the software's). The bitrates are only said. The pictures are of the encoder's own pool, at
  * 320x240 ones made here; the hardware read all of them in place (the kernel's "0 pictures copied"), so its copy path is not tested.
  */
 #include <CoreFoundation/CoreFoundation.h>
@@ -33,6 +33,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -634,9 +635,9 @@ is_key(CMSampleBufferRef sample)
 	    CFDictionaryGetValue(CFArrayGetValueAtIndex(a, 0), kCMSampleAttachmentKey_NotSync) != kCFBooleanTrue;
 }
 
-/* ENC_N pictures of w x h at 30 a second encoded with `profile' at `bitrate', decoded and compared */
+/* ENC_N pictures of w x h at `fps' a second encoded with `profile' at `bitrate', decoded and compared; by the hardware, or not */
 static void
-run_encode(CMVideoCodecType codec, CFStringRef profile, int32_t w, int32_t h, int32_t bitrate)
+run_encode(CMVideoCodecType codec, CFStringRef profile, int32_t w, int32_t h, int32_t fps, int32_t bitrate, bool by_hardware)
 {
 	const void *keys[2] = { kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferIOSurfacePropertiesKey };
 	const int32_t nv12 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
@@ -666,7 +667,7 @@ run_encode(CMVideoCodecType codec, CFStringRef profile, int32_t w, int32_t h, in
 	if (status == 0) {
 		status = VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, profile);
 		set_number(session, kVTCompressionPropertyKey_AverageBitRate, bitrate);
-		set_number(session, kVTCompressionPropertyKey_ExpectedFrameRate, 30);
+		set_number(session, kVTCompressionPropertyKey_ExpectedFrameRate, fps);
 		set_number(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, 1000);
 		(void)VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
 		(void)VTSessionCopyProperty(session, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, NULL, &hardware);
@@ -690,10 +691,10 @@ run_encode(CMVideoCodecType codec, CFStringRef profile, int32_t w, int32_t h, in
 			set_number(session, kVTCompressionPropertyKey_AverageBitRate, bitrate / 2);
 		}
 		t = mach_absolute_time();
-		status = VTCompressionSessionEncodeFrame(session, b, CMTimeMake(i, 30), CMTimeMake(1, 30), i == ENC_FORCED ? force : NULL, NULL,
+		status = VTCompressionSessionEncodeFrame(session, b, CMTimeMake(i, fps), CMTimeMake(1, fps), i == ENC_FORCED ? force : NULL, NULL,
 		    NULL);
 		if (status == 0) {
-			status = VTCompressionSessionCompleteFrames(session, CMTimeMake(i, 30));
+			status = VTCompressionSessionCompleteFrames(session, CMTimeMake(i, fps));
 		}
 		seconds += (double)(mach_absolute_time() - t) * base.numer / base.denom / 1e9;
 		CVPixelBufferRelease(b);
@@ -724,12 +725,12 @@ run_encode(CMVideoCodecType codec, CFStringRef profile, int32_t w, int32_t h, in
 			CFRelease(decoder);
 		}
 	}
-	printf("vttest: %s encode %s %dx%d: status %d, the %s encoder, %d of %d frames (%d dropped, %d errors), %d compared, worst %.1f dB "
+	printf("vttest: %s encode %s %dx%d at %d/s: status %d, the %s encoder, %d of %d frames (%d dropped, %d errors), %d compared, worst %.1f dB "
 	    "luma %.1f dB chroma, keys%s, %.0f then %.0f kbit/s of %d and %d, %.1f ms a frame\n",
-	    status == 0 && hardware == kCFBooleanTrue && e.n == ENC_N && e.compared == ENC_N && e.errors == 0 && in_order && keys_right &&
-	    e.worst_y >= 30 && e.worst_c >= 30 ? "PASS" : "FAIL", name, w, h, (int)status,
+	    status == 0 && (hardware == kCFBooleanTrue) == by_hardware && e.n == ENC_N && e.compared == ENC_N && e.errors == 0 && in_order && keys_right &&
+	    e.worst_y >= 30 && e.worst_c >= 30 ? "PASS" : "FAIL", name, w, h, fps, (int)status,
 	    hardware == kCFBooleanTrue ? "HARDWARE" : "software", e.n, ENC_N, e.dropped, e.errors, e.compared, e.worst_y, e.worst_c, key_list,
-	    bytes[0] * 8.0 * 30 / ENC_RATE / 1000, bytes[1] * 8.0 * 30 / (ENC_N - ENC_RATE) / 1000, bitrate / 1000, bitrate / 2000,
+	    bytes[0] * 8.0 * fps / ENC_RATE / 1000, bytes[1] * 8.0 * fps / (ENC_N - ENC_RATE) / 1000, bitrate / 1000, bitrate / 2000,
 	    seconds * 1000 / ENC_N);
 	for (int i = 0; i < e.n; i++) {
 		CFRelease(e.sample[i]);
@@ -743,18 +744,45 @@ run_encode(CMVideoCodecType codec, CFStringRef profile, int32_t w, int32_t h, in
 	CFRelease(format);
 }
 
+/* a second session while the first one has the hardware: both come out right, the second by VideoToolbox's software */
+static void *
+first_encoder(void *unused)
+{
+	(void)unused;
+	run_encode(kCMVideoCodecType_H264, kVTProfileLevel_H264_High_AutoLevel, 1920, 1080, 30, 10000000, true);
+	return NULL;
+}
+
+static void
+run_two_encoders(void)
+{
+	pthread_t first;
+
+	if (pthread_create(&first, NULL, first_encoder, NULL) != 0) {
+		printf("vttest: FAIL two encoders: no thread\n");
+		return;
+	}
+	usleep(300000);         /* (the first has its session by now, and takes seconds for its pictures) */
+	printf("vttest: two encoders at once: the second begins\n");
+	run_encode(kCMVideoCodecType_H264, kVTProfileLevel_H264_Main_AutoLevel, 640, 360, 30, 2000000, false);
+	pthread_join(first, NULL);
+	printf("vttest: two encoders at once: both over\n");
+}
+
 static void
 run_encoder(bool with_hevc)
 {
-	run_encode(kCMVideoCodecType_H264, kVTProfileLevel_H264_Baseline_AutoLevel, 320, 240, 1000000);
-	run_encode(kCMVideoCodecType_H264, kVTProfileLevel_H264_Main_AutoLevel, 640, 360, 2000000);
-	run_encode(kCMVideoCodecType_H264, kVTProfileLevel_H264_High_AutoLevel, 1280, 720, 5000000);
-	run_encode(kCMVideoCodecType_H264, kVTProfileLevel_H264_High_AutoLevel, 1920, 1080, 10000000);
-	run_encode(kCMVideoCodecType_H264, kVTProfileLevel_H264_High_AutoLevel, 1080, 2340, 12000000);
+	run_encode(kCMVideoCodecType_H264, kVTProfileLevel_H264_Baseline_AutoLevel, 320, 240, 30, 1000000, true);
+	run_encode(kCMVideoCodecType_H264, kVTProfileLevel_H264_Main_AutoLevel, 640, 360, 30, 2000000, true);
+	run_encode(kCMVideoCodecType_H264, kVTProfileLevel_H264_High_AutoLevel, 1280, 720, 30, 5000000, true);
+	run_encode(kCMVideoCodecType_H264, kVTProfileLevel_H264_High_AutoLevel, 1920, 1080, 30, 10000000, true);
+	run_encode(kCMVideoCodecType_H264, kVTProfileLevel_H264_High_AutoLevel, 1080, 2340, 30, 12000000, true);
+	run_encode(kCMVideoCodecType_H264, kVTProfileLevel_H264_High_AutoLevel, 1920, 1080, 60, 16000000, true);
+	run_two_encoders();
 	if (with_hevc) {
-		run_encode(kCMVideoCodecType_HEVC, kVTProfileLevel_HEVC_Main_AutoLevel, 320, 240, 1000000);
-		run_encode(kCMVideoCodecType_HEVC, kVTProfileLevel_HEVC_Main_AutoLevel, 1920, 1080, 8000000);
-		run_encode(kCMVideoCodecType_HEVC, kVTProfileLevel_HEVC_Main_AutoLevel, 1080, 2340, 10000000);
+		run_encode(kCMVideoCodecType_HEVC, kVTProfileLevel_HEVC_Main_AutoLevel, 320, 240, 30, 1000000, true);
+		run_encode(kCMVideoCodecType_HEVC, kVTProfileLevel_HEVC_Main_AutoLevel, 1920, 1080, 30, 8000000, true);
+		run_encode(kCMVideoCodecType_HEVC, kVTProfileLevel_HEVC_Main_AutoLevel, 1080, 2340, 30, 10000000, true);
 	}
 	printf("vttest: encoder tests done\n");
 }

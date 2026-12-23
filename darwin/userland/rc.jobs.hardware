@@ -1,0 +1,8 @@
+# iOS 26/27 (RC_JOBS=darwin/userland/rc.jobs.hardware root26-darwin.sh; mic=4 third_party_apps=1, and battery_native_temp=1 where the PMIC is the battery's source: the torch stays off without a temperature): hardware answers that need
+# nobody at the phone, once the system is up: the flashlight through AVFlashlight (torch_test: lit for 4 s), 5 s of the
+# microphone through AVAudioRecorder (record_test), and what a program that is not the system's is refused (refusal_test)
+/hakios/bin/rwtouch wait 100 swipe 0.5 0.985 0.5 0.3 200 wait 20
+/hakios/bin/torch_test 2
+/hakios/bin/record_test 5
+/hakios/bin/refusal_test
+/bin/ps -A
