@@ -1761,8 +1761,9 @@ baud_cycle(void)
 }
 
 /* Linux's wcn399x order (qca_set_speed(QCA_OPER_SPEED) before qca_uart_setup, btqca.c qca_set_baudrate): the vendor command 0xfc48 with the baud's code, at the baud
- * the chip is at; the controller changes at once and its host follows (10 ms for a wcn399x); what the controller answers comes at the new baud. The RFR line is held
- * "not ready" from the command until the host is at the new baud, so the chip sends nothing at a speed the host is not at (kiwiiiii-eth 9e82820). Checked here with an
+ * the chip is at; the controller changes at once and its host follows (10 ms for a wcn399x); what the controller answers comes at the new baud. The chip answers the
+ * command at the old baud first (04 0e 04 01 00 00 00) and must get all of it out: with RFR held "not ready" from the command on, that answer was cut after 5 or 6
+ * bytes and the chip then answered at no baud (davinci 2026-12-23, 230400 to 3200000; whole only once, at 921600). So RFR is held only while the host itself moves. Checked here with an
  * HCI_Reset at the new baud; when that is not answered the UART goes back to 115200 and the same is asked there, and when that is not answered either the chip is
  * off and on again through the pulses (baud_cycle). 1: the controller answers at BAUD; 0: it answers at 115200; -1: it answers at neither. */
 static int
@@ -1779,13 +1780,12 @@ baud_up(unsigned baud)
 	}
 	n = btw_baud_command(cmd, sizeof(cmd), (unsigned)code);
 	hakios_say("bt-wcn: baud %u -> %u: vendor command 0xfc48, code %#x, then the UART to %u baud on a %u Hz source\n", host_baud, baud, code, baud, btw_source_for(baud, cur_sampling)->hz);
-	rfr_hold = true;
-	wr(SE(0x2ac), (1u << 31) | (1u << 1));
 	if (!transmit(cmd, n)) {
-		rfr_release();
 		return -1;
 	}
 	(void)collect("at the old baud after the baud command", 20);
+	rfr_hold = true;
+	wr(SE(0x2ac), (1u << 31) | (1u << 1));
 	if (uart_to_baud(baud, true)) {
 		rfr_release();
 		(void)collect("at the new baud after the baud command", 30);

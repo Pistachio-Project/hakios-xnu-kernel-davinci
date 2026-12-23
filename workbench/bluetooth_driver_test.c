@@ -421,6 +421,7 @@ peer(void)
 		CHECK(tx_size == 5 && tx[3] == 1, "the baud command: one parameter");
 		baud_cmds++;
 		last_baud_code = tx[4];
+		CHECK(engine[0x2ac / 4] == 0, "RFR is not held while the baud command is answered (the chip's answer is cut and it is lost): %#x", engine[0x2ac / 4]);
 		if (baud_moves) {
 			static const unsigned rates[] = { 115200, 57600, 38400, 19200, 9600, 230400, 250000, 460800, 500000, 720000, 921600, 1000000, 1250000, 2000000, 3000000,
 			    4000000, 1600000, 3200000, 3500000 };
@@ -716,6 +717,14 @@ vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size __unused) { mapping
 #define HAKIOS_MMIO_TEST 1
 #include "board/board.c"
 #include "board/bluetooth.c"
+
+/* the carrier's wake-up (iokit side) and the interrupt controller: no interrupt here, so the driver polls */
+void (*bt_host_kick)(void);
+volatile uint32_t bt_host_kicked;
+uint32_t bt_host_idle_ms = 5;
+kern_return_t gic_v3_spi_attach(uint32_t intid __unused, bool edge __unused, void (*handler)(void *, uint32_t) __unused,
+    void *context __unused) { return KERN_FAILURE; }
+void gic_v3_spi_detach(uint32_t intid __unused) { }
 
 /* ---- level 4's bridge: board_bt_start as a fake that keeps what the driver hands over (the real one is board/bt_host.c, tested by bt_host_test) ---- */
 
@@ -1311,7 +1320,7 @@ main(int argc, char **argv)
 	boot_args = "bt_wcn=2";
 	wrong_protocol = !strcmp(scenario, "wrong_protocol") || !strcmp(scenario, "look_clocked_wrong_protocol");
 	if (!strcmp(scenario, "off")) {
-		boot_args = "";
+		boot_args = "bt_wcn=0";
 		hakios_bluetooth_init();
 		usleep(100000);
 		nothing_touched("off");
