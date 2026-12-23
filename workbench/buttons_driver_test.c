@@ -17,7 +17,7 @@ extern char log_text[];
 
 /* ---- the hardware's model: the arbiter (spmi_model.h) and the two peripherals the keys are on ---- */
 
-#include "spmi_model.h"
+#include "spmi_line.h"
 
 #define PON_KPDPWR      0x80
 #define PON_RESIN       0x40
@@ -37,15 +37,14 @@ vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; 
 #define HAKIOS_MMIO_TEST 1
 #include "board/board.c"
 #include "board/buttons.c"
+#define say irq_say
+#undef printf
+#include "board/pmic_irq.c"
+#undef say
+#define printf say
 
-/* the GIC (buttons_irq=1 only, default 0): no interrupt on the host, so attaching fails and the driver polls as before */
-kern_return_t gic_v3_spi_attach(uint32_t intid __unused, bool edge __unused, void (*handler)(void *, uint32_t) __unused,
-    void *context __unused)
-{
-	return KERN_FAILURE;
-}
-void gic_v3_spi_mask(uint32_t intid __unused) { }
-void gic_v3_spi_unmask(uint32_t intid __unused) { }
+/* (the tables of phone() say that no channel's interrupts are this system's: the driver looks every 16 ms, and writes nothing.
+ * by_interrupt() has the interrupts) */
 
 /* ---- what the driver reports: the records it posts to the input queue --------------------------- */
 
@@ -714,6 +713,39 @@ a_short_silence(void)
 	no_write();
 }
 
+/* the keys by their interrupt: every edge raises it, and none is found by a look instead */
+static void
+by_interrupt(void)
+{
+	phone("phone-cmd");
+	spmi.map[3] |= 1u << 24;
+	spmi.map[9] |= 1u << 24;
+	pon_model.interrupts = pin_model.interrupts = true;
+	boot_args = "buttons=1";
+	hakios_buttons_init();
+	WAIT_FOR(logged("raise the arbiter's interrupt"), 3000);
+	CHECK(logged("raise the arbiter's interrupt") && irq_on, "said: %s", log_text);
+	for (unsigned i = 0; i < 4; i++) {
+		unsigned before = posts();
+
+		set_pon(PON_KPDPWR);
+		spmi_raise(&pon_model, PON_KPDPWR);
+		WAIT_FOR(posts() == before + 1, 2000);
+		set_volume_up(true);
+		spmi_raise(&pin_model, 1);
+		WAIT_FOR(posts() == before + 2, 2000);
+		set_pon(0);
+		spmi_raise(&pon_model, PON_KPDPWR);
+		set_volume_up(false);
+		spmi_raise(&pin_model, 1);
+		WAIT_FOR(posts() == before + 4, 2000);
+		CHECK(posts() == before + 4, "turn %u: %u records", i, posts() - before);
+		usleep(150 * 1000);
+	}
+	CHECK(pon_irq.count >= 4 && irq_on && !logged("given up"), "%llu interrupts of power: %s", (unsigned long long)pon_irq.count, log_text);
+	CHECK(spmi.denied == 0 && spmi.elsewhere == 0, "%u refused, %u elsewhere", spmi.denied, spmi.elsewhere);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -730,7 +762,7 @@ main(int argc, char **argv)
 		{ "board_without_keys", board_without_keys }, { "held_in_the_summary", held_in_the_summary },
 		{ "a_short_silence", a_short_silence }, { "held_when_the_bus_stops", held_when_the_bus_stops },
 		{ "held_when_its_peripheral_stops", held_when_its_peripheral_stops },
-		{ "unknown_board", unknown_board },
+		{ "unknown_board", unknown_board }, { "by_interrupt", by_interrupt },
 	};
 
 	if (argc < 2) {

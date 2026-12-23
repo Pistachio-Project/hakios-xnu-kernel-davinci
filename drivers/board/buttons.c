@@ -79,6 +79,7 @@ HAKIOS_DEFINE_SAY(true)
 
 /* Where its blocks are, its registers and one transfer: board/spmi.h, shared with the other drivers of PMICs. */
 #include "spmi.h"
+#include "pmic_irq.h"
 
 static struct hakios_spmi arb;
 
@@ -497,186 +498,86 @@ pin_input(void)
  *     peripheral raise the line, IRQ_STATUS 0x104 says it has, IRQ_CLEAR 0x108 clears it (a write of the bits to clear).
  *   - in the peripheral: INT_SET_TYPE 0x11 (1 = edge), INT_POLARITY_HIGH 0x12 and _LOW 0x13 (both set = both edges, as
  *     a key needs: pressed and released), INT_LATCHED_CLR 0x14, INT_EN_SET 0x15, INT_EN_CLR 0x16.
- * What is NOT proven without the phone: that the firmware leaves the arbiter's line routed to this system (the DT says so; a
- * hypervisor or TrustZone that does not would never raise it), and that the writes are accepted (channel owner: checked here).
- * The thread therefore keeps a 100 ms safety look; if a change of a key is found by a safety look and not by an interrupt
- * three times, or any setup write fails, the interrupt is given up (peripherals' interrupts disabled again, the line
- * masked) and the 16 ms looking resumes. A device run with buttons_irq=1 must show "buttons: irq: ... enabled" and, on a
+ * Proven on the phone (run 200935: 11 presses of power, 22 interrupts). The line is shared with the other PMIC drivers: board/pmic_irq.c.
+ * The thread keeps a 100 ms safety look; if a change of a key is found by a safety look and not by an interrupt
+ * three times, or any setup write fails, the interrupt is given up (peripherals' interrupts disabled again)
+ * and the 16 ms looking resumes. A device run with buttons_irq=1 must show "buttons: irq: ... enabled" and, on a
  * press of power, "irq N" counting up with the PRESSED line within some milliseconds, and never "given up".
  *
- * The handler only masks the (level) line and wakes the thread: the bus is used by the thread alone (its transfers busy-wait
- * under a spin lock, which an interrupt must not take). The thread clears the peripheral's latch and the arbiter's status
- * BEFORE it reads the status register, so that an edge during the read raises the line again once it is unmasked.
+ * The handler (pmic_irq.c) shuts the source and wakes the thread, which clears the peripheral's latch BEFORE it reads the
+ * status register, so that an edge during the read raises the line again.
  */
-#define ARB_IRQ_SPI             481
-#define ARB_IRQ_INTID           (ARB_IRQ_SPI + 32)
-#define ARB_ACC_ENABLE          0x100
-#define ARB_IRQ_CLEAR           0x108
-#define REG_INT_LATCHED_CLR     0x14
-#define REG_INT_EN_SET          0x15
-#define REG_INT_EN_CLR          0x16
 #define IRQ_SAFETY_MS           100
 #define IRQ_MISSES_MAX          3
 #define IRQ_EMPTY_MAX           200     /* wakes by the interrupt in a row with no key change: a storm, given up */
 
-extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
-extern void gic_v3_spi_mask(uint32_t intid);
-extern void gic_v3_spi_unmask(uint32_t intid);
-
 static uint32_t irq_want = 1;           /* boot-arg buttons_irq */
-static bool irq_on, irq_attached;
-static vm_offset_t pon_chan, pin_chan;  /* this system's write channels of the two peripherals */
-static uint8_t pon_mask, pin_mask;      /* the interrupt bits of each that are ours */
-static uint32_t irq_flag, irq_event;
-static uint64_t irq_count, irq_timeouts;   /* interrupts taken / backstop (100 ms) timeouts */
+static bool irq_on;
+static uint32_t irq_event;
+static struct hakios_pmic_irq pon_irq = { .name = "the power-on block", .event = &irq_event };
+static struct hakios_pmic_irq pin_irq = { .name = "volume up's GPIO", .event = &irq_event };
+static struct hakios_pmic_irq *irq_all[2];      /* those of the two that are used */
+static unsigned irq_n;
+static uint64_t irq_timeouts;           /* backstop (100 ms) timeouts */
+#define irq_count               (pon_irq.count + pin_irq.count)
 
-static void
-irq_handler(__unused void *context, __unused uint32_t intid)
-{
-	gic_v3_spi_mask(ARB_IRQ_INTID);         /* (level: the thread unmasks it after it has cleared the sources) */
-	__atomic_fetch_add(&irq_count, 1, __ATOMIC_SEQ_CST);
-	__atomic_store_n(&irq_flag, 1, __ATOMIC_SEQ_CST);
-	thread_wakeup((event_t)&irq_event);
-}
-
-static const char *
-spmi_write(vm_offset_t chan, uint8_t reg, uint8_t value)
-{
-	const char *problem;
-
-	hakios_spmi_lock();
-	problem = hakios_spmi_write(chan, reg, value);
-	hakios_spmi_unlock();
-	return problem;
-}
-
-/* the peripheral's interrupt bits `mask' set to both edges and enabled, and the arbiter let it through; NULL or what failed */
-static const char *
-irq_periph_on(const struct peripheral *p, vm_offset_t chan, uint8_t mask)
-{
-	uint8_t t[3];
-	const char *problem = spmi_read(p, REG_INT_SET_TYPE, t, 3);
-
-	if (problem != NULL) {
-		return problem;
-	}
-	/* (read, changed and written back: the other bits of these registers are somebody else's) */
-	if ((problem = spmi_write(chan, REG_INT_SET_TYPE, t[0] | mask)) != NULL ||
-	    (problem = spmi_write(chan, REG_INT_POLARITY_HIGH, t[1] | mask)) != NULL ||
-	    (problem = spmi_write(chan, REG_INT_POLARITY_LOW, t[2] | mask)) != NULL ||
-	    (problem = spmi_write(chan, REG_INT_LATCHED_CLR, mask)) != NULL ||
-	    (problem = spmi_write(chan, REG_INT_EN_SET, mask)) != NULL) {
-		return problem;
-	}
-	wr(chan + ARB_IRQ_CLEAR, mask);
-	wr(chan + ARB_ACC_ENABLE, 1);
-	return NULL;
-}
-
-/* our bits disabled again in the peripherals (the arbiter's enable is left: it only lets enabled bits through) */
+/* our bits disabled again in the peripherals */
 static void
 irq_off(const char *why)
 {
-	if (!irq_on && !irq_attached) {
-		return;
+	for (unsigned i = 0; i < irq_n; i++) {
+		hakios_pmic_irq_off(irq_all[i]);
 	}
-	if (irq_attached) {
-		gic_v3_spi_mask(ARB_IRQ_INTID);
-	}
-	if (pon_chan != 0 && pon_mask != 0) {
-		spmi_write(pon_chan, REG_INT_EN_CLR, pon_mask);
-	}
-	if (pin_chan != 0 && pin_mask != 0) {
-		spmi_write(pin_chan, REG_INT_EN_CLR, pin_mask);
-	}
+	irq_n = 0;
 	if (irq_on) {
 		printf("buttons: irq: given up (%s) after %llu interrupts: looking every %u ms again\n", why, irq_count, POLL_MS);
 	}
 	irq_on = false;
 }
 
+/* `mask' of the peripheral on both edges, as a key needs: pressed and released */
+static bool
+irq_add(struct hakios_pmic_irq *irq, const struct peripheral *p, uint8_t mask)
+{
+	const char *problem;
+
+	irq->mask = irq->rising = irq->falling = mask;
+	if ((problem = hakios_pmic_irq_on(irq, &arb, p->channel)) != NULL) {
+		printf("buttons: irq: %s: %s: polling\n", irq->name, problem);
+		return false;
+	}
+	irq_all[irq_n++] = irq;
+	return true;
+}
+
 static void
 irq_start(void)
 {
-	const struct hakios_board *board = hakios_board();
-	const char *problem = NULL;
+	const uint8_t keys = (power.usable ? pon_kpdpwr : 0) | (volume_down.usable ? pon_resin : 0);
 
 	if (irq_want != 1) {
 		return;
 	}
-	if (arb.version < ARB_VERSION_5 || arb.version >= ARB_VERSION_7 || board->spmi.channels == 0) {
-		printf("buttons: irq: only for arbiter version 5 with the write channels in the SoC file (version %#x): polling\n", arb.version);
-		return;
-	}
-	if (power.usable || volume_down.usable) {
-		pon_mask = (power.usable ? pon_kpdpwr : 0) | (volume_down.usable ? pon_resin : 0);
-		pon_chan = hakios_spmi_map_write(&arb, pon.channel);
-		if (pon_chan == 0 || hakios_spmi_channel_owner(&arb, pon.channel) != arb.system) {
-			printf("buttons: irq: the power-on block's channel %u is not ours to write through: polling\n", pon.channel);
-			return;
-		}
-	}
-	if (volume_up.usable) {
-		pin_mask = 1;
-		pin_chan = hakios_spmi_map_write(&arb, pin.channel);
-		if (pin_chan == 0 || hakios_spmi_channel_owner(&arb, pin.channel) != arb.system) {
-			printf("buttons: irq: the volume key's channel %u is not ours to write through: polling\n", pin.channel);
-			pin_mask = 0;
-			pin_chan = 0;
-		}
-	}
-	if (pon_mask == 0 && pin_mask == 0) {
-		return;
-	}
-	if (gic_v3_spi_attach(ARB_IRQ_INTID, false, irq_handler, NULL) != KERN_SUCCESS) {
-		printf("buttons: irq: the arbiter's interrupt (SPI %u) could not be taken: polling\n", ARB_IRQ_SPI);
-		return;
-	}
-	irq_attached = true;
-	gic_v3_spi_mask(ARB_IRQ_INTID);         /* (nothing wanted until the sources are set up) */
-	if (pon_mask != 0) {
-		problem = irq_periph_on(&pon, pon_chan, pon_mask);
-	}
-	if (problem == NULL && pin_mask != 0) {
-		problem = irq_periph_on(&pin, pin_chan, pin_mask);
-	}
-	if (problem != NULL) {
-		printf("buttons: irq: setting the peripherals up failed: %s\n", problem);
-		irq_on = true;                  /* (so that irq_off() says and undoes it) */
+	/* (all of the keys by interrupt or none: with one that is not, the looks every 16 ms are needed anyway) */
+	if ((keys != 0 && !irq_add(&pon_irq, &pon, keys)) || (volume_up.usable && !irq_add(&pin_irq, &pin, 1))) {
 		irq_off("setup failed");
 		return;
 	}
-	irq_on = true;
-	printf("buttons: irq: the arbiter's interrupt (SPI %u) is ours; power-on block bits %#x and volume up's GPIO bit %#x raise it on both edges; "
-	    "a safety look every %u ms\n", ARB_IRQ_SPI, pon_mask, pin_mask, IRQ_SAFETY_MS);
+	irq_on = irq_n != 0;
+	if (irq_on) {
+		printf("buttons: irq: power-on block bits %#x and volume up's GPIO bit %#x raise the arbiter's interrupt on both edges; "
+		    "a safety look every %u ms\n", pon_irq.mask, pin_irq.mask, IRQ_SAFETY_MS);
+	}
 }
 
 /* sleep up to `ms' for the interrupt; true if it came (the source is then cleared, before the look that follows) */
 static bool
 irq_wait(uint32_t ms)
 {
-	bool woken;
+	bool woken = hakios_pmic_irq_wait(irq_all, irq_n, ms);
 
-	gic_v3_spi_unmask(ARB_IRQ_INTID);
-	assert_wait_timeout((event_t)&irq_event, THREAD_UNINT, ms * 1000, NSEC_PER_USEC);
-	if (__atomic_load_n(&irq_flag, __ATOMIC_SEQ_CST)) {
-		clear_wait(current_thread(), THREAD_AWAKENED);
-	} else {
-		thread_block(THREAD_CONTINUE_NULL);
-	}
-	woken = __atomic_exchange_n(&irq_flag, 0, __ATOMIC_SEQ_CST) != 0;
 	if (!woken) {
 		irq_timeouts++;
-	}
-	if (woken) {
-		if (pon_mask != 0) {
-			spmi_write(pon_chan, REG_INT_LATCHED_CLR, pon_mask);
-			wr(pon_chan + ARB_IRQ_CLEAR, pon_mask);
-		}
-		if (pin_mask != 0) {
-			spmi_write(pin_chan, REG_INT_LATCHED_CLR, pin_mask);
-			wr(pin_chan + ARB_IRQ_CLEAR, pin_mask);
-		}
 	}
 	return woken;
 }

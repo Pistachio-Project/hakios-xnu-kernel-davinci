@@ -57,6 +57,18 @@ void hakios_chg_hold_window(int avg_uv, int avg_ua, unsigned window_ms, int soc_
 }
 void hakios_chg_hold_init(void) { chg_hold_inits++; }
 
+/* board/pmic_adc.c (tested by pmic_adc_test.c): the temperature it would measure; false: none */
+static volatile bool adc_answers;
+static volatile int adc_dc = 250;
+bool
+hakios_pmic_adc_battery(int *dc)
+{
+	if (adc_answers) {
+		*dc = adc_dc;
+	}
+	return adc_answers;
+}
+
 /* what battery.c would be handed */
 #define KERNEL 1
 #include <sys/board/input.h>
@@ -971,6 +983,41 @@ temperature_live_when_told(void)
 	read_only();
 }
 
+/* the ADC's temperature: given as live, followed; without an answer three times the last one is kept and no longer live */
+static void
+temperature_measured(void)
+{
+	unsigned n, l;
+
+	phone();
+	adc_answers = true;
+	adc_dc = 312;
+	boot_args = "battery_native=1";
+	started();
+	hakios_battery_pmic_init();
+	CHECK(st.t_dc == 312, "measured at the start: %d", st.t_dc);
+	WAIT_FOR(reports_now() >= 3, 20000);
+	CHECK(live_reports == reports_now() && last_told().temperature_hundredths == 3120, "live %u of %u, %d", live_reports, reports_now(),
+	    last_told().temperature_hundredths);
+	adc_dc = -57;
+	n = reports_now();
+	WAIT_FOR(reports_now() >= n + 2, 20000);
+	CHECK(last_told().temperature_hundredths == -570, "followed: %d", last_told().temperature_hundredths);
+	adc_answers = false;
+	WAIT_FOR(logged("no temperature in 3 looks"), 20000);
+	n = reports_now();
+	WAIT_FOR(reports_now() >= n + 1, 20000);
+	l = live_reports;
+	n = reports_now();
+	WAIT_FOR(reports_now() >= n + 3, 20000);
+	CHECK(live_reports == l && last_told().temperature_hundredths == -570, "still live, or not kept: %u, %d", live_reports - l,
+	    last_told().temperature_hundredths);
+	adc_answers = true;
+	WAIT_FOR(live_reports > l, 20000);
+	CHECK(live_reports > l, "measured again, and not live again");
+	read_only();
+}
+
 /* what Android learnt of the cell's capacity, and its resistance */
 static void
 learned_capacity_and_resistance(void)
@@ -1181,7 +1228,7 @@ main(int argc, char **argv)
 		{ "sdam_ignored_when_told", sdam_ignored_when_told }, { "sdam_is_stale", sdam_is_stale }, { "nothing_agrees", nothing_agrees },
 		{ "temperature_sources", temperature_sources }, { "temperature_sdam_too_old", temperature_sdam_too_old },
 		{ "temperature_no_clock", temperature_no_clock }, { "temperature_in_the_future", temperature_in_the_future },
-		{ "temperature_live_when_told", temperature_live_when_told }, { "learned_capacity_and_resistance", learned_capacity_and_resistance },
+		{ "temperature_live_when_told", temperature_live_when_told }, { "temperature_measured", temperature_measured }, { "learned_capacity_and_resistance", learned_capacity_and_resistance },
 		{ "resistance_override", resistance_override }, { "resistance_default", resistance_default },
 		{ "charger_blocks_silent", charger_blocks_silent }, { "charger_blocks_missing_from_the_table", charger_blocks_missing_from_the_table },
 		{ "charger_type_unknown", charger_type_unknown }, { "charger_type_is_the_gauges", charger_type_is_the_gauges },

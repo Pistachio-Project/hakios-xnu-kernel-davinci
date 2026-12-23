@@ -165,7 +165,7 @@ BOARD_SCHEMA = {
                 'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False)},
     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
-    'qgauge': {'peripheral': (int, True), 'name': (str, False), 'sdam': (int, False)},
+    'qgauge': {'peripheral': (int, True), 'name': (str, False), 'sdam': (int, False), 'adc': (int, False)},
     'charger': {'base': (int, True), 'name': (str, False)},
     # what differs between phones that run a WCN3990 through an SM7150's modem (board/sm7150_mpss.c, feature wifi-wcn3990);
     # every key is optional and the Pixel 4a's value is the default
@@ -894,6 +894,9 @@ def load(problems=None):
         if gauge is not None and 'sdam' in gauge and (not 0 < gauge['sdam'] <= 0xfff or gauge['sdam'] & 0xff == 0):
             problems.add(f'{rel} [qgauge]', f'sdam = {gauge["sdam"]:#x}: SPMI slave << 8 | the high byte of the '
                                             "gauge's SDAM registers (0x0b6: slave 0, registers 0xb600)")
+        if gauge is not None and 'adc' in gauge and (not 0 < gauge['adc'] <= 0xfff or gauge['adc'] & 0xff == 0):
+            problems.add(f'{rel} [qgauge]', f'adc = {gauge["adc"]:#x}: SPMI slave << 8 | the high byte of the '
+                                            "ADC's registers (0x031: slave 0, registers 0x3100)")
         charger = data.get('charger')
         if charger is not None and (not 0 < charger['base'] <= 0xfff or charger['base'] & 0xff == 0 or (charger['base'] & 0xff) > 0xf0):
             problems.add(f'{rel} [charger]', f'base = {charger["base"]:#x}: SPMI slave << 8 | the high byte of the first of the '
@@ -1218,7 +1221,8 @@ def table_text(socs, boards):
         if gauge:
             name = f', .name = {c_string(gauge["name"])}' if 'name' in gauge else ''
             sdam = f', .sdam = {gauge["sdam"]:#05x}' if 'sdam' in gauge else ''
-            out.append(f'\t\t.qgauge = {{ .peripheral = {gauge["peripheral"]:#05x}{name}{sdam} }},')
+            adc = f', .adc = {gauge["adc"]:#05x}' if 'adc' in gauge else ''
+            out.append(f'\t\t.qgauge = {{ .peripheral = {gauge["peripheral"]:#05x}{name}{sdam}{adc} }},')
         charger = board.get('charger')
         if charger:
             name = f', .name = {c_string(charger["name"])}' if 'name' in charger else ''
@@ -1753,7 +1757,7 @@ def new_board(name, soc_name, dts=None, panel=None, description=None, moved=Fals
     if 'peripheral' in gauge:
         section(("The PMIC's fuel gauge (QGauge), read at run time with batt_live=1 or battery_native=1: SPMI slave << 8 | the",
                  "high byte of its registers, and of its SDAM's (what Android's gauge driver saved)."), 'qgauge',
-                [(key, gauge[key]) for key in ('peripheral', 'name', 'sdam') if key in gauge])
+                [(key, gauge[key]) for key in ('peripheral', 'name', 'sdam', 'adc') if key in gauge])
     charger = board.get('charger', {})
     if 'base' in charger:
         section(("The PMIC's SMB5 charger, read at run time with battery_native=1: its CHGR, DCDC, BATIF, USBIN, DCIN, TYPEC and",

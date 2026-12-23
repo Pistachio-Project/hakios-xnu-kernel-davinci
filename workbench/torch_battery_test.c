@@ -78,6 +78,18 @@ void hakios_spmi_unlock(void) { pthread_mutex_unlock(&bus); }
 /* board/chg_hold.c and the loader's log, which this test does not run */
 void hakios_chg_hold_window(int avg_uv, int avg_ua, unsigned window_ms, int soc_tenths, int t_dc, bool plugged) { (void)avg_uv; (void)avg_ua; (void)window_ms; (void)soc_tenths; (void)t_dc; (void)plugged; }
 void hakios_chg_hold_init(void) { }
+
+/* board/pmic_adc.c (tested by pmic_adc_test.c): the temperature it would measure; false: none */
+static volatile bool adc_answers;
+static volatile int adc_dc = 250;
+bool
+hakios_pmic_adc_battery(int *dc)
+{
+	if (adc_answers) {
+		*dc = adc_dc;
+	}
+	return adc_answers;
+}
 void hakios_tl(const char *format __unused, ...) { }
 void HakiosBatteryReport(const void *state __unused, unsigned size __unused) { }
 
@@ -330,6 +342,43 @@ pmic_hot_is_dark(void)
 	CHECK(!module_lit() && mod[PERIPHERAL_FLASH].writes == 0, "lit at the gauge's 46 C (%u writes)", mod[PERIPHERAL_FLASH].writes);
 }
 
+/* the phone as it is used, no boot-arg: the measured temperature lights it, 45 C puts it out */
+static void
+measured_lights_and_heat_puts_out(void)
+{
+	publish(60, 30);
+	adc_answers = true;
+	adc_dc = 301;
+	start("battery=1 battery_shared_pa=0x9f6c0140 battery_native=1 torch=3 torch_max_s=120");
+	WAIT_FOR(battery_source == HAKIOS_BATTERY_SOURCE_PMIC, 3000);
+	WAIT_FOR(logged("THE LIGHT IS DARWIN'S"), 3000);
+	CHECK(ask_for(1000) == 0, "refused at 30.1 C");
+	WAIT_FOR(module_lit(), 3000);
+	CHECK(module_lit(), "not lit at 30.1 C: %s", log_text);
+	adc_dc = 452;
+	WAIT_FOR(!module_lit(), 3000);
+	CHECK(!module_lit() && logged("OFF: the battery is at 45 C"), "lit at 45.2 C: %s", log_text);
+	CHECK(ask_for(500) == ENXIO, "taken at 45 C");
+}
+
+/* ... and one that can no longer be measured puts it out too */
+static void
+measured_then_lost(void)
+{
+	publish(60, 30);
+	adc_answers = true;
+	adc_dc = 301;
+	start("battery=1 battery_shared_pa=0x9f6c0140 battery_native=1 torch=3 torch_max_s=120");
+	WAIT_FOR(battery_source == HAKIOS_BATTERY_SOURCE_PMIC, 3000);
+	WAIT_FOR(logged("THE LIGHT IS DARWIN'S"), 3000);
+	ask_for(1000);
+	WAIT_FOR(module_lit(), 3000);
+	CHECK(module_lit(), "not lit: %s", log_text);
+	adc_answers = false;
+	WAIT_FOR(!module_lit(), 3000);
+	CHECK(!module_lit(), "lit with the temperature lost");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -340,6 +389,8 @@ main(int argc, char **argv)
 		{ "silent_source_goes_dark", silent_source_goes_dark },
 		{ "refused_level_is_refused", refused_level_is_refused },
 		{ "pmic_hot_is_dark", pmic_hot_is_dark },
+		{ "measured_lights_and_heat_puts_out", measured_lights_and_heat_puts_out },
+		{ "measured_then_lost", measured_then_lost },
 	};
 
 	if (argc < 2) {

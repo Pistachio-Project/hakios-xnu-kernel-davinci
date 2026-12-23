@@ -5,7 +5,7 @@
  * charge state that were frozen. The boot-arg battery_native turns it on (below): to hand the PMIC's figures to iOS, or only
  * to look. battery.c does the handing over (hakios_battery_report_source()); this file reads, and works out what is to be said.
  *
- * THIS DRIVER ONLY READS. (The one write to the charger, chg_hold=1's USB input suspend, is board/chg_hold.c's.) No charger register, no fuel gauge register and no SDAM byte is written: no charging
+ * THIS FILE ONLY READS (the temperature's measurement, which takes a write to the ADC, is board/pmic_adc.c's). (The one write to the charger, chg_hold=1's USB input suspend, is board/chg_hold.c's.) No charger register, no fuel gauge register and no SDAM byte is written: no charging
  * configuration, no hold bit, no ADC request. Only the arbiter's command word, which a read of the observer needs, is
  * written (hakios_spmi_read()); this file never names hakios_spmi_write() or hakios_spmi_map_write()
  * (workbench/battery_pmic_test.c looks, and checks that no peripheral was written to).
@@ -31,8 +31,9 @@
  * The charge, by board/battery_soc_core.h: it starts at Android's saved figure if the voltage agrees with it (else at
  * the firmware's snapshot if that does, else at what the voltage says), the current is integrated once a second
  * (coulomb counting), and the voltage pulls the count back slowly where the cell's curve is steep enough to be believed.
- * The battery's temperature cannot be read without writing (the ADC needs a request): what is said is the best known,
- * the snapshot's or Android's saved one, and iOS's guard for the flashlight is told it is not live (battery.c).
+ * The battery's temperature is measured at every look by board/pmic_adc.c where the board file names the ADC (qgauge { adc }).
+ * Where it does not, or TEMP_LOST looks in a row had no answer, what is said is the best known, the snapshot's or
+ * Android's saved one, and iOS's guard for the flashlight is told it is not live (battery.c): the light stays off.
  *
  * Boot-args:
  *   battery_native=1       (default since 2026-12-12, runs sens1/wifi4) iOS is given the PMIC's battery and charger state; 2 looks
@@ -42,8 +43,8 @@
  *   battery_native_r_mohm=N  the cell's and its path's resistance, milliohms, for the voltage's reading under a load (default: the one Android
  *                          saved, else 80).
  *   battery_native_nosdam=1  Android's saved figures are not used (the charge starts from the snapshot or the voltage).
- *   battery_native_temp=1  the best known temperature is given to the flashlight's guard as if it were live (default: it is
- *                          told there is none, and a flashlight that needs a battery temperature stays off).
+ *   battery_native_temp=1  a test's: a temperature that is NOT live, the frozen one of the start, is given to the flashlight's guard as if
+ *                          it were. The guard's limit then means nothing. Not for use.
  *
  * Lines: "battery: native: ..." at the start (what was read and the start's reasons), and one every look:
  *   battery: native: SOC=97.4% (coulomb) V=4263 mV I=312 mA (discharge +) T=35.0 C (uefi) charger=taper ext=1 usb=2 ...
@@ -68,6 +69,8 @@ HAKIOS_DEFINE_SAY(true)
 /* chg_hold=1 (board/chg_hold.c, which writes; this file never does): each look's averages, and the start once the charger is known */
 extern void hakios_chg_hold_window(int avg_uv, int avg_ua, unsigned window_ms, int soc_tenths, int t_dc, bool plugged);
 extern void hakios_chg_hold_init(void);
+/* board/pmic_adc.c: the battery's temperature measured now, tenths of a degree; false: not known */
+extern bool hakios_pmic_adc_battery(int *dc);
 
 #include "mmio.h"
 #include "spmi.h"
@@ -93,6 +96,7 @@ extern void hakios_chg_hold_init(void);
 #define RTC_REG_COUNT           0x48
 
 #define SAMPLE_MS               1000
+#define TEMP_LOST               3               /* looks without a temperature before the last one is no longer live (15 s) */
 #define LOOK_MS                 5000
 #define SAMPLE_LONGEST_MS       5000            /* a thread that was not run for longer counts for this much */
 #define BAD_LOOKS               3               /* samples in a row that fail before the source is given up */
@@ -400,17 +404,34 @@ static struct {
 	int v30_uv;                     /* the voltage averaged over about 30 s */
 	bool charger_ok, ext_l1_prev;
 	bool reporting;                 /* iOS is given what is read (else it is the loader's snapshot) */
-	bool temp_live;                 /* battery_native_temp=1 */
+	bool temp_forced;               /* battery_native_temp=1 */
+	unsigned temp_missed;           /* looks in a row without a measured temperature */
 	unsigned bad, good, fault_looks;
 	unsigned long long looks, failures;
 	unsigned since_log_ms;
-} st = { .shown_tenths = -1 };
+} st = { .shown_tenths = -1, .temp_missed = TEMP_LOST };
 
 /* a temperature a cell can have (battery.c's own limits) */
 static int
 plausible_c(int c)
 {
 	return c >= -40 && c <= 100;
+}
+
+/* the temperature measured now, if it can be; the last one stays what is best known */
+static void
+measure_temperature(void)
+{
+	int dc;
+
+	if (hakios_pmic_adc_battery(&dc)) {
+		st.t_dc = dc;
+		st.t_src = "adc";
+		st.temp_missed = 0;
+	} else if (st.temp_missed < TEMP_LOST && ++st.temp_missed == TEMP_LOST) {
+		st.t_src = "adc, lost";
+		say("battery: native: no temperature in %d looks: the last one is kept, and not given as live\n", TEMP_LOST);
+	}
 }
 
 /* one look: the window's averages of the gauge, the charger read, the figure worked out and handed on */
@@ -425,6 +446,7 @@ look(long long sum_uv, long long sum_ua, unsigned samples, unsigned window_ms)
 	int ppm_o = 0, weight = 0, ocv_uv, est, limited, charge_state = -1;
 
 	st.looks++;
+	measure_temperature();
 	if (st.charger_ok) {
 		have_chg = chgr_read(&c);
 		if (!have_chg) {
@@ -507,7 +529,7 @@ look(long long sum_uv, long long sum_ua, unsigned samples, unsigned window_ms)
 		state.usb_voltage_uv = !external ? 0 : (c.qc & 0x04) ? 12000000 : (c.qc & 0x02) ? 9000000 : 5000000;
 	}
 	if (st.reporting && st.mode == 1) {
-		hakios_battery_report_source(&state, HAKIOS_BATTERY_SOURCE_PMIC, st.temp_live);
+		hakios_battery_report_source(&state, HAKIOS_BATTERY_SOURCE_PMIC, st.temp_forced || st.temp_missed < TEMP_LOST);
 	}
 	st.since_log_ms += window_ms;
 	if (st.log_s != 0 && st.since_log_ms >= st.log_s * 1000 - 500) {
@@ -719,7 +741,7 @@ hakios_battery_pmic_init(void)
 		uint32_t live = 0;
 
 		PE_parse_boot_argn("battery_native_temp", &live, sizeof(live));
-		st.temp_live = live != 0;
+		st.temp_forced = live != 0;
 	}
 	st.learned_mah = sd.ok ? sd.learned_mah : 0;
 	st.cycles = sd.ok ? sd.cycles : 0;
@@ -735,6 +757,7 @@ hakios_battery_pmic_init(void)
 		st.t_dc = 250;
 		st.t_src = "assumed";
 	}
+	measure_temperature();
 	{
 		const int charging = ua < BAT_GAINING_MA * 1000, ocv_uv = uv + (int)((long long)ua * st.r_mohm / 1000);
 		uint8_t pon[2];

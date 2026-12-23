@@ -67,6 +67,10 @@ BATTERY
 F:	drivers/board/battery.c
 F:	drivers/board/battery_core.h
 F:	drivers/board/battery_pmic.c
+F:	drivers/board/pmic_adc.c
+F:	drivers/board/pmic_adc_core.h
+F:	drivers/board/pmic_irq.c
+F:	drivers/board/pmic_irq.h
 F:	drivers/board/chg_hold.c
 F:	drivers/board/battery_qg.c
 F:	drivers/board/battery_soc_core.h
@@ -76,6 +80,7 @@ F:	drivers/board/plug_watch_core.h
 F:	drivers/iokit/BoardBattery.cpp
 T:	workbench/battery_driver_test.c
 T:	workbench/battery_pmic_test.c
+T:	workbench/pmic_adc_test.c
 T:	workbench/battery_soc_test.c
 T:	workbench/plug_watch_test.c
 T:	workbench/chg_hold_test.c

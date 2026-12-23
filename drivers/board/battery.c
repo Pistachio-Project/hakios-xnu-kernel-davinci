@@ -138,6 +138,7 @@ static uint64_t battery_fresh_at;
 static bool battery_heard;              /* the source in use has said something in this run */
 static bool battery_quiet_said;         /* that it went quiet was said, and not yet that it speaks again */
 static uint32_t loader_polls, loader_sequence;  /* the cache's at the last whole look */
+static enum { CACHE_ITS_OWN, CACHE_ASKED_FOR, CACHE_OLD } loader_cache_is;       /* asked for when the PMIC's source was lost; old until it moves on */
 
 static const char *
 battery_name_of(int source)
@@ -376,7 +377,7 @@ static void
 battery_poll(void)
 {
 	struct loader_battery sample;
-	bool fresh, taken_over = false;
+	bool fresh, stale, taken_over = false;
 	int gave_way_from = HAKIOS_BATTERY_SOURCE_LOADER;
 
 	if (!battery_snapshot(&sample) || sample.magic != LOADER_BATTERY_MAGIC ||
@@ -387,6 +388,14 @@ battery_poll(void)
 	}
 	lck_mtx_lock(&battery_report_lock);
 	fresh = loader_polls != sample.polls || loader_sequence != sample.sequence || !battery_heard;
+	/* (what has not moved is as old as the boot: its charge is better than none, its temperature must not guard the flashlight) */
+	if (fresh) {
+		loader_cache_is = CACHE_ITS_OWN;
+	} else if (loader_cache_is == CACHE_ASKED_FOR) {
+		loader_cache_is = CACHE_OLD;
+		fresh = true;
+	}
+	stale = loader_cache_is == CACHE_OLD;
 	loader_polls = sample.polls;
 	loader_sequence = sample.sequence;
 	if (battery_source != HAKIOS_BATTERY_SOURCE_LOADER && fresh && battery_silent_at(mach_absolute_time())) {
@@ -409,7 +418,7 @@ battery_poll(void)
 	battery_soc_percent = sample.soc_percent;
 	battery_voltage_mv = (sample.flags & LOADER_BATTERY_VOLTAGE_VALID) ? sample.voltage_mv : -1;
 	battery_current_ma = sample.current_ma;
-	battery_temperature_c = battery_plausible_c(sample.temperature_c);
+	battery_temperature_c = stale ? -273 : battery_plausible_c(sample.temperature_c);
 	battery_present = (sample.flags & LOADER_BATTERY_PRESENT) != 0;
 	battery_charger_present = (sample.flags & LOADER_BATTERY_CHARGER_PRESENT) != 0;
 	battery_charging = (sample.flags & LOADER_BATTERY_CHARGING) != 0;
@@ -561,7 +570,7 @@ hakios_battery_source_lost(unsigned source)
 		battery_gave_way_from = (int)source;
 		battery_set_source(HAKIOS_BATTERY_SOURCE_LOADER);
 		battery_shown_tenths = battery_soc_percent * 10;
-		loader_polls = ~0u;     /* (so that the next look at the cache finds it new) */
+		loader_cache_is = CACHE_ASKED_FOR;
 		taken = true;
 	}
 	lck_mtx_unlock(&battery_report_lock);

@@ -263,6 +263,7 @@ struct hakios_board {
 		uint16_t peripheral;            /* its QG block: slave << 8 | the high byte (qcom,qgauge@4800 on slave 0: 0x048) */
 		const char *name;               /* for the log: "the PM6150's QGauge" */
 		uint16_t sdam;                  /* the SDAM block the gauge's driver keeps its state in (qcom,qg-sdam@b600: 0x0b6); 0: none named */
+		uint16_t adc;                   /* the PMIC's ADC the battery's thermistor is on (qcom,spmi-adc5, vadc@3100: 0x031; board/pmic_adc.c); 0: none named */
 	} qgauge;
 
 	/*

@@ -1221,6 +1221,8 @@ pmic_given_up(void)
 	WAIT_FOR(reported > 0 && s("battery_source") == 0, 2000);
 	CHECK(s("battery_source") == 0 && reported > 0, "the loader's cache at its next look: %u", reported);
 	CHECK(logged("battery: the PMIC's fuel gauge is given up: xnuloader's cache is passed on again at its next look"), "said: %s", log_text);
+	CHECK(hakios_battery_temperature() == -273 && hakios_battery_went_quiet(), "the boot's 30 C is given to the flashlight as if it were now's: %d",
+	    hakios_battery_temperature());
 	CHECK(s("battery_soc") == 64 && s("battery_voltage_mv") == 3960, "the cache's figures: %d%%, %d mV", s("battery_soc"), s("battery_voltage_mv"));
 	CHECK(told()->percent_hundredths >= 5000 && told()->percent_hundredths <= 5400, "what is shown goes on from the PMIC's 51%% (a step "
 	    "toward the cache's, not a jump to it): %d", told()->percent_hundredths);
@@ -1232,6 +1234,12 @@ pmic_given_up(void)
 	publish(VALID | PRESENT | VOLTAGE_VALID, 63, 3950, 200, 30);
 	usleep(250 * 1000);
 	CHECK(reported == 0 && s("battery_soc") == 51, "the cache is not passed on again while it speaks: %u", reported);
+	hakios_battery_source_lost(HAKIOS_BATTERY_SOURCE_PMIC);
+	WAIT_FOR(s("battery_source") == 0 && s("battery_soc") == 63, 2000);
+	CHECK(hakios_battery_temperature() == -273, "old again: %d", hakios_battery_temperature());
+	publish(VALID | PRESENT | VOLTAGE_VALID, 62, 3950, 200, 31);
+	WAIT_FOR(hakios_battery_temperature() == 31, 2000);
+	CHECK(hakios_battery_temperature() == 31 && !hakios_battery_went_quiet(), "a cache that moves on is now's: %d", hakios_battery_temperature());
 }
 
 /* a lost source with no loader behind it: nothing to fall back on, and nothing breaks */

@@ -69,11 +69,12 @@
 	// };
 
 	// The battery's fuel gauge and charger in the PMIC, read directly (board/battery_pmic.c, battery_native=0 leaves them
-	// alone). Nothing is written to either.
+	// alone). Nothing is written to either; `adc' has measurements asked of the PMIC's ADC (battery_adc=0: none).
 	// qgauge {
 		// peripheral = <0x048>;        // qcom,qpnp-qg: slave << 8 | the high byte of its registers
 		// name = "the PM6150's QGauge"; // for the log
 		// sdam = <0x0b6>;              // optional: qcom,qg-sdam, what Android's gauge driver saved
+		// adc = <0x031>;               // optional: qcom,spmi-adc5 with a bat_therm channel 0x4a: the battery's temperature
 	// };
 	// charger {
 		// base = <0x010>;              // the SMB5 charger's first peripheral, written the same way

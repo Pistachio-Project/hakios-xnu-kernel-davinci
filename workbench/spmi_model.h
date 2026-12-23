@@ -42,6 +42,8 @@ struct spmi_peripheral {
 	/* called before a read is answered: a test that wants a register to hold something for exactly one read */
 	void (*looked_at)(struct spmi_peripheral *p, uint8_t reg);
 	unsigned writes;
+	bool interrupts;                /* its registers 0x14 to 0x16, 0x18 are an interrupt block's (spmi_raise()) */
+	uint8_t enabled;
 	uint32_t bus;                   /* version 7: which of the arbiter's buses it is on (the same address can be on both) */
 };
 
@@ -57,6 +59,7 @@ static struct spmi_model {
 	struct spmi_peripheral *peripheral[SPMI_PERIPHERALS];
 	uint32_t status[SPMI_CHANNELS], data0[SPMI_CHANNELS], data1[SPMI_CHANNELS];     /* a channel's read */
 	uint32_t wstatus[SPMI_CHANNELS], wdata0[SPMI_CHANNELS];                         /* ... and its write */
+	uint8_t acc_enable[SPMI_CHANNELS], irq_status[SPMI_CHANNELS];                   /* version 5: a write channel's 0x100 and 0x104 */
 	unsigned transfers, writes, denied;
 	unsigned elsewhere;             /* accesses where nothing of the arbiter is, and commands that are none */
 	unsigned past_the_table;        /* reads of a channel's entry past the number the arbiter says it has (version 7: of an
@@ -97,6 +100,45 @@ spmi_channel(uint32_t n, struct spmi_peripheral *p, uint32_t owner)
 			return;
 		}
 	}
+}
+
+/*
+ * Version 5: an edge of the peripheral's interrupt bits. Latched; and told to the arbiter once, if the bit is enabled and was not
+ * latched already -- so a driver that does not clear the latch gets no second one. (Called with or without the lock, as asked.)
+ */
+static inline void
+spmi_raise_locked(struct spmi_peripheral *p, uint8_t bits)
+{
+	const uint8_t fresh = bits & p->enabled & ~p->reg[0x18];
+
+	p->reg[0x18] |= bits & p->enabled;
+	for (uint32_t n = 0; fresh != 0 && n < SPMI_CHANNELS; n++) {
+		if (spmi_peripheral_of(n) == p && spmi.owner[n] == spmi.ee && (spmi.map[n] & 1u << 24)) {
+			spmi.irq_status[n] |= fresh;
+		}
+	}
+}
+
+static inline void
+spmi_raise(struct spmi_peripheral *p, uint8_t bits)
+{
+	pthread_mutex_lock(&spmi.lock);
+	spmi_raise_locked(p, bits);
+	pthread_mutex_unlock(&spmi.lock);
+}
+
+/* the arbiter's line: high while a channel that is let through has a status that is not cleared */
+static inline bool
+spmi_line(void)
+{
+	bool high = false;
+
+	pthread_mutex_lock(&spmi.lock);
+	for (uint32_t n = 0; n < SPMI_CHANNELS; n++) {
+		high = high || (spmi.acc_enable[n] && spmi.irq_status[n]);
+	}
+	pthread_mutex_unlock(&spmi.lock);
+	return high;
 }
 
 /*
@@ -291,7 +333,7 @@ spmi_model_rd(uintptr_t address)
 	} else if (spmi.channels != 0 && address >= spmi.channels && address < spmi.channels + 0x10000ull * SPMI_CHANNELS) {
 		uint32_t channel = (uint32_t)((address - spmi.channels) / 0x10000), reg = (uint32_t)((address - spmi.channels) % 0x10000);
 
-		value = reg == 0x08 ? spmi.wstatus[channel] : 0;
+		value = reg == 0x08 ? spmi.wstatus[channel] : reg == 0x100 ? spmi.acc_enable[channel] : reg == 0x104 ? spmi.irq_status[channel] : 0;
 	} else {
 		spmi.elsewhere++;
 		fprintf(stderr, "MODEL: a read at %#lx, where nothing of the arbiter is\n", (unsigned long)address);
@@ -343,6 +385,10 @@ spmi_model_wr(uintptr_t address, uint32_t value)
 
 		if (reg == 0x10) {
 			spmi.wdata0[channel] = value;
+		} else if (reg == 0x100 && !spmi.v7 && !spmi.channel_map) {
+			spmi.acc_enable[channel] = value & 1;
+		} else if (reg == 0x108 && !spmi.v7 && !spmi.channel_map) {
+			spmi.irq_status[channel] &= (uint8_t)~value;
 		} else if (reg == 0x00 && !(value & 1u << 27) && (value & 7) == 0) {
 			/* a write of one byte, by the system the channel is of */
 			spmi.transfers++;
@@ -361,7 +407,10 @@ spmi_model_wr(uintptr_t address, uint32_t value)
 
 				spmi.writes++;
 				p->writes++;
-				if (p->written != NULL) {
+				if (p->interrupts && which >= 0x14 && which <= 0x16) {
+					p->enabled = which == 0x15 ? p->enabled | byte : which == 0x16 ? p->enabled & (uint8_t)~byte : p->enabled;
+					p->reg[0x18] &= which == 0x14 ? (uint8_t)~byte : 0xff;
+				} else if (p->written != NULL) {
 					p->written(p, which, byte);
 				} else {
 					p->reg[which] = byte;
