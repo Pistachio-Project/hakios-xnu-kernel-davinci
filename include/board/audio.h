@@ -113,7 +113,7 @@ struct hakios_guard_report {
 /*
  * The TFA9874 (Mi 9T): Android has its speaker watched by a program on the audio DSP, which does not run here, so it is never driven
  * nearer than this to full scale (18 dB: at 10 V and 8 ohm, both assumed, 0.1 W of a sine, 0.2 W at the very worst), and the guard's
- * limits are this much lower. sound_below=N says how far under it really is (240, 30 dB, by default).
+ * limits are this much lower. The default there; sound_below=N turns it further down (240: 30 dB, as before 2026-12-23).
  */
 #define HAKIOS_TFA_LEAST_BELOW  144             /* eighths of a dB */
 #define HAKIOS_TFA_GUARD_LOWER  72

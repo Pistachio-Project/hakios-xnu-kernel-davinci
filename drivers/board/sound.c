@@ -24,7 +24,7 @@
  *            events say whether it takes the samples at 48 kHz. The amplifiers stay off.
  *   sound=3  ... and the amplifiers, with the tone playing: set up as Android's driver sets them
  *            up, started once the clock runs, faded in to sound_below eighths of a dB under
- *            Android's own level (default 240: 30 dB under, the least it may be is 0, the most 960), faded
+ *            Android's own level (default 240: 30 dB under; the Mi 9T 144; the least it may be is 0, the most 960), faded
  *            out and powered down at the end. Audible.
  *   sound=4  (the davinci's default; sound=0 turns it off) what Darwin plays (/dev/hakios-audio, board/audio.c), until the run ends: the port
  *            and the stream as above, kept running (silence when Darwin writes nothing); the
@@ -2074,6 +2074,7 @@ hakios_sound_dsp_up(void)
 		return;
 	}
 	if (mi2s) {
+		below = HAKIOS_TFA_LEAST_BELOW;
 		PE_parse_boot_argn("sound_clk_attr", &mi2s_clock_attribute, sizeof(mi2s_clock_attribute));
 		say("sound: the Mi 9T: the primary MI2S (AFE port %#x) to a TFA9874 (board/tfa9874.h); the amplifier is never louder than "
 		    "18 dB under its volume field's zero\n", MI2S_PORT);
