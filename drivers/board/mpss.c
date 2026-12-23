@@ -4118,7 +4118,7 @@ rmtfs_receive(__unused void *context, uint32_t node, uint32_t port, const void *
 		if (file == 4 || rmtfs_files[file].data == NULL) {
 			char path[65];
 
-			printf("mpss: rmtfs: the modem opens \"%s\": NOT HERE\n", printable(path, sizeof(path), value != NULL ? value : "",
+			printf("mpss: rmtfs: the modem opens \"%s\": NOT HERE\n", printable(path, sizeof(path), value != NULL ? value : (const uint8_t *)"",
 			    value != NULL ? size : 0));
 			result = QMI_RESULT_FAILURE;
 			error = QMI_ERR_INTERNAL;
@@ -5085,7 +5085,7 @@ servreg_receive(__unused void *context, uint32_t node, uint32_t port, const void
 		    found, found == 1 ? "" : "s");
 	} else if (message == SERVREG_PFR) {
 		value = qmi_tlv(m, length, 1, &size);
-		printf("mpss: servreg: the modem reports a failure of \"%s\"\n", printable(wanted, sizeof(wanted), value ? value : "",
+		printf("mpss: servreg: the modem reports a failure of \"%s\"\n", printable(wanted, sizeof(wanted), value ? value : (const uint8_t *)"",
 		    value ? size : 0));
 	} else {
 		printf("mpss: servreg: a request this does not know (%#x)\n", message);

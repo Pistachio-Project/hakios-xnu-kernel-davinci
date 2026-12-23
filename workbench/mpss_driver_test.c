@@ -6,7 +6,8 @@
  * closed and opened again is answered, as the first one was; an intent of the modem's told again is known once, at
  * its new size; a packet too long for our intent is dropped whole -- its last piece is not handed on as a datagram
  * of its own -- and the intent given back; a late answer to an INIT_DRIVER sent before is not taken for the answer
- * to the one sent last; and a request for the modem's files with an empty list of pieces reads nothing past it.
+ * to the one sent last; a request for the modem's files with an empty list of pieces reads nothing past it; and with
+ * modem_data=0 the data service is not opened.
  *
  *   mpss_driver_test SCENARIO      one scenario a process: the driver keeps its state in statics
  */
@@ -94,6 +95,7 @@ bool hakios_ipa_data_setup(void) { return false; }
 void hakios_ipa_data_stop(bool leaving __unused) { }
 bool hakios_board_has(uint32_t feature __unused) { return true; }
 void loader_return(void) { }
+volatile uint32_t hakios_screen_dark;      /* backlight.c's: the link threads read it */
 
 static char *
 host_strnstr(const char *s, const char *find, size_t slen)
@@ -554,6 +556,24 @@ rmtfs_no_pieces(void)
 	free(datagram);
 }
 
+/*
+ * modem_data=0 keeps mobile data off: the data service (WDS) is not opened and not asked for while it is set, and
+ * opened as usual when it is not. The switch is read from the boot-arg as it is written; left as it was, it did
+ * nothing, and WDS was opened.
+ */
+static void
+modem_data_off(void)
+{
+	phone();
+	boot_args = "modem_data=0";
+	wds_open();
+	CHECK(wds_port == NULL, "modem_data=0: WDS is not opened");
+	boot_args = "";
+	wds_open();
+	CHECK(wds_port != NULL, "no boot-arg: WDS is opened");
+	wds_close();
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -563,6 +583,7 @@ static const struct {
 	{ "data_too_long", data_too_long },
 	{ "ipa_late_answer", ipa_late_answer },
 	{ "rmtfs_no_pieces", rmtfs_no_pieces },
+	{ "modem_data_off", modem_data_off },
 };
 
 int
