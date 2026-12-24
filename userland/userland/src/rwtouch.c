@@ -232,9 +232,9 @@ mark(const char *what)
  * So each round after the first starts from a cold Preferences: it is killed after the home swipe.
  * ub_warm=1: leave it running (the old bench). */
 static int
-bench_kill(const char *name)
+bench_procs(const char *name, int kill_them)
 {
-	int killed = 0;
+	int found = 0;
 
 	int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL };
 	size_t size = 0;
@@ -247,15 +247,23 @@ bench_kill(const char *name)
 	if (sysctl(mib, 3, procs, &size, NULL, 0) == 0) {
 		for (size_t i = 0; i < size / sizeof(procs[0]); i++) {
 			if (strcmp(procs[i].kp_proc.p_comm, name) == 0) {
-				printf("ui_bench: killing %s (pid %d) for a cold start\n", name, procs[i].kp_proc.p_pid);
-				kill(procs[i].kp_proc.p_pid, SIGKILL);
-				killed++;
+				if (kill_them) {
+					printf("ui_bench: killing %s (pid %d) for a cold start\n", name, procs[i].kp_proc.p_pid);
+					kill(procs[i].kp_proc.p_pid, SIGKILL);
+				}
+				found++;
 			}
 		}
 	}
 	free(procs);
 	fflush(stdout);
-	return killed;
+	return found;
+}
+
+static int
+bench_kill(const char *name)
+{
+	return bench_procs(name, 1);
 }
 
 static void
@@ -289,7 +297,13 @@ bench(void)
 	post(HAKIOS_TOUCH_DOWN, 0.27, 0.582);
 	usleep(60000);
 	post(HAKIOS_TOUCH_UP, 0.27, 0.582);
-	usleep(30000000);
+	/* The unlock swipe is lost when the start is busy (logs/132804..135909): the swipes of round 1 then opened Today View on
+	 * the lock screen, and the tap on Settings hit its Tips widget. On the home screen this swipe changes nothing. */
+	for (int k = 0; k < 2; k++) {
+		usleep(8000000);
+		drag(0.5, 0.985, 0.5, 0.3, 250, 0, 0);
+	}
+	usleep(13500000);
 	notify_post("com.hakios.ui_bench.start");
 	mark("window start");
 	for (int r = 1; r <= rounds; r++) {
@@ -331,6 +345,10 @@ bench(void)
 			usleep(100000);
 			post(HAKIOS_TOUCH_UP, 0.16, 0.685);
 			usleep(4000000);
+		}
+		if (bench_procs("Preferences", 0) == 0) {
+			printf("ui_bench: WARN round %d: Settings did not open, this run does not count\n", r);
+			fflush(stdout);
 		}
 		for (int k = 0; k < 5; k++) {
 			mark("Settings list scrolled down");
