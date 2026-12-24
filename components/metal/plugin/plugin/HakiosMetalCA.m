@@ -13372,11 +13372,9 @@ hm_note_handler(const char *kind, id handler)
 		hm_print("refused: -presentDrawable: of a %s, which does not answer -present; nothing is presented\n", class_getName(object_getClass(drawable)));
 		return;
 	}
-	[drawable retain];
 	[self addCompletedHandler:^(id<MTLCommandBuffer> cb) {
 		(void)cb;
 		[drawable present];
-		[drawable release];
 		hm_fps_note(YES, 0, 0, NULL);
 	}];
 }
