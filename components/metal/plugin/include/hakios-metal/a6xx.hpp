@@ -1416,7 +1416,7 @@ inline constexpr uint32_t kMagicPcModeCntl = 0x1f;                // not-in-head
 inline constexpr uint32_t kMagicSpDbgEcoCntl = kA618 ? 0 : 0x00000006;        // not-in-headers: freedreno_devices.h __info14 .magic.SP_DBG_ECO_CNTL
 inline constexpr uint32_t kMagicRbDbgEcoCntl = 0x04100000;        // not-in-headers: freedreno_devices.h __info14 .magic.RB_DBG_ECO_CNTL (68157440)
 inline constexpr uint32_t kMagicHlsqDbgEcoCntl = kA618 ? 0x00080000 : 0;               // not-in-headers: freedreno_devices.h __info14 .magic.HLSQ_DBG_ECO_CNTL
-inline constexpr uint32_t kMagicRbUnknown8E01 = 0;                // not-in-headers: freedreno_devices.h __info14 .magic.RB_UNKNOWN_8E01
+inline constexpr uint32_t kMagicRbUnknown8E01 = kA618 ? 1 : 0;    // not-in-headers: freedreno_devices.h __info14 .magic.RB_UNKNOWN_8E01
 inline constexpr uint32_t kMagicVpcDbgEcoCntl = kA618 ? 0 : 0x02000000;       // not-in-headers: freedreno_devices.h __info14 .magic.VPC_DBG_ECO_CNTL (33554432)
 inline constexpr uint32_t kMagicUcheUnknown0E12 = 1;              // not-in-headers: freedreno_devices.h __info14 .magic.UCHE_UNKNOWN_0E12
 // and the chip facts fd6_emit_static_regs and fd6_emit_ccu_cntl branch on

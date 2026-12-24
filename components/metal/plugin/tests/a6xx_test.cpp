@@ -391,8 +391,9 @@ TEST(a6xx_batch_start_words) {
     CHECK_EQ(kMagicRbDbgEcoCntl, 68157440u);
     CHECK_EQ(kMagicVpcDbgEcoCntl, (kA618 ? 0u : 33554432u));
     CHECK_EQ(kMagicSpChickenBits, (kA618 ? 0x430u : 5120u));
-    // UNDECIDED on the A618: Mesa 25.0.7's a618 entry says UCHE_CLIENT_PF 0x4, a6xx.hpp says 1 (what KGSL writes on the phone)
-    CHECK_EQ(kMagicUcheClientPf, (kA618 ? 4u : 132u));
+    // KGSL adreno_a6xx.c:943 writes 1 on the A618 (the phone's own kernel); Mesa 25.0.7 writes 4
+    CHECK_EQ(kMagicUcheClientPf, (kA618 ? 1u : 132u));
+    CHECK_EQ(kMagicRbUnknown8E01, (kA618 ? 1u : 0u));   // Mesa 25.0.7's a618 entry; the A635's is 0
     CHECK_EQ(kBorderColorBytes, 32768u);
 }
 
