@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "hakios-metal/a6xx.hpp"
 #include "hakios-metal/gpu.hpp"
 #include "hakios-metal/hakios_metal.h"
 #include "test.hpp"
@@ -29,7 +30,7 @@ void counted(hakios_metal_cb* cb, void* context) {
 TEST(c_api_copy_and_callbacks) {
     hakios_metal_device* d = hakios_metal_open_fake();
     CHECK(d != nullptr);
-    CHECK_EQ(hakios_metal_gpu_id(d), 0x06030500ull);
+    CHECK_EQ(hakios_metal_gpu_id(d), uint64_t(a6xx::kChipId));
     hakios_metal_buffer* a = hakios_metal_buffer_new(d, 4096);
     hakios_metal_buffer* b = hakios_metal_buffer_new(d, 4096);
     CHECK_EQ(hakios_metal_buffer_length(a), 4096ull);
@@ -68,7 +69,7 @@ TEST(c_api_copy_and_callbacks) {
     hakios_metal_queue_free(q);
     hakios_metal_close(d);
     CHECK(hakios_metal_open() == nullptr);      // no kernel GPU on this machine
-    CHECK(hakios_metal_chip_known(0x06030500));  // this phone's
+    CHECK(hakios_metal_chip_known(a6xx::kChipId));  // this phone's
     CHECK(hakios_metal_chip_known(0));           // a kernel that does not say
     CHECK(!hakios_metal_chip_known(0x06060000)); // another Adreno: the tables here would hang it
     CHECK(strlen(hakios_metal_error()) > 0);
