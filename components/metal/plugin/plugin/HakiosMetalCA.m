@@ -1530,6 +1530,7 @@ static BOOL hm_fnptr_render_on(void);
 	unsigned _madeShadows, _committedShadows;              /* were when it was made and at its commit (snapshots: nothing is reset) */
 	NSUInteger _protectionOptions;
 	NSMutableArray *_signals, *_waits;       /* { HakiosMetalEvent, value }: applied at completion / met before the GPU sees it */
+	BOOL _waitsAfterSignal;                  /* a wait encoded after a signal: the signal comes only when all is done, so the two may wait for each other for ever */
 	dispatch_semaphore_t _sent;              /* a held commit: signalled once it has reached the GPU */
 	NSMutableArray *_turned;                 /* HakiosMetalTexture: turned framebuffers drawn here, copied into their surfaces at commit */
 	NSMutableArray *_arenas;                 /* HakiosMetalBuffer: the arenas its encoders' small bytes are in (hm_arena_*) */
@@ -13179,7 +13180,17 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 		[self retain];
 		[_queue hakiosDefer:^{
 			for (NSArray *w in waits) {
-				[[w objectAtIndex:0] hakiosWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
+				const uint64_t v = [[w objectAtIndex:1] unsignedLongLongValue];
+
+				if (!_waitsAfterSignal) {
+					[[w objectAtIndex:0] hakiosWaitFor:v];
+				} else if (![[w objectAtIndex:0] waitUntilSignaledValue:v timeoutMS:5000]) {
+					/* shortcut: a wait for a value this buffer or another queue signals only after it is done is given up after 5 s
+					 * and the buffer is failed; splitting the buffer at the event is the full answer */
+					hm_print("refused: a command buffer waited 5 s for an event that signals after it, its own signals included; it is failed\n");
+					hakios_metal_cb_refuse(_cb, "a wait for an event that did not come within 5 s, after a signal of the same buffer");
+					break;
+				}
 			}
 			[waits release];
 			if (![self hakiosCommitToCore]) [self hakiosScheduledNow];
@@ -13506,6 +13517,10 @@ hm_note_handler(const char *kind, id handler)
 		hakios_metal_cb_refuse(_cb, "a wait for an event that is not this device's");
 		return;
 	}
+	for (NSArray *sg in _signals) {   /* met by an earlier signal of this buffer, which comes first in order */
+		if ([sg objectAtIndex:0] == event && [[sg objectAtIndex:1] unsignedLongLongValue] >= value) return;
+	}
+	if ([_signals count] != 0) _waitsAfterSignal = YES;
 	if (_waits == nil) _waits = [[NSMutableArray alloc] init];
 	[_waits addObject:@[ event, @(value) ]];
 	if (_cb != NULL) hakios_metal_cb_set_overlap(_cb, 0);   /* (metal_overlap: what waits for an event goes whole, at the commit) */
