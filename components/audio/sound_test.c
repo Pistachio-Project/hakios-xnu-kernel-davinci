@@ -16,6 +16,8 @@
  *   system ID                          a system sound by its number (1100 is the lock sound,
  *                                      1104 a keyboard click), as SpringBoard plays them
  *   file PATH                          a sound file, played as a system sound
+ *   music PATH FROM SECONDS            a sound file of any length from its second FROM on, played as a music
+ *                                      application does (AVAudioPlayer); tried for a minute while the audio server starts
  *   route                              where Darwin says its sound goes: the audio session's outputs and volume,
  *                                      and the devices of the system's output context
  *   haptic [SECONDS]                   haptics the way an application (and UIKit's feedback generators) plays
@@ -247,6 +249,43 @@ route(void)
 	}
 }
 
+static int
+music(const char *path, double from, double seconds)
+{
+	id session = send((id)objc_getClass("AVAudioSession"), "sharedInstance"), error = NULL, player;
+	CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+	bool started = false;
+	double at;
+
+	((BOOL (*)(id, SEL, id, id *))objc_msgSend)(session, sel_registerName("setCategory:error:"),
+	    (id)CFSTR("AVAudioSessionCategoryPlayback"), NULL);
+	player = ((id (*)(id, SEL, id, id *))objc_msgSend)(send((id)objc_getClass("AVAudioPlayer"), "alloc"),
+	    sel_registerName("initWithContentsOfURL:error:"), (id)url, &error);
+	if (player == NULL) {
+		printf("sound_test: %s: AVAudioPlayer: %s\n", path, text(send(error, "description")));
+		return 1;
+	}
+	((void (*)(id, SEL, double))objc_msgSend)(player, sel_registerName("setCurrentTime:"), from);
+	for (int tries = 0; tries < 30 && !started; tries++) {
+		if (tries != 0) {
+			sleep(2);
+		}
+		((BOOL (*)(id, SEL, BOOL, id *))objc_msgSend)(session, sel_registerName("setActive:error:"), true, NULL);
+		started = ((BOOL (*)(id, SEL))objc_msgSend)(player, sel_registerName("play"));
+	}
+	printf("sound_test: music %s: %s\n", path, started ? "plays" : "DOES NOT PLAY");
+	fflush(stdout);
+	for (double end = CFAbsoluteTimeGetCurrent() + seconds; CFAbsoluteTimeGetCurrent() < end;) {
+		if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, false) == kCFRunLoopRunFinished) {
+			usleep(200000);         /* (no source of ours in the loop) */
+		}
+	}
+	at = ((double (*)(id, SEL))objc_msgSend)(player, sel_registerName("currentTime"));
+	send(player, "stop");
+	printf("sound_test: music: from %.1f to %.1f s\n", from, at);
+	return !started || at <= from;
+}
+
 /* CoreHaptics' constants (NSString *) by name, the framework opened when first asked for */
 static id
 haptics_constant(const char *name)
@@ -406,6 +445,9 @@ main(int argc, char **argv)
 			printf("sound_test: the tones from now on at %.2f of full scale\n", peak);
 		} else if (strcmp(argv[i], "system") == 0 && i + 1 < argc) {
 			failed |= system_sound((SystemSoundID)atoi(argv[++i]));
+		} else if (strcmp(argv[i], "music") == 0 && i + 3 < argc) {
+			failed |= music(argv[i + 1], atof(argv[i + 2]), atof(argv[i + 3]));
+			i += 3;
 		} else if (strcmp(argv[i], "file") == 0 && i + 1 < argc) {
 			CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)argv[i + 1],
 			    (CFIndex)strlen(argv[i + 1]), false);

@@ -1793,7 +1793,8 @@ watch(void)
 			say_when("Darwin plays: the amplifiers are started");
 			starts++;
 			darwin_peak = 0;
-			tfadsp_distrust("the amplifiers start again");
+			tfadsp.trusted = false;         /* (measured anew after each start, which is no fall) */
+			tfadsp.streak = 0;
 			if (!hakios_speaker_start() || !hakios_speaker_volume(below + extra, 1)) {
 				say("sound: THE AMPLIFIERS DID NOT START\n");
 				give_up();
