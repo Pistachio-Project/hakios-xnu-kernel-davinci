@@ -116,6 +116,7 @@
 #include "ca_paths.h"
 #include "stitch_cache.h"
 #include "frame_score.h"
+#include "shadow_copy.h"
 #include "glyph_dump.h"
 #include "hm_caps.h"
 
@@ -8818,7 +8819,7 @@ HM_REFUSES_OUT_LOUD
  * write, at the moment the texture is bound for a draw -- so a draw sees the surface as it was when the draw was encoded,
  * which is what a sample of a surface another program is still writing could show anyway. A refresh waits while a command
  * buffer that draws into the copy has not written it back (_shadowPending): the refresh would overwrite that drawing. */
-- (BOOL)hakiosIsShadow { return _shadow; }
+- (BOOL)hakiosIsShadow { return _parent != nil ? [_parent hakiosIsShadow] : _shadow; }
 - (BOOL)hakiosIsTurned { return _turnedSurface != NULL; }
 - (HakiosMetalTexture *)hakiosShadowRoot { return _parent != nil ? [_parent hakiosShadowRoot] : self; }
 
@@ -8883,11 +8884,7 @@ HM_REFUSES_OUT_LOUD
 	if (_shadowBase == NULL) {
 		memcpy(surface, now, bytes);
 	} else {
-		for (size_t i = 0; i < bytes; i++) {
-			if (now[i] != _shadowBase[i]) {
-				surface[i] = now[i];
-			}
-		}
+		shadow_merge(surface, now, _shadowBase, IOSurfaceGetBytesPerRow(_iosurface), IOSurfaceGetHeight(_iosurface));
 	}
 	IOSurfaceUnlock(_iosurface, 0, NULL);
 	free(_shadowBase);
@@ -9258,11 +9255,20 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	/* BYTES_PER_ROW is the CALLER's stride for the caller's memory; the texture's rows are hakios-metal's pitch apart, and
 	 * the core copies row by row between the two (a region outside the texture, or a stride shorter than its rows, is
 	 * its refusal, with the numbers) */
+	/* a shadow is 2D with one level: its copy is current before the write, and goes back into the surface after it */
+	const BOOL shadow = [self hakiosIsShadow];
+
+	if (shadow) {
+		[self hakiosRefreshShadow];
+		[self hakiosKernelWritesShadow];
+	}
 	if (hakios_metal_texture_replace_level(_texture, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y,
 					       (unsigned)region.size.width, (unsigned)region.size.height, bytes, bytesPerRow) != 0) {
 		hm_print("refused: replaceRegion of %lux%lu at (%lu, %lu), the caller's rows %lu bytes apart: %s; nothing is copied\n",
 			 (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)region.origin.x,
 			 (unsigned long)region.origin.y, (unsigned long)bytesPerRow, hakios_metal_error());
+	} else if (shadow) {
+		[self hakiosWriteBackShadow];
 	}
 }
 
@@ -9294,6 +9300,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 		}
 		return;
 	}
+	[self hakiosRefreshShadow];
 	if (hakios_metal_texture_read_level(_texture, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y,
 					    (unsigned)region.size.width, (unsigned)region.size.height, bytes, bytesPerRow) != 0) {
 		hm_print("refused: getBytes of %lux%lu at (%lu, %lu), the caller's rows %lu bytes apart: %s; nothing is copied\n",
@@ -13608,9 +13615,10 @@ hm_buffer_of(id self, id object, const char *what)
 - (void)updateFence:(id)fence  { (void)fence; }
 - (void)waitForFence:(id)fence { (void)fence; }
 
-/* a texture of this device, or a refusal by name (the command buffer ends in error) */
+/* a texture of this device, or a refusal by name (the command buffer ends in error); a shadow's copy is refreshed first, and
+ * when WRITTEN it is claimed for the write-back, as a draw's is */
 static hakios_metal_texture *
-hm_blit_texture(hakios_metal_cb *cb, id object, const char *what)
+hm_blit_texture(HakiosMetalCommandBuffer *buffer, id object, const char *what, BOOL written)
 {
 	if (object == nil || ![object isKindOfClass:[HakiosMetalTexture class]]) {
 		char why[160];
@@ -13618,10 +13626,19 @@ hm_blit_texture(hakios_metal_cb *cb, id object, const char *what)
 		snprintf(why, sizeof(why), "a texture copy's %s is %s, not a texture of this device", what,
 			 object != nil ? class_getName(object_getClass(object)) : "nil");
 		hm_print("refused: %s\n", why);
-		hakios_metal_cb_refuse(cb, why);
+		hakios_metal_cb_refuse([buffer hakiosCommandBuffer], why);
 		return NULL;
 	}
-	return [(HakiosMetalTexture *)object hakiosTexture];
+	HakiosMetalTexture *texture = (HakiosMetalTexture *)object;
+
+	if ([texture hakiosIsShadow]) {
+		[texture hakiosRefreshShadow];
+		if (written) {
+			[texture hakiosKernelWritesShadow];
+			hm_shadow_written(texture, buffer);
+		}
+	}
+	return [texture hakiosTexture];
 }
 
 /* Texture copies are hakios-metal's 2D engine (hakios_metal_cb_blit: turnip's r2d copy, one pixel format, texel for
@@ -13632,8 +13649,8 @@ hm_blit_texture(hakios_metal_cb *cb, id object, const char *what)
       destinationOrigin:(MTLOrigin)destinationOrigin
 {
 	hakios_metal_cb *cb = [_commandBuffer hakiosCommandBuffer];
-	hakios_metal_texture *from = hm_blit_texture(cb, sourceTexture, "source");
-	hakios_metal_texture *to = from != NULL ? hm_blit_texture(cb, destinationTexture, "destination") : NULL;
+	hakios_metal_texture *from = hm_blit_texture(_commandBuffer, sourceTexture, "source", NO);
+	hakios_metal_texture *to = from != NULL ? hm_blit_texture(_commandBuffer, destinationTexture, "destination", YES) : NULL;
 
 	if (to == NULL) {
 		return;
@@ -13692,7 +13709,7 @@ hm_blit_texture(hakios_metal_cb *cb, id object, const char *what)
 - (void)generateMipmapsForTexture:(id)texture
 {
 	hakios_metal_cb *cb = [_commandBuffer hakiosCommandBuffer];
-	hakios_metal_texture *t = hm_blit_texture(cb, texture, "texture");
+	hakios_metal_texture *t = hm_blit_texture(_commandBuffer, texture, "texture", YES);
 
 	if (t != NULL && hakios_metal_cb_generate_mipmaps(cb, t) != 0) {
 		hm_print("refused: generateMipmaps of a %lux%lu texture of %lu levels: %s\n", (unsigned long)[texture width],
@@ -13754,7 +13771,7 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 {
 	hakios_metal_cb *cb = [_commandBuffer hakiosCommandBuffer];
 	hakios_metal_buffer *from = hm_buffer_of(self, sourceBuffer, "source");
-	hakios_metal_texture *to = from != NULL ? hm_blit_texture(cb, destinationTexture, "destination") : NULL;
+	hakios_metal_texture *to = from != NULL ? hm_blit_texture(_commandBuffer, destinationTexture, "destination", YES) : NULL;
 	hakios_metal_buffer *staging;
 	hakios_metal_texture *rows;
 	uint64_t pitch;
@@ -13871,7 +13888,7 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
     destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 {
 	hakios_metal_cb *cb = [_commandBuffer hakiosCommandBuffer];
-	hakios_metal_texture *from = hm_blit_texture(cb, sourceTexture, "source");
+	hakios_metal_texture *from = hm_blit_texture(_commandBuffer, sourceTexture, "source", NO);
 	hakios_metal_buffer *to = from != NULL ? hm_buffer_of(self, destinationBuffer, "destination") : NULL;
 	hakios_metal_buffer *staging;
 	hakios_metal_texture *rows;
