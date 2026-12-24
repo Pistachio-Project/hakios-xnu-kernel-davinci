@@ -114,7 +114,7 @@ IOS_CXXFLAGS = -std=c++17 -O2 -Wall -Wextra -Werror
 ifeq ($(strip $(CHIP)),618)
 IOS_CXXFLAGS += -DHAKIOS_METAL_A618=1
 endif
-# IOS_CPU: the processor the phone's objects are for (darwin/userland/metal.sh names it), none: any arm64
+# IOS_CPU: the processor the phone's objects are for (darwin/userland/env.sh names it), none: any arm64
 IOS_CXXFLAGS += $(if $(IOS_CPU),-mcpu=$(IOS_CPU))
 IOS_LIBS     =
 ifneq ($(strip $(MESA)),)

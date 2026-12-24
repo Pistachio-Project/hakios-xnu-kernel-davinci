@@ -45,7 +45,7 @@ JOBS=${JOBS-"
 # --- our programs ------------------------------------------------------------------------------------
 # process 1 and the job runner (init), and the system image's /sbin/launchd (stage0, which mounts this
 # image on /hakios and starts init): static, without libc or dyld (libmini)
-CC="xnu-clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
+CC="xnu-clang -arch arm64 ${IOS_CPU:+-mcpu=$IOS_CPU} -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
 LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
 $CC -I"$RN/../lib/libmini" -c "$RN/../lib/libmini/mini.c" -o "$OBJ/mini.o"
 $CC -c "$RN/../lib/libmini/start.S" -o "$OBJ/start.o"

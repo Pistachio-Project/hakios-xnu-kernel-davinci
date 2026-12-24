@@ -33,6 +33,10 @@ named = os.environ.get("HAKIOS_BOARD")
 found = [n for n, b in boards.load()[1].items() if "uefi" in b]
 print(named or (found[0] if len(found) == 1 else ""))')
 fi
+# IOS_CPU: the processor our user-space code is built for; empty: any arm64. The Mi 9T's SM7150 has Cortex-A76 and
+# A55 cores, which know the same instructions (atomics, dot product, half floats)
+case $BOARD in davinci) IOS_CPU=${IOS_CPU-cortex-a76} ;; esac
+IOS_CPU=${IOS_CPU:-}
 SDK=${DARWIN_SDK:-$THEOS/sdks/iPhoneOS16.5.sdk}   # (DARWIN_SDK: another place of it, as kernel/build.sh takes)
 # our own arm64e code: built against the 16.5 SDK (theos), run on iOS 26/27 after pacstrip has taken its
 # pointer authentication out
@@ -51,7 +55,8 @@ else
 	DYN="xnu-clang -arch arm64 -Xclang -target-feature -Xclang +pauth -isysroot $SDK -O1 -mios-version-min=16.0 -Wl,-fixup_chains"
 	DARWIN_LLD=1
 fi
-export IOS OBJ BOARD LDID US SDK
+DYN="$DYN${IOS_CPU:+ -mcpu=$IOS_CPU}"
+export IOS OBJ BOARD LDID US SDK IOS_CPU
 # pacstrip (arch/arm64/tools/pacstrip.c): made here when it is missing or older than its source
 PACSTRIP=$IOS_REPO/arch/arm64/tools/pacstrip
 if [ ! -x "$PACSTRIP" ] || [ "$IOS_REPO/arch/arm64/tools/pacstrip.c" -nt "$PACSTRIP" ]; then
