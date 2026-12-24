@@ -171,15 +171,21 @@ static __thread char *hm_hold_buf;
 static __thread size_t hm_hold_len, hm_hold_cap;
 
 static bool
+hm_boot_arg_set(const char *what)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+
+	return sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, what) != NULL;
+}
+
+static bool
 hm_print_defer_on(void)
 {
 	static int on = -1;
 
 	if (on < 0) {
-		char args[1024] = "";
-		size_t size = sizeof(args) - 1;
-
-		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_print_defer=0") != NULL ? 0 : 1;
+		on = hm_boot_arg_set("metal_print_defer=0") ? 0 : 1;
 	}
 	return on != 0;
 }
@@ -1738,10 +1744,7 @@ hm_strict(void)
 		return strcmp(env, "1") == 0;
 	}
 	if (strict < 0) {
-		char args[1024] = {0};
-		size_t size = sizeof(args) - 1;
-
-		strict = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_strict") != NULL;
+		strict = hm_boot_arg_set("metal_strict");
 	}
 	return strict != 0;
 }
@@ -2157,10 +2160,7 @@ hm_air_dump_bytes(const uint8_t *bytes, size_t length)
 	static int dump = -1;
 
 	if (dump < 0) {
-		char args[1024] = "";
-		size_t size = sizeof(args) - 1;
-
-		dump = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_air_dump=1") != NULL;
+		dump = hm_boot_arg_set("metal_air_dump=1");
 	}
 	if (!dump || bytes == NULL) {
 		return;
@@ -2776,15 +2776,6 @@ hm_shown(const char *name)
 }
 
 static unsigned hm_boot_arg_uint(const char *name);
-
-static bool
-hm_boot_arg_set(const char *what)
-{
-	char args[1024] = "";
-	size_t size = sizeof(args) - 1;
-
-	return sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, what) != NULL;
-}
 
 /*
  * boot-arg metal_unstick=1 (default 0: nothing is installed): CAMetalLayer drawable stall recovery. An app with a 3-drawable pool can
@@ -4909,7 +4900,7 @@ hm_own_cache_dir(const char *dir)
 		/* boot-arg metal_memlow_hold=N (default 0: as before): the texture cache's wipe when memory is short waits until the shortage has lasted N
 		 * seconds (see Gpu::recycleStats for what that risks; run 224603 panicked with the caches held) */
 		if ((at = strstr(args, "metal_memlow_hold=")) != NULL) {
-			hm_memlow_hold = (unsigned)strtoul(at + strlen("metal_memlow_hold="), NULL, 0);
+			hm_memlow_hold = hm_boot_arg_uint("metal_memlow_hold=");
 			if (hm_memlow_hold != 0) setenv("HAKIOS_METAL_MEMLOW_HOLD", at + strlen("metal_memlow_hold="), 1);   /* (to the next space, strtol-style) */
 		}
 		if (hm_boot_arg_set("metal_cache_read=0")) setenv("HAKIOS_METAL_CACHE_READ", "0", 1);
@@ -6204,10 +6195,7 @@ hm_async_pipelines(void)
 	static int on = -1;
 
 	if (on < 0) {
-		char args[1024] = {0};
-		size_t size = sizeof(args) - 1;
-
-		on = !(sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_pipeline_async=0") != NULL);
+		on = !hm_boot_arg_set("metal_pipeline_async=0");
 	}
 	return on != 0;
 }
@@ -7552,10 +7540,7 @@ hm_compress_ok(void)
 	static int off = -1;
 
 	if (off < 0) {
-		char args[1024] = {0};
-		size_t size = sizeof(args) - 1;
-
-		off = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_noubwc") != NULL;
+		off = hm_boot_arg_set("metal_noubwc");
 	}
 	return !off;
 }
@@ -9642,10 +9627,7 @@ HM_REFUSES_OUT_LOUD
 		/* boot-arg metal_defer=1: this queue's command buffers recorded by a thread of hakios-metal's own (deferred
 		 * recording), so that the window server's render thread does not wait for each draw's encoding (some 40 us a
 		 * draw on the phone, 2 November) */
-		char args[1024] = "";
-		size_t size = sizeof(args) - 1;
-
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_defer=1") != NULL) {
+		if (hm_boot_arg_set("metal_defer=1")) {
 			hakios_metal_queue_set_deferred(_queue, 1);
 			HM_ONCE("command buffers recorded deferred, by a thread of hakios-metal's (metal_defer=1)\n");
 		}
@@ -11168,10 +11150,7 @@ hm_gmem_on(void)
 	static int on = -1;
 
 	if (on < 0) {
-		char args[1024] = {0};
-		size_t size = sizeof(args) - 1;
-
-		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_gmem=1") != NULL;
+		on = hm_boot_arg_set("metal_gmem=1");
 	}
 	return on != 0;
 }
@@ -11294,16 +11273,12 @@ hm_binning_level(void)
 	static int level = -1;
 
 	if (level < 0) {
-		char args[1024] = {0};
-		size_t size = sizeof(args) - 1;
 		int found = 0;   /* (stored once: another thread's first call must not see a 0 before the 1 or 2) */
 
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
-			if (strstr(args, "metal_gmem_binning=2") != NULL)
-				found = 2;
-			else if (strstr(args, "metal_gmem_binning=1") != NULL)
-				found = 1;
-		}
+		if (hm_boot_arg_set("metal_gmem_binning=2"))
+			found = 2;
+		else if (hm_boot_arg_set("metal_gmem_binning=1"))
+			found = 1;
 		level = found;
 	}
 	return (hm_gmem_off() & 16) != 0 ? 0 : (unsigned)level;
@@ -11319,10 +11294,7 @@ hm_full_state(void)
 	static int on = -1;
 
 	if (on < 0) {
-		char args[1024] = {0};
-		size_t size = sizeof(args) - 1;
-
-		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_full_state=1") != NULL;
+		on = hm_boot_arg_set("metal_full_state=1");
 	}
 	return on != 0;
 }
@@ -11375,10 +11347,7 @@ hm_fps_draws_explicit(void)
 	static int on = -1;
 
 	if (on < 0) {
-		char args[1024] = {0};
-		size_t size = sizeof(args) - 1;
-
-		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_fps=draws") != NULL;
+		on = hm_boot_arg_set("metal_fps=draws");
 	}
 	return on != 0;
 }
@@ -11486,18 +11455,13 @@ hm_fps_on(void)
 	static int on = -1;
 
 	if (on < 0) {
-		char args[1024] = {0};
-		size_t size = sizeof(args) - 1;
-
-		const BOOL got = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0;
-
-		on = got && strstr(args, "metal_fps") != NULL;
-		if (got && strstr(args, "ui_bench=") != NULL) {
+		on = hm_boot_arg_set("metal_fps");
+		if (hm_boot_arg_set("ui_bench=")) {
 			on = 1;   /* the scripted run's window needs the frame counting */
 			hm_bench_register();
 		}
 		/* the encoder's per-phase counters (the "draw cpu:" line), unless metal_phases=0: a few counter reads a draw */
-		if (on && !(got && strstr(args, "metal_phases=0") != NULL)) hakios_metal_draw_phases_enable(1);
+		if (on && !hm_boot_arg_set("metal_phases=0")) hakios_metal_draw_phases_enable(1);
 	}
 	return on != 0;
 }
@@ -11527,10 +11491,7 @@ static BOOL
 hm_draw_timers(void)
 {
 	if (hm_dt_flag < 0) {
-		char args[1024] = "";
-		size_t size = sizeof(args) - 1;
-
-		hm_dt_flag = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_draw_timers=1") != NULL;
+		hm_dt_flag = hm_boot_arg_set("metal_draw_timers=1");
 	}
 	return hm_dt_flag == 1;
 }
@@ -11551,10 +11512,7 @@ hm_fps_lockfree(void)
 	static int on = -1;
 
 	if (on < 0) {
-		char args[1024] = "";
-		size_t size = sizeof(args) - 1;
-
-		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_fps_lockfree=0") != NULL ? 0 : 1;
+		on = hm_boot_arg_set("metal_fps_lockfree=0") ? 0 : 1;
 	}
 	return on != 0;
 }
@@ -11593,10 +11551,7 @@ hm_thread_cpu_on(void)
 	static int on = -1;
 
 	if (on < 0) {
-		char args[1024] = "";
-		size_t size = sizeof(args) - 1;
-
-		on = hm_window_server() && !(sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_thread_cpu=0") != NULL);
+		on = hm_window_server() && !hm_boot_arg_set("metal_thread_cpu=0");
 	}
 	return on != 0;
 }
@@ -11770,9 +11725,7 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				static int passesOn = -1;
 				static unsigned seen;
 				if (passesOn < 0) {
-					char args[1024] = "";
-					size_t size = sizeof(args) - 1;
-					passesOn = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_fps=passes") != NULL;
+					passesOn = hm_boot_arg_set("metal_fps=passes");
 				}
 				int n = passesOn ? hakios_metal_cb_pass_time(cb, 0, NULL, NULL, NULL, NULL, NULL) : 0;
 				double total = 0, us;
@@ -11812,9 +11765,7 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				static int mainOn = -1;
 				static unsigned mainShown;
 				if (mainOn < 0) {
-					char args[1024] = "";
-					size_t size = sizeof(args) - 1;
-					mainOn = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_fps=mainpass") != NULL;
+					mainOn = hm_boot_arg_set("metal_fps=mainpass");
 				}
 				const BOOL main = mainOn && slowUs > 4000 && slowDraws >= 40 && mainShown < 6;
 				mainShown += main ? 1 : 0;
@@ -12463,10 +12414,7 @@ hm_sampling(void)
 	static int on = -1;
 
 	if (on < 0) {
-		char args[1024] = {0};
-		size_t size = sizeof(args) - 1;
-
-		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (strstr(args, "metal_fps=sample") != NULL || strstr(args, "metal_sample=1") != NULL);
+		on = hm_boot_arg_set("metal_fps=sample") || hm_boot_arg_set("metal_sample=1");
 	}
 	return on != 0;
 }
@@ -12970,10 +12918,7 @@ hm_timeline_on(void)
 	static int on = -1;
 
 	if (on < 0) {
-		char args[1024] = {0};
-		size_t size = sizeof(args) - 1;
-
-		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_fps=timeline") != NULL;
+		on = hm_boot_arg_set("metal_fps=timeline");
 	}
 	return on != 0;
 }
@@ -13036,7 +12981,7 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	if (needTime && hm_spike_on()) [self hakiosSpikeAt:now];
 	/* hakios-metal's queue thread has no autorelease pool of its own, and the NSError built here and whatever a
 	 * handler autoreleases would otherwise leak, silently, once per command buffer */
-	if ([self hakiosDeferCompleted]) return;   /* (async submit: after the scheduled handlers, which let go of the reference) */
+	if ([self hakiosDeferCompleted]) return;   /* (the scheduled handlers have not all run: -hakiosScheduledNow runs them and lets go of the reference) */
 	@autoreleasepool {
 		[self hakiosCompletedNow];
 	}
@@ -13124,7 +13069,7 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 - (BOOL)hakiosDeferCompleted
 {
 	@synchronized (self) {
-		if (_schedLater && !_schedDelivered) {
+		if (!_schedDelivered) {
 			_completeWaiting = YES;
 			return YES;
 		}
@@ -13134,8 +13079,21 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 
 - (void)hakiosScheduledNow
 {
+	BOOL completeNow;
+
 	if (_sent != NULL) dispatch_semaphore_signal(_sent);
 	[self hakiosDeliverScheduled];
+	@synchronized (self) {
+		_schedDelivered = YES;
+		completeNow = _completeWaiting;
+		_completeWaiting = NO;
+	}
+	if (completeNow) {   /* the GPU was done first: hm_completed left the completion handlers to run after these */
+		@autoreleasepool {
+			[self hakiosCompletedNow];
+		}
+		[self release];   /* (the commit's reference, which hm_completed would have let go) */
+	}
 }
 
 /* The commit itself, on the committing thread or the queue's serial queue (a held one). With async submit the scheduled stage comes later, from
@@ -13361,7 +13319,7 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 	{
 		const double began = hm_fps_on() ? hm_now() : 0.0;
 
-		hakios_metal_cb_wait(_cb);   /* returns after the completion callback has run: the handlers are delivered by then */
+		hakios_metal_cb_wait(_cb);   /* returns after the completion callback has run; the completion handlers may run just after (hakiosDeferCompleted) */
 		if (began != 0.0) hm_fps_waited(hm_now() - began);
 	}
 }
@@ -13543,11 +13501,9 @@ hm_note_handler(const char *kind, id handler)
 		hm_print("refused: -presentDrawable: of a %s, which does not answer -present; nothing is presented\n", class_getName(object_getClass(drawable)));
 		return;
 	}
-	[drawable retain];
 	[self addCompletedHandler:^(id<MTLCommandBuffer> cb) {
 		(void)cb;
 		[drawable present];
-		[drawable release];
 		hm_fps_note(YES, 0, 0, NULL);
 	}];
 }
@@ -14465,10 +14421,7 @@ hm_paths_on(void)
 	static int on = -1;
 
 	if (on < 0) {
-		char args[1024] = "";
-		size_t size = sizeof(args) - 1;
-
-		on = !(sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_paths=0") != NULL);
+		on = !hm_boot_arg_set("metal_paths=0");
 	}
 	return on == 1;
 }
@@ -14581,9 +14534,7 @@ hm_vs_bytes(hakios_metal_buffer *const *vs, const uint64_t *offsets, unsigned co
 	static int traced = -1;
 
 	if (traced < 0) {
-		char args[1024] = {0};
-		size_t size = sizeof(args) - 1;
-		traced = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_trace_release") != NULL;
+		traced = hm_boot_arg_set("metal_trace_release");
 	}
 	if (traced && [self retainCount] == 1) {
 		char what[128];
@@ -14648,10 +14599,7 @@ hm_spec_off(void)
 	static int off = -1;
 
 	if (off < 0) {
-		char args[1024] = {0};
-		size_t size = sizeof(args) - 1;
-
-		off = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_nospec") != NULL;
+		off = hm_boot_arg_set("metal_nospec");
 	}
 	return off != 0;
 }
@@ -15096,9 +15044,7 @@ hm_fold_save(NSData *air, const hakios_metal_constant *constants, unsigned count
 				static uint64_t dumped[8];
 				static int dump = -1;
 				if (dump < 0) {
-					char args[1024] = "";
-					size_t size = sizeof(args) - 1;
-					dump = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_air_dump=1") != NULL;
+					dump = hm_boot_arg_set("metal_air_dump=1");
 				}
 				for (unsigned d = 0; dump && d < 8; d++) {
 					if (dumped[d] == fnv) break;
@@ -15778,10 +15724,7 @@ hm_tracing(void)
 	static int on = -1;
 
 	if (on < 0) {
-		char args[1024] = "";
-		size_t size = sizeof(args) - 1;
-
-		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_trace=1") != NULL;
+		on = hm_boot_arg_set("metal_trace=1");
 	}
 	return on == 1;
 }
@@ -15924,10 +15867,7 @@ hm_luma_boost_left_out(const char *program)
 		return NO;
 	}
 	if (keep < 0) {
-		char args[1024] = "";
-		size_t size = sizeof(args) - 1;
-
-		keep = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_luma_boost=1") != NULL;
+		keep = hm_boot_arg_set("metal_luma_boost=1");
 		HM_ONCE("luma_boost: %s (metal_luma_boost=1 draws it)\n", keep ? "drawn" : "left out, the picture as it is");
 	}
 	return !keep;

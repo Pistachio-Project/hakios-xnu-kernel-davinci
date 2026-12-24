@@ -1,5 +1,5 @@
 /*
- * The driver's core as C, for hakios's Metal plug-in (userland/src/HakiosMetal.m), which is C and Objective-C and does
+ * The driver's core as C, for hakios's Metal plug-in (userland/src/HakiosMetalCA.m), which is C and Objective-C and does
  * not take C++ classes. Every object is an opaque pointer, every call says by its result whether it worked, and a
  * failure leaves its reason for hakios_metal_error().
  *

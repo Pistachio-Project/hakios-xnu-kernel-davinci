@@ -528,6 +528,26 @@ TEST(sampler_words_follow_galliums_encoding_of_metals_descriptor) {
     CHECK_EQ(untouched.words[0], 0x12345678u);
 }
 
+TEST(equal_samplers_share_an_id_and_samplerById_finds_each) {
+    std::string why;
+    SamplerDesc d;
+    d.magFilter = 1;
+    Sampler a, b, c;
+    CHECK(makeSampler(d, &a, &why));
+    CHECK(makeSampler(d, &b, &why));
+    CHECK_EQ(a.id, b.id);
+    SamplerDesc other;
+    other.sAddress = 2;
+    CHECK(makeSampler(other, &c, &why));
+    CHECK(c.id != a.id);
+    const Sampler* pa = samplerById(a.id);
+    const Sampler* pc = samplerById(c.id);
+    CHECK(pa != nullptr && pc != nullptr);
+    if (pa == nullptr || pc == nullptr) return;
+    CHECK(memcmp(pa->words, a.words, sizeof a.words) == 0);
+    CHECK(memcmp(pc->words, c.words, sizeof c.words) == 0);
+}
+
 // A 64 x 64 RGBA8Unorm texture of seven levels, laid out by fdl6_layout's rule and worked out here by hand: every pitch
 // at least 64 * cpp = 256 bytes (so levels 0 to 6 all have rows of 256), the levels one after another (64, 32, 16, 8,
 // 4, 2 rows), the last one's single row counted as 4, the layer 4096-aligned: offsets 0, 16384, 24576, 28672, 30720,

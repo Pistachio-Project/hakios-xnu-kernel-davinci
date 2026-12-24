@@ -32,7 +32,7 @@ namespace hakios::metal {
 
 // A numeric switch of this file's group (the system-cost cuts: metal_defer_spin_us, metal_buf_recycle, metal_fault_poll, ...): the environment
 // first (HAKIOS_ plus the name in capitals, for the host tests and for the plug-in's own setenv), then boot-arg NAME=N read from
-// kern.bootargs once, then DFLT. This file's plug-in half (HakiosMetal.m) is loaded before the Core Animation hooks have run their setenv
+// kern.bootargs once, then DFLT. This file's plug-in half (HakiosMetalCA.m) is loaded before the Core Animation hooks have run their setenv
 // calls, and these switches are read by the library itself, so it reads the boot-args itself: one sysctl for the process, ever.
 long boot_arg_number(const char* name, long dflt) {
     char env[96] = "HAKIOS_";

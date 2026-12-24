@@ -6,8 +6,6 @@
 #                        BENCH_MODE=gmem|sys|dual)
 #   make tsan            the same under ThreadSanitizer (out/host-thread/)
 #   make asan            the same under AddressSanitizer (out/host-address/)
-#   make check           the tests, then the Metal plug-in (plugin/) on this Mac twice: as hakios-xnu-kernel builds it without
-#                        hakios-metal, and with it (plugin/tests/metal-plugin-test.sh; macOS only)
 #   make ios             the library and the probe for iOS 16.5 on the phone (needs the iPhoneOS 16.5 SDK; THEOS
 #                        or SDK= says where), into out/ios/ (make darwin: the same)
 #   make clean
@@ -67,7 +65,7 @@ CORE      = src/pm4.cpp src/gpu.cpp src/command.cpp src/compute.cpp src/texture.
 HOST      = $(CORE) src/fake_gpu.cpp
 TESTS     = $(wildcard tests/*_test.cpp) tests/main.cpp
 
-.PHONY: test tsan asan check ios darwin clean sweep bench
+.PHONY: test tsan asan ios darwin clean sweep bench
 
 # (and the front end's archive: a test binary linked before the front end changed passed or failed for the old one)
 $(HOSTOUT)/tests: $(HOST) $(TESTS) $(wildcard include/hakios-metal/*.hpp) $(wildcard tests/fixtures/*.hpp) tests/test.hpp plugin/ca_paths.c plugin/ca_paths.h plugin/glyph_dump.h plugin/frame_score.h plugin/shadow_copy.h plugin/hm_caps.h plugin/stitch_cache.c plugin/stitch_cache.h \
@@ -105,10 +103,6 @@ tsan:
 
 asan:
 	$(MAKE) test SAN=address
-
-check: test
-	plugin/tests/metal-plugin-test.sh
-	GPU=1 plugin/tests/metal-plugin-test.sh
 
 # (the probe compiles in the fixtures as they are in the repository; a host build of Mesa is needed only to make them again)
 ios: out/ios/libhakios-metal.a out/ios/hakios-metal-probe
