@@ -7,6 +7,8 @@
 #include <thread>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <ctime>
 #include <sys/wait.h>
 #include <tuple>
 #include <unistd.h>
@@ -2693,7 +2695,9 @@ TEST(the_stage_cache_directory_is_bounded_and_an_unwritable_one_is_counted) {
     char base[] = "/tmp/hakios-metal-full-XXXXXX";
     CHECK(mkdtemp(base) != nullptr);
     chmod(base, 0700);
-    // a directory that holds almost the whole 1 MB the limit gives: the stage is compiled, and not saved
+    // The counters are the child's own: a fork copies the ones the earlier tests of this process left, so each child
+    // checks what its own save did. A stage bigger than three quarters of the limit (0 here) can never fit: it is refused,
+    // and nothing in the directory is deleted for it.
     const std::string filler = std::string(base) + "/filler.stage";
     FILE* f = fopen(filler.c_str(), "wb");
     CHECK(f != nullptr);
@@ -2704,32 +2708,96 @@ TEST(the_stage_cache_directory_is_bounded_and_an_unwritable_one_is_counted) {
     if (pid == 0) {
         setenv("HAKIOS_METAL_CACHE", base, 1);
         unsetenv("HAKIOS_METAL_CACHE_SEED");
-        setenv("HAKIOS_METAL_CACHE_MAX_MB", "1", 1);
+        setenv("HAKIOS_METAL_CACHE_MAX_MB", "0", 1);
+        const uint64_t skipped = compileStats().skippedFull, written = compileStats().written, failed = compileStats().saveFailed;
         std::string why;
         auto s = compileStage(bc.data(), bc.size(), &why);
-        _exit(s != nullptr && compileStats().skippedFull == 1 && compileStats().written == 0 && compileStats().saveFailed == 0 ? 0 : 1);
+        _exit(s != nullptr && compileStats().skippedFull - skipped == 1 && compileStats().written - written == 0 &&
+                      compileStats().saveFailed - failed == 0
+                  ? 0
+                  : 1);
     }
     int st = 0;
     waitpid(pid, &st, 0);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
     const auto files = cacheFilesIn(base);
     CHECK_EQ(files.size(), size_t(1));   // the filler alone: no stage, no partial file, no temporary
-    // an unwritable directory (root ignores the mode: only checked for another user)
+    // (root ignores the modes below: those parts are checked for another user only)
     if (geteuid() != 0) {
+        // a full directory whose files cannot be deleted: refused and counted as full, the filler kept
+        chmod(base, 0500);
+        pid = fork();
+        if (pid == 0) {
+            setenv("HAKIOS_METAL_CACHE", base, 1);
+            unsetenv("HAKIOS_METAL_CACHE_SEED");
+            setenv("HAKIOS_METAL_CACHE_MAX_MB", "1", 1);
+            const uint64_t skipped = compileStats().skippedFull, written = compileStats().written, failed = compileStats().saveFailed;
+            std::string why;
+            auto s = compileStage(bc.data(), bc.size(), &why);
+            _exit(s != nullptr && compileStats().skippedFull - skipped == 1 && compileStats().written - written == 0 &&
+                          compileStats().saveFailed - failed == 0
+                      ? 0
+                      : 1);
+        }
+        waitpid(pid, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        CHECK_EQ(cacheFilesIn(base).size(), size_t(1));
+        // an unwritable directory that has room: the save cannot open its file, counted as failed
+        chmod(base, 0700);
         remove(filler.c_str());
         chmod(base, 0500);
         pid = fork();
         if (pid == 0) {
             setenv("HAKIOS_METAL_CACHE", base, 1);
             unsetenv("HAKIOS_METAL_CACHE_SEED");
+            unsetenv("HAKIOS_METAL_CACHE_MAX_MB");
+            const uint64_t failed = compileStats().saveFailed, written = compileStats().written;
             std::string why;
             auto s = compileStage(bc.data(), bc.size(), &why);
-            _exit(s != nullptr && compileStats().saveFailed == 1 && compileStats().written == 0 ? 0 : 1);
+            _exit(s != nullptr && compileStats().saveFailed - failed == 1 && compileStats().written - written == 0 ? 0 : 1);
         }
         waitpid(pid, &st, 0);
         CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
         chmod(base, 0700);
     }
+    removeCacheDir(base);
+}
+
+// A full directory (HAKIOS_METAL_CACHE_MAX_MB=1) loses its oldest stages, by mtime, until the new one fits under three quarters
+// of the limit: the newer stage stays, and the new stage is saved
+TEST(a_full_stage_directory_loses_its_oldest_files_and_takes_the_new_stage) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the cache did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_flat_vs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    char base[] = "/tmp/hakios-metal-trim-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    chmod(base, 0700);
+    const std::string oldest = std::string(base) + "/oldest.stage", newer = std::string(base) + "/newer.stage";
+    const time_t now = time(nullptr);
+    for (const auto& [path, ago] : {std::pair<std::string, time_t>{oldest, 100000}, std::pair<std::string, time_t>{newer, 1000}}) {
+        FILE* f = fopen(path.c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f == nullptr) continue;
+        CHECK(ftruncate(fileno(f), 512 * 1024) == 0);
+        fclose(f);
+        const timeval when[2] = {{now - ago, 0}, {now - ago, 0}};
+        CHECK(utimes(path.c_str(), when) == 0);
+    }
+    setenv("HAKIOS_METAL_CACHE", base, 1);
+    setenv("HAKIOS_METAL_CACHE_MAX_MB", "1", 1);
+    unsetenv("HAKIOS_METAL_CACHE_SEED");
+    std::string why;
+    CHECK(compileStage(bc.data(), bc.size(), &why) != nullptr);
+    CHECK(access(oldest.c_str(), F_OK) != 0);   // gone
+    CHECK(access(newer.c_str(), F_OK) == 0);
+    CHECK_EQ(cacheFilesIn(base).size(), size_t(2));   // the newer stage and the new one
+    CHECK(cachedStage(bc.data(), bc.size()) != nullptr);
+    unsetenv("HAKIOS_METAL_CACHE_MAX_MB");
+    unsetenv("HAKIOS_METAL_CACHE");
     removeCacheDir(base);
 }
 
@@ -2846,9 +2914,10 @@ TEST(stage_cache_a_symlink_at_the_temporary_name_is_not_followed_and_the_directo
     }
     setenv("HAKIOS_METAL_CACHE_MAX_MB", "1", 1);
     const uint64_t skipped0 = compileStats().skippedFull, w0 = compileStats().written;
-    CHECK(!stageCacheWriteFile(full + "/bb.stage", std::string(100, 'z')));
-    CHECK_EQ(compileStats().skippedFull - skipped0, uint64_t(1));
-    CHECK_EQ(compileStats().written - w0, uint64_t(0));
+    // (the full directory loses its oldest file, the filler, to make room: the stage is filed)
+    CHECK(stageCacheWriteFile(full + "/bb.stage", std::string(100, 'z')));
+    CHECK_EQ(compileStats().skippedFull - skipped0, uint64_t(0));
+    CHECK_EQ(compileStats().written - w0, uint64_t(1));
     CHECK_EQ(cacheFilesIn(full).size(), size_t(1));
     // (a file that fits is filed; a path in a directory that is not there is a failure, counted)
     CHECK(stageCacheWriteFile(full + "/cc.stage", "1234"));

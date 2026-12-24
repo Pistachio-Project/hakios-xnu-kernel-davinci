@@ -52,6 +52,40 @@ thread_local std::vector<LinkedFunction> tLinked;   // LinkedScope's
 LinkedScope::LinkedScope(std::vector<LinkedFunction> functions) : saved_(std::move(tLinked)) { tLinked = std::move(functions); }
 LinkedScope::~LinkedScope() { tLinked = std::move(saved_); }
 
+namespace {
+// Deletes DIR's stages, the oldest by mtime first, until the stages left and RESERVED bytes (the save in hand and those in
+// flight) are at or under TARGET. The sizes are read again here: other processes save to the same directory. *total is what
+// is left; false when TARGET is not reached (a stage that cannot be deleted stays counted).
+bool trimStages(const std::string& dir, uint64_t reserved, uint64_t target, uint64_t* total) {
+    struct Entry {
+        std::string path;
+        time_t mtime;
+        uint64_t bytes;
+    };
+    std::vector<Entry> files;
+    uint64_t sum = 0;
+    if (DIR* d = opendir(dir.c_str())) {
+        while (dirent* e = readdir(d)) {
+            const std::string n = e->d_name;
+            if (n.size() <= 6 || n.compare(n.size() - 6, 6, ".stage") != 0) continue;
+            const std::string p = dir + "/" + n;
+            struct stat st;
+            if (lstat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            files.push_back(Entry{p, st.st_mtime, uint64_t(st.st_size)});
+            sum += uint64_t(st.st_size);
+        }
+        closedir(d);
+    }
+    std::sort(files.begin(), files.end(), [](const Entry& a, const Entry& b) { return a.mtime != b.mtime ? a.mtime < b.mtime : a.path < b.path; });
+    for (const Entry& f : files) {
+        if (sum + reserved <= target) break;
+        if (unlink(f.path.c_str()) == 0) sum -= f.bytes;
+    }
+    *total = sum;
+    return sum + reserved <= target;
+}
+}  // namespace
+
 // Files DATA at PATH for the writable stage cache: through a temporary of this process's and thread's own, made new
 // (O_EXCL, no symlink followed) and renamed whole into place, within a bound on the directory's bytes. False when it
 // was not filed (counted in compileStats: a failure, or a directory full). Built with or without the compiler.
@@ -68,12 +102,20 @@ bool stageCacheWriteFile(const std::string& path, const std::string& data) {
         stats.saveFailed++;
         if (told++ < 5) fprintf(stderr, "HakiosMetal: stage cache: %s %s failed: %s\n", what, path.c_str(), strerror(errno));
     };
-    // the directory's size, once: the files left by earlier boots and processes, and the stale temporaries of killed ones
-    static std::atomic<uint64_t> dirBytes{0};
+    // the directory's size as this process keeps it: committed (the stages on disk) and inFlight (saves being written). The
+    // lock covers the accounting, the trim and each rename; the write itself is outside it.
+    static uint64_t committed = 0, inFlight = 0;
     static std::mutex sizedLock;
     static std::string sizedDir;
     const size_t slash = path.rfind('/');
     const std::string dir = slash == std::string::npos ? "." : path.substr(0, slash);
+    uint64_t limit = 96;
+    if (const char* mb = getenv("HAKIOS_METAL_CACHE_MAX_MB")) {
+        char* end = nullptr;
+        const unsigned long long v = strtoull(mb, &end, 10);
+        if (end != mb) limit = v;
+    }
+    const uint64_t size = data.size(), bound = limit * 1024 * 1024, target = bound / 4 * 3;
     {
         std::lock_guard<std::mutex> lock(sizedLock);
         if (dir != sizedDir) {
@@ -96,32 +138,36 @@ bool stageCacheWriteFile(const std::string& path, const std::string& data) {
                 }
                 closedir(d);
             }
-            dirBytes = total;
+            committed = total;
         }
+        // (a full directory is trimmed to three quarters of the limit, so that it is not trimmed on every save; a stage larger
+        // than that is refused before anything is deleted)
+        if (committed + inFlight + size > bound) {
+            uint64_t total = committed;
+            const bool room = size <= target && trimStages(dir, inFlight + size, target, &total);
+            committed = total;
+            if (!room) {
+                static std::atomic<bool> told{false};
+                stats.skippedFull++;
+                if (!told.exchange(true)) fprintf(stderr, "HakiosMetal: stage cache: %s is full (%llu MB): stages are not saved\n", path.c_str(), (unsigned long long)limit);
+                return false;
+            }
+        }
+        inFlight += size;
     }
-    uint64_t limit = 96;
-    if (const char* mb = getenv("HAKIOS_METAL_CACHE_MAX_MB")) {
-        char* end = nullptr;
-        const unsigned long long v = strtoull(mb, &end, 10);
-        if (end != mb) limit = v;
-    }
-    // (a reservation, so that threads saving at once do not each see room for what together does not fit)
-    const uint64_t size = data.size();
-    if (dirBytes.fetch_add(size) + size > limit * 1024 * 1024) {
-        dirBytes.fetch_sub(size);
-        static std::atomic<bool> told{false};
-        stats.skippedFull++;
-        if (!told.exchange(true)) fprintf(stderr, "HakiosMetal: stage cache: %s is full (%llu MB): stages are not saved\n", path.c_str(), (unsigned long long)limit);
-        return false;
-    }
+    auto settle = [&](bool filed) {
+        std::lock_guard<std::mutex> lock(sizedLock);
+        inFlight -= size;
+        if (filed) committed += size;
+    };
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0 && errno == EEXIST) {
         unlink(tmp.c_str());
         fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     }
     if (fd < 0) {
-        dirBytes.fetch_sub(size);
         failed("open of");
+        settle(false);
         return false;
     }
     bool written = true;
@@ -136,15 +182,22 @@ bool stageCacheWriteFile(const std::string& path, const std::string& data) {
     }
     const bool closed = close(fd) == 0;
     if (!written || !closed) {
-        dirBytes.fetch_sub(size);
         failed("write of");
         unlink(tmp.c_str());
+        settle(false);
         return false;
-    } else if (rename(tmp.c_str(), path.c_str()) != 0) {
-        dirBytes.fetch_sub(size);
-        failed("rename to");
-        unlink(tmp.c_str());
-        return false;
+    }
+    {
+        std::unique_lock<std::mutex> lock(sizedLock);
+        const bool renamed = rename(tmp.c_str(), path.c_str()) == 0;
+        inFlight -= size;
+        if (renamed) committed += size;
+        lock.unlock();
+        if (!renamed) {
+            failed("rename to");
+            unlink(tmp.c_str());
+            return false;
+        }
     }
     {
         stats.written++;
