@@ -1265,11 +1265,13 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
         // flags, and rows it has none of (replace, read and the copies refuse it or take the linear twin, as for any compressed one)
 #ifdef HAKIOS_METAL_MESA
         fdl_layout l{};
+        // A texture asked with Unknown usage (HakiosMetalCA.m newTextureWithDescriptor:iosurface: read, write and render target) gets the
+        // write bit dropped here, not a refusal: a kernel's store into the screen goes through the linear twin the dispatch makes for any
+        // compressed texture (compute.cpp dispatchAny), and the GPU draws into it as a render target alone
         if (s.pixelFormat != 0x42475241u || desc.format != PixelFormat::kBGRA8Unorm || desc.width != s.width || desc.height != s.height ||
-            desc.mipLevels != 1 || desc.samples != 1 || desc.depth != 1 || (desc.usage & kTextureUsageRenderTarget) == 0 ||
-            (desc.usage & kTextureUsageWrite) != 0 || s.offset % 4096 != 0) {
-            refuse(why, name + ": a compressed surface is a BGRA8 render target of its own size, one level, one sample, with no shader write, its " +
-                            "pixels at a multiple of 4096 bytes (the base alignment of a UBWC layout, fdl6_tile_alignment)");
+            desc.mipLevels != 1 || desc.samples != 1 || desc.depth != 1 || (desc.usage & kTextureUsageRenderTarget) == 0 || s.offset % 4096 != 0) {
+            refuse(why, name + ": a compressed surface is a BGRA8 render target of its own size, one level, one sample, " +
+                            "its pixels at a multiple of 4096 bytes (the base alignment of a UBWC layout, fdl6_tile_alignment)");
             return nullptr;
         }
         if (!ubwcLayout(&l, PIPE_FORMAT_R8G8B8A8_UNORM, s.width, s.height)) {
@@ -1287,6 +1289,7 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
         }
         TextureDesc d = desc;
         d.compressed = true;
+        d.usage &= ~kTextureUsageWrite;     // (see above: the usage the texture is served with has no shader write)
         uint32_t bw = 0, bh = 0;
         fdl6_get_ubwc_blockwidth(&l, &bw, &bh);
         Texture* t = new Texture(std::move(buffer), d, info, fdl_pitch(&l, 0), s.offset, l.pitchalign - 6, surfaceId);

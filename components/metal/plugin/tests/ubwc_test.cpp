@@ -593,11 +593,48 @@ TEST(a_screen_surface_whose_numbers_or_usage_differ_from_mesas_is_refused) {
     r.fake->addCompressedSurface(id, w, h, kScreenBGRA, s.pitch, 0, s.flagOffset, s.flagPitch, s.size);
     const uint32_t rt = kTextureUsageRenderTarget | kTextureUsageRead;
     CHECK(screen(r, id, w, h, kTextureUsageRead, &why) == nullptr);   // not a render target: its rows could not be drawn
-    CHECK(screen(r, id, w, h, rt | kTextureUsageWrite, &why) == nullptr);   // a kernel's store through linear rows
     CHECK(screen(r, id, w - 4, h, rt, &why) == nullptr);   // a texture of another size
     CHECK(screen(r, id, w, h, rt, &why, PixelFormat::kRGBA8Unorm) == nullptr && why.find("compressed") != std::string::npos);   // another format's bytes
     CHECK(screen(r, id, w, h, rt, &why, PixelFormat::kBGRA8Unorm, 2) == nullptr);   // two levels
     CHECK(screen(r, id, w, h, rt, &why) != nullptr);   // the same surface as it was, now accepted
+    // a texture asked with shader write (CoreAnimation's Unknown usage) is served with that bit dropped, not refused: a kernel's store goes
+    // through the linear twin (compute.cpp), and the texture is still the compressed target
+    auto written = screen(r, id, w, h, rt | kTextureUsageWrite, &why);
+    CHECK(written != nullptr && written->compressed() && (written->usage() & kTextureUsageWrite) == 0 && written->surface() == id);
+}
+
+// The kernel's compressed fields reach the client only in a request that asks for them: a 56-byte request gets compressed, flagOffset
+// and flagPitch for the screen surface (and zeros for a linear one); a kernel before fb_ubwc answers the 40 bytes, which say nothing of them
+TEST(a_kernel_publishes_the_compressed_fields_to_a_request_that_has_them) {
+    const uint32_t w = 828, h = 1792;
+    const Screen s = screenNumbers(w, h);
+    {
+        Rig r;
+        r.fake->addCompressedSurface(7, w, h, kScreenBGRA, s.pitch, 0, s.flagOffset, s.flagPitch, s.size);
+        r.fake->addSurface(8, 64, 64, 256, kScreenBGRA);
+        SurfaceInfo si{}, plain{};
+        int err = -1;
+        auto a = r.gpu->surfaceBo(7, &si, &err);
+        CHECK(a != nullptr && err == 0);
+        if (a == nullptr) return;
+        CHECK(si.compressed && si.width == w && si.height == h && si.rowBytes == s.pitch && si.size == s.size);
+        CHECK_EQ(si.flagOffset, s.flagOffset);
+        CHECK_EQ(si.flagPitch, s.flagPitch);
+        auto b = r.gpu->surfaceBo(8, &plain, &err);
+        CHECK(b != nullptr && err == 0);
+        CHECK(!plain.compressed && plain.flagOffset == 0 && plain.flagPitch == 0);
+    }
+    {
+        Rig r;
+        r.fake->oldHakiosSurface = true;   // a kernel before fb_ubwc: the 56 bytes are refused, the 40 before its fields answered
+        r.fake->addCompressedSurface(7, w, h, kScreenBGRA, s.pitch, 0, s.flagOffset, s.flagPitch, s.size);
+        SurfaceInfo si{};
+        int err = -1;
+        auto a = r.gpu->surfaceBo(7, &si, &err);
+        CHECK(a != nullptr && err == 0);
+        if (a == nullptr) return;
+        CHECK(!si.compressed && si.flagOffset == 0 && si.flagPitch == 0 && si.width == w && si.rowBytes == s.pitch);
+    }
 }
 
 // A pass into the screen surface writes its flag plane's address and pitch to the RB's MRT 0 registers (the flag buffer the surface's
