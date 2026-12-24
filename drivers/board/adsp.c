@@ -255,8 +255,8 @@ option(const char *name)
  *                   apps_std's stat, fileExists, fopen, fread, fseek, ftell, flen, fclose, opendir, readdir and closedir, on files read
  *                   only from the image's /hakios/dsp (/vendor, /mnt/vendor/persist and /persist, /sys of the DSP's paths; any
  *                   other path is not there; every write is refused). The messages go in memory of ours that the DSP
- *                   reaches through the audio context of the SMMU, on the stream Android's adsprpc has (0x1b23), and every
- *                   message both ways is in the log
+ *                   reaches through the audio context of the SMMU, on the stream Android's adsprpc has (0x1b23); with that log on
+ *                   every message both ways is in the log (the errors are, the first 5 of each kind)
  *   adsp_fastrpc_error=N  the answer to each request of the DSP's at level 3 (the error code as the DSP knows it; default 2, AEE_EFAILED)
  *   adsp_see=N      be a client of the DSP's sensors (the QMI service 400, "SNS_CLIENT", of the sensor domain: the sensors section of
  *                   this file, and board/sensors_see.h for the messages), 2 on the davinci (a board with "adsp-sm7150", while adsp is not 0:
@@ -3416,6 +3416,11 @@ struct rpc_arg {
 #define RPC_NEXT2_BYTES         4096            /* the room for the arguments of a request of the DSP's */
 #define RPC_LOUD_CALLS          40              /* the calls (and answers) written to the loader's log; the ones after, to the kernel's */
 #define RPC_SAY(loud, ...)      do { if (loud) { tell(__VA_ARGS__); } else { say(__VA_ARGS__); } } while (0)
+/*
+ *   boot-arg adsp_fastrpc_log=1 (default 0) every call, answer and request of the DSP's, and every file it reads, is said. The errors
+ *                   are said either way: the first 5 of each kind, then only counted ("error lines repeated and counted" at the thread's end)
+ */
+static uint32_t fastrpc_log;
 #define RPC_ALIGN(n, a)         (((n) + (a) - 1) & ~((uint32_t)(a) - 1))
 
 static struct {
@@ -3566,12 +3571,14 @@ rpc_invoke(uint32_t handle, uint32_t sc, uint32_t pid, uint32_t tid, const struc
 	message = (struct rpc_message){ pid, tid, ctx, handle, sc, rpc.dsp, RPC_ALIGN(used, 4096) };
 	snprintf(what, sizeof(what), "method %u, %u in, %u out", sc >> 24 & 0x1f, sc >> 16 & 0xff, sc >> 8 & 0xff);
 	/* (every call in the loader's log up to RPC_LOUD_CALLS, then in the kernel's only: a DSP that asks without end must not flood it) */
-	RPC_SAY(rpc.sent < RPC_LOUD_CALLS, "adsp: fastrpc: > pid %u tid %u ctx %#llx handle %u sc %#x (%s) memory %#llx + %#llx, %u bytes "
-	    "used\n", pid, tid, ctx, handle, sc, what, rpc.dsp, message.page_size, used);
-	if (rpc.sent < RPC_LOUD_CALLS) {
+	if (fastrpc_log) {
+		RPC_SAY(rpc.sent < RPC_LOUD_CALLS, "adsp: fastrpc: > pid %u tid %u ctx %#llx handle %u sc %#x (%s) memory %#llx + %#llx, %u bytes "
+		    "used\n", pid, tid, ctx, handle, sc, what, rpc.dsp, message.page_size, used);
+	}
+	if (fastrpc_log && rpc.sent < RPC_LOUD_CALLS) {
 		rpc_dump(">   message", (const uint8_t *)&message, sizeof(message), 48);
 	}
-	if (rpc.sent < 12) {
+	if (fastrpc_log && rpc.sent < 12) {
 		rpc_dump(">   memory", (const uint8_t *)rpc.memory, used, 96);
 	}
 	rpc.answered = false;
@@ -3638,10 +3645,14 @@ fastrpc_input(const uint8_t *data, uint32_t length)
 		return;
 	}
 	memcpy(&response, data, length < sizeof(response) ? length : sizeof(response));
-	RPC_SAY(rpc.received <= RPC_LOUD_CALLS || (rpc.loose < 20 && (waiting == 0 || (response.ctx & ~3ull) != waiting)),
-	    "adsp: fastrpc: < ctx %#llx result %d (%#x), %u bytes%s\n", response.ctx, response.retval, (uint32_t)response.retval, length,
-	    waiting != 0 && (response.ctx & ~3ull) == waiting ? "" : ": NOT THE ANSWER TO THE CALL WAITED FOR");
-	if ((length != sizeof(response) && rpc.received <= 200) || (rpc.loose < 8 && rpc.received <= RPC_LOUD_CALLS)) {
+	/* (the answers that are not the one waited for are said, 20 of them; the rest only with that log on) */
+	if ((fastrpc_log && rpc.received <= RPC_LOUD_CALLS) || (rpc.loose < 20 && (waiting == 0 || (response.ctx & ~3ull) != waiting))) {
+		RPC_SAY(rpc.received <= RPC_LOUD_CALLS || (rpc.loose < 20 && (waiting == 0 || (response.ctx & ~3ull) != waiting)),
+		    "adsp: fastrpc: < ctx %#llx result %d (%#x), %u bytes%s\n", response.ctx, response.retval, (uint32_t)response.retval, length,
+		    waiting != 0 && (response.ctx & ~3ull) == waiting ? "" : ": NOT THE ANSWER TO THE CALL WAITED FOR");
+	}
+	if ((length != sizeof(response) && rpc.received <= 200) ||
+	    ((fastrpc_log || waiting == 0 || (response.ctx & ~3ull) != waiting) && rpc.loose < 8 && rpc.received <= RPC_LOUD_CALLS)) {
 		rpc_dump("<   raw", data, length, 64);
 	}
 	if (waiting != 0 && (response.ctx & ~3ull) == waiting) {
@@ -3679,7 +3690,7 @@ rpc_request_say(uint32_t ctx, uint32_t handle, uint32_t sc, uint32_t length_requ
 
 	rpc.requests++;
 	rpc_text(text, sizeof(text), bytes, length);
-	if (rpc.requests <= 60 || rpc.requests % 100 == 0) {
+	if (fastrpc_log && (rpc.requests <= 60 || rpc.requests % 100 == 0)) {
 		tell("adsp: fastrpc: REQUEST %u OF THE DSP'S: ctx %#x handle %u sc %#x (method %u, %u in, %u out, handles %u/%u), %u bytes of "
 		    "arguments%s: \"%s\"\n", rpc.requests, ctx, handle, sc, sc >> 24 & 0x1f, sc >> 16 & 0xff, sc >> 8 & 0xff, sc >> 4 & 0xf, sc & 0xf,
 		    length_required, length_required > length ? " (more than our room)" : "", text);
@@ -3732,6 +3743,15 @@ rpc_request_say(uint32_t ctx, uint32_t handle, uint32_t sc, uint32_t length_requ
 #define DSP_ENOENT              AEE_EFAILED     /* (what the DSP is told of a file that is not there) */
 #define DSP_EROFS               AEE_EUNSUPPORTED        /* (of a write: the file system is read only) */
 #define DSP_SAY(...)            RPC_SAY(rpc.requests <= 150, __VA_ARGS__)
+#define DSP_TRACE(...)          do { if (fastrpc_log) { DSP_SAY(__VA_ARGS__); } } while (0)
+/* (an error line: each line's first DSP_REPEAT_SAYS are said, the rest only counted, dsp_counted, at the thread's end) */
+#define DSP_REPEAT_SAYS         5
+static uint32_t dsp_counted;
+#define DSP_ERROR(...)          do { static uint32_t error_said; if (error_said < DSP_REPEAT_SAYS) { DSP_SAY(__VA_ARGS__); \
+    if (++error_said == DSP_REPEAT_SAYS) { DSP_SAY("adsp: fastrpc: serve: (further lines of this kind are only counted)\n"); } } else { dsp_counted++; } } while (0)
+/* (a line that names a file: the same name again, as the last one said at this place, is only counted) */
+#define DSP_ERROR_NAMED(name, ...) do { static char said_name[DSP_NAME]; if (strcmp(said_name, (name)) != 0) { \
+    strlcpy(said_name, (name), sizeof(said_name)); DSP_SAY(__VA_ARGS__); } else { dsp_counted++; } } while (0)
 
 struct frs_in {
 	uint32_t n;
@@ -3960,18 +3980,18 @@ frs_remotectl(uint32_t method, const struct frs_in *in, uint8_t **out, const uin
 
 	if (method == 1) {
 		/* (in {handle, room for the text}; out {nErr}, the text: nothing to say) */
-		DSP_SAY("adsp: fastrpc: serve: remotectl close of handle %u\n", frs_word(in, 0));
+		DSP_TRACE("adsp: fastrpc: serve: remotectl close of handle %u\n", frs_word(in, 0));
 		return 0;
 	}
 	if (method != 0 || !frs_string(in, 1, name, sizeof(name)) || out_length[0] < 8) {
 		frs.refused++;
-		DSP_SAY("adsp: fastrpc: serve: remotectl method %u refused (%u buffers in)\n", method, in->n);
+		DSP_ERROR("adsp: fastrpc: serve: remotectl method %u refused (%u buffers in)\n", method, in->n);
 		return AEE_EBADPARM;
 	}
 	if (strcmp(name, "apps_std") == 0) {
 		pair[0] = DSP_HANDLE_STD;
 		memcpy(out[0], pair, sizeof(pair));
-		DSP_SAY("adsp: fastrpc: serve: remotectl opens \"%s\": handle %u\n", name, pair[0]);
+		DSP_TRACE("adsp: fastrpc: serve: remotectl opens \"%s\": handle %u\n", name, pair[0]);
 		return 0;
 	}
 	/*
@@ -3979,7 +3999,7 @@ frs_remotectl(uint32_t method, const struct frs_in *in, uint8_t **out, const uin
 	 * (the second word out) 1, and the error text; a room for the text that is too small is an error of the call itself)
 	 */
 	frs.refused++;
-	DSP_SAY("adsp: fastrpc: serve: remotectl opens \"%s\": we have no such interface, refused\n", name);
+	DSP_ERROR("adsp: fastrpc: serve: remotectl opens \"%s\": we have no such interface, refused\n", name);
 	if (out_length[1] < sizeof(why)) {
 		return AEE_EUNSUPPORTED;
 	}
@@ -4016,10 +4036,10 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 		return 0;
 	case 3:         /* fclose {fd} */
 		if (!frs_handle(frs_word(in, 0), false, &slot)) {
-			DSP_SAY("adsp: fastrpc: serve: fclose of %u: not open\n", frs_word(in, 0));
+			DSP_ERROR("adsp: fastrpc: serve: fclose of %u: not open\n", frs_word(in, 0));
 			return AEE_EBADPARM;
 		}
-		DSP_SAY("adsp: fastrpc: serve: fclose %u\n", slot + 1);
+		DSP_TRACE("adsp: fastrpc: serve: fclose %u\n", slot + 1);
 		frs_close(slot);
 		return 0;
 	case 4: {       /* fread {fd, size} -> {read, eof}, the bytes */
@@ -4030,7 +4050,7 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 
 		if (!frs_handle(frs_word(in, 0), false, &slot) || out_length[0] < 8 || out_length[1] < size || size > DSP_READ_MAX) {
 			frs.refused++;
-			DSP_SAY("adsp: fastrpc: serve: fread of %u, %u bytes: refused\n", frs_word(in, 0), size);
+			DSP_ERROR("adsp: fastrpc: serve: fread of %u, %u bytes: refused\n", frs_word(in, 0), size);
 			return AEE_EBADPARM;
 		}
 		/* (looked up again, held only for this read; and the size again: the answer never reaches past what is there now) */
@@ -4039,7 +4059,7 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 			if (error == 0) {
 				vnode_put(vp);
 			}
-			DSP_SAY("adsp: fastrpc: serve: fread of %u: the file is gone (%d)\n", slot + 1, error);
+			DSP_ERROR("adsp: fastrpc: serve: fread of %u: the file is gone (%d)\n", slot + 1, error);
 			return AEE_EFAILED;
 		}
 		VATTR_INIT(&attributes);
@@ -4053,7 +4073,7 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 			    vfs_context_ucred(context), &left, vfs_context_proc(context));
 			if (error != 0 || left < 0 || (uint32_t)left > n) {
 				vnode_put(vp);
-				DSP_SAY("adsp: fastrpc: serve: fread of %u: read error %d (%d left)\n", slot + 1, error, left);
+				DSP_ERROR("adsp: fastrpc: serve: fread of %u: read error %d (%d left)\n", slot + 1, error, left);
 				return AEE_EFAILED;
 			}
 			n -= (uint32_t)left;
@@ -4064,26 +4084,28 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 		memcpy(out[0], &n, 4);
 		memcpy(out[0] + 4, &eof, 4);
 		frs.reads++;
-		DSP_SAY("adsp: fastrpc: serve: fread %u: %u of %u bytes%s\n", slot + 1, n, size, eof ? ", end of file" : "");
+		DSP_TRACE("adsp: fastrpc: serve: fread %u: %u of %u bytes%s\n", slot + 1, n, size, eof ? ", end of file" : "");
 		return 0;
 	}
 	case 8: {       /* ftell {fd} -> {position} */
 		uint32_t at;
 
 		if (!frs_handle(frs_word(in, 0), false, &slot) || out_length[0] < 4) {
+			DSP_ERROR("adsp: fastrpc: serve: ftell of %u: not open, or no room for the answer\n", frs_word(in, 0));
 			return AEE_EBADPARM;
 		}
 		at = (uint32_t)MIN(frs.file[slot].at, (uint64_t)0x7fffffff);
 		memcpy(out[0], &at, 4);
-		DSP_SAY("adsp: fastrpc: serve: ftell %u: %u\n", slot + 1, at);
+		DSP_TRACE("adsp: fastrpc: serve: ftell %u: %u\n", slot + 1, at);
 		return 0;
 	}
 	case 10: {      /* flen {fd} -> {length} */
 		if (!frs_handle(frs_word(in, 0), false, &slot) || out_length[0] < 8) {
+			DSP_ERROR("adsp: fastrpc: serve: flen of %u: not open, or no room for the answer\n", frs_word(in, 0));
 			return AEE_EBADPARM;
 		}
 		memcpy(out[0], &frs.file[slot].size, 8);
-		DSP_SAY("adsp: fastrpc: serve: flen %u: %llu\n", slot + 1, frs.file[slot].size);
+		DSP_TRACE("adsp: fastrpc: serve: flen %u: %llu\n", slot + 1, frs.file[slot].size);
 		return 0;
 	}
 	case 9: {       /* fseek {fd, offset, whence} */
@@ -4092,14 +4114,16 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 		int64_t to;
 
 		if (!frs_handle(frs_word(in, 0), false, &slot) || whence > 2) {
+			DSP_ERROR("adsp: fastrpc: serve: fseek of %u: not open, or whence %u\n", frs_word(in, 0), whence);
 			return AEE_EBADPARM;
 		}
 		to = (whence == 0 ? 0 : whence == 1 ? (int64_t)frs.file[slot].at : (int64_t)frs.file[slot].size) + offset;
 		if (to < 0) {
+			DSP_ERROR("adsp: fastrpc: serve: fseek %u: %d from %u is before the start\n", slot + 1, offset, whence);
 			return AEE_EBADPARM;
 		}
 		frs.file[slot].at = (uint64_t)to;
-		DSP_SAY("adsp: fastrpc: serve: fseek %u: %d from %u, now at %lld\n", slot + 1, offset, whence, to);
+		DSP_TRACE("adsp: fastrpc: serve: fseek %u: %d from %u, now at %lld\n", slot + 1, offset, whence, to);
 		return 0;
 	}
 	case 0:         /* fopen {name length, mode length}, the name, the mode -> {fd} */
@@ -4110,24 +4134,24 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 
 		if (!frs_string(in, name_at, theirs, sizeof(theirs)) || !frs_string(in, mode_at, mode, sizeof(mode)) || out_length[0] < 4) {
 			frs.refused++;
-			DSP_SAY("adsp: fastrpc: serve: fopen with arguments we cannot read, refused\n");
+			DSP_ERROR("adsp: fastrpc: serve: fopen with arguments we cannot read, refused\n");
 			return AEE_EBADPARM;
 		}
 		frs.opens++;
 		if (mode[0] == 'w' || mode[0] == 'a' || strchr(mode, '+') != NULL) {
 			frs.refused++;
-			DSP_SAY("adsp: fastrpc: serve: fopen \"%s\" mode \"%s\": WRITE REFUSED (read only)\n", theirs, mode);
+			DSP_ERROR("adsp: fastrpc: serve: fopen \"%s\" mode \"%s\": WRITE REFUSED (read only)\n", theirs, mode);
 			return DSP_EROFS;
 		}
 		if (mode[0] != 'r') {
 			frs.refused++;
-			DSP_SAY("adsp: fastrpc: serve: fopen \"%s\" mode \"%s\": not a mode\n", theirs, mode);
+			DSP_ERROR("adsp: fastrpc: serve: fopen \"%s\" mode \"%s\": not a mode\n", theirs, mode);
 			return AEE_EBADPARM;
 		}
 		index = frs_slot();
 		if (index < 0) {
 			frs.refused++;
-			DSP_SAY("adsp: fastrpc: serve: fopen \"%s\": all %u files are open\n", theirs, DSP_FILES);
+			DSP_ERROR("adsp: fastrpc: serve: fopen \"%s\": all %u files are open\n", theirs, DSP_FILES);
 			return AEE_EFAILED;
 		}
 		error = frs_map(theirs, ours, sizeof(ours)) ? frs_lookup_ours(ours, &vp, &is_dir) : ENOENT;
@@ -4136,7 +4160,7 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 				vnode_put(vp);
 			}
 			frs.missing++;
-			DSP_SAY("adsp: fastrpc: serve: fopen \"%s\": %s\n", theirs, error != 0 ? "not here" : "a directory");
+			DSP_ERROR_NAMED(theirs, "adsp: fastrpc: serve: fopen \"%s\": %s\n", theirs, error != 0 ? "not here" : "a directory");
 			return DSP_ENOENT;
 		}
 		VATTR_INIT(&attributes);
@@ -4153,7 +4177,7 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 		frs.file[index].at = 0;
 		fd = (uint32_t)index + 1;
 		memcpy(out[0], &fd, 4);
-		DSP_SAY("adsp: fastrpc: serve: fopen \"%s\" mode \"%s\": fd %u, %llu bytes\n", theirs, mode, fd, attributes.va_data_size);
+		DSP_TRACE("adsp: fastrpc: serve: fopen \"%s\" mode \"%s\": fd %u, %llu bytes\n", theirs, mode, fd, attributes.va_data_size);
 		return 0;
 	}
 	case 26: {      /* opendir {name length}, the name -> {dir (u64)} */
@@ -4168,7 +4192,7 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 		index = frs_slot();
 		if (index < 0) {
 			frs.refused++;
-			DSP_SAY("adsp: fastrpc: serve: opendir \"%s\": all %u files are open\n", theirs, DSP_FILES);
+			DSP_ERROR("adsp: fastrpc: serve: opendir \"%s\": all %u files are open\n", theirs, DSP_FILES);
 			return AEE_EFAILED;
 		}
 		error = frs_lookup(theirs, &vp, &is_dir);
@@ -4177,7 +4201,7 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 				vnode_put(vp);
 			}
 			frs.missing++;
-			DSP_SAY("adsp: fastrpc: serve: opendir \"%s\": %s\n", theirs, error != 0 ? "not here" : "not a directory");
+			DSP_ERROR_NAMED(theirs, "adsp: fastrpc: serve: opendir \"%s\": %s\n", theirs, error != 0 ? "not here" : "not a directory");
 			return DSP_ENOENT;
 		}
 		names = kalloc_data(DSP_LIST_BYTES, Z_WAITOK);
@@ -4186,7 +4210,7 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 			if (names != NULL) {
 				kfree_data(names, DSP_LIST_BYTES);
 			}
-			DSP_SAY("adsp: fastrpc: serve: opendir \"%s\": cannot be read\n", theirs);
+			DSP_ERROR("adsp: fastrpc: serve: opendir \"%s\": cannot be read\n", theirs);
 			return AEE_EFAILED;
 		}
 		vnode_put(vp);
@@ -4198,7 +4222,7 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 		dir = (uint64_t)index + 1;
 		memcpy(out[0], &dir, 8);
 		frs.listings++;
-		DSP_SAY("adsp: fastrpc: serve: opendir \"%s\": dir %llu, %u bytes of names\n", theirs, dir, length);
+		DSP_TRACE("adsp: fastrpc: serve: opendir \"%s\": dir %llu, %u bytes of names\n", theirs, dir, length);
 		return 0;
 	}
 	case 27: {      /* closedir {dir (u64)} */
@@ -4208,9 +4232,10 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 			memcpy(&dir, in->b[0].data, 8);
 		}
 		if (dir == 0 || dir > DSP_FILES || !frs_handle((uint32_t)dir, true, &slot)) {
+			DSP_ERROR("adsp: fastrpc: serve: closedir %llu: not open\n", dir);
 			return AEE_EBADPARM;
 		}
-		DSP_SAY("adsp: fastrpc: serve: closedir %llu\n", dir);
+		DSP_TRACE("adsp: fastrpc: serve: closedir %llu\n", dir);
 		frs_close(slot);
 		return 0;
 	}
@@ -4223,6 +4248,7 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 			memcpy(&dir, in->b[0].data, 8);
 		}
 		if (dir == 0 || dir > DSP_FILES || !frs_handle((uint32_t)dir, true, &slot) || out_length[0] < DSP_DIRENT_BYTES) {
+			DSP_ERROR("adsp: fastrpc: serve: readdir %llu: not open, or no room for the answer\n", dir);
 			return AEE_EBADPARM;
 		}
 		bzero(out[0], DSP_DIRENT_BYTES);
@@ -4238,7 +4264,7 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 			memcpy(out[0], &inode, 4);
 		}
 		memcpy(out[0] + 260, &eof, 4);
-		DSP_SAY("adsp: fastrpc: serve: readdir %llu: %s%s%s\n", dir, eof ? "end" : "\"", name, eof ? "" : "\"");
+		DSP_TRACE("adsp: fastrpc: serve: readdir %llu: %s%s%s\n", dir, eof ? "end" : "\"", name, eof ? "" : "\"");
 		return 0;
 	}
 	case 31: {      /* stat {name length}, the name -> {..., mode at 24, links at 28, size at 40, ...} (QAIC's 96 bytes) */
@@ -4246,14 +4272,14 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 
 		if (!frs_string(in, 1, theirs, sizeof(theirs)) || out_length[0] < DSP_STAT_BYTES) {
 			frs.refused++;
-			DSP_SAY("adsp: fastrpc: serve: stat with a name we cannot read, refused\n");
+			DSP_ERROR("adsp: fastrpc: serve: stat with a name we cannot read, refused\n");
 			return AEE_EBADPARM;
 		}
 		frs.stats++;
 		error = frs_lookup(theirs, &vp, &is_dir);
 		if (error != 0) {
 			frs.missing++;
-			DSP_SAY("adsp: fastrpc: serve: stat \"%s\": not here\n", theirs);
+			DSP_ERROR_NAMED(theirs, "adsp: fastrpc: serve: stat \"%s\": not here\n", theirs);
 			return DSP_ENOENT;
 		}
 		VATTR_INIT(&attributes);
@@ -4263,7 +4289,7 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 		}
 		vnode_put(vp);
 		frs_stat_mode(out[0], is_dir, is_dir ? 0 : attributes.va_data_size);
-		DSP_SAY("adsp: fastrpc: serve: stat \"%s\": %s, %llu bytes\n", theirs, is_dir ? "a directory" : "a file", is_dir ? 0ull : attributes.va_data_size);
+		DSP_TRACE("adsp: fastrpc: serve: stat \"%s\": %s, %llu bytes\n", theirs, is_dir ? "a directory" : "a file", is_dir ? 0ull : attributes.va_data_size);
 		return 0;
 	}
 	case 22: {      /* fileExists {name length}, the name -> {exists (one byte)} */
@@ -4271,7 +4297,7 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 
 		if (!frs_string(in, 1, theirs, sizeof(theirs)) || out_length[0] < 1) {
 			frs.refused++;
-			DSP_SAY("adsp: fastrpc: serve: fileExists with a name we cannot read, refused\n");
+			DSP_ERROR("adsp: fastrpc: serve: fileExists with a name we cannot read, refused\n");
 			return AEE_EBADPARM;
 		}
 		frs.stats++;
@@ -4283,7 +4309,7 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 		}
 		exists = error == 0;
 		out[0][0] = exists;
-		DSP_SAY("adsp: fastrpc: serve: fileExists \"%s\": %s\n", theirs, exists ? "yes" : "not here");
+		DSP_TRACE("adsp: fastrpc: serve: fileExists \"%s\": %s\n", theirs, exists ? "yes" : "not here");
 		return 0;
 	}
 	case 5:         /* fwrite */
@@ -4294,14 +4320,14 @@ frs_apps_std(uint32_t method, const struct frs_in *in, uint8_t **out, const uint
 	case 33:        /* frename */
 		frs.refused++;
 		if (frs_string(in, 1, theirs, sizeof(theirs))) {
-			DSP_SAY("adsp: fastrpc: serve: apps_std method %u on \"%s\": WRITE REFUSED (read only)\n", method, theirs);
+			DSP_ERROR("adsp: fastrpc: serve: apps_std method %u on \"%s\": WRITE REFUSED (read only)\n", method, theirs);
 		} else {
-			DSP_SAY("adsp: fastrpc: serve: apps_std method %u: WRITE REFUSED (read only)\n", method);
+			DSP_ERROR("adsp: fastrpc: serve: apps_std method %u: WRITE REFUSED (read only)\n", method);
 		}
 		return DSP_EROFS;
 	default:
 		frs.refused++;
-		DSP_SAY("adsp: fastrpc: serve: apps_std method %u (%u buffers in): not served\n", method, in->n);
+		DSP_ERROR("adsp: fastrpc: serve: apps_std method %u (%u buffers in): not served\n", method, in->n);
 		return AEE_EUNSUPPORTED;
 	}
 }
@@ -4412,7 +4438,7 @@ frs_serve(uint32_t handle, uint32_t sc, uint32_t length, uint32_t *packed_length
 	frs.served++;
 	if ((sc & 0xff) != 0 || !frs_unpack(frs.input, length, count_in, &in)) {
 		frs.refused++;
-		DSP_SAY("adsp: fastrpc: serve: handle %u sc %#x: arguments that do not fit the %u bytes (or DMA handles): refused\n", handle, sc,
+		DSP_ERROR("adsp: fastrpc: serve: handle %u sc %#x: arguments that do not fit the %u bytes (or DMA handles): refused\n", handle, sc,
 		    length);
 		return AEE_EBADPARM;
 	}
@@ -4436,12 +4462,12 @@ frs_serve(uint32_t handle, uint32_t sc, uint32_t length, uint32_t *packed_length
 	}
 	if ((handle != DSP_HANDLE_REMOTECTL && handle != DSP_HANDLE_STD) || !frs_out_sizes(handle, method, &in, count_out, sizes)) {
 		frs.refused++;
-		DSP_SAY("adsp: fastrpc: serve: handle %u method %u (sc %#x, %u in, %u out): not served\n", handle, method, sc, count_in, count_out);
+		DSP_ERROR("adsp: fastrpc: serve: handle %u method %u (sc %#x, %u in, %u out): not served\n", handle, method, sc, count_in, count_out);
 		return AEE_EUNSUPPORTED;
 	}
 	if (sizes[0] > DSP_PRIMARY || sizes[1] > DSP_READ_MAX) {
 		frs.refused++;
-		DSP_SAY("adsp: fastrpc: serve: handle %u method %u asks for answers of %u and %u bytes: more than our %u and %u, refused\n", handle,
+		DSP_ERROR("adsp: fastrpc: serve: handle %u method %u asks for answers of %u and %u bytes: more than our %u and %u, refused\n", handle,
 		    method, sizes[0], sizes[1], DSP_PRIMARY, DSP_READ_MAX);
 		return AEE_EBADPARM;
 	}
@@ -4451,7 +4477,7 @@ frs_serve(uint32_t handle, uint32_t sc, uint32_t length, uint32_t *packed_length
 	if (result == 0) {
 		*packed_length = frs_pack(frs.packed, DSP_PACKED_MAX, out, sizes, count_out);
 		if (*packed_length == 0 && count_out != 0) {
-			DSP_SAY("adsp: fastrpc: serve: the answer of handle %u method %u does not fit: refused\n", handle, method);
+			DSP_ERROR("adsp: fastrpc: serve: the answer of handle %u method %u does not fit: refused\n", handle, method);
 			return AEE_EBADPARM;
 		}
 	}
@@ -4536,6 +4562,7 @@ static void
 fastrpc_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	PE_parse_boot_argn("fastrpc_wake", &rpc_wake_on, sizeof(rpc_wake_on));
+	PE_parse_boot_argn("adsp_fastrpc_log", &fastrpc_log, sizeof(fastrpc_log));
 	PE_parse_boot_argn("fastrpc_dark_ms", &rpc_dark_ms, sizeof(rpc_dark_ms));
 	PE_parse_boot_argn("fastrpc_poll_ms", &rpc_lit_ms, sizeof(rpc_lit_ms));
 	hakios_thread_prefer_e(HK_E_ADSP, "adsp fastrpc");
@@ -4681,7 +4708,7 @@ fastrpc_thread(__unused void *parameter, __unused wait_result_t result)
 				} else {
 					memcpy(frs.input, buffer, request_bytes);
 					previous_result = frs_serve(answer[1], answer[2], request_bytes, &previous_length);
-					DSP_SAY("adsp: fastrpc: serve: request ctx %#x answered %d (%#x), %u bytes of results go in the next next2\n", answer[0],
+					DSP_TRACE("adsp: fastrpc: serve: request ctx %#x answered %d (%#x), %u bytes of results go in the next next2\n", answer[0],
 					    previous_result, (uint32_t)previous_result, previous_length);
 				}
 			}
@@ -4698,6 +4725,9 @@ out:
 		    frs.opens, frs.reads, frs.listings, frs.stats, frs.missing, frs.refused);
 	}
 	frs_shutdown();                 /* (every file closed, the buffers given back: the DSP reaches none of them, only the SMMU's memory) */
+	if (dsp_counted != 0) {
+		tell("adsp: fastrpc: %u error lines repeated and counted, not said\n", dsp_counted);
+	}
 	tell("adsp: fastrpc: THE THREAD ENDS after %llu ms: %u calls sent, %u answers heard, %u requests of the DSP's%s\n", (now_us() - began) / 1000,
 	    rpc.sent, rpc.received, rpc.requests, rpc.outstanding ? "; a call is still open, so the memory is not given back before the DSP is shut down" : "");
 	if (!rpc.outstanding) {
@@ -5423,6 +5453,8 @@ static uint32_t link_waits_timed_out, link_waits_woken;
 #define LINK_IRQ_MISSES_MAX 5
 static uint32_t link_irq_misses;
 static bool link_last_timed_out;
+#define LINK_SAID_LOOKS_MAX 4   /* looks in a row with no wait after an announcement (link_nap); then the 1 ms wait, as before */
+static uint32_t link_said_looks;
 
 static void
 link_irq_handler(__unused void *context, uint32_t intid)
@@ -5496,6 +5528,18 @@ link_nap(uint32_t *idle_us, bool busy)
 	 */
 	bool said = __atomic_exchange_n(&link_kicked, false, __ATOMIC_SEQ_CST);
 
+	/*
+	 * (Linux's qcom_glink_native_intr() takes the rx queue from the interrupt, with no timer: an announcement that came during a read
+	 * is the next interrupt, taken at once. So here, trusted as the busy branch below, the look is made again at once. Bounded by
+	 * LINK_SAID_LOOKS_MAX; a wait resets the count. adsp_poll=1 keeps the old way.)
+	 */
+	if (said && link_irq_attached && link_irq_glink != 0 && link_irq_misses < LINK_IRQ_MISSES_MAX && !link_poll &&
+	    link_said_looks < LINK_SAID_LOOKS_MAX) {
+		link_said_looks++;
+		link_last_timed_out = false;    /* (as a woken wait: nothing timed out) */
+		return;
+	}
+	link_said_looks = 0;
 	if (busy || said) {
 		*idle_us = 1000;
 		if (busy && !said && !link_poll && link_irq_attached && link_irq_glink != 0 && link_irq_misses < LINK_IRQ_MISSES_MAX) {
@@ -5510,6 +5554,8 @@ link_nap(uint32_t *idle_us, bool busy)
 	}
 	bool timed_out = thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT;
 
+	/* (the kick that woke this wait is taken here: the look after finds what it announced, and a later kick is the next nap's) */
+	(void)__atomic_exchange_n(&link_kicked, false, __ATOMIC_SEQ_CST);
 	link_last_timed_out = timed_out && !said;
 	if (timed_out) {
 		link_waits_timed_out++;

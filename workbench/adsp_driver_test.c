@@ -230,6 +230,7 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 }
 
 static int failures;
+static bool rpc_log_test = true;        /* (the FastRPC scenarios say every call; fastrpc_log_off turns it off, as the boot-arg does) */
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
 	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
 #define WAIT_FOR(cond, ms) do { for (int waited = 0; !(cond) && waited < (ms); waited += 5) usleep(5000); } while (0)
@@ -574,6 +575,72 @@ dsp_gives_up(void)
 	    (unsigned long long)(mach_absolute_time() - began) / 1000000);
 	link_stop();
 	CHECK(!link_runs && !glink.up, "the link is down, its thread ended");
+}
+
+/*
+ * With the GLINK interrupt trusted, an announcement during the last look is looked for at once, LINK_SAID_LOOKS_MAX times in a row
+ * and then the 1 ms wait; a look with nothing announced takes the doubling wait; adsp_poll=1 keeps the 1 ms wait
+ */
+static void
+link_said_looks_test(void)
+{
+	uint32_t idle_us = 1000, woken = link_waits_woken;
+
+	link_irq_attached = true;
+	link_irq_glink = 1;
+	link_irq_misses = 0;
+	link_last_timed_out = false;
+	for (unsigned i = 0; i < LINK_SAID_LOOKS_MAX; i++) {
+		link_kicked = true;
+		link_nap(&idle_us, false);
+	}
+	CHECK(link_waits_woken == woken && link_said_looks == LINK_SAID_LOOKS_MAX && idle_us == 1000,
+	    "the looks at once (not waits): woken %u, count %u, idle %u", link_waits_woken - woken, link_said_looks, idle_us);
+	link_kicked = true;
+	link_nap(&idle_us, false);
+	CHECK(link_waits_woken == woken + 1 && link_said_looks == 0 && idle_us == 1000,
+	    "the bound: the 1 ms wait, and the count starts again");
+	link_nap(&idle_us, false);
+	CHECK(idle_us == 2000, "nothing announced: the doubling wait: %u", idle_us);
+	link_poll = 1;
+	link_kicked = true;
+	link_nap(&idle_us, false);
+	CHECK(idle_us == 1000 && link_said_looks == 0, "adsp_poll=1: the 1 ms wait as before");
+	link_poll = 0;
+}
+
+static void *
+kick_during_wait(void *unused)
+{
+	(void)unused;
+	usleep(5000);
+	link_kicked = true;
+	thread_wakeup((event_t)&link_kick_event);
+	return NULL;
+}
+
+/*
+ * A wait that a kick ends is a wait of its own: the kick is taken with it, so the look after finds the announcement and the next
+ * look with nothing announced takes the busy backstop (10 ms), not the immediate look again
+ */
+static void
+link_woken_then_busy(void)
+{
+	uint32_t idle_us = 50000;
+	pthread_t kicker;
+
+	link_irq_attached = true;
+	link_irq_glink = 1;
+	link_irq_misses = 0;
+	link_last_timed_out = false;
+	link_said_looks = 0;
+	link_kicked = false;
+	pthread_create(&kicker, NULL, kick_during_wait, NULL);
+	link_nap(&idle_us, false);
+	pthread_join(kicker, NULL);
+	CHECK(!link_kicked && link_said_looks == 0, "the kick that woke the wait is taken: %d, count %u", link_kicked, link_said_looks);
+	link_nap(&idle_us, true);
+	CHECK(idle_us == LINK_BUSY_BACKSTOP_US && link_said_looks == 0, "a busy look after a woken wait waits the backstop: %u", idle_us);
 }
 
 /*
@@ -1198,6 +1265,7 @@ rpc_start(unsigned level, thread_t *link)
 	glink_queues();
 	link_taken_up();
 	sent_count = 0;
+	fastrpc_log = rpc_log_test;
 	fix.chan = true;
 	fix.fastrpc = level;
 	fix.fastrpc_error = 2;
@@ -1797,6 +1865,62 @@ fastrpc_serve_level3_unchanged(void)
 	serve_end(link);
 }
 
+/*
+ * adsp_fastrpc_log off (the default): the calls, the answers and the served requests are not said, and nor is the apps_std open;
+ * a repeated error is said DSP_REPEAT_SAYS times, then only counted
+ */
+static void
+fastrpc_log_off(void)
+{
+	thread_t link;
+	uint32_t words[2] = { 0, 0 }, lengths[5] = { 8, 1, 2, 0, 3 };
+	const char *name = "/vendor/etc/sensors/new.txt";
+	const void *data5[5] = { words, "", ":", name, "w+" };
+	unsigned refused = 0;
+
+	rpc_log_test = false;
+	CHECK(serve_start(&link, 0) && serve_listener(3), "the sequence");
+	CHECK(ask_name(0, 0x00020200, 9, 256, "apps_std") && serve_result == 0 && out_word(0, 0) == 1, "apps_std is handle 1");
+	CHECK(!logged("remotectl opens \"apps_std\"") && !logged("> pid ") && !logged("< ctx "), "the served calls are not said: %s", log_text);
+	lengths[3] = (uint32_t)strlen(name) + 1;
+	for (unsigned i = 0; i < 8; i++) {
+		CHECK(serve_ask(1, 0x13050100, 5, data5, lengths) && serve_result == 20, "write %u refused: %d", i, serve_result);
+	}
+	for (const char *p = log_text; (p = strstr(p, "WRITE REFUSED")) != NULL; p++) {
+		refused++;
+	}
+	CHECK(refused == DSP_REPEAT_SAYS && dsp_counted == 8 - DSP_REPEAT_SAYS, "a repeated refusal: said %u times, counted %u", refused, dsp_counted);
+	CHECK(logged("further lines of this kind are only counted"), "the note at the last line said: %s", log_text);
+	serve_end(link);
+}
+
+/*
+ * The lines that name a file: a repeat of the name said last at that place is only counted, a different name is said, so the
+ * first names of a probe are not used up by the one that repeats
+ */
+static void
+fastrpc_log_names(void)
+{
+	thread_t link;
+	const char *a = "/vendor/etc/sensors/a.json", *b = "/vendor/etc/sensors/b.json";
+	const char *needle = "stat \"/vendor/etc/sensors/a.json\": not here";
+	const char *p;
+	unsigned said = 0;
+
+	CHECK(serve_start(&link, 0) && serve_listener(3), "the sequence");
+	CHECK(ask_name(0, 0x00020200, 9, 256, "apps_std") && serve_result == 0 && out_word(0, 0) == 1, "apps_std is handle 1");
+	CHECK(ask_name(1, 0x1f020100, 31, (uint32_t)strlen(a) + 1, a) && serve_result == 2, "stat a");
+	CHECK(ask_name(1, 0x1f020100, 31, (uint32_t)strlen(a) + 1, a) && serve_result == 2, "stat a again");
+	CHECK(ask_name(1, 0x1f020100, 31, (uint32_t)strlen(b) + 1, b) && serve_result == 2, "stat b");
+	CHECK(ask_name(1, 0x1f020100, 31, (uint32_t)strlen(a) + 1, a) && serve_result == 2, "stat a after b");
+	for (p = log_text; (p = strstr(p, needle)) != NULL; p++) {
+		said++;
+	}
+	CHECK(said == 2, "a said twice (first, and after b), a repeat only counted: said %u", said);
+	CHECK(logged("stat \"/vendor/etc/sensors/b.json\": not here"), "b is said: %s", log_text);
+	serve_end(link);
+}
+
 static void
 fastrpc_serve_files(void)
 {
@@ -2125,7 +2249,11 @@ static const struct {
 	{ "fastrpc_serve_level3_unchanged", fastrpc_serve_level3_unchanged },
 	{ "fastrpc_serve_files", fastrpc_serve_files },
 	{ "fastrpc_serve_malformed", fastrpc_serve_malformed },
+	{ "fastrpc_log_off", fastrpc_log_off },
+	{ "fastrpc_log_names", fastrpc_log_names },
 	{ "link_interrupts", link_interrupts },
+	{ "link_said_looks", link_said_looks_test },
+	{ "link_woken_then_busy", link_woken_then_busy },
 	{ "sense_wakes", sense_wakes },
 };
 
