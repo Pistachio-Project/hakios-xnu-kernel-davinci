@@ -4563,7 +4563,7 @@ static struct {
 
 /* stats of the flips, per 5 s line of the display driver (hakios_display_scanout_stats) */
 static struct {
-	uint64_t flips, by_irq, by_poll, lat_sum, lat_max, lat_n, irq_waits, irq_timeouts, drains, drain_ns, drain_max, misses;
+	uint64_t flips, by_irq, by_poll, lat_sum, lat_max, lat_n, irq_waits, irq_timeouts, drains, drain_ns, drain_max, misses, drain_spin_ns;
 } scanout_stats;
 static uint64_t te_last, te_period;      /* the latest refresh interrupt and the distance between them (below: te_handler) */
 
@@ -4589,18 +4589,24 @@ scanout_get(uint32_t offset)
 /*
  * (ring 2, boot-arg fb_kick=0 turns it off) Qualcomm's kickoff of a command-mode frame under autorefresh (sde_encoder_phys_cmd.c prepare_commit,
  * trigger_start; sde_hw_intf.c): with autorefresh on, the external TE is disconnected (INTF_TEAR_SYNC_CONFIG_VSYNC bit 20 off) and autorefresh
- * switched off (INTF_TEAR_AUTOREFRESH_CONFIG 0); then the INTF's write pointer (INTF_TEAR_LINE_COUNT) is polled until no transfer is
- * going on (not between 1 and vdisplay-1); the TE is connected again, the flush written, and the frame started by writing the autorefresh
+ * switched off (INTF_TEAR_AUTOREFRESH_CONFIG 0); then the INTF's write pointer (INTF_TEAR_LINE_COUNT) is waited on (scanout_drain) until no
+ * transfer is going on (not between 1 and vdisplay-1). Qualcomm's prepare_commit polls it with udelay; its autorefresh-done interrupt marks
+ * a kickoff's start, not its end, so there is no end-of-transfer interrupt here to wait for. The TE is connected again, the flush written, and the frame started by writing the autorefresh
  * config again (BIT31 | frame count) -- no CTL_START with autorefresh. A flush written while the panel's readout runs, or at its edge, is the
  * one the display misses.
  */
 #define TE_INTF_SYNC_CONFIG     0x288u
 #define TE_INTF_AUTOREFRESH     0x2b4u
 #define TE_DRAIN_LIMIT_US       30000u
+#define TE_DRAIN_GUARD_NS       300000u         /* the rest of a transfer is spun, not slept: a wake-up later than this, plus the estimate's error, makes the flush late */
+#define TE_DRAIN_SPIN_US        20u
+#define TE_DRAIN_POLL_US        200u            /* no refresh interrupt to measure the transfer by: poll, as scanout_wait does */
+#define TE_DRAIN_TE_AGE_NS      25000000u       /* a refresh interrupt older than this says nothing about the transfer now */
 #define TE_INTF_TEAR_LINE_COUNT 0x2b0u
 static vm_offset_t te_intf;
 static void scanout_kick(void);
 static uint32_t scanout_kick_mode = 1;  /* boot-arg fb_kick */
+static uint32_t scanout_drain_spin;     /* boot-arg fb_drain_spin=1 spins the drain as before, for comparison; default 0: the drain sleeps */
 static bool scanout_kick_read;
 
 /* cmdpanel.c: the dark screen's stop of the autorefresh (fb_dark): the per-frame restart below must not turn it on again */
@@ -4631,6 +4637,54 @@ hakios_display_dark(bool dark, bool kick)
 	}
 }
 
+/*
+ * Waits until no transfer to the panel runs (the line counter is 0 or vdisplay), for up to TE_DRAIN_LIMIT_US from `began`; returns the
+ * time spun, in mach units. The transfer began at the refresh interrupt (te_handler: the panel's read starts there), so the lines done
+ * since it give the time per line, and the lines left at that rate are the time left. Once a quarter of the lines are done the thread
+ * sleeps that time less TE_DRAIN_GUARD_NS (a timer is never early), then spins the rest in steps, reading the counter each time; before
+ * that it spins in steps, and with no fresh refresh interrupt it polls every 200 us. Every caller may sleep (the flip's own path, and
+ * hakios_display_dark only with may_block); fb_drain_spin=1 spins all of it.
+ */
+static uint64_t
+scanout_drain(uint32_t vdisplay, uint64_t began)
+{
+	uint64_t limit, guard, age, spun = 0;
+	uint32_t line;
+
+	nanoseconds_to_absolutetime((uint64_t)TE_DRAIN_LIMIT_US * NSEC_PER_USEC, &limit);
+	nanoseconds_to_absolutetime(TE_DRAIN_GUARD_NS, &guard);
+	nanoseconds_to_absolutetime(TE_DRAIN_TE_AGE_NS, &age);
+	limit += began;
+	while ((line = rd(te_intf + TE_INTF_TEAR_LINE_COUNT) & 0xffff) > 0 && line < vdisplay) {
+		uint64_t now = mach_absolute_time(), last = __atomic_load_n(&te_last, __ATOMIC_SEQ_CST), left = 0;
+		bool fresh;
+
+		if (now >= limit) {
+			break;
+		}
+		fresh = !scanout_drain_spin && te_on && !te_given_up && now - last < age;   /* (last is newer than now: wraps, not fresh) */
+		/* (the start is the interrupt's, a little late: over the first quarter that error is multiplied by up to 3, so it spins there) */
+		if (fresh && line * 4 >= vdisplay) {
+			left = (uint64_t)(vdisplay - line) * (now - last) / line;
+		}
+		if (left > guard) {
+			uint64_t rest = left - guard, ns;
+
+			if (rest > limit - now) {
+				rest = limit - now;
+			}
+			absolutetime_to_nanoseconds(rest, &ns);
+			sleep_us((uint32_t)(ns / NSEC_PER_USEC));
+		} else if (fresh || scanout_drain_spin) {
+			spin_us(TE_DRAIN_SPIN_US);
+			spun += mach_absolute_time() - now;
+		} else {
+			sleep_us(TE_DRAIN_POLL_US);
+		}
+	}
+	return spun;
+}
+
 static void
 scanout_kick_ar(void)
 {
@@ -4642,6 +4696,7 @@ scanout_kick_ar(void)
 	if (!scanout_kick_read) {
 		scanout_kick_read = true;
 		PE_parse_boot_argn("fb_kick", &scanout_kick_mode, sizeof(scanout_kick_mode));
+		PE_parse_boot_argn("fb_drain_spin", &scanout_drain_spin, sizeof(scanout_drain_spin));
 	}
 	if (scanout_dark) {
 		hakios_cmdpanel_unlock();
@@ -4650,22 +4705,21 @@ scanout_kick_ar(void)
 	trigger = scanout_kick_mode != 0 && scanout_irq_wait && te_intf != 0 && !hakios_cmdpanel_is_dark();
 	ar = trigger && (rd(te_intf + TE_INTF_AUTOREFRESH) & 0x80000000u);   /* (as Qualcomm's: the drain only if it is on) */
 	if (ar) {
-		uint64_t began = mach_absolute_time(), ns;
-		uint32_t cfg = rd(te_intf + TE_INTF_SYNC_CONFIG), line;
-		unsigned waited = 0;
+		uint64_t began = mach_absolute_time(), ns, spun_ns;
+		uint32_t cfg = rd(te_intf + TE_INTF_SYNC_CONFIG);
+		uint64_t spun;
 
 		wr(te_intf + TE_INTF_SYNC_CONFIG, cfg & ~(1u << 20));   /* connect_te(false) */
 		wr(te_intf + TE_INTF_AUTOREFRESH, 0);                   /* setup_autorefresh(0) */
 		hakios_barrier();
-		while ((line = rd(te_intf + TE_INTF_TEAR_LINE_COUNT) & 0xffff) > 0 && line < vdisplay && waited < TE_DRAIN_LIMIT_US) {
-			spin_us(50);                                    /* (a transfer is at most a frame: 17 ms) */
-			waited += 50;
-		}
+		spun = scanout_drain(vdisplay, began);                  /* (a transfer is at most a frame: 17 ms) */
 		wr(te_intf + TE_INTF_SYNC_CONFIG, cfg | (1u << 20));    /* connect_te(true) */
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+		absolutetime_to_nanoseconds(spun, &spun_ns);
 		scanout_stats.drains++;
 		scanout_stats.drain_ns += ns;
 		scanout_stats.drain_max = ns > scanout_stats.drain_max ? ns : scanout_stats.drain_max;
+		scanout_stats.drain_spin_ns += spun_ns;
 	}
 	scanout_kick();
 	if (trigger) {
@@ -4877,10 +4931,10 @@ hakios_display_scanout_on_latch(void (*hook)(void))
 	scanout_latch_hook = hook;
 }
 
-/* Read and reset: flips, taken over seen by the interrupt / by a poll, the latch's latency (kick to seen, ns) sum, max and count, waits on the interrupt, ones that timed out. */
-void hakios_display_scanout_stats(uint64_t out[12]);
+/* Read and reset: flips, taken over seen by the interrupt / by a poll, the latch's latency (kick to seen, ns) sum, max and count, waits on the interrupt, ones that timed out, the drains' spun time (ns, out[12]). */
+void hakios_display_scanout_stats(uint64_t out[13]);
 void
-hakios_display_scanout_stats(uint64_t out[12])
+hakios_display_scanout_stats(uint64_t out[13])
 {
 	out[0] = scanout_stats.flips;
 	out[1] = scanout_stats.by_irq;
@@ -4894,6 +4948,7 @@ hakios_display_scanout_stats(uint64_t out[12])
 	out[9] = scanout_stats.drain_ns;
 	out[10] = scanout_stats.drain_max;
 	out[11] = scanout_stats.misses;
+	out[12] = scanout_stats.drain_spin_ns;
 	memset(&scanout_stats, 0, sizeof(scanout_stats));
 }
 

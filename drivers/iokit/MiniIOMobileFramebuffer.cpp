@@ -371,7 +371,7 @@ static unsigned gScanoutDeferred;               /* (fb_scanout_ring=2) swaps who
 static class IOMobileFramebuffer * gScanoutDeferredFb;
 extern "C" void hakios_display_scanout_on_latch(void (*hook)(void));
 extern "C" void hakios_display_scanout_irq_wait(bool on);
-extern "C" void hakios_display_scanout_stats(uint64_t out[12]);
+extern "C" void hakios_display_scanout_stats(uint64_t out[13]);
 extern "C" uint64_t hakios_display_te_irqs(void);
 extern "C" uint64_t hakios_display_underruns(uint64_t at[16]);
 static uint64_t gScanoutLatchSeenAt, gScanoutLatchTe;   /* (ring=2) when a flip's taking over was first seen here, and the refresh interrupts counted then */
@@ -3242,14 +3242,14 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				    gScanoutRelease, gScanoutComplete);
 			}
 			{
-				uint64_t st[12];
+				uint64_t st[13];
 
 				hakios_display_scanout_stats(st);
 				IOLog("MiniIOMobileFramebuffer: fb_scanout flips: %llu flips, taken over seen by the refresh interrupt %llu, by poll %llu; "
 				    "flip to taken over %llu us on average (%llu at most); %llu waits on the interrupt, %llu of them timed out (20 ms); "
-				    "ring=%u: surface let go %llu us after its successor's flip on average (%llu at most) over %llu; %llu swaps deferred, %llu completed by the 34 ms limit without a seen latch, %llu frames dropped (the flip before not taken over yet); kick (fb_kick): %llu drains of autorefresh before a flush, %llu us on average (%llu at most), %llu flushes not taken in 60 ms\n", st[0], st[1], st[2],
+				    "ring=%u: surface let go %llu us after its successor's flip on average (%llu at most) over %llu; %llu swaps deferred, %llu completed by the 34 ms limit without a seen latch, %llu frames dropped (the flip before not taken over yet); kick (fb_kick): %llu drains of autorefresh before a flush, %llu us on average (%llu at most), %llu us of that spun in all, %llu flushes not taken in 60 ms\n", st[0], st[1], st[2],
 				    st[5] ? st[3] / st[5] / 1000 : 0, st[4] / 1000, st[6], st[7], gScanoutRing,
-				    gScanoutReleaseN ? gScanoutReleaseSum / gScanoutReleaseN / 1000 : 0, gScanoutReleaseMax / 1000, gScanoutReleaseN, gScanoutDeferredCount, gScanoutTimedOut, gScanoutDropped, st[8], st[8] ? st[9] / st[8] / 1000 : 0, st[10] / 1000, st[11]);
+				    gScanoutReleaseN ? gScanoutReleaseSum / gScanoutReleaseN / 1000 : 0, gScanoutReleaseMax / 1000, gScanoutReleaseN, gScanoutDeferredCount, gScanoutTimedOut, gScanoutDropped, st[8], st[8] ? st[9] / st[8] / 1000 : 0, st[10] / 1000, st[12] / 1000, st[11]);
 				{
 					uint64_t at[16], n = hakios_display_underruns(at), ns;
 					char when[200] = "";
