@@ -24,11 +24,19 @@
 #define FB_UBWC_SRC1_ADDR       0x18u
 #define FB_UBWC_SRC2_ADDR       0x1cu
 #define FB_UBWC_YSTRIDE1        0x28u
+#define FB_UBWC_SRC_UNPACK      0x34u
 #define FB_UBWC_OP_MODE         0x38u
 #define FB_UBWC_STATIC_CTRL     0x44u
 #define FB_UBWC_FETCH_CONFIG    0x48u
 #define FB_UBWC_OP_BWC_EN       (1u << 0)
 #define FB_UBWC_OP_PE_OVERRIDE  (1u << 31)
+/*
+ * SRC_UNPACK for a compressed frame: the element that comes first in memory is R, then G, B, A. The GPU's CCU writes tiles in WZYX whatever the
+ * format's swap (plug-in texture.cpp, the tiled layout; Mesa fd6_pipe2swap), so memory is R,G,B,A where the firmware's linear BGRA is B,G,R,A.
+ * Value as sde_hw_sspp.c builds it: element[3] << 24 | [2] << 16 | [1] << 8 | [0], elements from sde_formats.c's ABGR8888 (C2_R_Cr, C0_G_Y,
+ * C1_B_Cb, C3_ALPHA). sde's own UBWC BGRA8888 row says B first (0x03020001): that is the conflict the Mi 9T test has to settle.
+ */
+#define FB_UBWC_UNPACK_RGBA     0x03010002u
 
 /* What a compressed surface's memory is: all in bytes; the flag plane starts at flag_offset from the first pixel. */
 struct fb_ubwc_layout {
@@ -83,7 +91,7 @@ struct fb_ubwc_write {
 	uint32_t off, val;
 };
 
-#define FB_UBWC_WRITES 9
+#define FB_UBWC_WRITES 10
 
 /*
  * The writes that show a compressed surface at base (its first pixel, below 4 GB), in the order adreno.c makes them. format and opmode are
@@ -115,13 +123,15 @@ fb_ubwc_plan(const struct fb_ubwc_layout * l, uint32_t base, uint32_t format, ui
 	out[n++].val = fb_ubwc_static_ctrl(alpha, swizzle);
 	out[n].off = FB_UBWC_FETCH_CONFIG;                              /* the reset value 0x87 with the highest bank bit - 13 at bit 18 */
 	out[n++].val = 0x87u | ((FB_UBWC_HBB - 13u) << 18);
+	out[n].off = FB_UBWC_SRC_UNPACK;                                /* the element order of a compressed frame (FB_UBWC_UNPACK_RGBA) */
+	out[n++].val = FB_UBWC_UNPACK_RGBA;
 	return n;
 }
 
 /* The registers a compressed frame changes that a linear frame does not write: saved before the first compressed one, put back
  * for a linear one */
 static const uint32_t fb_ubwc_saved_regs[] = { FB_UBWC_SRC1_ADDR, FB_UBWC_SRC2_ADDR, FB_UBWC_YSTRIDE1, FB_UBWC_OP_MODE,
-	FB_UBWC_STATIC_CTRL, FB_UBWC_FETCH_CONFIG };
+	FB_UBWC_STATIC_CTRL, FB_UBWC_FETCH_CONFIG, FB_UBWC_SRC_UNPACK };
 #define FB_UBWC_SAVED (sizeof(fb_ubwc_saved_regs) / sizeof(fb_ubwc_saved_regs[0]))
 
 #endif /* FB_UBWC_H */

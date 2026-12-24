@@ -401,8 +401,8 @@ extern "C" void hakios_display_scanout_rearm(void);
 /* fb_scanout_par=0 (default 1): the ring copy is made by the presenter alone, not shared out with the scaling's helper threads (fb_threads) */
 static TUNABLE(uint32_t, gScanoutPar, "fb_scanout_par", 1);
 /*
- * Boot-arg fb_ubwc_swizzle=N (default 6, the GPU's: levels 2 and 3, as rb_nc_mode_cntl and UBWC_SWIZZLE say; 0 is the vendor's sde DT): the
- * bank swizzle of a compressed surface's UBWC_STATIC_CTRL (fb_ubwc.h, sv-work/ubwc/contract.md). Read with fb_ubwc=1 only.
+ * Boot-arg fb_ubwc_swizzle=N (default 6, the GPU's: levels 2 and 3, UBWC_SWIZZLE; rb_nc_mode_cntl has level 2 on, bit 12 clear, adreno.c;
+ * 0 is the vendor's sde DT): the bank swizzle of a compressed surface's UBWC_STATIC_CTRL (fb_ubwc.h, sv-work/ubwc/contract.md). Read with fb_ubwc=1 only.
  */
 static TUNABLE(uint32_t, gUbwcSwizzle, "fb_ubwc_swizzle", FB_UBWC_SWIZZLE);
 /*
@@ -3034,7 +3034,15 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 		    SCANOUT_FAILS_MAX);
 		if (gScanoutFails >= SCANOUT_FAILS_MAX) {
 			gScanoutFails = 0;
-			if (gScanoutRing == 2) {
+			if (s->compressed) {
+				/* (no give-up for a compressed surface: the next compressed frame tries the pipe again, the frames in between are dropped) */
+				static uint32_t ubwcRetries;
+
+				if (ubwcRetries++ < 4) {
+					IOLog("MiniIOMobileFramebuffer: fb_ubwc: the display missed %u frames in a row: the next compressed frame tries again\n",
+					    SCANOUT_FAILS_MAX);
+				}
+			} else if (gScanoutRing == 2) {
 				gScanoutRing = 1;               /* (the ring copy, as the default does) */
 				hakios_display_scanout_irq_wait(false);
 				IOLog("MiniIOMobileFramebuffer: fb_scanout: ring 2 gives up: the ring copy (ring 1) from now on\n");
@@ -3264,17 +3272,21 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 
 	if (!direct && swapHasCompressed(surfaces)) {
 		/*
-		 * A compressed surface's rows are UBWC, not pixels: a frame the display does not take directly is not copied. It is dropped as a
-		 * frame whose GPU work is not done is (queue slot given back, the panel keeps its picture), after the pipe is back on the
-		 * firmware's registers and a restore still pending is done (no copy will do it). adreno.c puts the saved registers back.
+		 * A compressed surface's rows are UBWC, not pixels: a frame the display does not take directly is not copied. Only the swap is
+		 * dropped (queue slot given back), as a frame whose GPU work is not done is. The pipe keeps the last surface it took, held, while
+		 * it is there: a swap with another layer (or a rotated one) is no reason to put the firmware's picture back on the panel. Nothing
+		 * is restored here: a miss has done that already (scanoutFrame), and a copy would not undo UBWC on the pipe.
 		 */
 		static unsigned droppedLogged;
 
 		IOLockLock(gScanoutLock);
 		gScanoutRestorePending = false;
-		hakios_display_scanout_restore();
-		gScanoutRingOn = false;
-		scanoutRelease();
+		if (gScanoutHeld == NULL) {
+			/* (nothing on the pipe: the firmware's picture is on it already, or was never taken off) */
+			hakios_display_scanout_restore();
+			gScanoutRingOn = false;
+			scanoutRelease();
+		}
 		IOLockUnlock(gScanoutLock);
 		if (droppedLogged++ < 4) {
 			IOLog("MiniIOMobileFramebuffer: fb_ubwc: swap %u is dropped: a compressed surface is not copied (scan-out did not take it)\n",

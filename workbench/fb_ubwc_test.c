@@ -34,7 +34,7 @@ rnd(uint32_t n)
 static bool
 written_ok(uint32_t off)
 {
-	static const uint32_t ok[] = { 0x14, 0x18, 0x1c, 0x24, 0x28, 0x30, 0x38, 0x44, 0x48 };
+	static const uint32_t ok[] = { 0x14, 0x18, 0x1c, 0x24, 0x28, 0x30, 0x34, 0x38, 0x44, 0x48 };
 
 	for (unsigned i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) {
 		if (ok[i] == off) {
@@ -102,6 +102,7 @@ main(void)
 	firmware[0x44 / 4] = 0x44444444u;      /* UBWC_STATIC_CTRL */
 	firmware[0x48 / 4] = 0x00000087u;      /* FETCH_CONFIG: the reset value */
 	firmware[0x30 / 4] = 0x000236ffu;      /* SRC_FORMAT of the firmware's picture */
+	firmware[0x34 / 4] = 0x03020001u;      /* SRC_UNPACK: the firmware's linear BGRA, B first */
 	n = fb_ubwc_plan(&l, 0xa0000000u, 0x000236ffu, 0x00000002u, true, 6, w);
 	CHECK(n == FB_UBWC_WRITES, "the plan has %u writes (want %u)", n, FB_UBWC_WRITES);
 	for (unsigned i = 0; i < n; i++) {
@@ -120,6 +121,12 @@ main(void)
 	CHECK(regs[0x38 / 4] == 0x80000003u, "OP_MODE %#x (want 0x80000003: BWC_EN, PE_OVERRIDE, the firmware's bit 1)", regs[0x38 / 4]);
 	CHECK(regs[0x44 / 4] == 0x80000016u, "UBWC_STATIC_CTRL %#x", regs[0x44 / 4]);
 	CHECK(regs[0x48 / 4] == 0x40087u, "FETCH_CONFIG %#x", regs[0x48 / 4]);
+	CHECK(regs[0x34 / 4] == 0x03010002u, "SRC_UNPACK %#x (want 0x03010002: R, G, B, A in memory, the GPU's tiles)", regs[0x34 / 4]);
+	CHECK(w[9].off == 0x34u && w[9].val == FB_UBWC_UNPACK_RGBA, "the last write is SRC_UNPACK %#x = %#x", w[9].off, w[9].val);
+	CHECK(FB_UBWC_SAVED == 7 && fb_ubwc_saved_regs[FB_UBWC_SAVED - 1] == 0x34u, "SRC_UNPACK is the last saved register (%u of them)", (unsigned) FB_UBWC_SAVED);
+	for (unsigned i = 0; i < FB_UBWC_SAVED; i++) {
+		CHECK(written_ok(fb_ubwc_saved_regs[i]), "saved register %#x is not one the plan writes", fb_ubwc_saved_regs[i]);
+	}
 
 	/* program compressed, then back to linear: the registers the compressed frame changes are saved first (the ones adreno.c keeps in
 	 * scanout_regs, and fb_ubwc_saved_regs); a linear frame writes its own, then restore puts all of them back. Every register of the

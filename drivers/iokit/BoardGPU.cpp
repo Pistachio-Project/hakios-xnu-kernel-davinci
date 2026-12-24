@@ -414,6 +414,8 @@ struct hakios_surface {
 	uint64_t size;                          /* how big it is, */
 	uint32_t offset, rowBytes;              /* where the pixels start in it and how long a row of them is, */
 	uint32_t width, height, pixelFormat, planes;    /* and what they are */
+	uint32_t compressed, flagOffset, flagPitch;     /* fb_ubwc: 1 for the screen's own UBWC surface, whose flag plane lies flagOffset bytes past the
+	                                                 * pixels and flagPitch bytes a row (MiniIOSurface.h's ubwc); 0 for any other. A 40-byte request gets none */
 };
 struct hakios_show {
 	uint64_t pixels;
@@ -1913,6 +1915,9 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	request->height = s->info.height;
 	request->pixelFormat = s->info.pixelFormat;
 	request->planes = s->info.planeCount;
+	request->compressed = s->compressed ? 1 : 0;
+	request->flagOffset = s->compressed ? s->ubwc.flag_offset : 0;
+	request->flagPitch = s->compressed ? s->ubwc.flag_pitch : 0;
 	if (request->handle == kHakiosDescribe) {
 		request->handle = 0;
 		memory->release();
@@ -1983,6 +1988,9 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 	request->height = s->info.height;
 	request->pixelFormat = s->info.pixelFormat;
 	request->planes = s->info.planeCount;
+	request->compressed = 0;                /* (a program's own memory is never the screen's compressed surface) */
+	request->flagOffset = 0;
+	request->flagPitch = 0;
 	if (request->handle == kHakiosDescribe) {
 		request->handle = 0;
 		MiniIOSurfaceDrop(s);
@@ -3010,11 +3018,11 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		/* (the first few, and every refusal of the first forty: which surfaces a program could not have) */
 		if (said < 40 && (ret != kIOReturnSuccess || said < 12)) {
 			said++;
-			IOLog("HakiosGPU: surface %u%s for pid %d: %#x (%ux%u '%c%c%c%c', %u a row, offset %u, %llu bytes)\n",
+			IOLog("HakiosGPU: surface %u%s for pid %d: %#x (%ux%u '%c%c%c%c', %u a row, offset %u, %llu bytes, compressed %u)\n",
 			    r.surface.surface, asked == kHakiosDescribe ? " described" : "", proc_selfpid(), ret, r.surface.width,
 			    r.surface.height, (char) (r.surface.pixelFormat >> 24), (char) (r.surface.pixelFormat >> 16),
 			    (char) (r.surface.pixelFormat >> 8), (char) r.surface.pixelFormat, r.surface.rowBytes,
-			    r.surface.offset, r.surface.size);
+			    r.surface.offset, r.surface.size, r.surface.compressed);
 		}
 		break;
 	}

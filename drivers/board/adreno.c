@@ -2602,7 +2602,15 @@ step_core_start(void)
 	 * a6xx_calc_ubwc_config, a6xx_set_ubwc_config for this GPU: highest bank bit 14, and the
 	 * rest as below); Mesa is told the same (hakios_gpu_parameter()).
 	 */
-	put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | 1u << 4 | 1u << 1);
+	/*
+	 * Bit 4 is AMSBC: vendor kgsl (adreno_a6xx.c, the NC mode write) sets it only for UBWC 3.0, "only valid for A640 and A680". The
+	 * display decodes UBWC 2.0 (fb_ubwc=1, iokit/fb_ubwc.h), so the compressed screen writes without it. Bit 12 is clear, so level 2 swizzling
+	 * is on: that is the swizzle the display's UBWC_STATIC_CTRL has to match (fb_ubwc_swizzle), not bit 4.
+	 */
+	uint32_t ubwcScreen = 0;
+
+	PE_parse_boot_argn("fb_ubwc", &ubwcScreen, sizeof(ubwcScreen));
+	put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | (ubwcScreen ? 0 : 1u << 4) | 1u << 1);
 	put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), 1u << 1);
 	put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), 2u << 4 | 1u << 1);
 	put(&gpu, "uche_mode_cntl", GPU_WORD(0x0e01), 1u << 21);
@@ -4643,9 +4651,10 @@ static struct {
  * boot-arg fb_ubwc=1 (MiniIOSurface.cpp makes the surface compressed; iokit/fb_ubwc.h has the layout and the writes, which the
  * presenter gives to hakios_display_scanout_show): the registers a compressed frame changes that a linear one does not write, as the
  * firmware left them (saved at the first compressed frame), put back for the first linear frame after one, and at restore. The list is
- * fb_ubwc_saved_regs of iokit/fb_ubwc.h; SRC_FORMAT and SRC0/YSTRIDE0 are in scanout_regs already.
+ * fb_ubwc_saved_regs of iokit/fb_ubwc.h, in the same order (hakios_display_scanout_firmware reads OP_MODE as element 3, 0x34 is last);
+ * SRC_FORMAT and SRC0/YSTRIDE0 are in scanout_regs already.
  */
-static const uint32_t scanout_ubwc_regs[] = { 0x18, 0x1c, 0x28, 0x38, 0x44, 0x48 };
+static const uint32_t scanout_ubwc_regs[] = { 0x18, 0x1c, 0x28, 0x38, 0x44, 0x48, 0x34 };
 #define SCANOUT_UBWC_REGS (sizeof(scanout_ubwc_regs) / sizeof(scanout_ubwc_regs[0]))
 static struct {
 	bool on;                        /* the compressed writes are on the pipe: the next linear frame, or the restore, puts the saved ones back */
@@ -5374,6 +5383,8 @@ hakios_display_scanout_show(uint32_t phys, uint32_t stride, uint32_t width, uint
 			}
 			scanout_ubwc.saved = true;
 		}
+		/* (on before the writes: a panic between them must still put the saved registers back, scanout_restore) */
+		scanout_ubwc.on = true;
 		for (unsigned i = 0; i < nubwc; i++) {
 			uint32_t value = ubwc[2 * i + 1];
 
@@ -5382,7 +5393,21 @@ hakios_display_scanout_show(uint32_t phys, uint32_t stride, uint32_t width, uint
 			}
 			scanout_put(ubwc[2 * i], value);
 		}
-		scanout_ubwc.on = true;
+		/*
+		 * fb_ubwc's log, read only (0x144 is written only if this log shows that it must be). The display's UBWC decoder as sde's
+		 * sde_hw_reset_ubwc finds it: its version at the MDP's base (0x58), UBWC_STATIC there (0x144, the driver's default 0 for a 2.0
+		 * decoder); the pipe's SSPP_UBWC_ERROR_STATUS (0x138), which sde clears with each format set up. The firmware's values of the pipe
+		 * are the ones saved above (scanout_ubwc_regs: 0x34 is element 6, 0x38 3, 0x44 4, 0x48 5), taken at the first compressed frame.
+		 */
+		static uint32_t ubwcFrames;
+
+		if (++ubwcFrames == 1) {
+			printf("adreno: fb_ubwc: compressed frame 1: UBWC_DEC_VERSION %#x, UBWC_STATIC %#x, SSPP_UBWC_ERROR %#x; firmware's 0x34 %#x, "
+			    "0x38 %#x, 0x44 %#x, 0x48 %#x\n", rd(scanout.mdp.base + 0x58u), rd(scanout.mdp.base + 0x144u), scanout_get(0x138u),
+			    scanout_ubwc.regs[6], scanout_ubwc.regs[3], scanout_ubwc.regs[4], scanout_ubwc.regs[5]);
+		} else if (ubwcFrames == 8) {
+			printf("adreno: fb_ubwc: compressed frame 8: SSPP_UBWC_ERROR %#x\n", scanout_get(0x138u));
+		}
 	} else if (scanout_ubwc.on) {
 		for (unsigned i = 0; i < SCANOUT_UBWC_REGS; i++) {
 			scanout_put(scanout_ubwc_regs[i], scanout_ubwc.regs[i]);
