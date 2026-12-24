@@ -20,8 +20,10 @@
  * HEVC (boot-arg hakios_vhevc=1 as well, off by default: without it HEIC images and HEVC video stay VideoToolbox's
  * software decoder's, as before): 'hvc1' and 'hev1' are registered as well (the format's parameter sets, VPS, SPS and PPS, go to the kernel as Annex B
  * as H.264's SPS and PPS do; the NAL length size is the hvcC's). Only 8-bit 4:2:0 Main (NV12, '420v') is taken: Main 10, 4:2:2
- * and the rest are declined at the session's start, VideoToolbox's software decoder takes them. The kernel service decides
- * whether the firmware has the codec (kIOReturnUnsupported: declined as well).
+ * still pictures (Main Still Picture, HEIC) and the rest are declined at the session's start, before the kernel is opened
+ * (so no firmware starts for them), and VideoToolbox's software decoder takes them. Sizes outside the kernel's limits
+ * (sm7150_venus.c open_locked) are declined the same way. The kernel service decides whether the firmware has the codec
+ * (kIOReturnUnsupported: declined as well).
  *
  * Decoding: the kernel's service HakiosVideo (iokit/Kernel/BoardVideo.cpp; boot-arg venus=7) does it. One session at
  * a time: when there is no service, or another session has it, the decoder declines (at the creation or the start of
@@ -245,8 +247,13 @@ hevc_is_main8(CMVideoFormatDescriptionRef format, const char **why)
 	const uint8_t *sps = NULL;
 	size_t sps_len = 0;
 
-	if (hvcc != NULL && CFGetTypeID(hvcc) == CFDataGetTypeID() && CFDataGetLength(hvcc) >= 22) {
+	if (hvcc != NULL && CFGetTypeID(hvcc) == CFDataGetTypeID()) {       /* (a short one is refused, not read as an SPS) */
 		*why = hevc_hvcc_refused(CFDataGetBytePtr(hvcc), (size_t)CFDataGetLength(hvcc));
+		/* (and the stream's own word on its profile, where it can be had: the firmware goes by that one) */
+		if (*why == NULL && CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 1, &sps, &sps_len, NULL, NULL) == 0 &&
+		    sps != NULL && sps_len > 0 && ((sps[0] >> 1) & 0x3f) == 33) {
+			*why = hevc_sps_refused(sps, sps_len);
+		}
 	} else if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 1, &sps, &sps_len, NULL, NULL) != 0 ||
 	    sps == NULL) {
 		*why = "no hvcC and no SPS to read the profile from";
@@ -298,6 +305,18 @@ start_session(void *object, VTVideoDecoderSession session, CMVideoFormatDescript
 
 		snprintf(line, sizeof(line), "hakios-video: %s: an HEVC stream that is %s: declined (software)\n", getprogname(),
 		    why);
+		say(line);
+		CFRelease(surface);
+		CFRelease(a);
+		return kVTCouldNotFindVideoDecoderErr;
+	}
+	/* the kernel's limits (sm7150_venus.c open_locked), declined here: no firmware starts for a size it would refuse */
+	if (size.width < 32 || size.height < 32 || size.width > 4096 || size.height > 4096 ||
+	    size.width * size.height > 4096 * 2304 || ((size.width | size.height) & 1) != 0) {
+		char line[120];
+
+		snprintf(line, sizeof(line), "hakios-video: %s: %dx%d is outside the hardware's sizes: declined\n", getprogname(),
+		    size.width, size.height);
 		say(line);
 		CFRelease(surface);
 		CFRelease(a);

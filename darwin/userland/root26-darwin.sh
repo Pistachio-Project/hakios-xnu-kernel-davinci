@@ -17,6 +17,8 @@
 # once 90 s after boot (AVPLAYTEST_DELAY=SECONDS) from the job list (etc/rc.jobs, as root: this image alone carries it), said on the
 # console as "hakios: avplaytest: ...". AVPLAYTEST=2: instead the launchd job com.hakios.avplaytest, as mobile (AVPLAYTEST_USER=root: root),
 # whose plist goes into $IOS/jobs26: it takes effect only with a system image made from that directory (mkimage26.py).
+# AVPLAYTEST=3: only the program, nothing starts it; AVPLAYTEST_FILES=DIR: DIR's files go beside its own, for "avplaytest --serve PORT"
+# and a page of ours in Safari (battery_test open http://127.0.0.1:PORT/index.html from the job list).
 # SHARE=1: an image that is going to somebody else, without the Wi-Fi network and this machine's ssh keys.
 # (pipefail: mkapfs.py's output goes through tail, which would otherwise hide a failed image)
 set -eo pipefail
@@ -179,10 +181,15 @@ if [ "${AVPLAYTEST:-0}" != 0 ]; then
 	pac_strip "$OBJ/avplaytest"
 	cp "$OBJ/avplaytest" "$T/bin/avplaytest"
 	chmod 755 "$T/bin/avplaytest"
+	$DYN -framework CoreFoundation -framework IOKit -lsqlite3 -o "$OBJ/battery_test" "$US/src/battery_test.c"      # ("battery_test open URL")
+	pac_strip "$OBJ/battery_test"
+	"$LDID" -S"$US/src/battery_test.entitlements" "$OBJ/battery_test"
+	cp "$OBJ/battery_test" "$T/bin/battery_test"
 	cp "$RN/../components/media/avplaytest.m4a" "$T/share/avplaytest.m4a"
 	chmod 644 "$T/share/avplaytest.m4a"
 	mkdir -p "$T/share/avplaytest"
 	cp -R "$RN/../components/media/hls/hls-aac" "$RN/../components/media/hls/hls-mp3" "$RN/../components/media/hls/tone.mp3" "$T/share/avplaytest/"
+	[ -z "${AVPLAYTEST_FILES:-}" ] || cp "$AVPLAYTEST_FILES"/* "$T/share/avplaytest/"
 	chmod -R a+rX "$T/share/avplaytest"
 	echo "  avplaytest: bin/avplaytest, share/avplaytest.m4a, share/avplaytest/ (hls-aac, hls-mp3, tone.mp3)"
 fi
