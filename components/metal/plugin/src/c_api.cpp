@@ -653,13 +653,14 @@ std::string warmKey(const void* bitcode, size_t size, const FunctionConstants& c
     for (const FunctionConstant& c : constants) {
         mix(&c.index, sizeof(c.index));
         mix(&c.bits, sizeof(c.bits));
+        mix(&c.bitsHi, sizeof(c.bitsHi));
     }
     char k[40];
     snprintf(k, sizeof(k), "%016llx%016llx", (unsigned long long)h[0], (unsigned long long)h[1]);
     return k;
 }
 
-// one record: u32 total length of what follows, u32 constant count, (u32 index, u64 bits)*, u32 AIR size, the AIR
+// one record: u32 total length of what follows, u32 constant count, (u32 index, u64 bits, u64 bits_hi)*, u32 AIR size, the AIR
 void warmRecord(Warm& w, const void* bitcode, size_t size, const FunctionConstants& constants) {
     if (w.file.empty() || w.fileBytes + size > kWarmMaxFile) return;
     std::string rec;
@@ -669,6 +670,7 @@ void warmRecord(Warm& w, const void* bitcode, size_t size, const FunctionConstan
     for (const FunctionConstant& c : constants) {
         put(&c.index, 4);
         put(&c.bits, 8);
+        put(&c.bitsHi, 8);
     }
     put(&sz, 4);
     put(bitcode, size);
@@ -748,7 +750,11 @@ void hakios_metal_pipe_warm_start(const char* dir, const char* prog) {
         std::lock_guard<std::mutex> g(w.lock);
         if (w.on) return;
         w.on = true;
-        if (dir != nullptr && dir[0] != 0) w.file = std::string(dir) + "/pipewarm-" + (prog != nullptr && prog[0] != 0 ? prog : "process") + ".bin";
+        if (dir != nullptr && dir[0] != 0) {
+            const std::string tail = (prog != nullptr && prog[0] != 0 ? prog : "process") + std::string(".bin");
+            remove((std::string(dir) + "/pipewarm-" + tail).c_str());   // the records before the upper bytes
+            w.file = std::string(dir) + "/pipewarm2-" + tail;
+        }
     }
     if (w.file.empty()) return;
     std::string text;
@@ -774,13 +780,14 @@ void hakios_metal_pipe_warm_start(const char* dir, const char* prog) {
         uint32_t n;
         memcpy(&n, p, 4);
         p += 4;
-        if (uint64_t(n) * 12 + 4 > uint64_t(end - p)) { torn = true; break; }
+        if (uint64_t(n) * 20 + 4 > uint64_t(end - p)) { torn = true; break; }
         Rec r;
         for (uint32_t i = 0; i < n; i++) {
             FunctionConstant c;
             memcpy(&c.index, p, 4);
             memcpy(&c.bits, p + 4, 8);
-            p += 12;
+            memcpy(&c.bitsHi, p + 12, 8);
+            p += 20;
             r.constants.push_back(c);
         }
         uint32_t sz;

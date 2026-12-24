@@ -2081,6 +2081,42 @@ TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
     rmdir(base);
 }
 
+// a constant's upper 8 bytes (a uint4's second half) are part of its stage's name: two constants that differ only there are two stages
+TEST(a_constant_upper_bytes_name_their_own_stage) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the cache did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_cflat_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    char base[] = "/tmp/hakios-metal-hi-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    setenv("HAKIOS_METAL_CACHE", base, 1);
+    unsetenv("HAKIOS_METAL_CACHE_SEED");
+    auto stages = [&] {
+        std::vector<std::string> out;
+        if (DIR* dir = opendir(base)) {
+            while (dirent* e = readdir(dir)) {
+                const std::string n = e->d_name;
+                if (n.size() > 6 && n.compare(n.size() - 6, 6, ".stage") == 0) out.push_back(n);
+            }
+            closedir(dir);
+        }
+        return out;
+    };
+    const FunctionConstants lo = {FunctionConstant{97, 0x5eed, 1}}, hi = {FunctionConstant{97, 0x5eed, 2}};
+    std::string why;
+    CHECK(compileStage(bc.data(), bc.size(), &why, lo) != nullptr);
+    CHECK(compileStage(bc.data(), bc.size(), &why, hi) != nullptr);
+    CHECK_EQ(stages().size(), size_t(2));
+    CHECK(compileStage(bc.data(), bc.size(), &why, lo) != nullptr);
+    CHECK_EQ(stages().size(), size_t(2));
+    unsetenv("HAKIOS_METAL_CACHE");
+    for (const std::string& n : stages()) remove((std::string(base) + "/" + n).c_str());
+    rmdir(base);
+}
+
 TEST(a_cached_stage_is_given_without_a_compile_and_a_miss_compiles_nothing) {
     // cachedStage (metal_specsync=3's draw-thread lookup) reads the cache and never compiles: a miss is nullptr
     if (!hasCompiler()) {

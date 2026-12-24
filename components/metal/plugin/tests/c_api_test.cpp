@@ -1,4 +1,5 @@
 // The C interface the plug-in uses, on the fake GPU.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1132,7 +1133,7 @@ TEST(c_api_the_device_counts_what_it_has_allocated) {
 TEST(c_api_pipe_warm_a_failed_build_is_not_remembered) {
     char dir[] = "/tmp/hakios-warm-XXXXXX";
     CHECK(mkdtemp(dir) != nullptr);
-    const std::string file = std::string(dir) + "/pipewarm-test.bin";
+    const std::string file = std::string(dir) + "/pipewarm2-test.bin";
     if (FILE* f = fopen(file.c_str(), "wb")) {
         const char torn[] = "\x40\x00\x00\x00torn";
         fwrite(torn, 1, sizeof torn - 1, f);
@@ -1143,11 +1144,34 @@ TEST(c_api_pipe_warm_a_failed_build_is_not_remembered) {
     const unsigned char garbage[8] = {1, 2, 3, 4, 5, 6, 7, 8};
     CHECK(hakios_metal_kernel_compile_bitcode(garbage, sizeof garbage) == nullptr);
     CHECK(hakios_metal_kernel_compile_bitcode(garbage, sizeof garbage) == nullptr);
+    // with the compiler: two kernels that differ only in a constant's upper 8 bytes are two records, each with its value
+    std::vector<uint8_t> bc = readFile("out/host/kernels/fill_id.bc");
+    if (hakios_metal_has_compiler() && !bc.empty()) {
+        const hakios_metal_constant lo = {97, 0x5eed, 0x0123456789abcdefull}, hi = {97, 0x5eed, 0xfedcba9876543210ull};
+        const size_t before = readFile(file.c_str()).size();
+        hakios_metal_kernel* a = hakios_metal_kernel_compile_bitcode_constants(bc.data(), bc.size(), &lo, 1);
+        CHECK(a != nullptr);
+        const size_t afterLo = readFile(file.c_str()).size();
+        hakios_metal_kernel* b = hakios_metal_kernel_compile_bitcode_constants(bc.data(), bc.size(), &hi, 1);
+        CHECK(b != nullptr);
+        const std::vector<uint8_t> text = readFile(file.c_str());
+        // a record: u32 length, u32 count, u32 index, u64 bits, u64 bits_hi, u32 AIR size, the AIR
+        CHECK_EQ(afterLo - before, size_t(32 + bc.size()));
+        CHECK_EQ(text.size() - afterLo, size_t(32 + bc.size()));
+        for (uint64_t v : {0x0123456789abcdefull, 0xfedcba9876543210ull}) {
+            uint8_t pat[8];
+            memcpy(pat, &v, 8);
+            CHECK(std::search(text.begin(), text.end(), pat, pat + 8) != text.end());
+        }
+        if (a != nullptr) hakios_metal_kernel_free(a);
+        if (b != nullptr) hakios_metal_kernel_free(b);
+    }
     unsigned long long prebuilt, ms, avoided, waited, inFrame;
     hakios_metal_pipe_warm_stats(&prebuilt, &ms, &avoided, &waited, &inFrame);
     CHECK_EQ(prebuilt, 0ull);
     CHECK_EQ(avoided, 0ull);
     CHECK_EQ(waited, 0ull);
+    remove(file.c_str());
     rmdir(dir);
 }
 
