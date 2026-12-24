@@ -1153,7 +1153,8 @@ extern uint32_t hakios_tfa_soft_below(void);    /* board/speaker.c (tfa9874.h) *
 
 /*
  * The Mi 9T's amplifier has no volume of ours (its script names no field): the samples are turned down instead, as far
- * under full scale as hakios_tfa_soft_below() says -- never less than 18 dB. Whole 6 dB steps are exact shifts (30 dB is
+ * under full scale as hakios_tfa_soft_below() says -- never less than 18 dB, but for what tfadsp_lift() gives while the DSP
+ * measures the coil. Whole 6 dB steps are exact shifts (30 dB is
  * 5 of them: a gain of 1/32, -30.1 dB); inside a step 2^(-x) is taken as 1 - x/2, which is up to 0.5 dB LOUDER than the
  * true curve (at half a step: 0.75 against 0.707) -- never louder than the 18 dB floor, since the floor is a whole step.
  * With the tone at -20 dBFS (3277 peak) the speaker gets at most -50 dBFS (a peak of 102).
@@ -1170,6 +1171,7 @@ soft_attenuate(int16_t *samples, uint32_t count)
 	if (eighths < HAKIOS_TFA_LEAST_BELOW) {
 		eighths = HAKIOS_TFA_LEAST_BELOW;
 	}
+	eighths -= tfadsp_lift();
 	if (eighths >= 8 * 90) {
 		bzero(samples, count * 4);
 		return;
@@ -1179,6 +1181,7 @@ soft_attenuate(int16_t *samples, uint32_t count)
 	for (uint32_t i = 0; i < 2 * count; i++) {
 		samples[i] = (int16_t)(((int32_t)samples[i] * (int32_t)gain) >> 15);
 	}
+	tfadsp_sent(samples, count);
 }
 
 static void
@@ -1213,7 +1216,7 @@ period_write(unsigned period)
 static bool
 play(uint32_t ms, bool amplifiers)
 {
-	uint64_t began, last_look, last_tfadsp, ended;
+	uint64_t began, last_look, ended;
 	uint32_t sent = 0, done_before = written_done, healthy_looks = 0;
 	bool ok = true, tone_over = false;
 
@@ -1222,7 +1225,7 @@ play(uint32_t ms, bool amplifiers)
 	for (unsigned p = 0; p < PERIODS; p++) {
 		period_fill(p, false);
 	}
-	began = last_look = last_tfadsp = now_us();
+	began = last_look = now_us();
 	for (unsigned p = 0; p < PERIODS; p++) {
 		if (!period_write(p)) {
 			say("sound: the write of period %u could not be sent\n", p);
@@ -1267,13 +1270,7 @@ play(uint32_t ms, bool amplifiers)
 			ok = false;
 			break;
 		}
-		if (tfadsp.on && now - last_tfadsp >= 100000) {
-			last_tfadsp = now;
-			if (tfadsp.fault != 0 && now - began >= 3000000) {
-				tfadsp_break();
-			}
-			tfadsp_look();
-		}
+		tfadsp_tick(now, began);
 		if (amplifiers && now - last_look >= 200000) {
 			last_look = now;
 			healthy_looks++;
@@ -1691,6 +1688,8 @@ static void
 guard_level(uint32_t level_below)
 {
 	if (mi2s) {
+		/* (always as with the protection's louder level, there or not: the guard is never behind it) */
+		level_below = level_below > tfadsp.louder ? level_below - tfadsp.louder : 0;
 		level_below = level_below > HAKIOS_TFA_GUARD_LOWER ? level_below - HAKIOS_TFA_GUARD_LOWER : 0;
 	}
 	hakios_guard_attenuation(level_below < guard_as ? level_below : guard_as);
@@ -1738,7 +1737,7 @@ static void
 watch(void)
 {
 	bool on = false, given_up = false, muted = false;
-	uint64_t last_look = 0, last_monitor = 0;
+	uint64_t last_look = 0, last_monitor = 0, on_since = 0;
 	uint32_t starts = 0, changes = 0, generation = 0, extra = 0, monitor = 0, monitor_looks = 0;
 
 	uint32_t watch_rest = 1;                /* boot-arg sound_watch_rest=0 (default 1): look every 5 ms for ever, as before */
@@ -1794,6 +1793,7 @@ watch(void)
 			say_when("Darwin plays: the amplifiers are started");
 			starts++;
 			darwin_peak = 0;
+			tfadsp_distrust("the amplifiers start again");
 			if (!hakios_speaker_start() || !hakios_speaker_volume(below + extra, 1)) {
 				say("sound: THE AMPLIFIERS DID NOT START\n");
 				give_up();
@@ -1802,7 +1802,7 @@ watch(void)
 			} else {
 				on = true;
 				guard_on = true;
-				last_look = now_us();
+				last_look = on_since = now_us();
 				last_monitor = 0;
 				monitor_looks = 0;
 				/* (what is written now is heard after the periods already queued at the DSP: PERIODS x 20 ms) */
@@ -1846,6 +1846,9 @@ watch(void)
 				}
 			}
 		}
+		if (on) {
+			tfadsp_tick(now_us(), on_since);
+		}
 		if (watch_rest != 0 && !on && !given_up && now > sounded && now - sounded > 1000000) {
 			/* the amplifiers off and no sound for a second: darwin_sink() wakes this when some comes (volume changes within 100 ms) */
 			assert_wait_timeout((event_t)&watch_event, THREAD_UNINT, 100, NSEC_PER_MSEC);
@@ -1868,6 +1871,9 @@ watch(void)
 			if (on) {
 				if (last_look + 200000 < next) {
 					next = last_look + 200000;
+				}
+				if (tfadsp.on && t + TFADSP_LOOK_US < next) {
+					next = t + TFADSP_LOOK_US;
 				}
 				if (sounded + QUIET_BEFORE_OFF_US + 1000 < next) {
 					next = sounded + QUIET_BEFORE_OFF_US + 1000;   /* (1 ms past it: the silence test is `>') */
@@ -2099,13 +2105,22 @@ hakios_sound_dsp_up(void)
 	if (mi2s) {
 		below = HAKIOS_TFA_LEAST_BELOW;
 		bzero(&tfadsp, sizeof(tfadsp));
-		/* boot-arg tfadsp=1: NXP's speaker protection on the DSP is set up and looked at (default 0: off); no louder with it */
+		/* boot-arg tfadsp=1: NXP's speaker protection on the DSP is set up and looked at (default 0: off); louder only with tfadsp_below */
 		PE_parse_boot_argn("tfadsp", &tfadsp.wanted, sizeof(tfadsp.wanted));
-		/* boot-arg tfadsp_fault=N, a test 3 s into the noise: 1 stops the feedback port, 2 bypasses the protection */
+		{
+			/* boot-arg tfadsp_below=N (72 to 144, default 144), with tfadsp=1: eighths of a dB under full scale while the coil is measured */
+			uint32_t least = HAKIOS_TFA_LEAST_BELOW;
+
+			PE_parse_boot_argn("tfadsp_below", &least, sizeof(least));
+			least = least < HAKIOS_TFA_GUARD_LOWER ? HAKIOS_TFA_GUARD_LOWER : least;        /* (the guard cannot reckon with less) */
+			tfadsp.louder = tfadsp.wanted != 0 && least < HAKIOS_TFA_LEAST_BELOW ? HAKIOS_TFA_LEAST_BELOW - least : 0;
+		}
+		/* boot-arg tfadsp_fault=N, a test after 3 s (of the louder level): 1 stops the feedback port, 2 bypasses the protection */
 		PE_parse_boot_argn("tfadsp_fault", &tfadsp.fault, sizeof(tfadsp.fault));
 		PE_parse_boot_argn("sound_clk_attr", &mi2s_clock_attribute, sizeof(mi2s_clock_attribute));
 		say("sound: the Mi 9T: the primary MI2S (AFE port %#x) to a TFA9874 (board/tfa9874.h); the amplifier is never louder than "
-		    "18 dB under its volume field's zero\n", MI2S_PORT);
+		    "18 dB under full scale, or %u eighths of a dB while its coil is measured\n", MI2S_PORT,
+		    HAKIOS_TFA_LEAST_BELOW - tfadsp.louder);
 	}
 	if (hakios_board()->pins.tlmm == 0 || hakios_board()->smmu.apps == 0) {
 		say("sound: disabled: the SoC file does not say where the pins and the SMMU are (pins { }, smmu { })\n");

@@ -7,10 +7,14 @@
  * the phone's log), with the topologies and the tuning of fw/tfadsp.bin (tools/tfadsp-extract.py, from the phone's own files).
  *
  *   tfadsp=1   set it up and look at it while sound plays: every answer is logged. THE LEVEL STAYS AS IT IS without it: with
- *              no feedback the module passes sound on UNPROTECTED and says nothing, so an accepted command proves nothing, and
- *              nothing here lets the speaker be louder than HAKIOS_TFA_LEAST_BELOW. (Default 0: none of it is sent.) The test
- *              signal of sound=2 and sound=3 is then noise, for up to 10 s: a tone is too narrow for the module to measure by.
- *   tfadsp_fault=N   for a test, 3 s into that noise: 1 the feedback port is stopped, 2 the module is told to pass sound on
+ *              no feedback the module passes sound on UNPROTECTED and says nothing, so an accepted command proves nothing.
+ *              (Default 0: none of it is sent.) The test signal of sound=2 and sound=3 is then noise, for up to 10 s: a tone
+ *              is too narrow for the module to measure by.
+ *   tfadsp_below=N   with it, eighths of a dB under full scale (72 to 144, default 144: no louder): how loud the speaker may be
+ *              WHILE its coil is being measured. It starts at HAKIOS_TFA_LEAST_BELOW, and goes back there when loud sound has
+ *              played for TFADSP_BLIND_MS without a new measurement, or the coil is at TFADSP_HOT. The guard reckons with N.
+ *   tfadsp_fault=N   for a test, after 3 s (of the louder level, if one is asked for): 1 the feedback port is stopped, 2 the
+ *              module is told to pass sound on
  */
 #ifndef HAKIOS_TFADSP_H
 #define HAKIOS_TFADSP_H
@@ -56,7 +60,21 @@ static struct {
 	uint32_t fault;                 /* boot-arg tfadsp_fault */
 	int32_t celsius;                /* the last answer's, in 1/16384 */
 	uint32_t status;
+	uint32_t louder;                /* eighths of a dB over HAKIOS_TFA_LEAST_BELOW that a measured coil allows (boot-arg tfadsp_below) */
+	uint32_t lift;                  /* of those, what the samples have now: the feeder's */
+	volatile bool trusted;          /* the coil is being measured: the lift may be there */
+	volatile uint32_t blind_ms;     /* loud sound sent since the last measurement */
+	uint32_t streak, fell;          /* measurements in a row; times the trust was lost */
+	uint64_t last_look, trusted_since;
 } tfadsp;
+
+#define TFADSP_LOOK_US          50000           /* one answer of three: a temperature every 150 ms */
+#define TFADSP_LOUD             40000           /* a period's mean square, -44 dBFS as sent: noise at -38 is always measured by */
+#define TFADSP_BLIND_MS         700             /* (160 of them are the periods queued at the DSP) */
+#define TFADSP_HOT              60              /* C */
+#define TFADSP_COOL             50              /* C: no louder again before it */
+#define TFADSP_STREAK           3
+#define TFADSP_STREAK_AGAIN     20              /* after a fall: 3 s, not to go up and down with the music */
 
 static int32_t
 tfadsp_word(const uint8_t *b)
@@ -76,6 +94,69 @@ static bool
 tfadsp_measured(int32_t celsius, int32_t before, uint32_t status)
 {
 	return (status & TFADSP_MEASURING) != 0 && celsius > 0 && celsius < 80 * TFADSP_DEGREE && celsius != before;
+}
+
+static void
+tfadsp_distrust(const char *why)
+{
+	if (tfadsp.trusted) {
+		tfadsp.fell++;
+		say("sound: tfadsp: BACK TO 18 dB: %s (coil %d C, %u ms of loud sound unmeasured)\n", why, tfadsp.celsius / TFADSP_DEGREE,
+		    tfadsp.blind_ms);
+	}
+	tfadsp.trusted = false;
+	tfadsp.streak = 0;
+}
+
+/* What a reading of the temperature means for the level. */
+static void
+tfadsp_judge(int32_t celsius, bool measured)
+{
+	if (celsius >= TFADSP_HOT * TFADSP_DEGREE) {
+		tfadsp_distrust("the coil is hot");
+		return;
+	}
+	if (!measured) {
+		return;                 /* (silence, or no feedback: blind_ms tells them apart) */
+	}
+	tfadsp.blind_ms = 0;
+	tfadsp.streak = celsius < TFADSP_COOL * TFADSP_DEGREE ? tfadsp.streak + 1 : 0;
+	if (!tfadsp.trusted && tfadsp.louder != 0 && tfadsp.streak >= (tfadsp.fell != 0 ? TFADSP_STREAK_AGAIN : TFADSP_STREAK)) {
+		tfadsp.trusted_since = now_us();
+		tfadsp.trusted = true;
+		say("sound: tfadsp: the coil is measured: LOUDER, %u eighths of a dB under full scale\n", HAKIOS_TFA_LEAST_BELOW - tfadsp.louder);
+	}
+}
+
+/*
+ * The lift of the next period, moved 1 dB up or 3 dB down at a time. Decided here, on the feeder's side, from blind_ms alone: a
+ * watcher that waits for a DSP that does not answer cannot hold the level up.
+ */
+static uint32_t
+tfadsp_lift(void)
+{
+	uint32_t target = tfadsp.on && tfadsp.trusted && tfadsp.blind_ms < TFADSP_BLIND_MS ? tfadsp.louder : 0;
+
+	if (tfadsp.lift < target) {
+		tfadsp.lift = target - tfadsp.lift > 8 ? tfadsp.lift + 8 : target;
+	} else if (tfadsp.lift > target) {
+		tfadsp.lift = tfadsp.lift - target > 24 ? tfadsp.lift - 24 : target;
+	}
+	return tfadsp.lift;
+}
+
+/* A period as it goes to the DSP: loud ones count until the next measurement. */
+static void
+tfadsp_sent(const int16_t *samples, uint32_t count)
+{
+	uint64_t sum = 0;
+
+	for (uint32_t i = 0; i < 2 * count; i++) {
+		sum += (uint64_t)((int64_t)samples[i] * samples[i]);
+	}
+	if (sum / (2 * count) >= TFADSP_LOUD && tfadsp.blind_ms < TFADSP_BLIND_MS) {
+		tfadsp.blind_ms += count / 48;
+	}
 }
 
 static uint8_t *
@@ -197,6 +278,8 @@ tfadsp_on(void)
 		                             (uint32_t)(tfadsp_address(TFADSP_TUNING_AT) >> 32), 0 };
 
 	tfadsp.on = false;
+	tfadsp.trusted = false;
+	tfadsp.streak = 0;
 	tfadsp.turn = 0;
 	if (tfadsp.wanted == 0 || !(space_users & 1u) || space.passed || !tfadsp_load()) {
 		return false;
@@ -230,6 +313,7 @@ tfadsp_off(void)
 		tfadsp.feedback_on = false;
 	}
 	tfadsp.on = false;
+	tfadsp.trusted = false;
 }
 
 /* The page taken back from the DSP: before the SMMU's context goes. */
@@ -307,6 +391,7 @@ tfadsp_look(void)
 				    (celsius < 0 ? -celsius : celsius) % TFADSP_DEGREE * 100 / TFADSP_DEGREE,
 				    (uint32_t)((uint64_t)(uint32_t)tfadsp_word(a + 3) * 1000 / 65536), tfadsp.status, ok ? "measured" : "NOT MEASURED");
 				tfadsp.celsius = celsius;
+				tfadsp_judge(celsius, ok);
 			} else {
 				tfadsp.status = (uint32_t)tfadsp_word(a + 3);
 			}
@@ -330,6 +415,24 @@ tfadsp_break(void)
 		afe_port_param("tfadsp: the module bypassed for a test", MI2S_PORT, TFADSP_RX, TFADSP_BYPASS, &bypass, sizeof(bypass));
 	}
 	tfadsp.fault = 0;
+}
+
+/* While the amplifiers play (since `began'), as often as the caller likes. */
+static void
+tfadsp_tick(uint64_t now, uint64_t began)
+{
+	if (!tfadsp.on || now - tfadsp.last_look < TFADSP_LOOK_US) {
+		return;
+	}
+	tfadsp.last_look = now;
+	if (tfadsp.trusted && tfadsp.blind_ms >= TFADSP_BLIND_MS) {
+		tfadsp_distrust("nothing measured");
+	}
+	if (tfadsp.fault != 0 && (tfadsp.louder == 0 || tfadsp.trusted) &&
+	    now - (tfadsp.louder == 0 ? began : tfadsp.trusted_since) >= 3000000) {
+		tfadsp_break();
+	}
+	tfadsp_look();
 }
 
 /* The test signal: noise with less and less above 500 Hz, at about -20 dBFS (its average, not its peaks). */

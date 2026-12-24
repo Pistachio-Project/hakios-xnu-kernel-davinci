@@ -978,6 +978,47 @@ the_protection(void)
 	CHECK(!tfadsp_measured(498654, 502840, 1), "nor is one without a signal to measure by");
 	CHECK(!tfadsp_measured(0, 502840, 9) && !tfadsp_measured(80 * 16384, 502840, 9), "nor what no coil can have");
 	CHECK(!tfadsp_measured(tfadsp_word(untouched), 502840, 9), "nor an answer never written");
+
+	/* the louder level: only after measurements, held through silence, gone when loud sound is not measured or the coil is hot */
+	{
+		static int16_t loud[2 * PERIOD_FRAMES], quiet[2 * PERIOD_FRAMES];
+
+		for (unsigned i = 0; i < 2 * PERIOD_FRAMES; i++) {
+			loud[i] = i & 2 ? 1000 : -1000;
+		}
+		tfadsp.on = true;
+		tfadsp.louder = 72;
+		CHECK(tfadsp_lift() == 0, "louder with nothing measured");
+		for (int i = 0; i < TFADSP_STREAK; i++) {
+			CHECK(!tfadsp.trusted, "trusted after %d", i);
+			tfadsp_judge(30 * TFADSP_DEGREE + i, true);
+		}
+		CHECK(tfadsp_lift() == 8, "1 dB at a time: %u", tfadsp.lift);
+		for (int i = 0; i < 100; i++) {
+			tfadsp_sent(quiet, PERIOD_FRAMES);
+			tfadsp_judge(30 * TFADSP_DEGREE, false);
+			tfadsp_lift();
+		}
+		CHECK(tfadsp.lift == 72, "held through silence: %u", tfadsp.lift);
+		for (int i = 0; i < TFADSP_BLIND_MS / 20; i++) {
+			tfadsp_sent(loud, PERIOD_FRAMES);
+		}
+		tfadsp_lift(); tfadsp_lift(); tfadsp_lift();
+		CHECK(tfadsp.lift == 0, "loud and not measured, with no watcher: %u", tfadsp.lift);
+		tfadsp_distrust("a test");
+		for (int i = 0; i < TFADSP_STREAK_AGAIN; i++) {
+			CHECK(!tfadsp.trusted, "again after %d", i);
+			tfadsp_judge(30 * TFADSP_DEGREE + i, true);
+		}
+		CHECK(tfadsp.trusted && tfadsp_lift() == 8, "again after a fall");
+		tfadsp_judge(TFADSP_HOT * TFADSP_DEGREE, true);
+		CHECK(!tfadsp.trusted && tfadsp_lift() == 0, "a hot coil");
+		for (int i = 0; i < 2 * TFADSP_STREAK_AGAIN; i++) {
+			tfadsp_judge(55 * TFADSP_DEGREE + i, true);
+		}
+		CHECK(!tfadsp.trusted, "not before it is cool");
+		bzero(&tfadsp, sizeof(tfadsp));
+	}
 	mi2s = false;
 }
 
