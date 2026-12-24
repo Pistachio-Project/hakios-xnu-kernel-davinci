@@ -1664,11 +1664,16 @@ bool makeSampler(const SamplerDesc& d, Sampler* out, std::string* why) {
     f.bcolor = toColour ? d.borderColor : 0;
     TexSamp s = texSamp(f);
     for (uint32_t i = 0; i < kTexSampDwords; i++) out->words[i] = s.dword[i];
-    {
-        std::lock_guard<std::mutex> g(gIdLock);
-        out->id = gNextId++;
-        gSamplers[out->id] = *out;
+    // equal words are the same sampler: one id and one table entry per different sampler (a plain scan, few of them)
+    std::lock_guard<std::mutex> g(gIdLock);
+    for (const auto& e : gSamplers) {
+        if (std::memcmp(e.second.words, out->words, sizeof out->words) == 0) {
+            out->id = e.first;
+            return true;
+        }
     }
+    out->id = gNextId++;
+    gSamplers[out->id] = *out;
     return true;
 }
 

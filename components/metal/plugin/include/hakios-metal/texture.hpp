@@ -537,7 +537,7 @@ struct Sampler {
     uint32_t words[4] = {};
     uint64_t id = 0;   // makeSampler's: what an argument buffer encodes for it (gpuResourceID), never 0
 };
-// the sampler makeSampler made with ID, as it was made (a copy kept for the process: samplers are 24 bytes and few);
+// the sampler makeSampler made with ID, as it was made (a copy kept for the process, one for each different sampler: 24 bytes each);
 // nullptr for an id makeSampler never gave
 const Sampler* samplerById(uint64_t id);
 
