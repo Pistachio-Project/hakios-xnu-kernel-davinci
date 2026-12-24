@@ -4637,11 +4637,14 @@ hakios_display_dark(bool dark, bool kick)
 	}
 }
 
+extern int get_preemption_level(void);  /* osfmk/arm/cpu_data.h (as delay_for_interval's wait checks it) */
+
 /*
  * Waits until no transfer to the panel runs (the line counter is 0 or vdisplay), for up to TE_DRAIN_LIMIT_US from `began`; returns the
  * time spun, in mach units. The transfer began at the refresh interrupt (te_handler: the panel's read starts there), so the lines done
  * since it give the time per line, and the lines left at that rate are the time left. Once a quarter of the lines are done the thread
- * sleeps that time less TE_DRAIN_GUARD_NS (a timer is never early), then spins the rest in steps, reading the counter each time; before
+ * sleeps that time less TE_DRAIN_GUARD_NS, at critical urgency (the default lets the kernel fire a timer up to 1 ms late, timer_call_slop,
+ * which the guard does not cover), then spins the rest in steps, reading the counter each time; before
  * that it spins in steps, and with no fresh refresh interrupt it polls every 200 us. Every caller may sleep (the flip's own path, and
  * hakios_display_dark only with may_block); fb_drain_spin=1 spins all of it.
  */
@@ -4674,7 +4677,13 @@ scanout_drain(uint32_t vdisplay, uint64_t began)
 				rest = limit - now;
 			}
 			absolutetime_to_nanoseconds(rest, &ns);
-			sleep_us((uint32_t)(ns / NSEC_PER_USEC));
+			if (get_preemption_level() != 0 || !ml_get_interrupts_enabled()) {
+				spin_us((uint32_t)(ns / NSEC_PER_USEC));   /* (as sleep_us: no sleeping with preemption or interrupts off) */
+			} else {
+				/* as _clock_delay_until_deadline_with_leeway, with critical urgency: no timer slop (timer_call_slop returns 0) */
+				assert_wait_deadline_with_leeway((event_t)&te_last, THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL, now + rest, 0);
+				thread_block(THREAD_CONTINUE_NULL);
+			}
 		} else if (fresh || scanout_drain_spin) {
 			spin_us(TE_DRAIN_SPIN_US);
 			spun += mach_absolute_time() - now;

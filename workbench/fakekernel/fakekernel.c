@@ -112,6 +112,15 @@ assert_wait_timeout_with_leeway(void *event, int interruptible, int urgency __un
 }
 
 wait_result_t
+assert_wait_deadline_with_leeway(void *event, int interruptible, int urgency __unused, uint64_t deadline, uint64_t leeway __unused)
+{
+	assert_wait_deadline(event, interruptible, deadline);
+	return 0;
+}
+
+int get_preemption_level(void) { return 0; }   /* (the test's thread may sleep: as on a thread of the kernel's) */
+
+wait_result_t
 thread_block(thread_continue_t continuation __unused)
 {
 	pthread_mutex_lock(&big);
