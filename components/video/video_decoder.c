@@ -17,8 +17,7 @@
  * pointer in them is signed with address diversity and a discriminator of its field, which the structures below carry
  * (__ptrauth), so they are filled in at run time, where the compiler signs each store.
  *
- * HEVC (boot-arg hakios_vhevc=1 as well, off by default: without it HEIC images and HEVC video stay VideoToolbox's
- * software decoder's, as before): 'hvc1' and 'hev1' are registered as well (the format's parameter sets, VPS, SPS and PPS, go to the kernel as Annex B
+ * HEVC (on by default; boot-arg hakios_vhevc=0: HEVC video stays VideoToolbox's software decoder's): 'hvc1' and 'hev1' are registered as well (the format's parameter sets, VPS, SPS and PPS, go to the kernel as Annex B
  * as H.264's SPS and PPS do; the NAL length size is the hvcC's). Only 8-bit 4:2:0 Main (NV12, '420v') is taken: Main 10, 4:2:2
  * still pictures (Main Still Picture, HEIC) and the rest are declined at the session's start, before the kernel is opened
  * (so no firmware starts for them), and VideoToolbox's software decoder takes them. Sizes outside the kernel's limits
@@ -710,8 +709,8 @@ ExampleIPBDecoderRegister(void)
 		return 0;       /* (nothing registered: VideoToolbox's own decoders alone, as without this file) */
 	}
 	zero_copy = !boot_arg(args, "hakios_vzc=0");     /* hakios_vzc=0: the kernel copies each frame instead (to compare) */
-	/* hakios_vhevc=1 (with hakios_vdec=1; off by default): HEVC ('hvc1', 'hev1': Main, 8-bit) to the hardware as well; without it HEIC images and HEVC video stay software */
-	hevc_enabled = boot_arg(args, "hakios_vhevc=1");
+	/* hakios_vhevc=0 (on by default, with hakios_vdec=1): HEVC ('hvc1', 'hev1': Main, 8-bit) stays software; HEIC images always do */
+	hevc_enabled = !boot_arg(args, "hakios_vhevc=0");
 	base_class.version = 1;
 	base_class.storage = sizeof(struct decoder);
 	base_class.invalidate = invalidate;
