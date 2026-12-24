@@ -714,6 +714,8 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	uint32_t _shadowSeed;
 	uint8_t *_shadowBase;               /* ... and, for a copy something writes, the surface's rows as the copy last took them */
 	BOOL _shadowKernelWritten;          /* a kernel's dispatch stores into the copy (-hakiosKernelWritesShadow), whatever its usage says */
+	os_unfair_lock _shadowLock;         /* over the _shadow* fields: the encoding thread refreshes, the completing one writes back */
+	unsigned _shadowPending;            /* command buffers that draw into the copy and have not written it back */
 	hakios_metal_texture *_turnedSurface; /* a framebuffer with a rotation: the surface itself, upright, that _texture is turned into */
 	unsigned _turn;                     /* ... by this a6xx_rotation (the 2D engine's, probe "2D rotation") */
 	HakiosMetalTexture *_parent;        /* a view: _texture is the parent's and is freed with it, not with the view... */
@@ -742,6 +744,8 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (void)hakiosSetTurned:(hakios_metal_texture *)surface rotation:(unsigned)rotation;
 - (void)hakiosWriteBackShadow;
 - (void)hakiosKernelWritesShadow;
+- (HakiosMetalTexture *)hakiosShadowRoot;
+- (void)hakiosShadowPending:(int)delta;
 static void hm_fps_shadow(BOOL in, double seconds);   /* metal_fps's count of the copies below */
 static void hm_fps_encoded(double seconds, BOOL held);   /* metal_fps: a buffer's making to its commit */
 static BOOL hm_timeline_on(void);   /* metal_fps=timeline */
@@ -771,6 +775,16 @@ static BOOL hm_kernel_skipped(const char *name);             /* the kernel skip 
 - (unsigned)hakiosStorageKind;   /* metal_fps=timeline: 0 a surface's, else 1 + its storage mode */
 - (BOOL)hakiosMemoryless;         /* asked for with MTLStorageModeMemoryless */
 - (void)hakiosKeepMemoryAs:(const unsigned *)shape;   /* its memory to hm_memoryless_give at dealloc, as a texture of SHAPE */
+@end
+
+/* A command buffer's claim on a copy's write-back: pending from its making until -finish writes the copy back (its
+ * completed handler) or, if the buffer is never committed, until it is let go */
+@interface HakiosShadowWrite : NSObject {
+	HakiosMetalTexture *_root;          /* the root texture the copy belongs to (a view's parent, up the chain), retained */
+	BOOL _done;                         /* written back, or let go */
+}
+- (instancetype)initWithTexture:(HakiosMetalTexture *)texture;
+- (void)finish;
 @end
 
 /* A sampler state: hakios-metal's four TEX_SAMP words, computed once from the descriptor, under Metal's own base class
@@ -2883,7 +2897,7 @@ static unsigned hm_empty_left_out;   /* draws left out by metal_skip_empty in th
 /* boot-arg metal_pipe_warm (default 1 since 2026-12-09; metal_pipe_warm=0: as before). A compute pipeline is compiled from its AIR at every request (no stage cache
  * behind it: iconservicesagent asked for the same three CoreImage kernels again and again, 5 to 150 ms each inside frames, the
  * "COMPILE" hitches); with this on the core keeps each compiled kernel by a hash of its bitcode and constants, makes a request
- * wait for a build in flight instead of building twice, records every kernel built in pipewarm-PROCESS.bin of the cache directory
+ * wait for a build in flight instead of building twice, records every kernel built in pipewarm2-PROCESS.bin of the cache directory
  * and rebuilds those on a background thread at the next start (hakios_metal_pipe_warm_start). The line of the counts, at most
  * once in 5 s, when they changed. */
 static int hm_pipe_warm_on;
@@ -8611,6 +8625,36 @@ HM_REFUSES_OUT_LOUD
  * The texture: hakios-metal's GPU memory in the GPU's own layout, with Metal's vocabulary for a texture over it
  * ============================================================================================================ */
 
+@implementation HakiosShadowWrite
+
+- (instancetype)initWithTexture:(HakiosMetalTexture *)texture
+{
+	self = [super init];
+	_root = [[texture hakiosShadowRoot] retain];
+	[_root hakiosShadowPending:1];
+	return self;
+}
+
+- (void)finish
+{
+	if (!_done) {
+		[_root hakiosWriteBackShadow];
+		[_root hakiosShadowPending:-1];
+		_done = YES;
+	}
+}
+
+- (void)dealloc
+{
+	if (!_done) {
+		[_root hakiosShadowPending:-1];
+	}
+	[_root release];
+	[super dealloc];
+}
+
+@end
+
 @implementation HakiosMetalTexture
 
 - (BOOL)hakiosMemoryless { return _memoryless; }
@@ -8772,9 +8816,18 @@ HM_REFUSES_OUT_LOUD
  * its own bytesPerRow, 480 for a 120-pixel BGRA picture) is read through a copy of its rows in a texture of the GPU's
  * layout. The copy is made again whenever the surface's seed has moved, which IOSurface does on every unlock after a
  * write, at the moment the texture is bound for a draw -- so a draw sees the surface as it was when the draw was encoded,
- * which is what a sample of a surface another program is still writing could show anyway. */
+ * which is what a sample of a surface another program is still writing could show anyway. A refresh waits while a command
+ * buffer that draws into the copy has not written it back (_shadowPending): the refresh would overwrite that drawing. */
 - (BOOL)hakiosIsShadow { return _shadow; }
 - (BOOL)hakiosIsTurned { return _turnedSurface != NULL; }
+- (HakiosMetalTexture *)hakiosShadowRoot { return _parent != nil ? [_parent hakiosShadowRoot] : self; }
+
+- (void)hakiosShadowPending:(int)delta
+{
+	os_unfair_lock_lock(&_shadowLock);
+	_shadowPending += (unsigned)delta;
+	os_unfair_lock_unlock(&_shadowLock);
+}
 
 - (void)hakiosSetTurned:(hakios_metal_texture *)surface rotation:(unsigned)rotation
 {
@@ -8798,7 +8851,12 @@ HM_REFUSES_OUT_LOUD
 		[_parent hakiosWriteBackShadow];
 		return;
 	}
-	if (!_shadow || _iosurface == NULL || ((_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) == 0 && !_shadowKernelWritten)) {
+	if (!_shadow || _iosurface == NULL) {
+		return;
+	}
+	os_unfair_lock_lock(&_shadowLock);
+	if ((_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) == 0 && !_shadowKernelWritten) {
+		os_unfair_lock_unlock(&_shadowLock);
 		return;
 	}
 	/* Only the bytes the GPU changed from the base go back. CoreAnimation draws one surface (the App Library's
@@ -8809,9 +8867,12 @@ HM_REFUSES_OUT_LOUD
 	const size_t bytes = IOSurfaceGetBytesPerRow(_iosurface) * IOSurfaceGetHeight(_iosurface);
 	const double began = hm_fps_on() ? hm_now() : 0.0;   /* (read only for metal_fps, which alone uses it) */
 	uint8_t *now = malloc(bytes);
+	/* a surface somebody else changed is still owed a refresh: its bytes are not in this copy (read before the lock, which moves the seed) */
+	const BOOL moved = IOSurfaceGetSeed(_iosurface) != _shadowSeed;
 
 	if (now == NULL || IOSurfaceLock(_iosurface, 0, NULL) != kIOReturnSuccess) {
 		free(now);
+		os_unfair_lock_unlock(&_shadowLock);
 		return;
 	}
 	uint8_t *surface = IOSurfaceGetBaseAddress(_iosurface);
@@ -8831,10 +8892,13 @@ HM_REFUSES_OUT_LOUD
 	IOSurfaceUnlock(_iosurface, 0, NULL);
 	free(_shadowBase);
 	_shadowBase = now;
-	_shadowSeed = IOSurfaceGetSeed(_iosurface);
+	if (!moved) {
+		_shadowSeed = IOSurfaceGetSeed(_iosurface);
+	}
 	if (began != 0.0) {
 		hm_fps_shadow(NO, hm_now() - began);
 	}
+	os_unfair_lock_unlock(&_shadowLock);
 }
 
 /* A kernel is about to store into this copy (its dispatch says so; the copy's usage need not): from now on its rows go
@@ -8847,12 +8911,18 @@ HM_REFUSES_OUT_LOUD
 		[_parent hakiosKernelWritesShadow];
 		return;
 	}
-	if (!_shadow || _iosurface == NULL || _ycbcr != 0 || _shadowKernelWritten) {   /* (planes converted to RGBA are not written back) */
+	if (!_shadow || _iosurface == NULL || _ycbcr != 0) {   /* (planes converted to RGBA are not written back) */
+		return;
+	}
+	os_unfair_lock_lock(&_shadowLock);
+	if (_shadowKernelWritten) {
+		os_unfair_lock_unlock(&_shadowLock);
 		return;
 	}
 	_shadowKernelWritten = YES;
 	if (_shadowBase != NULL || IOSurfaceGetSeed(_iosurface) != _shadowSeed ||
 	    IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+		os_unfair_lock_unlock(&_shadowLock);
 		return;
 	}
 	const size_t bytes = IOSurfaceGetBytesPerRow(_iosurface) * IOSurfaceGetHeight(_iosurface);
@@ -8862,6 +8932,7 @@ HM_REFUSES_OUT_LOUD
 		memcpy(_shadowBase, IOSurfaceGetBaseAddress(_iosurface), bytes);
 	}
 	IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, NULL);
+	os_unfair_lock_unlock(&_shadowLock);
 }
 
 - (void)hakiosShadow:(IOSurfaceRef)surface
@@ -8951,10 +9022,17 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	}
 	uint32_t seed;
 
-	if (!_shadow || _iosurface == NULL || (seed = IOSurfaceGetSeed(_iosurface)) == _shadowSeed) {
+	if (!_shadow || _iosurface == NULL) {
+		return;
+	}
+	os_unfair_lock_lock(&_shadowLock);
+	seed = IOSurfaceGetSeed(_iosurface);
+	if (_shadowPending != 0 || seed == _shadowSeed) {
+		os_unfair_lock_unlock(&_shadowLock);
 		return;
 	}
 	if (IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+		os_unfair_lock_unlock(&_shadowLock);
 		return;
 	}
 	const double began = hm_fps_on() ? hm_now() : 0.0;   /* (read only for metal_fps, which alone uses it) */
@@ -8980,6 +9058,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	if (began != 0.0) {
 		hm_fps_shadow(YES, hm_now() - began);
 	}
+	os_unfair_lock_unlock(&_shadowLock);
 }
 
 - (void)hakiosSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane
@@ -10845,6 +10924,20 @@ hm_spend_clears(struct hakios_metal_render_pass *pass)
 	}
 }
 
+/* A copy a command buffer draws into (or a kernel stores into) goes back into its surface when the buffer completes: the
+ * claim on it is taken here, and let go by the completed handler, or at its dealloc if the buffer is never committed */
+static void
+hm_shadow_written(HakiosMetalTexture *t, HakiosMetalCommandBuffer *cb)
+{
+	HakiosShadowWrite *write = [[HakiosShadowWrite alloc] initWithTexture:t];
+
+	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+		(void)done;
+		[write finish];
+	}];
+	[write release];
+}
+
 /* A surface drawn into through a copy of its rows (-hakiosShadow:): the copy as the surface is now, for a Load, and
  * what the pass drew back into the surface once the command buffer is done -- as for a kernel's writes */
 static void
@@ -10861,15 +10954,7 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 			continue;
 		}
 		[(HakiosMetalTexture *)t hakiosRefreshShadow];
-		{
-			HakiosMetalTexture *drawn = [(HakiosMetalTexture *)t retain];
-
-			[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-				(void)done;
-				[drawn hakiosWriteBackShadow];
-				[drawn release];
-			}];
-		}
+		hm_shadow_written((HakiosMetalTexture *)t, (HakiosMetalCommandBuffer *)cb);
 	}
 }
 
@@ -14172,14 +14257,10 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 		if (_textures[i] == nil || ![_textures[i] hakiosIsShadow] || hakios_metal_kernel_texture_written([_pipeline hakiosKernel], i) == 0) {
 			continue;
 		}
-		HakiosMetalTexture *written = [_textures[i] retain];
+		HakiosMetalTexture *written = _textures[i];
 
 		[written hakiosKernelWritesShadow];
-		[_commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-			(void)cb;
-			[written hakiosWriteBackShadow];
-			[written release];
-		}];
+		hm_shadow_written(written, _commandBuffer);
 	}
 	if (args != nil && ![args respondsToSelector:@selector(hakiosBuffer)]) {
 		hm_print("refused: an indirect dispatch whose argument buffer is not this device's; the command buffer is failed\n");

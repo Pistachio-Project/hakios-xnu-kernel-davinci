@@ -153,7 +153,7 @@ hakios_metal_kernel *hakios_metal_kernel_compile_bitcode_constants(const void *b
     const hakios_metal_constant *constants, unsigned count);
 void hakios_metal_kernel_free(hakios_metal_kernel *kernel);
 /* Pipe warm (boot-arg metal_pipe_warm=1): kernels kept in memory by a hash of their bitcode and constants, recorded in DIR
- * (pipewarm-PROG.bin) and rebuilt at the next start on a background thread. Call once, before the first kernel is compiled. */
+ * (pipewarm2-PROG.bin) and rebuilt at the next start on a background thread. Call once, before the first kernel is compiled. */
 void hakios_metal_pipe_warm_start(const char *dir, const char *prog);
 void hakios_metal_pipe_warm_stats(unsigned long long *prebuilt, unsigned long long *prebuilt_ms, unsigned long long *avoided,
 				  unsigned long long *waited, unsigned long long *in_frame);
