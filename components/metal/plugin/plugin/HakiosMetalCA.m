@@ -13229,6 +13229,7 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 	NSArray *completed;
 
 	[self error];   /* built now, on the completing thread, so that a handler reading -error gets the sentence */
+	[self hakiosDeliverScheduled];   /* Metal runs scheduled handlers first; the core may complete a short buffer before -commit gets to them */
 	/* the events this buffer signals, now that its work is done: before its handlers, which may read them */
 	for (NSArray *sg in _signals) {
 		[[sg objectAtIndex:0] hakiosSignal:[[sg objectAtIndex:1] unsignedLongLongValue]];
