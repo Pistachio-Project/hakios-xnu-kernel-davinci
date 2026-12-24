@@ -177,6 +177,10 @@ if [ "${AVPLAYTEST:-0}" != 0 ]; then
 	pac_strip "$OBJ/avplaytest"
 	cp "$OBJ/avplaytest" "$T/bin/avplaytest"
 	chmod 755 "$T/bin/avplaytest"
+	$DYN -framework CoreFoundation -framework IOKit -lsqlite3 -o "$OBJ/battery_test" "$US/src/battery_test.c"      # ("battery_test open URL")
+	pac_strip "$OBJ/battery_test"
+	"$LDID" -S"$US/src/battery_test.entitlements" "$OBJ/battery_test"
+	cp "$OBJ/battery_test" "$T/bin/battery_test"
 	cp "$RN/../components/media/avplaytest.m4a" "$T/share/avplaytest.m4a"
 	chmod 644 "$T/share/avplaytest.m4a"
 	mkdir -p "$T/share/avplaytest"
