@@ -333,6 +333,15 @@ if [ -f "$OBJ/HakiosVideo" ]; then
 fi
 # ... and its encoder, which libhakios-heic.dylib loads into videocodecd (hakios_venc=1)
 [ ! -f "$OBJ/HakiosVideoEncoder" ] || cp "$OBJ/HakiosVideoEncoder" "$T/lib/HakiosVideoEncoder"
+# speaker_chain=1..3 (init/init.c, image branch): the speaker's effect chain, Apple's six files with the effects of each
+# level bypassed, one directory per level (darwin/tools/speaker_chain.py; ~200 KB each). Read from the IPSW's rootfs at
+# build; nothing of Apple's is kept in the repository. Without the rootfs: no speaker-chain/ (speaker_chain=N leaves Apple's).
+VAD=$IOS/rootfs/Library/Audio/Tunings/N104/VAD
+if [ -d "$VAD" ]; then
+	python3 "$RN/tools/speaker_chain.py" make "$VAD" "$T/speaker-chain"
+else
+	echo "  no $VAD: no speaker-chain/ (speaker_chain=N leaves Apple's chain)"
+fi
 # the Metal plug-in (darwin/userland/metal.sh), when it has been built: Metal opens it with boot-arg metal=1 through the
 # system image's /System/Library/Extensions/HakiosMetal.bundle (mkimage26.py)
 if [ -f "$OBJ/HakiosMetal" ]; then
