@@ -550,15 +550,15 @@ beside the code, so the file named in each heading has the full explanation.
 | `sound` | unless boot-arg sound=N asks for it, with adsp=1 (board/adsp.c), which starts the DSP and calls hakios_sound_dsp_up() once its audio services are up. |
 | `sound_below` | and holds back as it would there -- with sound_below=720 (the amplifiers at -90 dB) what it does at the loudest can be seen in the log and the recording without a sound. |
 | `sound_clk_attr` | ..._COUPLE_NO; sound_clk_attr=N: another attribute of the MI2S bit clock, for a try |
-| `sound_gain` | sound_gain eighths of a dB of gain (default and most 96, 12 dB: Darwin's own processing keeps its top that far under full scale), a high-pass filter, three averages of the power at the speakers and a peak limiter. sound_guard_as=N, for a test: the guard reckons the amplifiers N eighths of a dB under… |
+| `sound_gain` | sound_gain eighths of a dB of gain (most, and the default, 96, 12 dB; 48 on the Mi 9T: Darwin's own processing keeps its top that far under full scale), a high-pass filter, three averages of the power at the speakers and a peak limiter. sound_guard_as=N, for a test: the guard reckons the amplifiers… |
 | `sound_guard_as` | sound_guard_as=N, for a test: the guard reckons the amplifiers N eighths of a dB under Android's level (louder than they are) and holds back as it would there -- with sound_below=720 (the amplifiers at -90 dB) what it does at the loudest can be seen in the log and the recording without a sound. |
 | `sound_idle` | sound_idle=S (default 10; 0: never): after S seconds without sound (and the amplifiers off) the periods the DSP gives back are not written again; the DSP idles on silence, and the first sound from Darwin (darwin_sink) starts the writing again at once. boot-arg sound_wake=0 (default 1): the old 2 ms… |
 | `sound_pause` | sound_pause=MS: the pause after each step is said, for the loader to note it (default 1000; 0: none) |
 | `sound_secs` | Held for sound_secs (default 3), then everything stopped and put back |
 | `sound_wake` | the feeder waits on it: a write done, or sound after a rest (sound_wake=0: sleeps 2 ms instead) |
 | `sound_watch_rest` | sound_watch_rest=0 (default 1): look every 5 ms for ever, as before |
-| `tfadsp` | tfadsp=1: NXP's speaker protection on the DSP is set up and looked at (default 0: off); louder only with tfadsp_below |
-| `tfadsp_below` | tfadsp_below=N (72 to 144, default 144), with tfadsp=1: eighths of a dB under full scale while the coil is measured |
+| `tfadsp` | tfadsp=0 (default 1 for Darwin's sound): no NXP speaker protection on the DSP, and never louder than 18 dB under full scale; 2: every look is said |
+| `tfadsp_below` | tfadsp_below=N (72 to 144, default 96: 12 dB), with tfadsp: eighths of a dB under full scale while the coil is measured |
 | `tfadsp_fault` | tfadsp_fault=N, a test after 3 s (of the louder level): 1 stops the feedback port, 2 bypasses the protection |
 
 ### `bsd/dev/board/speaker.c`

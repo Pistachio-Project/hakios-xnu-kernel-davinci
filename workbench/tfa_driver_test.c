@@ -82,9 +82,15 @@ chip_written(uint8_t index, uint8_t value)
 	}
 }
 
+static unsigned misread;        /* so many bytes of register 0 read as 0 */
+
 static uint8_t
 chip_read(uint8_t index)
 {
+	if (misread != 0 && device.number == 0x00) {
+		misread--;
+		return 0;
+	}
 	return (uint8_t)(index & 1 ? regs[device.number] : regs[device.number] >> 8);
 }
 
@@ -337,6 +343,13 @@ fault_while_playing(void)
 {
 	phone();
 	CHECK(hakios_speaker_prepare((const uint8_t *)script, script_size) && hakios_speaker_start(), "started");
+	misread = 2;
+	CHECK(hakios_speaker_healthy() && misread == 0 && !in_reset(), "one bad read is no fault (logs/093610-run.log)");
+	misread = 1000;
+	CHECK(!hakios_speaker_healthy() && in_reset(), "one that stays is");
+	misread = 0;
+	phone();
+	CHECK(hakios_speaker_prepare((const uint8_t *)script, script_size) && hakios_speaker_start(), "started afresh");
 	reg16(0x14, 0x0080);   /* MANSTATE 0: the manager has left operating */
 	CHECK(!hakios_speaker_healthy(), "the fault is seen");
 	CHECK(in_reset(), "held in reset at once");

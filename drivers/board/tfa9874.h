@@ -565,7 +565,23 @@ tfa_healthy(void)
 	if (!tfa.started) {
 		return true;
 	}
-	if (tfa.section[TFA_OK].count != 0 && !tfa_run(TFA_OK, false)) {
+	for (unsigned tries = 1; tfa.section[TFA_OK].count != 0 && !tfa_run(TFA_OK, false); tries++) {
+		uint16_t r[6] = { 0 };
+
+		/*
+		 * Once in 792 looks the control register read 0 with nothing else wrong (logs/093610-run.log), which muted the rest of
+		 * the run: read again at once, twice, and only what stays is a fault. What the chip says of itself, for the log:
+		 * 0x10 (alarms, cleared by the read), 0x11 (clocks, amplifier), 0x13, 0x14 (its state), 0x15 (battery).
+		 */
+		for (unsigned i = 0; i < 6; i++) {
+			(void)tfa_get((const uint8_t[]){ 0x00, 0x10, 0x11, 0x13, 0x14, 0x15 }[i], &r[i]);
+		}
+		say("speaker: tfa9874: [ok] did not hold, look %u of 3: 0x00 %04x 0x10 %04x 0x11 %04x 0x13 %04x 0x14 %04x 0x15 %04x\n", tries,
+		    r[0], r[1], r[2], r[3], r[4], r[5]);
+		if (tries < 3) {
+			wait_ms(1);
+			continue;
+		}
 		tfa.restartable = false;        /* (a fault: not set up again by the next start) */
 		tfa_down("[ok] did not hold: a fault");
 		return false;

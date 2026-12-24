@@ -8,10 +8,11 @@ tags yet, so the current work is one section.
 
 ### For whoever brings up a phone
 
-- **The Mi 9T's speaker protection runs, as a test (`tfadsp=1`, off by default).** NXP's algorithm on the audio DSP is set up as
-  Android does it, and the coil's temperature it measures is read back while sound plays. `tfadsp_below=N` lets
-  the speaker be louder than 18 dB under full scale, down to 9, but only while that temperature is being measured. It
-  needs `fw/tfadsp.bin`, which `tools/tfadsp-extract.py` cuts out of the phone's own calibration file.
+- **The Mi 9T's speaker is louder and cleaner, with its own protection running.** NXP's algorithm on the audio DSP is set up as
+  Android does it. While it measures the coil's temperature the speaker plays up to 12 dB under full scale (`tfadsp_below=N`),
+  otherwise 18 as before: when loud sound has played for 10 s without a new measurement, or at 60 C, it goes back by itself. Half
+  the gain (6 dB) goes in before the guard, which no longer squashes loud music. It needs `fw/tfadsp.bin`, which
+  `tools/tfadsp-extract.py` cuts out of the phone's own calibration file; without it, or with `tfadsp=0`, nothing is louder.
 - **A phone keeps its identity with nothing on the boot line.** Without `identity=` the loader used to take a random seed at every boot,
   so Darwin saw another device each time and per-device caches (iconservicesagent's icon cache, named by a UUID of the build and the
   device ID) were thrown away and drawn again. It now hashes the SoC's serial number (SMEM item 137, socinfo, read only, with a fixed

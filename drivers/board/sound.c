@@ -36,7 +36,7 @@
  *            see components/audio/audio_plugin.c --; at its volume 0 it writes silence, and the
  *            amplifiers stay off for that too.) On their way the samples go through the speakers'
  *            guard (board/guard.c), in place of the DSP's speaker protection that Android has:
- *            sound_gain eighths of a dB of gain (default and most 96, 12 dB: Darwin's own processing
+ *            sound_gain eighths of a dB of gain (most, and the default, 96, 12 dB; 48 on the Mi 9T: Darwin's own processing
  *            keeps its top that far under full scale), a high-pass filter, three averages of the
  *            power at the speakers and a peak limiter. sound_guard_as=N, for a test: the guard
  *            reckons the amplifiers N eighths of a dB under Android's level (louder than they are)
@@ -274,6 +274,8 @@ tdm_clock_runs(void)
 #define APR_BASIC_RSP_RESULT    0x000110e8u
 #define APR_WAIT_MS             1000
 
+static volatile bool command_quiet;     /* the protection's looks, 20 a second: only what goes wrong is said */
+
 /*
  * One command, its answer waited for: true if the answer is the basic one with status 0, or the
  * opcode `wanted' (then in *answer).
@@ -293,6 +295,9 @@ command(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const
 		return false;
 	}
 	if (answer->opcode == APR_BASIC_RSP_RESULT && answer->words[0] == opcode) {
+		if (answer->words[1] == 0 && command_quiet) {
+			return wanted == 0;
+		}
 		say("sound: %s: %s%s\n", what, answer->words[1] == 0 ? "done" : "REFUSED: ", answer->words[1] == 0 ? "" :
 		    hakios_apr_status_name(answer->words[1]));
 		return answer->words[1] == 0 && wanted == 0;
@@ -2105,12 +2110,14 @@ hakios_sound_dsp_up(void)
 	}
 	if (mi2s) {
 		below = HAKIOS_TFA_LEAST_BELOW;
+		gain = HAKIOS_TFA_GAIN;
 		bzero(&tfadsp, sizeof(tfadsp));
-		/* boot-arg tfadsp=1: NXP's speaker protection on the DSP is set up and looked at (default 0: off); louder only with tfadsp_below */
+		/* boot-arg tfadsp=0 (default 1 for Darwin's sound): no NXP speaker protection on the DSP, and never louder than 18 dB under full scale; 2: every look is said */
+		tfadsp.wanted = level == 4;
 		PE_parse_boot_argn("tfadsp", &tfadsp.wanted, sizeof(tfadsp.wanted));
 		{
-			/* boot-arg tfadsp_below=N (72 to 144, default 144), with tfadsp=1: eighths of a dB under full scale while the coil is measured */
-			uint32_t least = HAKIOS_TFA_LEAST_BELOW;
+			/* boot-arg tfadsp_below=N (72 to 144, default 96: 12 dB), with tfadsp: eighths of a dB under full scale while the coil is measured */
+			uint32_t least = HAKIOS_TFA_PROTECTED_BELOW;
 
 			PE_parse_boot_argn("tfadsp_below", &least, sizeof(least));
 			least = least < HAKIOS_TFA_GUARD_LOWER ? HAKIOS_TFA_GUARD_LOWER : least;        /* (the guard cannot reckon with less) */
@@ -2153,8 +2160,8 @@ hakios_sound_dsp_up(void)
 		gain = HAKIOS_GUARD_MAX_GAIN;
 	}
 	hakios_guard_configure(true, gain);
-	if (level >= 2 && level <= 3 && seconds > (tfadsp.wanted ? 10 : 3)) {
-		seconds = tfadsp.wanted ? 10 : 3;       /* the test tone: three seconds at most (the protection's noise: ten) */
+	if (level >= 2 && level <= 3 && seconds > (tfadsp.wanted ? 20 : 3)) {
+		seconds = tfadsp.wanted ? 20 : 3;       /* the test tone: three seconds at most (the protection's noise: 20) */
 	}
 	/* (a DSP started again after it gave up -- board/adsp.c, adsp_restart -- finds the sound taken down: made ready afresh) */
 	stopping = false;

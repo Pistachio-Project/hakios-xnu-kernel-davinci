@@ -6,11 +6,11 @@
  * __afe_port_start(), tfa98xx.c tfa98xx_adsp_send_calib_values(); the feedback port is started before the speaker's, seen in
  * the phone's log), with the topologies and the tuning of fw/tfadsp.bin (tools/tfadsp-extract.py, from the phone's own files).
  *
- *   tfadsp=1   set it up and look at it while sound plays: every answer is logged. THE LEVEL STAYS AS IT IS without it: with
+ *   tfadsp=1   (the default for sound=4) set it up and look at it while sound plays; 2: every answer is logged, as for sound=2 and 3. THE LEVEL STAYS AS IT IS without it: with
  *              no feedback the module passes sound on UNPROTECTED and says nothing, so an accepted command proves nothing.
- *              (Default 0: none of it is sent.) The test signal of sound=2 and sound=3 is then noise, for up to 10 s: a tone
+ *              (0, the default for sound=2 and 3: none of it is sent.) The test signal of sound=2 and sound=3 is then noise, for up to 20 s: a tone
  *              is too narrow for the module to measure by.
- *   tfadsp_below=N   with it, eighths of a dB under full scale (72 to 144, default 144: no louder): how loud the speaker may be
+ *   tfadsp_below=N   with it, eighths of a dB under full scale (72 to 144, no louder; default 96): how loud the speaker may be
  *              WHILE its coil is being measured. It starts at HAKIOS_TFA_LEAST_BELOW, and goes back there when loud sound has
  *              played for TFADSP_BLIND_MS without a new measurement, or the coil is at TFADSP_HOT. The guard reckons with N.
  *   tfadsp_fault=N   for a test, after 3 s (of the louder level, if one is asked for): 1 the feedback port is stopped, 2 the
@@ -70,7 +70,11 @@ static struct {
 
 #define TFADSP_LOOK_US          50000           /* one answer of three: a temperature every 150 ms */
 #define TFADSP_LOUD             40000           /* a period's mean square, -44 dBFS as sent: noise at -38 is always measured by */
-#define TFADSP_BLIND_MS         2000            /* steady music gave the same temperature for 1.2 s (logs/091617-run.log); the guard holds the power meanwhile */
+/*
+ * A coil that has settled gives the same temperature for up to 3 s of loud music (logs/094900-run.log): 10 s. The guard alone holds
+ * the power meanwhile, at any level: 0.5, 0.25 and 0.1 W over 0.2, 3 and 60 s (10 V, 6.7 ohm), for a speaker of 0.5 W (assumed).
+ */
+#define TFADSP_BLIND_MS         10000
 #define TFADSP_HOT              60              /* C */
 #define TFADSP_COOL             50              /* C: no louder again before it */
 #define TFADSP_STREAK           3
@@ -387,9 +391,11 @@ tfadsp_look(void)
 				bool ok = tfadsp_measured(celsius, tfadsp.celsius, tfadsp.status);
 
 				tfadsp.measured += ok;
-				say("sound: tfadsp: coil %d.%02d C, %u mohm, status %#x: %s\n", celsius / TFADSP_DEGREE,
+				if (!command_quiet) {
+					say("sound: tfadsp: coil %d.%02d C, %u mohm, status %#x: %s\n", celsius / TFADSP_DEGREE,
 				    (celsius < 0 ? -celsius : celsius) % TFADSP_DEGREE * 100 / TFADSP_DEGREE,
 				    (uint32_t)((uint64_t)(uint32_t)tfadsp_word(a + 3) * 1000 / 65536), tfadsp.status, ok ? "measured" : "NOT MEASURED");
+				}
 				tfadsp.celsius = celsius;
 				tfadsp_judge(celsius, ok);
 			} else {
@@ -432,7 +438,9 @@ tfadsp_tick(uint64_t now, uint64_t began)
 	    now - (tfadsp.louder == 0 ? began : tfadsp.trusted_since) >= 3000000) {
 		tfadsp_break();
 	}
+	command_quiet = level == 4 && tfadsp.wanted < 2;
 	tfadsp_look();
+	command_quiet = false;
 }
 
 /* The test signal: noise with less and less above 500 Hz, at about -20 dBFS (its average, not its peaks). */
