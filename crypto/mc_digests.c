@@ -354,6 +354,53 @@ const struct ccdigest_info mc_sha384_di = {
 	.final = mc_final_128be,
 };
 
+/* ------------------------------------------------- SHA-256, ARMv8 --- */
+
+/*
+ * Apple's ARMv8 SHA-256 block routine (osfmk/arm64/corecrypto/sha256_compress_arm64.s), the one the kernel's
+ * hibernate restore calls (osfmk/arm64/hibernate_restore.c). Same state (a..h as eight 32-bit words) and same
+ * blocks as ccsha256_ltc_compress. It touches only v0-v7 and v16-v24, which the AAPCS64 leaves to the caller,
+ * and XNU's exception entry and exit save and restore all of q0-q31 (osfmk/arm64/exception_asm.h SPILL_REGISTERS).
+ */
+extern void AccelerateCrypto_SHA256_compress(ccdigest_state_t state, size_t numBlocks, const void *data)
+    __attribute__((visibility("hidden")));
+extern const uint32_t ccsha256_initial_state[8] __attribute__((visibility("hidden")));
+
+const struct ccdigest_info mc_sha256_ce_di = {
+	.output_size = CCSHA256_OUTPUT_SIZE,
+	.state_size = CCSHA256_STATE_SIZE,
+	.block_size = CCSHA256_BLOCK_SIZE,
+	.oid_size = ccoid_sha256_len,
+	.oid = CC_DIGEST_OID_SHA256,
+	.initial_state = ccsha256_initial_state,
+	.compress = AccelerateCrypto_SHA256_compress,
+	.final = ccdigest_final_64be,
+	.impl = CC_IMPL_SHA256_VNG_ARM64_NEON,
+};
+
+/*
+ * The ARMv8 routine against the C one, on the lengths that end a block each way and on a run of blocks. Only
+ * compared with each other: the C code is Apple's and passes its own tests. False if they differ.
+ */
+bool
+mc_sha256_ce_selftest(void)
+{
+	static const size_t lens[] = { 0, 1, 55, 56, 63, 64, 65, 128, 1000 };
+	uint8_t pattern[1000], a[CCSHA256_OUTPUT_SIZE], b[CCSHA256_OUTPUT_SIZE];
+
+	for (unsigned i = 0; i < sizeof(pattern); i++) {
+		pattern[i] = (uint8_t)(i * 13 + 5);
+	}
+	for (unsigned v = 0; v < sizeof(lens) / sizeof(lens[0]); v++) {
+		mc_digest(&mc_sha256_ce_di, lens[v], pattern, a);
+		mc_digest(&ccsha256_ltc_di, lens[v], pattern, b);
+		if (memcmp(a, b, sizeof(a)) != 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
 /* ---------------------------------------------------------- self test --- */
 
 void

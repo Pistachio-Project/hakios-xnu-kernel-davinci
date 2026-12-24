@@ -159,6 +159,9 @@ void assert_wait_deadline(void *event, int interruptible, uint64_t deadline);   
 #define TIMEOUT_URGENCY_SYS_NORMAL      0x00
 #define TIMEOUT_URGENCY_LEEWAY          0x20
 void assert_wait_timeout_with_leeway(void *event, int interruptible, int urgency, uint32_t interval, uint32_t leeway, uint64_t scale);
+#define TIMEOUT_URGENCY_SYS_CRITICAL    0x01
+wait_result_t assert_wait_deadline_with_leeway(void *event, int interruptible, int urgency, uint64_t deadline, uint64_t leeway);
+int get_preemption_level(void);
 wait_result_t thread_block(thread_continue_t continuation);
 void thread_wakeup(void *event);
 kern_return_t kernel_thread_start(thread_continue_t fn, void *arg, thread_t *thread);

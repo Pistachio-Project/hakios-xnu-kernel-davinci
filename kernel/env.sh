@@ -37,7 +37,7 @@ export XNU_ARCH
 # XNU_CPU_FLAGS: extra compiler flags for the kernel's own compiles (kernel/host/xnu-clang, under XNU_KERNEL_BUILD), empty
 # by default. For an ARMv8.2 build (LSE atomics via __ARM_ARCH_8_2__, which upstream clang does not define, UAO, FP16; the
 # SM7150's Cortex-A76 and A55 have all of it) set it before building:
-#   XNU_CPU_FLAGS="-march=armv8.2-a -mtune=cortex-a76 -D__ARM_ARCH_8_2__=1" kernel/build.sh
+#   XNU_CPU_FLAGS="-march=armv8.2-a+crypto -mtune=cortex-a76 -D__ARM_ARCH_8_2__=1" kernel/build.sh   (without +crypto Apple's SHA-256 routine is left out)
 # Changing it discards BUILD/obj and the static libraries (kernel/build.sh keeps the flags with the architecture).
 # Adapted from oosexgang's 17101b57 (there -mtune=cortex-a78 for the SM7325/SM7350).
 export XNU_CPU_FLAGS=${XNU_CPU_FLAGS:-}
