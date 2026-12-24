@@ -24,6 +24,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${XNUDEPS:?set XNUDEPS (source kernel/env.sh)}"
 : "${THEOS:?set THEOS (source kernel/env.sh)}"
 IOS_ARCH=${IOS_ARCH:-arm64e}
+VARIANT=$IOS_ARCH${IOS_CPU:+-$IOS_CPU}            # (IOS_CPU: as the Makefile's; a build directory of its own)
 CC=$XNUDEPS/host/bin/xnu-clang
 SDK=${DARWIN_SDK:-$THEOS/sdks/iPhoneOS16.5.sdk}   # (DARWIN_SDK: as kernel/build.sh takes it)
 [ -x "$CC" ] || { echo "mk-mesa.sh: no $CC: build the kernel first (kernel/build.sh)" >&2; exit 1; }
@@ -65,11 +66,11 @@ if [ ! -x venv/bin/python3 ]; then
 	venv/bin/pip -q install mako pyyaml packaging
 fi
 export PATH=$B/venv/bin:$PATH
-cat > cross-$IOS_ARCH.ini <<INI
+cat > cross-$VARIANT.ini <<INI
 [binaries]
-c = ['$CC', '-arch', '$IOS_ARCH', '-isysroot', '$SDK', '-D_DARWIN_C_SOURCE']
-cpp = ['$CC++', '-arch', '$IOS_ARCH', '-isysroot', '$SDK', '-D_DARWIN_C_SOURCE', '-fuse-cxa-atexit']
-objc = ['$CC', '-arch', '$IOS_ARCH', '-isysroot', '$SDK', '-D_DARWIN_C_SOURCE']
+c = ['$CC', '-arch', '$IOS_ARCH',${IOS_CPU:+ '-mcpu=$IOS_CPU',} '-isysroot', '$SDK', '-D_DARWIN_C_SOURCE']
+cpp = ['$CC++', '-arch', '$IOS_ARCH',${IOS_CPU:+ '-mcpu=$IOS_CPU',} '-isysroot', '$SDK', '-D_DARWIN_C_SOURCE', '-fuse-cxa-atexit']
+objc = ['$CC', '-arch', '$IOS_ARCH',${IOS_CPU:+ '-mcpu=$IOS_CPU',} '-isysroot', '$SDK', '-D_DARWIN_C_SOURCE']
 ar = 'llvm-ar'
 ranlib = 'llvm-ranlib'
 strip = 'llvm-strip'
@@ -87,20 +88,20 @@ needs_exe_wrapper = true
 INI
 # set up as the OpenGL build of the first generation was (softpipe and freedreno behind OSMesa), which is the
 # configuration known to set up on this target; only the compiler's archives are built from it
-BUILD=build-$IOS_ARCH
-[ -f $BUILD/build.ninja ] || meson setup $BUILD mesa-$VERSION --cross-file cross-$IOS_ARCH.ini --wrap-mode=nofallback \
+BUILD=build-$VARIANT
+[ -f $BUILD/build.ninja ] || meson setup $BUILD mesa-$VERSION --cross-file cross-$VARIANT.ini --wrap-mode=nofallback \
 	--prefix=/hakios --libdir=lib --buildtype=release -Db_ndebug=true \
 	-Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm -Dvulkan-drivers= -Dglx=disabled \
 	-Degl=disabled -Dgbm=disabled -Dosmesa=true -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled \
 	-Dgles2=enabled -Dopengl=true -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=disabled \
 	-Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-vdpau=disabled \
-	-Dgallium-va=disabled -Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false > meson-setup-$IOS_ARCH.log
+	-Dgallium-va=disabled -Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false > meson-setup-$VARIANT.log
 # the archives tools/compiler.mk links, in its order (MESA_ARCHIVE_PATHS of tools/kernels.mk)
 ARCHIVES="src/compiler/air/libair.a $(awk '/^MESA_ARCHIVE_PATHS *=/ { on = 1; next }
 	on { line = $0; more = line ~ /\\[ \t]*$/; sub(/\\[ \t]*$/, "", line); print line; if (!more) exit }' \
 	"$HERE/kernels.mk" | tr -s ' \t\n' ' ')"
-ninja -C $BUILD $ARCHIVES > ninja-$IOS_ARCH.log
+ninja -C $BUILD $ARCHIVES > ninja-$VARIANT.log
 for a in $ARCHIVES; do
-	[ -s $BUILD/$a ] || { echo "mk-mesa.sh: $BUILD/$a was not made (ninja-$IOS_ARCH.log)" >&2; exit 1; }
+	[ -s $BUILD/$a ] || { echo "mk-mesa.sh: $BUILD/$a was not made (ninja-$VARIANT.log)" >&2; exit 1; }
 done
 echo "mk-mesa.sh: Mesa $VERSION's compiler for $IOS_ARCH iOS: $(echo $ARCHIVES | wc -w) archives in $B/$BUILD"

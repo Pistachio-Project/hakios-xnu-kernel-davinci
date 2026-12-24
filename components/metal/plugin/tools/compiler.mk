@@ -39,7 +39,7 @@ HAKIOS_METAL_MESA_LIBS = -Wl,--start-group $(MESA_BUILD)/src/compiler/air/libair
 # IOS_MESA_SRC and IOS_MESA_BUILD for a build elsewhere.
 IOS_MESA_ROOT  ?= $(XNUDEPS)/build/mesa
 IOS_MESA_SRC   ?= $(IOS_MESA_ROOT)/mesa-25.0.7
-IOS_MESA_BUILD ?= $(IOS_MESA_ROOT)/build-$(IOS_ARCH)
+IOS_MESA_BUILD ?= $(IOS_MESA_ROOT)/build-$(IOS_ARCH)$(if $(IOS_CPU),-$(IOS_CPU))
 
 # Its -D set, read the same way as the host's (kernels.mk): off the ir3.c.o line
 # of its ninja file. It differs from the host's where the libc does (no

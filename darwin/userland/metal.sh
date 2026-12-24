@@ -16,6 +16,10 @@ M=$IOS_REPO/components/metal/plugin
 if [ "${DARWIN_LLD:-0}" = 1 ]; then export IOS_ARCH=arm64; else export IOS_ARCH=arm64e; fi
 # (every time: it copies the front end in again and ninja rebuilds what changed, so an edit of components/metal/plugin/tools/mesa/air
 # is in this plug-in)
+# The phones with the A618 have one SoC, the SM7150 (Cortex-A76 and A55): the driver and its compiler are built for it.
+# IOS_CPU= (empty): for any arm64, as the others
+if [ "${HAKIOS_METAL_CHIP:-}" = 618 ]; then IOS_CPU=${IOS_CPU-cortex-a76}; fi
+export IOS_CPU=${IOS_CPU:-}
 mkdir -p "$OBJ"
 "$M/tools/mk-mesa.sh" > "$OBJ/mk-mesa.log" 2>&1 || { tail -20 "$OBJ/mk-mesa.log" >&2; exit 1; }
 # HAKIOS_METAL_CHIP=618: the plug-in built with the Adreno 618's tables (the Pixel 4a)
@@ -36,7 +40,7 @@ for f in open first_problem status formats variant_hook; do
 	M2V_LEFT="$M2V_LEFT -Wl,-U,_native_bridge_metal_$f"
 done
 # shellcheck disable=SC2086  # (DYN, MESA_LIBS and M2V_LEFT are lists of words)
-$DYN -bundle -framework Foundation -framework IOKit -framework IOSurface -framework Metal -lobjc \
+$DYN ${IOS_CPU:+-mcpu=$IOS_CPU} -bundle -framework Foundation -framework IOKit -framework IOSurface -framework Metal -lobjc \
 	-I"$M/include" -I"$M/plugin" -o "$OBJ/HakiosMetal" "$M/plugin/HakiosMetalCA.m" "$M/plugin/ca_paths.c" "$M/plugin/stitch_cache.c" "$M/out/ios/libhakios-metal.a" $MESA_LIBS -lc++ \
 	$M2V_LEFT
 pac_strip "$OBJ/HakiosMetal"

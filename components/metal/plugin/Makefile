@@ -114,6 +114,8 @@ IOS_CXXFLAGS = -std=c++17 -O2 -Wall -Wextra -Werror
 ifeq ($(strip $(CHIP)),618)
 IOS_CXXFLAGS += -DHAKIOS_METAL_A618=1
 endif
+# IOS_CPU: the processor the phone's objects are for (darwin/userland/metal.sh names it), none: any arm64
+IOS_CXXFLAGS += $(if $(IOS_CPU),-mcpu=$(IOS_CPU))
 IOS_LIBS     =
 ifneq ($(strip $(MESA)),)
 IOS_CXXFLAGS += -DHAKIOS_METAL_MESA $(HAKIOS_METAL_IOS_MESA_CXXFLAGS)
@@ -127,10 +129,10 @@ IOS_CXXFLAGS += -DHAKIOS_METAL_CACHE_BUILD='"$(IOS_CACHE_BUILD)"'
 endif
 endif
 
-# the chip the objects were built for: a build for another CHIP rebuilds them (a stale A635 build refuses the A618)
+# the chip and processor the objects were built for: a build for another CHIP or IOS_CPU rebuilds them (a stale A635 build refuses the A618)
 # (a file that names it, rewritten only when it changes: a missing stamp would not do, tools/kernels.mk's .SECONDARY)
 IOS_CHIP_STAMP := out/ios/chip
-$(shell mkdir -p out/ios && echo '$(strip $(CHIP))' | cmp -s - $(IOS_CHIP_STAMP) || echo '$(strip $(CHIP))' > $(IOS_CHIP_STAMP))
+$(shell mkdir -p out/ios && echo '$(strip $(CHIP) $(IOS_CPU))' | cmp -s - $(IOS_CHIP_STAMP) || echo '$(strip $(CHIP) $(IOS_CPU))' > $(IOS_CHIP_STAMP))
 
 out/ios/libhakios-metal.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp $(wildcard include/hakios-metal/*.hpp) $(IOS_CHIP_STAMP)
 	@mkdir -p out/ios/obj
