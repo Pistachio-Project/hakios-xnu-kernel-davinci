@@ -555,6 +555,27 @@ std::shared_ptr<Texture> Texture::linearCopy(Gpu& gpu, std::shared_ptr<void>* le
     return t;
 }
 
+#ifdef HAKIOS_METAL_MESA
+namespace {
+// fdl6_layout of one level of a UBWC texture (TILE6_3, single-sampled, as turnip asks for an optimal image) W x H in FORMAT, for this chip:
+// what make gives a compressed texture and wrapSurface checks the screen's own surface against
+bool ubwcLayout(fdl_layout* l, pipe_format format, uint32_t w, uint32_t h) {
+    fd_dev_id id{};
+    id.chip_id = a6xx::kChipId;
+    const struct ::fd_dev_info* dev = ::fd_dev_info_raw(&id);
+    *l = fdl_layout{};
+    l->ubwc = true;
+    l->tile_mode = a6xx::TILE6_3;
+    return dev != nullptr && fdl6_layout(l, dev, format, 1, w, h, 1, 1, 1, false, false, true, nullptr) && l->ubwc;
+}
+uint32_t log2Ceil(uint32_t v) {
+    uint32_t r = 0;
+    while ((1u << r) < v) r++;
+    return r;
+}
+}  // namespace
+#endif
+
 std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::string* why) {
     const FormatInfo* info = nullptr;
     uint64_t pitch = 0, bytes = 0;
@@ -609,13 +630,9 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
             staging = make(gpu, linear, why);
             if (staging == nullptr) return nullptr;
         }
-        fd_dev_id id{};
-        id.chip_id = a6xx::kChipId;
-        const struct ::fd_dev_info* dev = ::fd_dev_info_raw(&id);
         fdl_layout l{};
-        l.ubwc = true;
-        l.tile_mode = a6xx::TILE6_3;
-        if (dev == nullptr || !fdl6_layout(&l, dev, half ? (desc.format == PixelFormat::kRGBA16Float ? PIPE_FORMAT_R16G16B16A16_FLOAT : PIPE_FORMAT_R16G16_FLOAT) : PIPE_FORMAT_R8G8B8A8_UNORM, 1, desc.width, desc.height, 1, 1, 1, false, false, true, nullptr) || !l.ubwc) {
+        if (!ubwcLayout(&l, half ? (desc.format == PixelFormat::kRGBA16Float ? PIPE_FORMAT_R16G16B16A16_FLOAT : PIPE_FORMAT_R16G16_FLOAT) : PIPE_FORMAT_R8G8B8A8_UNORM,
+                        desc.width, desc.height)) {
             refuse(why, "no UBWC layout for a " + n(desc.width) + " x " + n(desc.height) + " texture on this chip");
             return nullptr;
         }
@@ -635,14 +652,13 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
         memset(buffer->contents(), 0, data);
         uint32_t bw = 0, bh = 0;
         fdl6_get_ubwc_blockwidth(&l, &bw, &bh);
-        auto log2ceil = [](uint32_t v) { uint32_t r = 0; while ((1u << r) < v) r++; return r; };
         Texture* t = new Texture(std::move(buffer), desc, info, fdl_pitch(&l, 0), fdl_surface_offset(&l, 0, 0), l.pitchalign - 6);
         t->ubwc_ = true;
         t->ubwcOffset_ = fdl_ubwc_offset(&l, 0, 0);
         t->ubwcPitch_ = fdl_ubwc_pitch(&l, 0);
         t->ubwcLayerSize_ = l.ubwc_layer_size;
-        t->ubwcLogW_ = log2ceil((desc.width + bw - 1) / bw);
-        t->ubwcLogH_ = log2ceil((desc.height + bh - 1) / bh);
+        t->ubwcLogW_ = log2Ceil((desc.width + bw - 1) / bw);
+        t->ubwcLogH_ = log2Ceil((desc.height + bh - 1) / bh);
         t->stale_ = staging != nullptr;
         t->staging_ = std::move(staging);   // (its first draw copies the rows in, zeros or not: the flag buffer's zeros are not known to read as them)
         return adopt(t);
@@ -1243,6 +1259,50 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
         }
     } kept{gpu, buffer};
     const std::string name = "IOSurface " + n(surfaceId);
+    if (s.compressed) {
+        // The screen's own UBWC surface (fb_ubwc: the kernel's compressed fields). Its pixels are the GPU's alone, in Mesa's UBWC layout for
+        // the surface's size, with the flag plane the kernel names past them: a render target, drawn, loaded, stored and sampled through its
+        // flags, and rows it has none of (replace, read and the copies refuse it or take the linear twin, as for any compressed one)
+#ifdef HAKIOS_METAL_MESA
+        fdl_layout l{};
+        if (s.pixelFormat != 0x42475241u || desc.format != PixelFormat::kBGRA8Unorm || desc.width != s.width || desc.height != s.height ||
+            desc.mipLevels != 1 || desc.samples != 1 || desc.depth != 1 || (desc.usage & kTextureUsageRenderTarget) == 0 ||
+            (desc.usage & kTextureUsageWrite) != 0 || s.offset % 4096 != 0) {
+            refuse(why, name + ": a compressed surface is a BGRA8 render target of its own size, one level, one sample, with no shader write, its " +
+                            "pixels at a multiple of 4096 bytes (the base alignment of a UBWC layout, fdl6_tile_alignment)");
+            return nullptr;
+        }
+        if (!ubwcLayout(&l, PIPE_FORMAT_R8G8B8A8_UNORM, s.width, s.height)) {
+            refuse(why, "no UBWC layout for a " + n(s.width) + " x " + n(s.height) + " surface on this chip");
+            return nullptr;
+        }
+        // the kernel's numbers against Mesa's for this size: the pitch, the flag plane past the pixels' layer (page aligned) and its pitch,
+        // and a buffer that holds the whole layout (the kernel's size may be a page more)
+        const uint64_t need = (uint64_t(s.offset) + l.size + 4095) & ~uint64_t(4095);
+        if (s.rowBytes != fdl_pitch(&l, 0) || s.flagOffset != l.layer_size || s.flagPitch != fdl_ubwc_pitch(&l, 0) || s.size < need) {
+            refuse(why, name + "'s compressed layout is " + n(s.rowBytes) + " bytes a row, flags " + n(s.flagOffset) + " past the pixels, " +
+                            n(s.flagPitch) + " bytes a flag row, " + n(s.size) + " bytes: Mesa's for " + n(s.width) + " x " + n(s.height) + " is " +
+                            n(fdl_pitch(&l, 0)) + ", " + n(l.layer_size) + ", " + n(fdl_ubwc_pitch(&l, 0)) + ", " + n(need) + " at least");
+            return nullptr;
+        }
+        TextureDesc d = desc;
+        d.compressed = true;
+        uint32_t bw = 0, bh = 0;
+        fdl6_get_ubwc_blockwidth(&l, &bw, &bh);
+        Texture* t = new Texture(std::move(buffer), d, info, fdl_pitch(&l, 0), s.offset, l.pitchalign - 6, surfaceId);
+        t->ubwc_ = true;
+        t->ubwcOffset_ = uint64_t(s.offset) + s.flagOffset;   // (from the buffer's start, as make's: flagAddress adds the buffer's address)
+        t->ubwcPitch_ = s.flagPitch;
+        t->ubwcLayerSize_ = l.ubwc_layer_size;
+        t->ubwcLogW_ = log2Ceil((s.width + bw - 1) / bw);
+        t->ubwcLogH_ = log2Ceil((s.height + bh - 1) / bh);
+        kept.wrapped = true;
+        return adopt(t);
+#else
+        refuse(why, name + ": a compressed surface: the UBWC layout is Mesa's, and this build has none");
+        return nullptr;
+#endif
+    }
     if (info->twoPlane) {
         std::shared_ptr<Texture> t = wrapTwoPlanes(std::move(buffer), s, name, desc, info, chroma, why);
         if (t != nullptr) t->surface_ = surfaceId;

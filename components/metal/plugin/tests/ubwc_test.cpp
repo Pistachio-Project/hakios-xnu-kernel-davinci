@@ -496,3 +496,186 @@ TEST(a_compressed_target_refuses_what_its_layout_cannot_serve) {
     }
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
+
+// The screen's own UBWC surface (fb_ubwc: the kernel's compressed fields, contract.md section 2). Its pixels are the GPU's, in Mesa's
+// layout for the surface's size, and its flag plane lies past them: a UBWC render target when the kernel's numbers are Mesa's, refused
+// when they are not. Kept apart from the 2D and GMEM tests above: these wrap a kernel surface, not a texture of the driver's own.
+namespace {
+constexpr uint32_t kScreenBGRA = 0x42475241u;   // 'BGRA'
+
+// the kernel's numbers for a BGRA8 surface W x H, computed as contract.md's table does (pitch 256-aligned, rows to 16; the flag plane's
+// pitch 64-aligned over ceil(w/16), its rows to 16 over ceil(h/4), both page aligned), independently of Mesa's fdl6_layout
+struct Screen {
+    uint32_t pitch, flagOffset, flagPitch;
+    uint64_t size;
+};
+Screen screenNumbers(uint32_t w, uint32_t h) {
+    const uint32_t pitch = uint32_t((uint64_t(w) * 4 + 255) / 256 * 256);
+    const uint64_t layer = (uint64_t(pitch) * ((h + 15u) / 16 * 16) + 4095) / 4096 * 4096;
+    const uint32_t flagPitch = uint32_t(((w + 15u) / 16 + 63) / 64 * 64);
+    const uint64_t flagRows = ((h + 3u) / 4 + 15) / 16 * 16;
+    const uint64_t flag = (uint64_t(flagPitch) * flagRows + 4095) / 4096 * 4096;
+    return Screen{pitch, uint32_t(layer), flagPitch, layer + flag};
+}
+
+// the surface wrapped as a texture of the given usage, nullptr with why
+std::shared_ptr<Texture> screen(Rig& r, uint32_t id, uint32_t w, uint32_t h, uint32_t usage, std::string* why,
+                                PixelFormat format = PixelFormat::kBGRA8Unorm, uint32_t mips = 1) {
+    TextureDesc d;
+    d.format = format;
+    d.width = w;
+    d.height = h;
+    d.usage = usage;
+    d.mipLevels = mips;
+    return Texture::wrapSurface(*r.gpu, id, d, why);
+}
+}  // namespace
+
+// The kernel's numbers for 128 x 96, 828 x 1792 and 1080 x 2340 are Mesa's layout: the surface is accepted as a UBWC target whose flag
+// plane is where the kernel put it, its rows are not CPU rows, and replace and read refuse it
+TEST(a_screen_surface_with_the_kernels_compressed_fields_is_a_ubwc_target) {
+    for (const auto& [w, h] : {std::pair<uint32_t, uint32_t>{128, 96}, {828, 1792}, {1080, 2340}}) {
+        Rig r;
+        const Screen s = screenNumbers(w, h);
+        r.fake->addCompressedSurface(7, w, h, kScreenBGRA, s.pitch, 0, s.flagOffset, s.flagPitch, s.size);
+        std::string why;
+        auto t = screen(r, 7, w, h, kTextureUsageRenderTarget | kTextureUsageRead, &why);
+        if (t == nullptr && noMesa(why)) {
+            std::printf("       (no Mesa in this build: %s; not run)\n", why.c_str());
+            return;
+        }
+        CHECK(t != nullptr);
+        if (t == nullptr) return;
+        CHECK(t->compressed() && t->surface() == 7 && t->contents() == nullptr && t->staging() == nullptr);
+        CHECK_EQ(uint64_t(t->bytesPerRow()), uint64_t(s.pitch));
+        CHECK_EQ(t->flagAddress(), t->buffer()->gpuAddress() + s.flagOffset);
+        CHECK_EQ(t->flagPitch(), s.flagPitch);
+        CHECK_EQ(t->buffer()->length(), s.size);
+        uint32_t px = 0;
+        CHECK(!t->replace(0, 0, 1, 1, &px, 4, &why));
+        CHECK(!t->read(0, 0, 1, 1, &px, 4, &why));
+        CHECK(why.find("compressed render target") != std::string::npos);
+    }
+}
+
+// A surface whose numbers are not Mesa's for its size is refused, each field on its own and the buffer too short; so is every usage and
+// format the compressed surface does not serve (a sampled-only or written one, another size, another format, several levels); and the
+// one good surface beside them is accepted, so the refusals are the numbers' doing
+TEST(a_screen_surface_whose_numbers_or_usage_differ_from_mesas_is_refused) {
+    Rig r;
+    const uint32_t w = 828, h = 1792;
+    const Screen s = screenNumbers(w, h);
+    std::string why;
+    r.fake->addCompressedSurface(7, w, h, kScreenBGRA, s.pitch, 0, s.flagOffset, s.flagPitch, s.size);
+    auto good = screen(r, 7, w, h, kTextureUsageRenderTarget | kTextureUsageRead, &why);
+    if (good == nullptr && noMesa(why)) {
+        std::printf("       (no Mesa in this build: %s; not run)\n", why.c_str());
+        return;
+    }
+    CHECK(good != nullptr);
+    good.reset();
+    struct Numbers { const char* what; uint32_t offset, rowBytes, flagOffset, flagPitch; uint64_t size; };
+    const Numbers bad[] = {
+        {"a flag pitch twice Mesa's", 0, s.pitch, s.flagOffset, 2 * s.flagPitch, s.size},
+        {"a flag plane a page past Mesa's", 0, s.pitch, s.flagOffset + 4096, s.flagPitch, s.size},
+        {"pixel rows wider than Mesa's", 0, s.pitch + 256, s.flagOffset, s.flagPitch, s.size},
+        {"a buffer a page short of the layout", 0, s.pitch, s.flagOffset, s.flagPitch, s.size - 4096},
+        {"pixels not page aligned", 64, s.pitch, s.flagOffset, s.flagPitch, s.size + 64},
+    };
+    uint32_t id = 20;
+    for (const Numbers& b : bad) {
+        r.fake->addCompressedSurface(id, w, h, kScreenBGRA, b.rowBytes, b.offset, b.flagOffset, b.flagPitch, b.size);
+        std::string refusal;
+        CHECK(screen(r, id, w, h, kTextureUsageRenderTarget | kTextureUsageRead, &refusal) == nullptr);
+        CHECK(refusal.find("compressed") != std::string::npos);
+        id++;
+    }
+    r.fake->addCompressedSurface(id, w, h, kScreenBGRA, s.pitch, 0, s.flagOffset, s.flagPitch, s.size);
+    const uint32_t rt = kTextureUsageRenderTarget | kTextureUsageRead;
+    CHECK(screen(r, id, w, h, kTextureUsageRead, &why) == nullptr);   // not a render target: its rows could not be drawn
+    CHECK(screen(r, id, w, h, rt | kTextureUsageWrite, &why) == nullptr);   // a kernel's store through linear rows
+    CHECK(screen(r, id, w - 4, h, rt, &why) == nullptr);   // a texture of another size
+    CHECK(screen(r, id, w, h, rt, &why, PixelFormat::kRGBA8Unorm) == nullptr && why.find("compressed") != std::string::npos);   // another format's bytes
+    CHECK(screen(r, id, w, h, rt, &why, PixelFormat::kBGRA8Unorm, 2) == nullptr);   // two levels
+    CHECK(screen(r, id, w, h, rt, &why) != nullptr);   // the same surface as it was, now accepted
+}
+
+// A pass into the screen surface writes its flag plane's address and pitch to the RB's MRT 0 registers (the flag buffer the surface's
+// texture names), in a sysmem pass and in GMEM, and the draw is a UBWC one (TILE6_3, WZYX); what the draw leaves is the surface's
+TEST(a_pass_into_the_screen_surface_writes_its_flag_registers) {
+    for (int gm = 0; gm < 2; gm++) {
+        Rig r;
+        const uint32_t w = 128, h = 96;
+        const Screen s = screenNumbers(w, h);
+        r.fake->addCompressedSurface(7, w, h, kScreenBGRA, s.pitch, 0, s.flagOffset, s.flagPitch, s.size);
+        std::string why;
+        auto t = screen(r, 7, w, h, kTextureUsageRenderTarget | kTextureUsageRead, &why);
+        if (t == nullptr && noMesa(why)) {
+            std::printf("       (no Mesa in this build: %s; not run)\n", why.c_str());
+            return;
+        }
+        CHECK(t != nullptr);
+        if (t == nullptr) return;
+        render::Options o;
+        o.gmem = gm != 0;
+        RenderPass pass;
+        pass.color0 = t.get();
+        pass.load = LoadAction::kClear;
+        r.fake->recordDrawRegisters(true);
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->draw(flatProgram(), pass, wholeDraw(3, w, h), Bindings{}, Bindings{}, o));
+        CHECK(run(*cb));
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        lastFault(r);
+        CHECK(r.fake->stats().ubwcDraws != 0);
+        CHECK_EQ(r.fake->stats().lastDraw.mrtTileMode, uint32_t(a6xx::TILE6_3));
+        CHECK_EQ(r.fake->stats().lastDraw.mrtSwap, uint32_t(a6xx::WZYX));
+        const uint64_t flags = t->flagAddress();
+        const uint32_t addr = a6xx::regRbMrtFlagBuffer(a6xx::REG_A6XX_RB_MRT_FLAG_BUFFER_ADDR, 0);
+        const uint32_t pitch = a6xx::regRbMrtFlagBuffer(a6xx::REG_A6XX_RB_MRT_FLAG_BUFFER_PITCH, 0);
+        size_t written = 0;
+        for (const auto& regs : r.fake->drawRegisters()) {
+            const auto a = regs.find(addr);
+            if (a == regs.end()) continue;
+            written++;
+            CHECK_EQ(a->second, uint32_t(flags));
+            const auto hi = regs.find(addr + 1), p = regs.find(pitch);
+            CHECK(hi != regs.end() && p != regs.end());
+            if (hi == regs.end() || p == regs.end()) return;
+            CHECK_EQ(hi->second, uint32_t(flags >> 32));
+            CHECK_EQ(p->second & a6xx::A6XX_RB_MRT_FLAG_BUFFER_PITCH_PITCH__MASK, s.flagPitch >> a6xx::A6XX_RB_MRT_FLAG_BUFFER_PITCH_PITCH__SCALE);
+        }
+        CHECK(written != 0);
+    }
+}
+
+// A surface the kernel gives without the compressed fields (a plain one, or any from a kernel before fb_ubwc, which refuses the full
+// request and takes the 40 bytes before it) is a linear texture exactly as before: its rows are CPU rows and replace writes them
+TEST(a_surface_without_the_compressed_fields_is_a_linear_texture_as_before) {
+    {
+        Rig r;
+        r.fake->addSurface(8, 64, 64, 256, kScreenBGRA);
+        std::string why;
+        auto t = screen(r, 8, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, &why);
+        CHECK(t != nullptr);
+        if (t == nullptr) return;
+        CHECK(!t->compressed() && t->contents() != nullptr && t->surface() == 8);
+        uint32_t px = 0x11223344u, back = 0;
+        CHECK(t->replace(0, 0, 1, 1, &px, 4, &why));
+        CHECK(t->read(0, 0, 1, 1, &back, 4, &why));
+        CHECK_EQ(back, px);
+    }
+    {
+        Rig r;
+        r.fake->oldHakiosSurface = true;   // a kernel before fb_ubwc: the full request is refused, the 40 bytes are answered
+        const Screen s = screenNumbers(128, 96);
+        r.fake->addCompressedSurface(9, 128, 96, kScreenBGRA, s.pitch, 0, s.flagOffset, s.flagPitch, s.size);
+        std::string why;
+        auto t = screen(r, 9, 128, 96, kTextureUsageRenderTarget | kTextureUsageRead, &why);
+        CHECK(t != nullptr);
+        if (t == nullptr) return;
+        CHECK(!t->compressed() && t->contents() != nullptr);   // (the kernel does not say it is compressed, so it is linear)
+        auto again = screen(r, 9, 128, 96, kTextureUsageRenderTarget | kTextureUsageRead, &why);   // (the same surface again: its info is kept)
+        CHECK(again != nullptr && !again->compressed());
+    }
+}

@@ -225,6 +225,18 @@ void FakeGpu::addSurface(uint32_t id, uint32_t width, uint32_t height, uint32_t 
     surfaces_[id] = std::move(s);
 }
 
+void FakeGpu::addCompressedSurface(uint32_t id, uint32_t width, uint32_t height, uint32_t pixelFormat, uint32_t rowBytes, uint32_t offset,
+                                   uint32_t flagOffset, uint32_t flagPitch, uint64_t size) {
+    std::lock_guard<std::mutex> g(lock_);
+    Surface s{width, height, rowBytes, pixelFormat, offset, 1, false, {}, 0};
+    s.compressed = true;
+    s.flagOffset = flagOffset;
+    s.flagPitch = flagPitch;
+    s.size = size;
+    s.bytes.resize(size);
+    surfaces_[id] = std::move(s);
+}
+
 std::vector<uint8_t> FakeGpu::surfaceBytes(uint32_t id) {
     std::lock_guard<std::mutex> g(lock_);
     auto it = surfaces_.find(id);
@@ -347,14 +359,17 @@ FakeGpu::Ubwc* FakeGpu::ubwcImage(uint64_t base, uint64_t flags, uint32_t flagPi
         if (u.flagLayer == 0) u.flagLayer = flagLayer;
         return &u;
     }
-    // (fdl6_layout puts the flag buffer first, the data after it in the same buffer: fd6_layout.c:304-318)
-    const uint8_t* f = flags < base ? at(flags, base - flags) : nullptr;
-    if (f == nullptr || flagPitch == 0 || pitch == 0) {
+    // The flag buffer lies in the same buffer as the data, either before it (fdl6_layout puts it first, fd6_layout.c:304-318) or past
+    // the data's first row (a kernel's surface: the pixels first, the flag plane page aligned after them, contract.md section 2). A
+    // flag plane past the data is the kernel's to clear (the driver does not write a surface it does not own): not checked here
+    const bool before = flags < base;
+    const uint8_t* f = before ? at(flags, base - flags) : at(flags, flagPitch);
+    if (f == nullptr || flagPitch == 0 || pitch == 0 || (!before && flags < base + pitch)) {
         fault(who + text(": a UBWC image at %#llx with its flag buffer at %#llx, ", base, flags) +
-              text("%llu bytes a row: not before the data in the same buffer, or of no pitch", flagPitch));
+              text("%llu bytes a row: not before the data in the same buffer, or past its first row, or of no pitch", flagPitch));
         return nullptr;
     }
-    for (uint64_t i = 0; i < base - flags; i++) {
+    for (uint64_t i = 0; before && i < base - flags; i++) {
         if (f[i] != 0) {
             fault(who + text(": the UBWC image at %#llx was first named with byte %llu of its flag buffer ", base, i) + text("%#llx", f[i]) +
                   ": a flag buffer the driver did not clear (freedreno clears every one before the first write, freedreno_resource.c:213-222)");
@@ -2857,20 +2872,28 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
         return buffers_.erase(handle) ? 0 : ENOENT;
     }
     case kHakiosSurface: {
-        if (size != sizeof(HakiosSurface)) return EINVAL;
+        // the struct as fb_ubwc has it, or the 40 bytes before its compressed fields (only those are written then)
+        const bool full = size == sizeof(HakiosSurface);
+        if (!full && size != kHakiosSurfaceBefore) return EINVAL;
+        if (full && oldHakiosSurface) return EINVAL;
         auto* r = static_cast<HakiosSurface*>(data);
         auto it = surfaces_.find(r->surface);
         if (it == surfaces_.end()) return ENOENT;          // kIOReturnNotFound
         Surface& s = it->second;
         if (s.client) return ENOTSUP;                      // kIOReturnUnsupported: memory of a program's own
-        r->size = (uint64_t(s.offset) + uint64_t(s.rowBytes) * s.height + (s.planes == 2 ? uint64_t(s.rowBytes) * ((s.height + 1) / 2) : 0) + 0xfff) &
-                  ~0xfffull;
+        r->size = s.compressed ? s.size : (uint64_t(s.offset) + uint64_t(s.rowBytes) * s.height + (s.planes == 2 ? uint64_t(s.rowBytes) * ((s.height + 1) / 2) : 0) + 0xfff) &
+                                              ~0xfffull;
         r->offset = s.offset;
         r->rowBytes = s.rowBytes;
         r->width = s.width;
         r->height = s.height;
         r->pixelFormat = s.pixelFormat;
         r->planes = s.planes;
+        if (full) {
+            r->compressed = s.compressed ? 1 : 0;
+            r->flagOffset = s.flagOffset;
+            r->flagPitch = s.flagPitch;
+        }
         if (r->handle == kHakiosDescribe) {
             r->handle = 0;
             return 0;

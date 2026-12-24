@@ -464,6 +464,8 @@ run backlight_test -I"$SRC" "$HERE/backlight_test.c"
 run thermal_test -I"$SRC" "$HERE/thermal_test.c"
 # the video layer's arithmetic (drivers/iokit/fb_video.h, boot-arg fb_video_pipe=1): plain C, the header is the kernel's
 run fb_video_test -I"$HERE/../drivers/iokit" "$HERE/fb_video_test.c"
+# the compressed screen (drivers/iokit/fb_ubwc.h, boot-arg fb_ubwc=1): the layout against mainline's numbers, the registers on a fake file
+run fb_ubwc_test -I"$HERE/../drivers/iokit" "$HERE/fb_ubwc_test.c"
 run synaptics_report_test -I"$SRC" "$HERE/synaptics_report_test.c"
 # the data volume's store (init/var_store.c), against libmini's header as on the phone, over a sparse file for the partition
 run var_store_test -I"$HERE/../lib/libmini" "$HERE/var_store_test.c"

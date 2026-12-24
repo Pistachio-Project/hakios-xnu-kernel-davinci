@@ -284,6 +284,8 @@ public:
     // pair, 'RGBA' for the RGBA8 pair; 0 is taken as any), a depth format.
     // A two-plane format (YCbCr8_420_2P) takes the surface's second plane too: CHROMA its offset in the surface's memory
     // and its row bytes, which the caller reads off the surface (the kernel describes plane 0 alone).
+    // A compressed surface (the kernel's fb_ubwc fields) is a BGRA8 render target of its size, with no rows of its own: a UBWC texture
+    // (desc.compressed) whose pixels and flag plane are Mesa's layout for that size; refused when the kernel's numbers differ from Mesa's.
     struct SurfacePlane {
         uint64_t offset;
         uint32_t rowBytes;

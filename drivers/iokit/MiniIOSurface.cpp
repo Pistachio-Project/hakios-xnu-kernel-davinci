@@ -140,6 +140,19 @@ static OSArray *        gBridgedKeys;
  */
 static TUNABLE(uint32_t, gSnapHold, "snap_hold", 0);
 static TUNABLE(uint32_t, gSurfaceLockSync, "surf_lock_sync", 0);
+/*
+ * The window server's surface of the display's size is made compressed when MiniIOSurfaceSetCompressed() says so (the framebuffer
+ * driver, boot-arg fb_ubwc=1: MiniIOMobileFramebuffer.cpp). Nothing reads its rows as pixels then (no snapshot, no sample, no recorder,
+ * no copy): fb_ubwc.h, sv-work/ubwc/contract.md.
+ */
+static bool gUbwcOn;
+
+void
+MiniIOSurfaceSetCompressed(bool on)
+{
+	gUbwcOn = on;
+}
+
 static uint8_t *
 attachmentBase(struct minisurf_shared * sh)
 {
@@ -614,7 +627,7 @@ MiniIOSurface::free(void)
 {
 	uint64_t began = mach_absolute_time();
 
-	if (traced && kpixels != NULL) {
+	if (traced && kpixels != NULL && !compressed) {
 		uint32_t nonzero = 0, middle = 0;
 
 		for (uint32_t at = 0; at + 4 <= info.allocSize; at += 64) {
@@ -979,8 +992,35 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		s->release();
 		return NULL;
 	}
+	/* (a surface of the display's size, to be fetched by the display block: see SCANOUT_SURFACES) */
+	bool scanout = gScanoutWidth != 0 && width == gScanoutWidth && height == gScanoutHeight && bpe == 4 && planeCount == 0 &&
+	    wrapped == NULL && gScanoutLive < SCANOUT_SURFACES;
+
+	if (scanout) {
+		/*
+		 * Only the window server's: its swap chain is what the display is shown. Others make surfaces of the display's size
+		 * too (the wallpaper's poster, CollectionsPoster, five of them) and took the few pieces of contiguous memory, so
+		 * that backboardd's chain alternated between surfaces fetched by the display and copied ones: every other frame
+		 * small at the corner, then whole again (fb_scanout=1, 25 November).
+		 */
+		char name[32] = "";
+
+		proc_selfname(name, sizeof(name));
+		scanout = strcmp(name, "backboardd") == 0;
+	}
+	/*
+	 * fb_ubwc=1: the surface the display fetches is compressed (see gUbwcOn). Its rows are then the layout of fb_ubwc.h, and the
+	 * surface is made linear again if the display cannot fetch it from one piece below 4 GB (below, at scanoutAddr).
+	 */
+	struct fb_ubwc_layout ubwcLayout;
+	bool compressed = gUbwcOn && scanout && lossless && fb_ubwc_layout(width, height, &ubwcLayout);
+	uint32_t bprLinear = bpr;
+
+	if (compressed) {
+		bpr = ubwcLayout.pitch;
+	}
 	if (planeCount == 0) {
-		needed = (uint64_t) bpr * ((height + eh - 1) / eh);
+		needed = compressed ? ubwcLayout.total : (uint64_t) bpr * ((height + eh - 1) / eh);
 		/* the one implicit plane, for the per-plane getters */
 		s->planes[0].width = width;
 		s->planes[0].height = height;
@@ -1021,23 +1061,6 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		}
 	}
 
-	/* (a surface of the display's size, to be fetched by the display block: see SCANOUT_SURFACES) */
-	bool scanout = gScanoutWidth != 0 && width == gScanoutWidth && height == gScanoutHeight && bpe == 4 && planeCount == 0 &&
-	    wrapped == NULL && gScanoutLive < SCANOUT_SURFACES;
-
-	if (scanout) {
-		/*
-		 * Only the window server's: its swap chain is what the display is shown. Others make surfaces of the display's size
-		 * too (the wallpaper's poster, CollectionsPoster, five of them) and took the few pieces of contiguous memory, so
-		 * that backboardd's chain alternated between surfaces fetched by the display and copied ones: every other frame
-		 * small at the corner, then whole again (fb_scanout=1, 25 November).
-		 */
-		char name[32] = "";
-
-		proc_selfname(name, sizeof(name));
-		scanout = strcmp(name, "backboardd") == 0;
-	}
-
 	s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc), scanout);
 	if (s->memory == NULL) {
 		IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use)\n", alloc, gSurfaceCount,
@@ -1059,6 +1082,19 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			s->scanoutAddr = (uint32_t) (phys + PAGE_SIZE + offset);
 			OSIncrementAtomic(&gScanoutLive);
 		}
+	}
+	if (compressed && s->scanoutAddr == 0) {
+		/* not in one piece below 4 GB: the display cannot fetch it, so it is linear (the same geometry for these widths) */
+		compressed = false;
+		bpr = bprLinear;
+		s->planes[0].bytesPerRow = bpr;
+		s->planes[0].size = (uint32_t) ((uint64_t) bpr * height);
+	}
+	s->compressed = compressed;
+	if (compressed) {
+		s->ubwc = ubwcLayout;
+	} else {
+		memset(&s->ubwc, 0, sizeof(s->ubwc));
 	}
 	if (wrapped != NULL) {
 		s->clientTask = current_task();
@@ -1510,6 +1546,9 @@ MiniIOSurface::refreshSnapshot(void)
 {
 	bool changed;
 
+	if (compressed) {
+		return false;                   /* (its rows are UBWC, not pixels: nothing is copied from them) */
+	}
 	if (snapshotLock == NULL) {
 		uint32_t seed = shared()->seed;
 
@@ -2231,10 +2270,10 @@ IOSurfaceRootUserClient::methodLookupFromPort(IOExternalMethodArguments * args)
 		uint32_t size = right->surface->info.allocSize;
 
 		/* what is in it by now: how many of its bytes are not zero, its first pixel and one in the middle */
-		for (uint32_t at = 0; pixels != NULL && at < size; at += 64) {
+		for (uint32_t at = 0; pixels != NULL && at < size && !right->surface->compressed; at += 64) {
 			nonzero += pixels[at] != 0 || pixels[at + 1] != 0 || pixels[at + 2] != 0 || pixels[at + 3] != 0;
 		}
-		if (pixels != NULL && size >= 8) {
+		if (pixels != NULL && size >= 8 && !right->surface->compressed) {
 			memcpy(&first, pixels, 4);
 			memcpy(&middle, pixels + (size / 2 & ~3u), 4);
 		}

@@ -4639,6 +4639,20 @@ static struct {
 	const char *why;                        /* the last refusal or failure, for the display driver's log */
 } scanout;
 
+/*
+ * boot-arg fb_ubwc=1 (MiniIOSurface.cpp makes the surface compressed; iokit/fb_ubwc.h has the layout and the writes, which the
+ * presenter gives to hakios_display_scanout_show): the registers a compressed frame changes that a linear one does not write, as the
+ * firmware left them (saved at the first compressed frame), put back for the first linear frame after one, and at restore. The list is
+ * fb_ubwc_saved_regs of iokit/fb_ubwc.h; SRC_FORMAT and SRC0/YSTRIDE0 are in scanout_regs already.
+ */
+static const uint32_t scanout_ubwc_regs[] = { 0x18, 0x1c, 0x28, 0x38, 0x44, 0x48 };
+#define SCANOUT_UBWC_REGS (sizeof(scanout_ubwc_regs) / sizeof(scanout_ubwc_regs[0]))
+static struct {
+	bool on;                        /* the compressed writes are on the pipe: the next linear frame, or the restore, puts the saved ones back */
+	bool saved;                     /* regs hold the firmware's values (taken before the first compressed frame's writes) */
+	uint32_t regs[SCANOUT_UBWC_REGS];
+} scanout_ubwc;
+
 /* stats of the flips, per 5 s line of the display driver (hakios_display_scanout_stats) */
 static struct {
 	uint64_t flips, by_irq, by_poll, lat_sum, lat_max, lat_n, irq_waits, irq_timeouts, drains, drain_ns, drain_max, misses, drain_spin_ns;
@@ -5127,6 +5141,12 @@ scanout_restore(bool may_sleep)
 			scanout_put(scanout_regs[i], scanout.saved[i]);
 		}
 	}
+	if (scanout_ubwc.on) {                  /* (the compressed frame's registers: the firmware's again before the flush below) */
+		for (unsigned i = 0; i < SCANOUT_UBWC_REGS; i++) {
+			scanout_put(scanout_ubwc_regs[i], scanout_ubwc.regs[i]);
+		}
+		scanout_ubwc.on = false;
+	}
 	if (video.on) {
 		video_restore();                /* (its flush is the one below: DPU_FLUSH_VIDEO) */
 	}
@@ -5317,7 +5337,7 @@ scanout_qos_program(uint32_t size, uint32_t format)
  * this way).
  */
 bool
-hakios_display_scanout_show(uint32_t phys, uint32_t stride, uint32_t width, uint32_t height, bool wait)
+hakios_display_scanout_show(uint32_t phys, uint32_t stride, uint32_t width, uint32_t height, bool wait, const uint32_t *ubwc, unsigned nubwc)
 {
 	uint32_t size = height << 16 | width, out = scanout.mode == 2 ? (scanout.panel_h << 16 | scanout.panel_w) : size;
 	bool first = !scanout.on;
@@ -5343,6 +5363,32 @@ hakios_display_scanout_show(uint32_t phys, uint32_t stride, uint32_t width, uint
 	scanout_put(SSPP_SRC_YSTRIDE0, stride);
 	/* (the surface's alpha is not the display's business, unless the video is under it: then vig0 blends it by its alpha) */
 	scanout_put(SSPP_SRC_FORMAT, video.on ? scanout.saved[7] : scanout.saved[7] & ~SRC_FORMAT_ALPHA);
+	/*
+	 * A compressed frame (nubwc pairs of offset, value, from fb_ubwc_plan): the saved registers are taken first, then the frame's are
+	 * written over the linear ones; a linear frame after one puts the saved ones back. The flush below latches them with the frame.
+	 */
+	if (nubwc != 0) {
+		if (!scanout_ubwc.saved) {
+			for (unsigned i = 0; i < SCANOUT_UBWC_REGS; i++) {
+				scanout_ubwc.regs[i] = scanout_get(scanout_ubwc_regs[i]);
+			}
+			scanout_ubwc.saved = true;
+		}
+		for (unsigned i = 0; i < nubwc; i++) {
+			uint32_t value = ubwc[2 * i + 1];
+
+			if (ubwc[2 * i] == SSPP_SRC_FORMAT && !video.on) {
+				value &= ~SRC_FORMAT_ALPHA;     /* (as the linear write above: the surface's alpha is not the display's business) */
+			}
+			scanout_put(ubwc[2 * i], value);
+		}
+		scanout_ubwc.on = true;
+	} else if (scanout_ubwc.on) {
+		for (unsigned i = 0; i < SCANOUT_UBWC_REGS; i++) {
+			scanout_put(scanout_ubwc_regs[i], scanout_ubwc.regs[i]);
+		}
+		scanout_ubwc.on = false;
+	}
 	scanout_put(SSPP_REQ_PIXELS_C0, size);
 	scanout_put(SSPP_REQ_PIXELS_C12, size);
 	scanout_put(SSPP_REQ_PIXELS_C3, size);
@@ -5404,6 +5450,17 @@ hakios_display_scanout_show(uint32_t phys, uint32_t stride, uint32_t width, uint
 	}
 	scanout.shown++;
 	return true;
+}
+
+/*
+ * The pipe's SRC_FORMAT and SRC_OP_MODE as the firmware left them, for fb_ubwc_plan (iokit/fb_ubwc.h): the format as taken at open, the op
+ * mode read now unless a compressed frame is on the pipe (then the one saved before it). Read only.
+ */
+void
+hakios_display_scanout_firmware(uint32_t *format, uint32_t *opmode)
+{
+	*format = scanout.saved[7];
+	*opmode = scanout_ubwc.on ? scanout_ubwc.regs[3] : scanout_get(SSPP_SRC_OP_MODE);
 }
 
 /*

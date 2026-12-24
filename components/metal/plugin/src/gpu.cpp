@@ -127,7 +127,19 @@ std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error) {
 std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* error) {
     HakiosSurface s{};
     s.surface = surfaceId;
-    if ((*error = t_->call(kHakiosSurface, &s, sizeof(s))) != 0) {
+    size_t want = surfaceOldKernel_ ? kHakiosSurfaceBefore : sizeof(s);
+    if ((*error = t_->call(kHakiosSurface, &s, want)) == EINVAL && want == sizeof(s)) {
+        // a kernel before fb_ubwc refuses the full struct before it touches anything: the 40 bytes it takes are asked again, and
+        // only a 40-byte answer makes the kernel "old" for the later asks (any other EINVAL is what it was)
+        HakiosSurface before{};
+        before.surface = surfaceId;
+        want = kHakiosSurfaceBefore;
+        if ((*error = t_->call(kHakiosSurface, &before, want)) == 0) {
+            surfaceOldKernel_ = true;
+            s = before;
+        }
+    }
+    if (*error != 0) {
         return nullptr;
     }
     MsmGemInfo info{};
@@ -138,7 +150,8 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
         t_->call(kGemClose, &c, sizeof(c));
         return nullptr;
     }
-    *out = SurfaceInfo{s.size, s.offset, s.rowBytes, s.width, s.height, s.pixelFormat, s.planes};
+    *out = SurfaceInfo{s.size, s.offset, s.rowBytes, s.width, s.height, s.pixelFormat, s.planes, want == sizeof(s) && s.compressed != 0,
+                       want == sizeof(s) ? s.flagOffset : 0, want == sizeof(s) ? s.flagPitch : 0};
     return std::unique_ptr<Bo>(new Bo(*this, s.handle, s.size, info.value, t_->map(s.handle, s.size)));
 }
 

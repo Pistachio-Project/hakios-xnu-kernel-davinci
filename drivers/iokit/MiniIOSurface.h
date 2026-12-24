@@ -14,6 +14,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 
 #include "MiniDrivers.h"
+#include "fb_ubwc.h"
 
 #define MINISURF_MAX_PLANES     4
 #define MINISURF_RESULT_MAX     0xa68           /* what IOSurface.framework reserves for a result */
@@ -176,6 +177,13 @@ public:
 	uint32_t                        scanoutAddr;
 	uint8_t                         scanoutState;
 	/*
+	 * boot-arg fb_ubwc=1: a screen surface made compressed (fb_ubwc.h, contract in sv-work/ubwc/contract.md): its pixels are in
+	 * UBWC, so nothing may read its rows as pixels (snapshots, samples, the recorder, the copying presenter). `ubwc` is the
+	 * layout the display and the client are given; false/zeroed for every other surface.
+	 */
+	bool                            compressed;
+	struct fb_ubwc_layout           ubwc;
+	/*
 	 * Who has had the memory (said when the surface goes with its memory still held, MiniIOSurface.cpp, and in the 5 s iokit
 	 * line): when it was made; the views clients were given of it (under gSurfaceLock); the GPU buffers made of it and the
 	 * ones given back, the times a program mapped such a buffer (clientMemoryForType), and the mappings of the GPU's client
@@ -228,6 +236,8 @@ public:
  * A surface found or made here is held until MiniIOSurfaceDrop().
  */
 MiniIOSurface * MiniIOSurfaceCopy(uint32_t sid);
+/* Whether the window server's surfaces of the display's size are made compressed (fb_ubwc=1; MiniIOMobileFramebuffer.cpp start()) */
+void MiniIOSurfaceSetCompressed(bool on);
 /* The same for a number the calling program gives: NULL too where it is an app that does not hold that surface. */
 MiniIOSurface * MiniIOSurfaceCopyForCaller(uint32_t sid);
 /*

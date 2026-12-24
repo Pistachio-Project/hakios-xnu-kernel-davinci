@@ -66,19 +66,25 @@ struct DrmGemClose { uint32_t handle, pad; };
 // struct hakios_surface (hakios.gpu.cpp): SURFACE the IOSurface's ID in; HANDLE kHakiosDescribe for a description alone,
 // else back the buffer (the same handle again while this client holds the surface's buffer); SIZE the buffer's bytes
 // (whole pages), OFFSET where the pixels start in it, ROW_BYTES, and the surface's WIDTH, HEIGHT, PIXEL_FORMAT (a
-// FourCC, 'BGRA' and so on) and PLANES
-struct HakiosSurface { uint32_t surface, handle; uint64_t size; uint32_t offset, rowBytes, width, height, pixelFormat, planes; };
+// FourCC, 'BGRA' and so on) and PLANES. COMPRESSED (1 for the screen's own UBWC surface, fb_ubwc): its flag plane lies
+// FLAG_OFFSET bytes past the pixels' start and is FLAG_PITCH bytes a row; both 0 for a plain one. The first 40 bytes are
+// the struct before these three: a kernel without them refuses the whole, and Gpu::surfaceBo asks again with 40
+struct HakiosSurface { uint32_t surface, handle; uint64_t size; uint32_t offset, rowBytes, width, height, pixelFormat, planes;
+                       uint32_t compressed, flagOffset, flagPitch; };
 constexpr uint32_t kHakiosDescribe = 0xffffffffu;
+constexpr size_t kHakiosSurfaceBefore = 40;   // offsetof(HakiosSurface, compressed): the request of a kernel before fb_ubwc
 
 static_assert(sizeof(MsmParam) == 24 && sizeof(MsmGemNew) == 16 && sizeof(MsmGemInfo) == 24, "msm_drm.h layout");
 static_assert(sizeof(MsmSubmitCmd) == 32 && sizeof(MsmSubmitBo) == 16 && sizeof(MsmGemSubmit) == 72, "msm_drm.h layout");
 static_assert(sizeof(MsmWaitFence) == 32, "msm_drm.h layout");
-static_assert(sizeof(HakiosSurface) == 40, "hakios.gpu.cpp layout");
+static_assert(offsetof(HakiosSurface, compressed) == kHakiosSurfaceBefore && sizeof(HakiosSurface) == 56, "hakios.gpu.cpp layout");
 
-// what the kernel says of an IOSurface whose memory became a buffer
+// what the kernel says of an IOSurface whose memory became a buffer (COMPRESSED, FLAG_OFFSET, FLAG_PITCH: HakiosSurface's)
 struct SurfaceInfo {
     uint64_t size = 0;
     uint32_t offset = 0, rowBytes = 0, width = 0, height = 0, pixelFormat = 0, planes = 0;
+    bool compressed = false;
+    uint32_t flagOffset = 0, flagPitch = 0;
 };
 
 // GET_PARAM's numbers (msm_drm.h's MSM_PARAM_*), the ones the kernel answers. GPU_ID is 0 there: the chip id says
@@ -339,6 +345,7 @@ private:
     std::condition_variable queuesGone_;
     uint32_t queues_ = 0;   // (under queuesLock_) QueueHolds alive
     std::atomic<uint64_t> allocated_{0};
+    bool surfaceOldKernel_ = false;   // kHakiosSurface refused the full struct and took the 40 bytes before fb_ubwc (surfaceBo; under the surface lock)
     struct Cached { std::unique_ptr<Bo> bo; std::chrono::steady_clock::time_point since; bool prewarmed = false; };
     std::atomic<bool> houseThread_{false}, dropAsked_{false};
     std::atomic<uint64_t> prewarmDrops_{0};

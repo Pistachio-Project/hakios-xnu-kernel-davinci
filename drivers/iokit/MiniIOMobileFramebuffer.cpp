@@ -40,6 +40,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 
 #include "MiniIOSurface.h"
 #include "fb_video.h"
+#include "fb_ubwc.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 extern "C" uint64_t hakios_touch_first_take(void);      /* board/input.c: the first finger sample since the last call (0: none) */
@@ -329,7 +330,9 @@ static TUNABLE(uint32_t, gScanLeadUs, "fb_scan_lead", 2000);
  */
 extern "C" bool hakios_display_scanout_open(uint32_t mode, uint32_t panel_w, uint32_t panel_h, uint32_t row_bytes);
 extern "C" bool hakios_display_scanout_reaches(uint64_t phys, uint64_t length);
-extern "C" bool hakios_display_scanout_show(uint32_t phys, uint32_t stride, uint32_t width, uint32_t height, bool wait);
+extern "C" bool hakios_display_scanout_show(uint32_t phys, uint32_t stride, uint32_t width, uint32_t height, bool wait,
+    const uint32_t * ubwc, unsigned nubwc);
+extern "C" void hakios_display_scanout_firmware(uint32_t * format, uint32_t * opmode);
 extern "C" bool hakios_display_scanout_latched(void);
 extern "C" bool hakios_display_scanout_settle(void);
 extern "C" void hakios_display_scanout_restore(void);
@@ -397,6 +400,17 @@ extern "C" const char * hakios_display_scanout_why(void);
 extern "C" void hakios_display_scanout_rearm(void);
 /* fb_scanout_par=0 (default 1): the ring copy is made by the presenter alone, not shared out with the scaling's helper threads (fb_threads) */
 static TUNABLE(uint32_t, gScanoutPar, "fb_scanout_par", 1);
+/*
+ * Boot-arg fb_ubwc_swizzle=N (default 6, the GPU's: levels 2 and 3, as rb_nc_mode_cntl and UBWC_SWIZZLE say; 0 is the vendor's sde DT): the
+ * bank swizzle of a compressed surface's UBWC_STATIC_CTRL (fb_ubwc.h, sv-work/ubwc/contract.md). Read with fb_ubwc=1 only.
+ */
+static TUNABLE(uint32_t, gUbwcSwizzle, "fb_ubwc_swizzle", FB_UBWC_SWIZZLE);
+/*
+ * Boot-arg fb_ubwc=1 (default 0; needs fb_scanout, the display fetches the surface): the window server's surface of the display's size
+ * is made compressed (MiniIOSurface.cpp, fb_ubwc.h): its pixels in UBWC, the flag plane after them, the display reads both (adreno.c). A
+ * compressed frame that the display does not take is dropped, not copied. Status: off by default; not run on the phone yet.
+ */
+static TUNABLE(uint32_t, gUbwc, "fb_ubwc", 0);
 /*
  * Boot-arg fb_scanout_clean=0 (default 1; ring 2 / fb_scanout=2 without the ring): the 'dc cvac' clean of the whole surface that show() makes before the
  * display fetches it used to be one loop on the presenter alone, while gScanoutLock was held (6 MB, the presenter's 6-7 ms of A55 time a frame).
@@ -475,7 +489,7 @@ static void scanoutTimer(thread_call_param_t unused0, thread_call_param_t unused
 static void scanoutOnLatch(void);
 static uint32_t gScanoutSettled, gScanoutWaits;  /* stats: flips found latched, flips that waited for the one before */
 static uint64_t gScanoutWaited, gScanoutWaitedMax;      /* ... and for how long (absolute time) */
-static uint32_t gScanoutFrames, gScanoutCopied, gScanoutWhy[8];
+static uint32_t gScanoutFrames, gScanoutCopied, gScanoutWhy[9];
 
 struct panel_scan {
 	bool            ok;
@@ -1137,6 +1151,7 @@ IOMobileFramebuffer::start(IOService * provider)
 {
 	thread_t thread;
 
+	MiniIOSurfaceSetCompressed(gUbwc != 0 && gScanout != 0);     /* (fb_ubwc: the screen's surfaces made compressed from now on) */
 	if (!IOService::start(provider)) {
 		return false;
 	}
@@ -1339,8 +1354,8 @@ IOMobileFramebuffer::record(MiniIOSurface * s)
 	if (fFirstFrame == 0) {
 		fFirstFrame = now;
 	}
-	if (fRecBase == NULL || fRecDone || s->info.width < fWidth || s->info.height < fHeight) {
-		return;
+	if (fRecBase == NULL || fRecDone || s->info.width < fWidth || s->info.height < fHeight || s->compressed) {
+		return;                         /* (a compressed surface's rows are UBWC, not pixels) */
 	}
 	absolutetime_to_nanoseconds(now - fFirstFrame, &since_first);
 	if (since_first < (uint64_t) gRecStart * NSEC_PER_SEC) {
@@ -2452,7 +2467,7 @@ scanoutTimer(thread_call_param_t unused0 __unused, thread_call_param_t unused1 _
 static void
 scanoutWhy(unsigned why, const char * what, uint32_t sid)
 {
-	if (why < 8 && gScanoutWhy[why]++ < 2) {
+	if (why < 9 && gScanoutWhy[why]++ < 2) {
 		IOLog("MiniIOMobileFramebuffer: fb_scanout: surface %u is copied: %s\n", sid, what);
 	}
 }
@@ -2719,6 +2734,45 @@ IOMobileFramebuffer::videoCopy(MiniIOSurface * v, const struct fb_video_clip * c
 	cleanCopy(to, l.bytes);
 }
 
+/* The bytes of a surface's memory the display reads: its rows, or for a compressed surface the pixels and their flag plane */
+static uint64_t
+scanoutSpan(const MiniIOSurface * s)
+{
+	return s->compressed ? (uint64_t) s->ubwc.total : (uint64_t) s->info.bytesPerRow * s->info.height;
+}
+
+/* The display's registers for a compressed surface (fb_ubwc_plan), as offset, value pairs; 0 for a linear one */
+static unsigned
+scanoutPlan(const MiniIOSurface * s, uint32_t * pairs)
+{
+	struct fb_ubwc_write w[FB_UBWC_WRITES];
+	uint32_t format, opmode;
+	unsigned n;
+
+	if (!s->compressed) {
+		return 0;
+	}
+	hakios_display_scanout_firmware(&format, &opmode);
+	n = fb_ubwc_plan(&s->ubwc, s->scanoutAddr, format, opmode, true, gUbwcSwizzle, w);
+	for (unsigned i = 0; i < n; i++) {
+		pairs[2 * i] = w[i].off;
+		pairs[2 * i + 1] = w[i].val;
+	}
+	return n;
+}
+
+/* Whether a swap has a compressed surface in any of its layers: its rows are not pixels, so the frame is never copied */
+static bool
+swapHasCompressed(MiniIOSurface ** surfaces)
+{
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		if (surfaces[layer] != NULL && surfaces[layer]->compressed) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool
 IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
@@ -2752,6 +2806,10 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 			reason = 1;
 		}
 	}
+	if (why == NULL && s != NULL && s->compressed && gScanoutRing == 1) {
+		why = "a compressed surface is not copied (fb_scanout_ring=1)";
+		reason = 8;
+	}
 	if (why == NULL && (fBackBuffer != NULL || hakios_backlight_dim() < 256)) {
 		why = "the panel's light is made here or there is a backbuffer";
 		reason = 2;
@@ -2762,7 +2820,7 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 		memcpy(src, swap + SWAP_SOURCE(uiLayer), sizeof(src));
 		memcpy(dst, swap + SWAP_DEST(uiLayer), sizeof(dst));
 		if (s->info.width != fWidth || s->info.height != fHeight || s->info.bytesPerElement != 4 || s->info.planeCount != 0 ||
-		    !s->holds(0, (uint64_t) s->info.bytesPerRow * s->info.height)) {
+		    !s->holds(0, scanoutSpan(s))) {
 			why = "not a plain surface of the display's size";
 			reason = 3;
 		} else if (((src[2] > 0 && src[3] > 0 && (src[0] != 0 || src[1] != 0 || src[2] != (int32_t) fWidth ||
@@ -2776,8 +2834,7 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 			why = "its memory is not in one piece below 4 GB";
 			reason = 5;
 		} else if (s->scanoutState == 0) {
-			s->scanoutState = hakios_display_scanout_reaches(s->scanoutAddr,
-			    (uint64_t) s->info.bytesPerRow * s->info.height) ? 1 : 2;
+			s->scanoutState = hakios_display_scanout_reaches(s->scanoutAddr, scanoutSpan(s)) ? 1 : 2;
 			IOLog("MiniIOMobileFramebuffer: fb_scanout: surface %u at %#x (%u bytes a row, %ux%u): %s\n", s->sid, s->scanoutAddr,
 			    s->info.bytesPerRow, s->info.width, s->info.height,
 			    s->scanoutState == 1 ? "the display's SMMU context maps it to itself" : "NOT mapped to itself by the display's SMMU context");
@@ -2856,7 +2913,7 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 	 * what the processor has drawn into the surface is in memory before the display reads it there (fb_scanout_clean: not again for a surface no
 	 * write lock has touched since it was cleaned, and the clean shared out with the helpers)
 	 */
-	{
+	if (!s->compressed) {               /* (a compressed surface is drawn by the GPU, in UBWC: there is no CPU picture to clean) */
 		const uint8_t * base = s->pixels();
 		size_t bytes = (size_t) s->info.bytesPerRow * s->info.height;
 		uint64_t cleanBegan = mach_absolute_time();
@@ -2953,8 +3010,10 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 		}
 	}
 	uint64_t showBegan = mach_absolute_time();
+	uint32_t plan[2 * FB_UBWC_WRITES];
+	unsigned nplan = scanoutPlan(s, plan);
 	bool shown = settled && staged && hakios_display_scanout_show(s->scanoutAddr, s->info.bytesPerRow, s->info.width, s->info.height,
-	    gScanoutAsync == 0);
+	    gScanoutAsync == 0, plan, nplan);
 
 	showBegan = mach_absolute_time() - showBegan;
 	gScanoutShowTime += showBegan;
@@ -3070,7 +3129,7 @@ IOMobileFramebuffer::scanoutFlip(void)
 	waitBegan = mach_absolute_time() - waitBegan;
 	gScanoutWaited += waitBegan;
 	gScanoutWaitedMax = waitBegan > gScanoutWaitedMax ? waitBegan : gScanoutWaitedMax;
-	if (!settled || !hakios_display_scanout_show(gScanoutRingAddress[k], gScanoutStride, gScanoutW, gScanoutH, gScanoutAsync == 0)) {
+	if (!settled || !hakios_display_scanout_show(gScanoutRingAddress[k], gScanoutStride, gScanoutW, gScanoutH, gScanoutAsync == 0, NULL, 0)) {
 		gScanoutGaveUp = true;
 		gScanoutRingOn = false;
 		IOLockUnlock(gScanoutLock);
@@ -3202,6 +3261,34 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	bool direct = gScanout != 0 && scanoutFrame(swap, surfaces);
+
+	if (!direct && swapHasCompressed(surfaces)) {
+		/*
+		 * A compressed surface's rows are UBWC, not pixels: a frame the display does not take directly is not copied. It is dropped as a
+		 * frame whose GPU work is not done is (queue slot given back, the panel keeps its picture), after the pipe is back on the
+		 * firmware's registers and a restore still pending is done (no copy will do it). adreno.c puts the saved registers back.
+		 */
+		static unsigned droppedLogged;
+
+		IOLockLock(gScanoutLock);
+		gScanoutRestorePending = false;
+		hakios_display_scanout_restore();
+		gScanoutRingOn = false;
+		scanoutRelease();
+		IOLockUnlock(gScanoutLock);
+		if (droppedLogged++ < 4) {
+			IOLog("MiniIOMobileFramebuffer: fb_ubwc: swap %u is dropped: a compressed surface is not copied (scan-out did not take it)\n",
+			    swapWord(swap, SWAP_ID));
+		}
+		IOLockLock(fSwapLock);
+		fSwapDone = fSwapDone < swapWord(fSwap[fSwapFirst], SWAP_ID) ? swapWord(fSwap[fSwapFirst], SWAP_ID) : fSwapDone;
+		fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+		fSwapsWaiting--;
+		fStatLost++;
+		IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+		IOLockUnlock(fSwapLock);
+		return;
+	}
 	shown = began;
 	/*
 	 * The panel's readout this frame is for: the first that begins a lead after now. The lead grows
@@ -3368,7 +3455,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		if (s == NULL) {
 			continue;
 		}
-		if (s->info.bytesPerElement == 4 && s->info.planeCount == 0 && fOver) {
+		if (s->info.bytesPerElement == 4 && s->info.planeCount == 0 && fOver && !s->compressed) {
 			/* fb_yuv: how much of this layer lets the video through, row by row, for the first swaps with one */
 			static unsigned profiled;
 
