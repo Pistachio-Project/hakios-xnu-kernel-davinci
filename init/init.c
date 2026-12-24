@@ -273,7 +273,13 @@ flash_root(const char *dev)
 				if (stat(probe, &sc_st) != 0) {
 					printf("hakios: speaker chain: Apple's (speaker_chain=%s, but no %s)\n", sc, probe);
 				} else if (mount("bindfs", vad, MNT_RDONLY | MNT_UNION, (void *)dir) == 0) {
-					printf("hakios: speaker chain: level %s (speaker_chain=%s) over %s\n", sc, sc, vad);
+					/* (audiomxd needs the files that are only Apple's: the microphones', the haptics', the list) */
+					if (stat("/Library/Audio/Tunings/N104/VAD/graph_configurations.plist", &sc_st) != 0) {
+						printf("hakios: speaker chain: Apple's (its other files do not show through level %s: %s)\n", sc,
+						    unmount(vad, MNT_FORCE) == 0 ? "taken off again" : "AND IT DOES NOT COME OFF");
+					} else {
+						printf("hakios: speaker chain: level %s (speaker_chain=%s) over %s\n", sc, sc, vad);
+					}
 				} else {
 					printf("hakios: speaker chain: Apple's (bind of %s on %s failed: %s)\n", dir, vad, strerror(errno));
 				}

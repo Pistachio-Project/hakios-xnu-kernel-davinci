@@ -25,7 +25,7 @@ enum {
 	SYS_symlink = 57, SYS_readlink = 58, SYS_execve = 59, SYS_msync = 65, SYS_munmap = 73, SYS_dup2 = 90,
 	SYS_select = 93, SYS_fsync = 95, SYS_socket = 97, SYS_bind = 104, SYS_gettimeofday = 116, SYS_settimeofday = 122,
 	SYS_fchown = 123, SYS_rename = 128, SYS_mkdir = 136, SYS_rmdir = 137, SYS_utimes = 138, SYS_pread = 153, SYS_pwrite = 154,
-	SYS_mount = 167, SYS_mmap = 197, SYS_lseek = 199, SYS_ftruncate = 201, SYS_getxattr = 234,
+	SYS_unmount = 159, SYS_mount = 167, SYS_mmap = 197, SYS_lseek = 199, SYS_ftruncate = 201, SYS_getxattr = 234,
 	SYS_setxattr = 236, SYS_listxattr = 240, SYS_lstat_extended = 280, SYS_chmod_extended = 282, SYS_sysctlbyname = 274, SYS_stat64 = 338, SYS_fstat64 = 339,
 	SYS_lstat64 = 340, SYS_getdirentries64 = 344, SYS_lchown = 364,
 };
@@ -69,6 +69,7 @@ struct sockaddr_un {
 #define MAP_FAILED      ((void *)-1)
 
 #define MNT_RDONLY      1
+#define MNT_FORCE       0x00080000
 #define MNT_UNION       0x00000020      /* what is not in the mounted directory is found in the one below */
 
 #define S_IFMT          0170000
@@ -152,6 +153,7 @@ int     usleep(unsigned microseconds);
 int     sysctlbyname(const char *name, void *oldp, size_t *oldlenp, const void *newp, size_t newlen);
 int     reboot(int howto);
 int     mount(const char *type, const char *dir, int flags, void *data);
+int     unmount(const char *dir, int flags);
 int     mkdir(const char *path, int mode);
 int     rmdir(const char *path);
 int     unlink(const char *path);

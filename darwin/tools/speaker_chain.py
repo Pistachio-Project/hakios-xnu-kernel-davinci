@@ -21,7 +21,9 @@ Levels (the effect's displayname is 'Apple: NAME'):
      guess), and AUMozartCompressorSingleBand, already bypassed by Apple.
 
 What can make a sound louder when bypassed: the limiters and compressors (AUSpeakerProtectionV3, AUMeisterStueck)
-and the cut filters (AUBuzzKill). AULoudnessNormalizer is kept at 3: it only raises quiet sound, so bypassing it
+and the filters, which here mostly cut: AUBuzzKill (up to about 26 dB at 730 Hz), the first AUToneMeister (about
+11 dB at 3.9 kHz) and AUToneMeister~2 (about 5 dB at 775 Hz), as their numbers read. So levels 2 and 3 are first
+heard at a low volume. AULoudnessNormalizer is kept at 3: it only raises quiet sound, so bypassing it
 would make quiet sound quieter, not louder.
 """
 import copy
