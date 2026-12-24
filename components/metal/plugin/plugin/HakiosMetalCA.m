@@ -1574,8 +1574,8 @@ static BOOL hm_fnptr_render_on(void);
 	unsigned long long _madePipeNs, _committedPipeNs;      /* metal_spike=1: the process's pipeline-build time and surface copies, as they */
 	unsigned _madeShadows, _committedShadows;              /* were when it was made and at its commit (snapshots: nothing is reset) */
 	NSUInteger _protectionOptions;
-	NSMutableArray *_signals, *_waits;       /* { HakiosMetalEvent, value }: applied at completion / met before the GPU sees it */
-	BOOL _waitsAfterSignal;                  /* a wait encoded after a signal: the signal comes only when all is done, so the two may wait for each other for ever */
+	NSMutableArray *_signals, *_waits;       /* { HakiosMetalEvent, value }: applied at completion / met before the GPU sees it (a wait's
+						  * third: encoded after a signal, which comes only when all is done: the two may wait for ever) */
 	dispatch_semaphore_t _sent;              /* a held commit: signalled once it has reached the GPU */
 	NSMutableArray *_turned;                 /* HakiosMetalTexture: turned framebuffers drawn here, copied into their surfaces at commit */
 	NSMutableArray *_shadowRoots;            /* HakiosMetalTexture: the shadow roots written here, each one write-back claimed once */
@@ -13249,7 +13249,7 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 			for (NSArray *w in waits) {
 				const uint64_t v = [[w objectAtIndex:1] unsignedLongLongValue];
 
-				if (!_waitsAfterSignal) {
+				if (![[w objectAtIndex:2] boolValue]) {
 					[[w objectAtIndex:0] hakiosWaitFor:v];
 				} else if (![[w objectAtIndex:0] waitUntilSignaledValue:v timeoutMS:5000]) {
 					/* shortcut: a wait for a value this buffer or another queue signals only after it is done is given up after 5 s
@@ -13588,9 +13588,8 @@ hm_note_handler(const char *kind, id handler)
 	for (NSArray *sg in _signals) {   /* met by an earlier signal of this buffer, which comes first in order */
 		if ([sg objectAtIndex:0] == event && [[sg objectAtIndex:1] unsignedLongLongValue] >= value) return;
 	}
-	if ([_signals count] != 0) _waitsAfterSignal = YES;
 	if (_waits == nil) _waits = [[NSMutableArray alloc] init];
-	[_waits addObject:@[ event, @(value) ]];
+	[_waits addObject:@[ event, @(value), @([_signals count] != 0) ]];
 	if (_cb != NULL) hakios_metal_cb_set_overlap(_cb, 0);   /* (metal_overlap: what waits for an event goes whole, at the commit) */
 }
 

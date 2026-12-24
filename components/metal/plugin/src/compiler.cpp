@@ -189,9 +189,11 @@ bool stageCacheWriteFile(const std::string& path, const std::string& data) {
     }
     {
         std::unique_lock<std::mutex> lock(sizedLock);
+        struct stat old;   // (a file of this name is replaced: its bytes go)
+        const uint64_t gone = lstat(path.c_str(), &old) == 0 && S_ISREG(old.st_mode) ? uint64_t(old.st_size) : 0;
         const bool renamed = rename(tmp.c_str(), path.c_str()) == 0;
         inFlight -= size;
-        if (renamed) committed += size;
+        if (renamed) committed = committed - std::min(committed, gone) + size;
         lock.unlock();
         if (!renamed) {
             failed("rename to");
