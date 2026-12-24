@@ -252,6 +252,39 @@ flash_root(const char *dev)
 				printf("hakios: video decoders: the system's (bind of /hakios/videodecoders failed)\n");
 			}
 			/*
+			 * speaker_chain=N (default 0: Apple's chain as it is): the speaker's effect chain at level N (1, 2 or 3;
+			 * darwin/tools/speaker_chain.py, made by root26-darwin.sh as speaker-chain/N). It is bound as a union over
+			 * /Library/Audio/Tunings/N104/VAD, the tunings audiomxd reads the speaker chain from (the system volume's;
+			 * /System/Library/Audio/Tunings/N104 has no VAD). The directory's other files show through. One line says which.
+			 */
+			const char *sc = boot_arg("speaker_chain");
+
+			if (sc == NULL || strcmp(sc, "0") == 0) {
+				printf("hakios: speaker chain: Apple's (speaker_chain is 0)\n");
+			} else if (strcmp(sc, "1") != 0 && strcmp(sc, "2") != 0 && strcmp(sc, "3") != 0) {
+				printf("hakios: speaker chain: Apple's (speaker_chain=%s is not 0 to 3)\n", sc);
+			} else {
+				const char *vad = "/Library/Audio/Tunings/N104/VAD";
+				char dir[40], probe[80];
+				struct stat sc_st;
+
+				strcpy(dir, join("/hakios/speaker-chain/", sc, ""));
+				strcpy(probe, join(dir, "/n104_speaker_general.austrip", ""));
+				if (stat(probe, &sc_st) != 0) {
+					printf("hakios: speaker chain: Apple's (speaker_chain=%s, but no %s)\n", sc, probe);
+				} else if (mount("bindfs", vad, MNT_RDONLY | MNT_UNION, (void *)dir) == 0) {
+					/* (audiomxd needs the files that are only Apple's: the microphones', the haptics', the list) */
+					if (stat("/Library/Audio/Tunings/N104/VAD/graph_configurations.plist", &sc_st) != 0) {
+						printf("hakios: speaker chain: Apple's (its other files do not show through level %s: %s)\n", sc,
+						    unmount(vad, MNT_FORCE) == 0 ? "taken off again" : "AND IT DOES NOT COME OFF");
+					} else {
+						printf("hakios: speaker chain: level %s (speaker_chain=%s) over %s\n", sc, sc, vad);
+					}
+				} else {
+					printf("hakios: speaker chain: Apple's (bind of %s on %s failed: %s)\n", dir, vad, strerror(errno));
+				}
+			}
+			/*
 			 * image_job_cache=1 (default 0: with /private/var the HFS volume kept between boots, SpringBoard never put up its
 			 * UI with this cache bound, run 112604 2026-12-15; fine on the memory filesystem): the job cache that goes with that list (/hakios/xpc, whole: Apple's other files in it
 			 * as they are, launchd.plist made by mkimage26.py write_job_cache from /hakios/jobs) over the system volume's
