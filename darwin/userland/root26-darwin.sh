@@ -78,6 +78,9 @@ pac_strip "$OBJ/torch_test"
 # what a program that is not the system's is refused (darwin/userland/refusal_test.c, rc.jobs.hardware; signed as one below)
 $DYN -framework CoreFoundation -framework IOSurface -o "$OBJ/refusal_test" "$RN/userland/refusal_test.c"
 pac_strip "$OBJ/refusal_test"
+# the Metal plug-in's own paths on the phone's GPU (darwin/userland/metal_test.m, rc.jobs.metal)
+$DYN -framework Foundation -framework IOSurface -framework Metal -o "$OBJ/metal_test" "$RN/userland/metal_test.m"
+pac_strip "$OBJ/metal_test"
 # a waveform that begins in the motor's rest (darwin/userland/haptic_test.c, rc.jobs.hardware)
 $DYN -o "$OBJ/haptic_test" "$RN/userland/haptic_test.c"
 pac_strip "$OBJ/haptic_test"
@@ -130,6 +133,7 @@ cp "$OBJ/rwtouch" "$T/bin/rwtouch"
 cp "$OBJ/mem_test" "$T/bin/mem_test"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
 cp "$OBJ/refusal_test" "$T/bin/refusal_test"
+cp "$OBJ/metal_test" "$T/bin/metal_test"
 cp "$OBJ/haptic_test" "$T/bin/haptic_test"
 cp "$OBJ/sound_test" "$T/bin/sound_test"
 cp "$OBJ/record_test" "$T/bin/record_test"
