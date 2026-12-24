@@ -1093,9 +1093,22 @@ hm_layout_rows(HakiosMetalTextureLayout *l, unsigned bw, unsigned bh, unsigned b
 }
 @end
 
+/* What one resource takes of a heap's budget: the share is retained by the resource (objc_setAssociatedObject), so the
+ * size is held as long as the resource is, or until it becomes aliasable (-makeAliasable sets the association to nil and
+ * Metal gives the space back). -dealloc gives the size back. The share retains its heap, so the heap outlives every share. */
+static char hm_heap_share_key;
+@class HakiosMetalHeap;
+@interface HakiosHeapShare : NSObject {
+	HakiosMetalHeap *_heap;
+	NSUInteger _size;
+}
+- (instancetype)initWithHeap:(HakiosMetalHeap *)heap size:(NSUInteger)size;
+- (void)hakiosCounted:(id)resource;   /* hangs the share on the resource; the caller's reference is let go here */
+@end
+
 /* A heap (MTLHeapTypeAutomatic): a budget of SIZE bytes that resources are made from. Every buffer and texture here is a
- * kernel allocation of its own, so one made from the heap is the device's own, counted against the budget (and not given
- * back when it goes: the budget only grows, so a heap refuses early rather than late);
+ * kernel allocation of its own, so one made from the heap is the device's own, counted against the budget until it is
+ * freed or made aliasable (its HakiosHeapShare gives the size back then);
  * what a heap adds on an Apple GPU -- resources aliasing one another's memory after -makeAliasable -- is the one part a
  * resource here cannot do (its -makeAliasable says so).
  * A placement heap (MTLHeapTypePlacement) is served the same way: a resource asked for at an offset is an allocation of
@@ -1106,9 +1119,33 @@ hm_layout_rows(HakiosMetalTextureLayout *l, unsigned bw, unsigned bh, unsigned b
 	id<MTLDevice> _device;
 	NSString *_label;
 	MTLHeapDescriptor *_descriptor;
-	NSUInteger _used;
+	NSUInteger _used;                    /* bytes counted against the budget (__atomic: see -hakiosCounted:) */
 }
 - (instancetype)initWithDevice:(id)device descriptor:(MTLHeapDescriptor *)descriptor;
+- (void)hakiosGiveBack:(NSUInteger)size;
+@end
+
+@implementation HakiosHeapShare
+- (instancetype)initWithHeap:(HakiosMetalHeap *)heap size:(NSUInteger)size
+{
+	self = [super init];
+	if (self != nil) {
+		_heap = [heap retain];
+		_size = size;
+	}
+	return self;
+}
+- (void)hakiosCounted:(id)resource
+{
+	objc_setAssociatedObject(resource, &hm_heap_share_key, self, OBJC_ASSOCIATION_RETAIN);
+	[self release];
+}
+- (void)dealloc
+{
+	[_heap hakiosGiveBack:_size];
+	[_heap release];
+	[super dealloc];
+}
 @end
 
 /* An argument encoder (MTLArgumentEncoder) over the layout the AIR front end reads back (nir_air.h, air_argbuf): eight
@@ -1331,12 +1368,18 @@ HM_REFUSES_OUT_LOUD
 - (MTLHeapType)type { return [_descriptor type]; }
 - (NSUInteger)protectionOptions { return 0; }   /* no protected memory on this port, as a texture answers */
 - (NSUInteger)size { return [_descriptor size]; }
-- (NSUInteger)usedSize { return _used; }
+- (NSUInteger)usedSize { return __atomic_load_n(&_used, __ATOMIC_ACQUIRE); }
 - (NSUInteger)currentAllocatedSize { return [_descriptor size]; }
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment
 {
+	const NSUInteger used = __atomic_load_n(&_used, __ATOMIC_ACQUIRE);
+
 	(void)alignment;
-	return [_descriptor size] > _used ? [_descriptor size] - _used : 0;
+	return [_descriptor size] > used ? [_descriptor size] - used : 0;
+}
+- (void)hakiosGiveBack:(NSUInteger)size
+{
+	__atomic_sub_fetch(&_used, size, __ATOMIC_ACQ_REL);
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
 
@@ -1346,11 +1389,13 @@ HM_REFUSES_OUT_LOUD
 	NSUInteger size = resource != nil ? [(id<MTLResource>)resource allocatedSize] : 0;
 
 	if (resource == nil) return nil;
-	if (_used + size > [_descriptor size]) {
+	/* added first, so that two threads cannot both pass the test; taken off again when it overruns */
+	if (__atomic_add_fetch(&_used, size, __ATOMIC_ACQ_REL) > [_descriptor size]) {
+		__atomic_sub_fetch(&_used, size, __ATOMIC_ACQ_REL);
 		[resource release];
 		return nil;
 	}
-	_used += size;
+	[[[HakiosHeapShare alloc] initWithHeap:self size:size] hakiosCounted:resource];
 	return resource;
 }
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
@@ -8552,6 +8597,7 @@ HM_REFUSES_OUT_LOUD
 /* a buffer is its own kernel allocation, as a texture is: there is nothing to alias within (a placement heap's included) */
 - (void)makeAliasable
 {
+	objc_setAssociatedObject(self, &hm_heap_share_key, nil, OBJC_ASSOCIATION_RETAIN);   /* Metal gives the space back; the memory stays this buffer's */
 	HM_ONCE("a buffer was asked to become aliasable; every buffer here is its own allocation and none aliases another\n");
 }
 
@@ -8759,6 +8805,7 @@ HM_REFUSES_OUT_LOUD
 /* a texture is its own kernel allocation, as a buffer is; there is no heap to alias within */
 - (void)makeAliasable
 {
+	objc_setAssociatedObject(self, &hm_heap_share_key, nil, OBJC_ASSOCIATION_RETAIN);   /* Metal gives the space back; the memory stays this texture's */
 	HM_ONCE("a texture was asked to become aliasable; every texture here is its own allocation and none aliases another\n");
 }
 
