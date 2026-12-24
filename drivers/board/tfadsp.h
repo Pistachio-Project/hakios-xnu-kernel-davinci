@@ -70,7 +70,7 @@ static struct {
 
 #define TFADSP_LOOK_US          50000           /* one answer of three: a temperature every 150 ms */
 #define TFADSP_LOUD             40000           /* a period's mean square, -44 dBFS as sent: noise at -38 is always measured by */
-#define TFADSP_BLIND_MS         700             /* (160 of them are the periods queued at the DSP) */
+#define TFADSP_BLIND_MS         2000            /* steady music gave the same temperature for 1.2 s (logs/091617-run.log); the guard holds the power meanwhile */
 #define TFADSP_HOT              60              /* C */
 #define TFADSP_COOL             50              /* C: no louder again before it */
 #define TFADSP_STREAK           3
