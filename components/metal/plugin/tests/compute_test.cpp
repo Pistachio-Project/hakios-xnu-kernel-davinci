@@ -180,7 +180,12 @@ TEST(a_dispatch_gets_private_memory_and_the_threadgroup_memory_its_encoder_sets)
     Encoded big(r, kernels::fill_id, kGroups16, nullptr, tg);
     CHECK(big.ok);
     CHECK_EQ(sharedField(big.stream.words()[big.findReg(REG_A6XX_SP_CS_CTRL_REG1)]), 7u);
-    CHECK_EQ(sharedField(big.stream.words()[big.findReg(REG_A6XX_HLSQ_CS_CTRL_REG1)]), 7u);
+    // (the HLSQ's copy of the split is written only with has_lpac: the A618 has none)
+    if (a6xx::kHasLpac) {
+        CHECK_EQ(sharedField(big.stream.words()[big.findReg(REG_A6XX_HLSQ_CS_CTRL_REG1)]), 7u);
+    } else {
+        CHECK(big.findReg(REG_A6XX_HLSQ_CS_CTRL_REG1) == size_t(-1));
+    }
     tg.sharedBytes = 32 * 1024 + 1;
     Encoded over(r, kernels::fill_id, kGroups16, nullptr, tg);
     CHECK(!over.ok);
@@ -722,10 +727,16 @@ TEST(the_fake_refuses_id_registers_whose_two_copies_differ) {
         }
         i += 1 + h.count;
     }
-    CHECK(changed);
     Raw raw(r);
-    CHECK_EQ(raw.submit(words), ETIMEDOUT);
-    CHECK(r.fake->stats().lastFault.find("copies of the id registers") != std::string::npos);
+    // (the SP's copies exist only with has_lpac, so on the A618 there is nothing to corrupt and the stream runs as it is)
+    if (a6xx::kHasLpac) {
+        CHECK(changed);
+        CHECK_EQ(raw.submit(words), ETIMEDOUT);
+        CHECK(r.fake->stats().lastFault.find("copies of the id registers") != std::string::npos);
+    } else {
+        CHECK(!changed);
+        CHECK_EQ(raw.submit(words), 0);
+    }
 }
 
 // --- textures and samplers in a dispatch -------------------------------------------------------------------------------------
@@ -1541,12 +1552,14 @@ TEST(a_kernel_longer_than_the_instruction_cache_gets_the_instrlen_workaround) {
         CHECK(cb->status() == CommandBuffer::kCompleted);
     }
     {
+        // 96 units: a kernel that fits the instruction cache gets none of the workaround; the A618's 64 does not hold it
+        const bool fits = kernels::chain160_air.instrlen <= a6xx::kInstrCacheSize;
         Encoded e(r, kernels::chain160_air, kGroups16, local, b);
         CHECK(e.ok);
-        CHECK(e.findReg(a6xx::REG_A6XX_SP_FS_INSTRLEN) == size_t(-1));
+        CHECK((e.findReg(a6xx::REG_A6XX_SP_FS_INSTRLEN) == size_t(-1)) == fits);
         size_t before = 0, after = 0;
         labels(e, &before, &after);
-        CHECK_EQ(before + after, size_t(0));
+        CHECK_EQ(before + after, fits ? size_t(0) : size_t(2));
         // the same kernel with its preload cut below its length is fetched past the preload, and gets it
         compute::Options cut;
         cut.preloadCap = 64;

@@ -8,6 +8,7 @@
 #include <set>
 #include <thread>
 
+#include "hakios-metal/a6xx.hpp"
 #include "hakios-metal/command.hpp"
 #include "hakios-metal/fake_gpu.hpp"
 #include "test.hpp"
@@ -47,9 +48,9 @@ TEST(gpu_params) {
     CHECK_EQ(r.gpu->param(kParamGpuId, &v), 0);
     CHECK_EQ(v, 0ull);                                      // "GPU_ID: none, the chip ID says it"
     CHECK_EQ(r.gpu->param(kParamChipId, &v), 0);
-    CHECK_EQ(uint32_t(v), 0x06030500u);                     // GPU_CHIP_ID (dt qcom,chipid) ...
+    CHECK_EQ(uint32_t(v), a6xx::kChipId);                   // GPU_CHIP_ID (dt qcom,chipid) ...
     CHECK_EQ(v >> 32, FakeGpu::kSpeedBin);                  // ... "with the speed bin above it"
-    CHECK_EQ(r.gpu->chipId(), 0x06030500u);
+    CHECK_EQ(r.gpu->chipId(), a6xx::kChipId);
     CHECK_EQ(r.gpu->param(kParamGmemSize, &v), 0);
     CHECK_EQ(v, 512ull * 1024);
     CHECK_EQ(r.gpu->param(kParamMaxFreq, &v), 0);
@@ -63,7 +64,7 @@ TEST(gpu_params) {
     CHECK_EQ(r.gpu->param(kParamUbwcSwizzle, &v), 0);
     CHECK_EQ(v, 6ull);
     CHECK_EQ(r.gpu->param(kParamMacrotileMode, &v), 0);
-    CHECK_EQ(v, 1ull);
+    CHECK_EQ(v, (a6xx::kA618 ? 0ull : 1ull));                 // Mesa's macrotile_mode: 0 on the A618 (freedreno_devices.py), 1 on the A635
     CHECK_EQ(r.gpu->param(0x0e, &v), EINVAL);               // VA_START: "addresses are ours to give"
     CHECK_EQ(r.gpu->param(0x0f, &v), EINVAL);               // VA_SIZE
     CHECK_EQ(r.gpu->param(0x99, &v), EINVAL);

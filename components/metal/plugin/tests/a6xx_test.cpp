@@ -110,8 +110,8 @@ TEST(a6xx_load_state6_word_0) {
     // one IBO descriptor: ST6_IBO (3) << 14 = 0xc000 | 0x20000 | 0x340000 | 1 << 22 = 0x400000
     CHECK_EQ(loadState6_0(0, ST6_IBO, SS6_INDIRECT, SB6_CS_SHADER, 1), 0x0076c000u);
     // the shader preload is capped at the instruction cache, and that fits the 10-bit NUM_UNIT
-    CHECK_EQ(CP_LOAD_STATE6_0_NUM_UNIT(kInstrCacheSize), 127u << 22);
-    CHECK_EQ(kInstrCacheSize, 127u);
+    CHECK_EQ(CP_LOAD_STATE6_0_NUM_UNIT(kInstrCacheSize), kInstrCacheSize << 22);
+    CHECK_EQ(kInstrCacheSize, (kA618 ? 64u : 127u));   // Mesa's instr_cache_size: a6xx_gen1 (the A618) 64, a6xx_gen4 (the A635) 127
     // the source address: the low word keeps bits 31:2, the high word is whole
     CHECK_EQ(CP_LOAD_STATE6_1_EXT_SRC_ADDR(0x1000), 0x1000u);
     CHECK_EQ(CP_LOAD_STATE6_1_EXT_SRC_ADDR(0x1003), 0x1000u);
@@ -282,10 +282,11 @@ TEST(a6xx_private_memory_fields_are_scaled) {
     CHECK_EQ(A6XX_SP_CS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(0x3ffff000), 0x3ffffu);
     CHECK_EQ(A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET_OFFSET(0x800), 1u);
     CHECK_EQ(A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET_OFFSET(0x10000), 0x20u);
-    // this chip: 4096 fibers per SP, 2 SPs; a 512-byte private memory per fiber is 2 MiB per SP, 4 MiB in all
-    CHECK_EQ(kFibersPerSp, 4096u);
-    CHECK_EQ(kNumSpCores, 2u);
-    CHECK_EQ(A6XX_SP_CS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(512 * kFibersPerSp), 512u);
+    // this chip: Mesa's fibers_per_sp and num_sp_cores (= num_ccu): 4096 fibers and 2 SPs on the A635, 2048 and 1 on the A618;
+    // a 512-byte private memory per fiber is 2 MiB per SP (4 MiB in all) on the A635, 1 MiB on the A618
+    CHECK_EQ(kFibersPerSp, (kA618 ? 2048u : 4096u));
+    CHECK_EQ(kNumSpCores, (kA618 ? 1u : 2u));
+    CHECK_EQ(A6XX_SP_CS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(512 * kFibersPerSp), (kA618 ? 256u : 512u));
 }
 
 TEST(a6xx_dispatch_words) {
@@ -333,7 +334,7 @@ TEST(a6xx_batch_start_words) {
     // RB_CCU_CNTL for rendering to memory on this chip: depth cache at 0, color cache after it at
     // num_ccu (2) * 64 KiB = 0x20000 bytes, in 4 KiB units: 0x20 << 23 = 0x10000000; both cache sizes FULL (0);
     // the chip has fast clear (bit 0 clear) and no concurrent resolve (bit 2 clear)
-    CHECK_EQ(rbCcuCntlSysmem(), 0x10000000u);
+    CHECK_EQ(rbCcuCntlSysmem(), (kA618 ? 0x08000000u : 0x10000000u));   // num_ccu 1 on the A618, 2 on the A635 (16 or 32 x 4 KiB)
     CHECK_EQ(A6XX_RB_CCU_CNTL_COLOR_OFFSET(0x20000), 0x10000000u);
     CHECK_EQ(A6XX_RB_CCU_CNTL_DEPTH_OFFSET(0x1000), 0x1000u);
     CHECK_EQ(A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI(1), 0x200u);
@@ -365,7 +366,7 @@ TEST(a6xx_batch_start_words) {
     CHECK_EQ(kStaticState[1].reg, REG_A6XX_SP_FLOAT_CNTL);
     CHECK_EQ(kStaticState[1].value, 0x8u);
     CHECK_EQ(kStaticState[5].reg, REG_A6XX_TPL1_DBG_ECO_CNTL);
-    CHECK_EQ(kStaticState[5].value, 0x05008000u);
+    CHECK_EQ(kStaticState[5].value, kMagicTpl1DbgEcoCntl);
     CHECK_EQ(kStaticState[19].reg, REG_A6XX_SP_MODE_CONTROL);
     CHECK_EQ(kStaticState[19].value, 0x5u);
     CHECK_EQ(kStaticState[23].reg, REG_A6XX_PC_MODE_CNTL);
@@ -386,11 +387,12 @@ TEST(a6xx_batch_start_words) {
     for (const RegWrite& w : kStaticState) {
         CHECK(w.reg >= 0x0e12 && w.reg <= 0xbe04);
     }
-    CHECK_EQ(kMagicTpl1DbgEcoCntl, 83918848u);
+    CHECK_EQ(kMagicTpl1DbgEcoCntl, (kA618 ? 0x00108000u : 83918848u));
     CHECK_EQ(kMagicRbDbgEcoCntl, 68157440u);
-    CHECK_EQ(kMagicVpcDbgEcoCntl, 33554432u);
-    CHECK_EQ(kMagicSpChickenBits, 5120u);
-    CHECK_EQ(kMagicUcheClientPf, 132u);
+    CHECK_EQ(kMagicVpcDbgEcoCntl, (kA618 ? 0u : 33554432u));
+    CHECK_EQ(kMagicSpChickenBits, (kA618 ? 0x430u : 5120u));
+    // UNDECIDED on the A618: Mesa 25.0.7's a618 entry says UCHE_CLIENT_PF 0x4, a6xx.hpp says 1 (what KGSL writes on the phone)
+    CHECK_EQ(kMagicUcheClientPf, (kA618 ? 4u : 132u));
     CHECK_EQ(kBorderColorBytes, 32768u);
 }
 
@@ -744,7 +746,7 @@ TEST(a6xx_first_draw_program_words) {
     CHECK_EQ(hlsqFsCntl0(THREAD128, true), 0x3u);
     CHECK_EQ(hlsqFsCntl0(THREAD64, false), 0u);
     // the stage loads: NUM_UNIT is capped at the instruction cache, as compute's is
-    CHECK_EQ(CP_LOAD_STATE6_0_NUM_UNIT(kInstrCacheSize), 127u << 22);
+    CHECK_EQ(CP_LOAD_STATE6_0_NUM_UNIT(kInstrCacheSize), kInstrCacheSize << 22);
     // the private memory words are the compute ones' twins (same scales)
     CHECK_EQ(A6XX_SP_VS_PVT_MEM_PARAM_MEMSIZEPERITEM(512), 1u);
     CHECK_EQ(A6XX_SP_FS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(0x1000), 1u);
