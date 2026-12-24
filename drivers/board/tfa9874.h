@@ -94,6 +94,7 @@ static struct {
 	uint8_t vol_reg, vol_shift;
 	uint16_t vol_mask, vol_unit;
 	uint32_t field;                 /* the volume field now */
+	uint32_t re25;                  /* the coil at 25 C in mohm, from the chip's own memory; 0: not calibrated */
 	volatile uint32_t soft_below;   /* with no volume field in the script: eighths of a dB the sound is attenuated in software (sound.c) */
 	bool loaded, prepared, started, reset_released;
 	bool restartable;               /* set up once without fault: a start after a stop may set it up again (tfa_bring_up()) */
@@ -105,6 +106,14 @@ uint32_t
 hakios_tfa_soft_below(void)
 {
 	return tfa.soft_below;
+}
+
+/* For board/tfadsp.h: the speaker's resistance at 25 C, in mohm, as the factory measured it (0: not known). */
+uint32_t hakios_tfa_re25(void);
+uint32_t
+hakios_tfa_re25(void)
+{
+	return tfa.re25;
 }
 
 static bool
@@ -472,6 +481,12 @@ tfa_bring_up(void)
 			return false;
 		}
 	}
+	{
+		uint16_t mtp = 0, re = 0;
+
+		/* (0xf0 bit 1, MTPEX: the calibration was done; 0xf5, R25C: tfa98xx.c) */
+		tfa.re25 = tfa_get(0xf0, &mtp) && (mtp & 2) && tfa_get(0xf5, &re) ? re : 0;
+	}
 	tfa.prepared = true;
 	tfa.restartable = true;
 	say("speaker: the TFA9874 is prepared, powered down, the volume at its quietest\n");
@@ -562,6 +577,7 @@ static void
 tfa_stop(void)
 {
 	if (!tfa.prepared && !tfa.started) {
+		tfa_map();              /* (sound=2 comes here with the chip never touched) */
 		tfa_reset(true);
 		return;
 	}

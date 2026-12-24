@@ -31,7 +31,9 @@ F:	drivers/board/audio.c
 F:	drivers/board/sound.c
 F:	drivers/board/speaker.c
 F:	drivers/board/tfa9874.h
+F:	drivers/board/tfadsp.h
 F:	tools/tfa-trace2seq.py
+F:	tools/tfadsp-extract.py
 F:	drivers/board/mic.c
 F:	drivers/board/mic_sm7150.h
 F:	drivers/board/guard.c

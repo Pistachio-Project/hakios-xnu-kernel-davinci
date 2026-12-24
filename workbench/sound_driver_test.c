@@ -113,6 +113,8 @@ struct fake_lock hakios_smmu_lock = { PTHREAD_MUTEX_INITIALIZER };
 uint32_t hakios_tfa_soft_below(void);
 static uint32_t tfa_below = 240;
 uint32_t hakios_tfa_soft_below(void) { return tfa_below; }
+uint32_t hakios_tfa_re25(void);
+uint32_t hakios_tfa_re25(void) { return 6703; }
 
 #pragma GCC diagnostic ignored "-Wformat"
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
@@ -178,7 +180,10 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token __unused, uint32_
 	return false;
 }
 void hakios_adsp_apr_events(hakios_apr_events_t handler __unused) { }
-const uint8_t *hakios_adsp_fw_file(const char *name __unused, uint64_t *size __unused) { return NULL; }
+/* a file of the phone's: none, unless a scenario puts one */
+static const uint8_t *fw_file;
+static uint64_t fw_file_size;
+const uint8_t *hakios_adsp_fw_file(const char *name __unused, uint64_t *size) { *size = fw_file_size; return fw_file; }
 void hakios_adsp_fw_free(const uint8_t *data __unused, uint64_t size __unused) { }
 /*
  * the amplifiers never start, unless a scenario says they play (then they start, take any volume and stay healthy); a
@@ -939,6 +944,43 @@ the_mi9ts_floor(void)
 	CHECK(guard_attenuation == 144, "other phones' as it was: %u", guard_attenuation);
 }
 
+/*
+ * the speaker protection (tfadsp.h): sent in Android's order, the feedback port started before the speaker's port is touched;
+ * nothing of it without its file or its boot-arg; and only numbers a measured speaker can give are taken for one
+ */
+static void
+the_protection(void)
+{
+	static const uint8_t file[TFADSP_TOPOLOGIES_BYTES + TFADSP_TUNING_BYTES];
+	static const uint32_t order[] = { 0x100ea, 0x100f8, 0x100ef, 0x100ef, 0x100ef, 0x100ef, 0x100e5, 0x100ef, 0x100ef };
+	static const uint8_t answer[] = { 0x07, 0x9b, 0xde, 0xff, 0xff, 0xfe };
+	static const uint8_t untouched[] = { TFADSP_UNTOUCHED, TFADSP_UNTOUCHED, TFADSP_UNTOUCHED };
+
+	an_smmu();
+	CHECK(shared_get(0), "the memory: %s", log_text);
+	mi2s = true;
+	CHECK(!tfadsp_on() && dsp_asked == 0, "not asked for: %u messages", dsp_asked);
+	tfadsp.wanted = 1;
+	CHECK(!tfadsp_on() && dsp_asked == 0 && logged("no fw/tfadsp.bin"), "no file: %u messages", dsp_asked);
+	fw_file = file;
+	fw_file_size = sizeof(file);
+	dsp_will(DSP_OWN_ANSWER, 0);
+	CHECK(tfadsp_on(), "set up: %s", log_text);
+	CHECK(dsp_asked == 9, "%u messages", dsp_asked);
+	for (unsigned i = 0; i < 9; i++) {
+		CHECK(dsp_heard[i].service == 4 && dsp_heard[i].opcode == order[i], "message %u: %#x", i, dsp_heard[i].opcode);
+	}
+	tfadsp_off();
+	CHECK(dsp_asked == 10 && dsp_heard[9].opcode == 0x100e6 && !tfadsp.on, "stopped: %#x", dsp_heard[9].opcode);
+	CHECK(tfadsp_word(answer) == 498654 && tfadsp_word(answer + 3) == -2, "24-bit words: %d %d", tfadsp_word(answer), tfadsp_word(answer + 3));
+	CHECK(tfadsp_measured(498654, 502840, 9), "Android's own numbers, 30.44 C after 30.69 C");
+	CHECK(!tfadsp_measured(502840, 502840, 9), "the same again is no measurement");
+	CHECK(!tfadsp_measured(498654, 502840, 1), "nor is one without a signal to measure by");
+	CHECK(!tfadsp_measured(0, 502840, 9) && !tfadsp_measured(80 * 16384, 502840, 9), "nor what no coil can have");
+	CHECK(!tfadsp_measured(tfadsp_word(untouched), 502840, 9), "nor an answer never written");
+	mi2s = false;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -959,7 +1001,7 @@ main(int argc, char **argv)
 		{ "smmu_taken_meanwhile", smmu_taken_meanwhile, 1 }, { "a_write_not_sent_is_tried_again", a_write_not_sent_is_tried_again, 1 },
 		{ "a_write_as_the_watcher_looks", a_write_as_the_watcher_looks, 1 },
 		{ "far_under_and_darwin_under_that", far_under_and_darwin_under_that, 1 },
-		{ "the_mi9ts_floor", the_mi9ts_floor, 1 },
+		{ "the_mi9ts_floor", the_mi9ts_floor, 1 }, { "the_protection", the_protection, 1 },
 	};
 	char name[64];
 	const char *colon;

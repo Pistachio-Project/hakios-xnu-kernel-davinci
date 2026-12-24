@@ -435,15 +435,15 @@ afe_service_param(const char *what, uint32_t module, uint32_t param, const void 
 	return command(what, APR_SVC_AFE, 0, AFE_SVC_CMD_SET_PARAM, packet, 16 + (uint32_t)sizeof(*p) + size, 0, NULL);
 }
 
-/* A parameter of the port. */
+/* A parameter of a port. */
 static bool
-afe_port_param(const char *what, uint32_t module, uint32_t param, const void *data, uint16_t size)
+afe_port_param(const char *what, uint16_t port, uint32_t module, uint32_t param, const void *data, uint16_t size)
 {
 	uint8_t packet[16 + sizeof(struct afe_param) + 64];
 	struct afe_param *p = (struct afe_param *)(packet + 16);
 
 	bzero(packet, sizeof(packet));
-	*(uint16_t *)packet = PORT;
+	*(uint16_t *)packet = port;
 	*(uint16_t *)(packet + 2) = (uint16_t)(sizeof(*p) + size);
 	p->module = module;
 	p->param = param;
@@ -453,6 +453,8 @@ afe_port_param(const char *what, uint32_t module, uint32_t param, const void *da
 }
 
 static bool clock_on, group_on, port_on;
+static bool tfadsp_on(void);    /* (the speaker protection: included below) */
+static void tfadsp_off(void);
 
 static bool
 afe_clock(bool on)
@@ -499,8 +501,9 @@ afe_on(void)
 		if (!clock_on) {
 			return false;
 		}
-		if (!afe_port_param("the port: 2 channels of 24 bits (32-bit slots) at 48 kHz, I2S master, data line 0", AFE_MODULE_AUDIO_DEV_INTERFACE,
-		    AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s))) {
+		(void)tfadsp_on();      /* (without it the sound goes on as it was: the level is no louder with it) */
+		if (!afe_port_param("the port: 2 channels of 24 bits (32-bit slots) at 48 kHz, I2S master, data line 0", PORT,
+		    AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s))) {
 			return false;
 		}
 		port_on = command("the port, started", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
@@ -521,8 +524,8 @@ afe_on(void)
 		return false;
 	}
 	if (!afe_port_param("the port: 2 channels of 32 bits at 48 kHz in 2 slots, sync 0 1, inverted, delay 1",
-	    AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_TDM_CONFIG, &tdm, sizeof(tdm)) ||
-	    !afe_port_param("the port's slots: channels at bytes 0 and 4", AFE_MODULE_TDM, AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG,
+	    PORT, AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_TDM_CONFIG, &tdm, sizeof(tdm)) ||
+	    !afe_port_param("the port's slots: channels at bytes 0 and 4", PORT, AFE_MODULE_TDM, AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG,
 	    &mapping, sizeof(mapping))) {
 		return false;
 	}
@@ -540,6 +543,7 @@ afe_off(void)
 		command("the port, stopped", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 0, NULL);
 		port_on = false;
 	}
+	tfadsp_off();
 	if (group_on) {
 		afe_service_param("the group, off", AFE_MODULE_GROUP_DEVICE, AFE_PARAM_ID_GROUP_DEVICE_ENABLE, &disable,
 		    sizeof(disable));
@@ -572,7 +576,9 @@ static struct block apps_smmu_context = { "apps smmu, the audio context", 0, 0x1
 #define BUFFER_BYTES            (PERIODS * 4096)        /* a page each */
 #define MIC_BYTES               (16 * 4096)             /* the microphones' (board/mic.c), behind the periods */
 #define FASTRPC_BYTES           (16 * 4096)             /* the DSP's FastRPC messages' (board/adsp.c, adsp_fastrpc), behind the microphones' */
-#define SHARED_BYTES            (BUFFER_BYTES + MIC_BYTES + FASTRPC_BYTES)
+#define TFADSP_BYTES            4096                    /* the speaker protection's (tfadsp.h), behind the FastRPC's */
+#define TFADSP_AT               (BUFFER_BYTES + MIC_BYTES + FASTRPC_BYTES)
+#define SHARED_BYTES            (TFADSP_AT + TFADSP_BYTES)
 #define FASTRPC_STREAM_NIBBLE   3               /* Android's adsprpc: compute context banks 0x1b23 to 0x1b28, the DSP taking the stream from the address */
 
 static struct {
@@ -1130,6 +1136,8 @@ stream_off(void)
 	}
 }
 
+#include "tfadsp.h"
+
 /* ---- the test tone ----------------------------------------------------------------------------------- */
 
 /* 1 kHz at 48 kHz, -20 dBFS (a peak of 3277): one cycle */
@@ -1179,7 +1187,7 @@ period_fill(unsigned period, bool silent)
 	int16_t *samples = (int16_t *)(buffer + 4096 * period);
 
 	for (unsigned frame = 0; frame < PERIOD_FRAMES; frame++) {
-		int16_t sample = silent ? 0 : tone[tone_at++ % 48];
+		int16_t sample = silent ? 0 : tfadsp.wanted ? tfadsp_noise() : tone[tone_at++ % 48];
 
 		samples[2 * frame] = sample;
 		samples[2 * frame + 1] = sample;
@@ -1205,7 +1213,7 @@ period_write(unsigned period)
 static bool
 play(uint32_t ms, bool amplifiers)
 {
-	uint64_t began, last_look, ended;
+	uint64_t began, last_look, last_tfadsp, ended;
 	uint32_t sent = 0, done_before = written_done, healthy_looks = 0;
 	bool ok = true, tone_over = false;
 
@@ -1214,7 +1222,7 @@ play(uint32_t ms, bool amplifiers)
 	for (unsigned p = 0; p < PERIODS; p++) {
 		period_fill(p, false);
 	}
-	began = last_look = now_us();
+	began = last_look = last_tfadsp = now_us();
 	for (unsigned p = 0; p < PERIODS; p++) {
 		if (!period_write(p)) {
 			say("sound: the write of period %u could not be sent\n", p);
@@ -1259,6 +1267,13 @@ play(uint32_t ms, bool amplifiers)
 			ok = false;
 			break;
 		}
+		if (tfadsp.on && now - last_tfadsp >= 100000) {
+			last_tfadsp = now;
+			if (tfadsp.fault != 0 && now - began >= 3000000) {
+				tfadsp_break();
+			}
+			tfadsp_look();
+		}
 		if (amplifiers && now - last_look >= 200000) {
 			last_look = now;
 			healthy_looks++;
@@ -1279,6 +1294,10 @@ play(uint32_t ms, bool amplifiers)
 		    amplifiers ? "" : " (the amplifiers off: nothing to hear)");
 		if (amplifiers) {
 			say("sound: the amplifiers' status looked at %u times while it played\n", healthy_looks);
+		}
+		if (tfadsp.on) {
+			say("sound: tfadsp: %u answers: %u showed the module processing, %u a coil being measured\n", tfadsp.looks, tfadsp.alive,
+			    tfadsp.measured);
 		}
 	}
 	return ok;
@@ -1905,6 +1924,7 @@ take_down(void)
 		hakios_speaker_stop();
 		stream_off();
 		afe_off();
+		tfadsp_unload();
 		pins_off();
 		lck_mtx_lock(&hakios_smmu_lock);
 		shared_put(0);
@@ -1975,6 +1995,9 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	if (!stream_on()) {
 		goto out;
+	}
+	if (level == 2 && tfadsp.wanted != 0) {
+		hakios_speaker_stop();  /* (never started: held in reset, whatever the tone and the module do) */
 	}
 	if (level == 4) {
 		thread_t feeder;
@@ -2075,6 +2098,11 @@ hakios_sound_dsp_up(void)
 	}
 	if (mi2s) {
 		below = HAKIOS_TFA_LEAST_BELOW;
+		bzero(&tfadsp, sizeof(tfadsp));
+		/* boot-arg tfadsp=1: NXP's speaker protection on the DSP is set up and looked at (default 0: off); no louder with it */
+		PE_parse_boot_argn("tfadsp", &tfadsp.wanted, sizeof(tfadsp.wanted));
+		/* boot-arg tfadsp_fault=N, a test 3 s into the noise: 1 stops the feedback port, 2 bypasses the protection */
+		PE_parse_boot_argn("tfadsp_fault", &tfadsp.fault, sizeof(tfadsp.fault));
 		PE_parse_boot_argn("sound_clk_attr", &mi2s_clock_attribute, sizeof(mi2s_clock_attribute));
 		say("sound: the Mi 9T: the primary MI2S (AFE port %#x) to a TFA9874 (board/tfa9874.h); the amplifier is never louder than "
 		    "18 dB under its volume field's zero\n", MI2S_PORT);
@@ -2109,8 +2137,8 @@ hakios_sound_dsp_up(void)
 		gain = HAKIOS_GUARD_MAX_GAIN;
 	}
 	hakios_guard_configure(true, gain);
-	if (level >= 2 && level <= 3 && seconds > 3) {
-		seconds = 3;            /* the test tone: three seconds at most */
+	if (level >= 2 && level <= 3 && seconds > (tfadsp.wanted ? 10 : 3)) {
+		seconds = tfadsp.wanted ? 10 : 3;       /* the test tone: three seconds at most (the protection's noise: ten) */
 	}
 	/* (a DSP started again after it gave up -- board/adsp.c, adsp_restart -- finds the sound taken down: made ready afresh) */
 	stopping = false;
