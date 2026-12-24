@@ -2813,6 +2813,7 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 		gScanoutCopied++;
 		return false;
 	}
+	gScanoutLayer = uiLayer;                /* (the surface on the panel, for record() and the log: show() reads it) */
 	if (gScanoutRing == 1) {
 		uint32_t bytes = s->info.bytesPerRow * s->info.height;
 		unsigned k = gScanoutRingNext;
@@ -2899,7 +2900,6 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 		gScanoutCleanTime += cleanBegan;
 		gScanoutCleanMax = cleanBegan > gScanoutCleanMax ? cleanBegan : gScanoutCleanMax;
 	}
-	gScanoutLayer = uiLayer;                /* (the surface on the panel, for record() and the log: show() reads it) */
 	/* the flip before this one has latched (or is waited for, here, before the pipe's registers are written) */
 	uint64_t waitBegan = mach_absolute_time();
 	bool latched = hakios_display_scanout_latched();
