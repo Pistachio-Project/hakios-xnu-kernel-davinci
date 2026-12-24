@@ -5,6 +5,8 @@
  *   avplaytest [DELAY_SECONDS]      the driver: waits DELAY, then runs the cases one after another, each in a child process of
  *                                   its own (this program again: "avplaytest --case N"), so that a case that hangs or crashes
  *                                   takes nothing else down; a child that is not done after 32 s (42 s for cases 7, 8 and 12) is killed
+ *   avplaytest --serve PORT         only the web server of the cases, on 127.0.0.1:PORT, until killed: SHARE_DIR for Safari (a page the
+ *                                   image was given with AVPLAYTEST_FILES)
  *   avplaytest --case N             one case, at most 20 s (30 s for cases 7, 8 and 12; the alarm is 26 s, or 36 s for 7, 8 and 12)
  *
  * The cases (the sound: the 6 s stereo 44.1 kHz AAC tone, 440 Hz at -53 dBFS, /hakios/share/avplaytest.m4a):
@@ -148,6 +150,12 @@ content_type(const char *path)
 	}
 	if (strcmp(dot, ".m4a") == 0) {
 		return "audio/mp4";
+	}
+	if (strcmp(dot, ".mp4") == 0) {
+		return "video/mp4";
+	}
+	if (strcmp(dot, ".html") == 0) {
+		return "text/html";
 	}
 	return "application/octet-stream";
 }
@@ -312,13 +320,14 @@ http_accept(void *arg)
 }
 
 static int
-http_start(void)
+http_start(int port)
 {
 	struct sockaddr_in sa = { .sin_len = sizeof sa, .sin_family = AF_INET };
 	socklen_t sl = sizeof sa;
 	pthread_t t;
 
 	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	sa.sin_port = htons((uint16_t)port);    /* (0: any) */
 	g_listen = socket(AF_INET, SOCK_STREAM, 0);
 	if (g_listen < 0 || bind(g_listen, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(g_listen, 8) != 0 ||
 	    getsockname(g_listen, (struct sockaddr *)&sa, &sl) != 0) {
@@ -496,7 +505,7 @@ run_avplayer(int policy, int src, double secs, const char *path)
 	NSUInteger al_seen = 0, el_seen = 0;
 
 	if (http) {
-		if (http_start() != 0) {
+		if (http_start(0) != 0) {
 			finish("error: no http server");
 			return;
 		}
@@ -798,6 +807,16 @@ main(int argc, char **argv)
 	@autoreleasepool {
 		if (argc >= 3 && strcmp(argv[1], "--case") == 0) {
 			return run_case(atoi(argv[2]));
+		}
+		if (argc >= 3 && strcmp(argv[1], "--serve") == 0) {
+			signal(SIGPIPE, SIG_IGN);
+			if (http_start(atoi(argv[2])) != 0) {
+				return 1;
+			}
+			say("http: serving %s on 127.0.0.1:%d", SHARE_DIR, g_port);
+			for (;;) {
+				pause();
+			}
 		}
 		int delay = argc >= 2 ? atoi(argv[1]) : 0;
 		char exe[1024];
