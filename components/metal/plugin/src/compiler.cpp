@@ -2174,10 +2174,14 @@ bool stageCacheRead(const std::string& path, bool trusted, std::string* out) {
     FILE* f = fopen(path.c_str(), "rb");
     if (f == nullptr) return false;
     struct stat st;
-    if (!trusted && (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || (st.st_uid != geteuid() && st.st_uid != 0) ||
-                     (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)) {
-        fclose(f);
-        return false;
+    if (!trusted) {
+        if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || (st.st_uid != geteuid() && st.st_uid != 0) ||
+            (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+            fclose(f);
+            return false;
+        }
+        // (a hit is a use: trimStages drops the oldest by mtime, and a stage used at every boot must not be the first)
+        if (time(nullptr) - st.st_mtime > 86400) futimens(fileno(f), nullptr);
     }
     char chunk[65536];
     for (size_t n; (n = fread(chunk, 1, sizeof(chunk), f)) > 0;) out->append(chunk, n);
