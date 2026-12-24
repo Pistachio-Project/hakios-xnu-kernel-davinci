@@ -34,7 +34,7 @@
  * SRC_UNPACK for a compressed frame: the element that comes first in memory is R, then G, B, A. The GPU's CCU writes tiles in WZYX whatever the
  * format's swap (plug-in texture.cpp, the tiled layout; Mesa fd6_pipe2swap), so memory is R,G,B,A where the firmware's linear BGRA is B,G,R,A.
  * Value as sde_hw_sspp.c builds it: element[3] << 24 | [2] << 16 | [1] << 8 | [0], elements from sde_formats.c's ABGR8888 (C2_R_Cr, C0_G_Y,
- * C1_B_Cb, C3_ALPHA). sde's own UBWC BGRA8888 row says B first (0x03020001): that is the conflict the Mi 9T test has to settle.
+ * C1_B_Cb, C3_ALPHA). sde's UBWC table has only the ABGR8888 row; its B-first row (0x03020001) is for plain tiles.
  */
 #define FB_UBWC_UNPACK_RGBA     0x03010002u
 
