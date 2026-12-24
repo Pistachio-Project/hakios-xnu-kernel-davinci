@@ -4656,6 +4656,12 @@ static struct {
  */
 static const uint32_t scanout_ubwc_regs[] = { 0x18, 0x1c, 0x28, 0x38, 0x44, 0x48, 0x34 };
 #define SCANOUT_UBWC_REGS (sizeof(scanout_ubwc_regs) / sizeof(scanout_ubwc_regs[0]))
+/*
+ * UBWC_STATIC (0x144 from the MDP's base), the setting of the whole decoder. The sm7150's is a version 3 decoder (0x58 reads 0x30000001), which
+ * sde_hw_reset_ubwc sets for UBWC 2.0 data to swizzle bit 0 (none), the bank bit less 13 at bit 4 (1) and the macrotile mode (none): its device
+ * tree's values. The firmware leaves 0x1430, a UBWC 3.0 layout with another bank bit, and the decoder reported errors on our frames (run 174739).
+ */
+#define SM7150_UBWC_STATIC      0x10u
 static struct {
 	bool on;                        /* the compressed writes are on the pipe: the next linear frame, or the restore, puts the saved ones back */
 	bool saved;                     /* regs hold the firmware's values (taken before the first compressed frame's writes) */
@@ -5393,20 +5399,24 @@ hakios_display_scanout_show(uint32_t phys, uint32_t stride, uint32_t width, uint
 			}
 			scanout_put(ubwc[2 * i], value);
 		}
-		/*
-		 * fb_ubwc's log, read only (0x144 is written only if this log shows that it must be). The display's UBWC decoder as sde's
-		 * sde_hw_reset_ubwc finds it: its version at the MDP's base (0x58), UBWC_STATIC there (0x144, the driver's default 0 for a 2.0
-		 * decoder); the pipe's SSPP_UBWC_ERROR_STATUS (0x138), which sde clears with each format set up. The firmware's values of the pipe
-		 * are the ones saved above (scanout_ubwc_regs: 0x34 is element 6, 0x38 3, 0x44 4, 0x48 5), taken at the first compressed frame.
-		 */
+		/* (compared with each frame: the display may have lost its power since the last one) */
+		uint32_t was = rd(scanout.mdp.base + 0x144u);
+
+		if (was != SM7150_UBWC_STATIC) {
+			wr(scanout.mdp.base + 0x144u, SM7150_UBWC_STATIC);
+		}
+		/* fb_ubwc's log: the decoder's version (0x58) and setting as found, then the pipe's errors (SSPP_UBWC_ERROR_STATUS, 0x138) since the
+		 * last look, cleared as sde does (bit 31). The firmware's values are the saved ones: 0x34 is element 6, 0x38 3, 0x44 4, 0x48 5. */
 		static uint32_t ubwcFrames;
 
 		if (++ubwcFrames == 1) {
-			printf("adreno: fb_ubwc: compressed frame 1: UBWC_DEC_VERSION %#x, UBWC_STATIC %#x, SSPP_UBWC_ERROR %#x; firmware's 0x34 %#x, "
-			    "0x38 %#x, 0x44 %#x, 0x48 %#x\n", rd(scanout.mdp.base + 0x58u), rd(scanout.mdp.base + 0x144u), scanout_get(0x138u),
+			printf("adreno: fb_ubwc: compressed frame 1: UBWC_DEC_VERSION %#x, UBWC_STATIC was %#x, now %#x; firmware's 0x34 %#x, "
+			    "0x38 %#x, 0x44 %#x, 0x48 %#x\n", rd(scanout.mdp.base + 0x58u), was, rd(scanout.mdp.base + 0x144u),
 			    scanout_ubwc.regs[6], scanout_ubwc.regs[3], scanout_ubwc.regs[4], scanout_ubwc.regs[5]);
-		} else if (ubwcFrames == 8) {
-			printf("adreno: fb_ubwc: compressed frame 8: SSPP_UBWC_ERROR %#x\n", scanout_get(0x138u));
+			scanout_put(0x138u, 1u << 31);
+		} else if (ubwcFrames == 8 || ubwcFrames % 256 == 0) {
+			printf("adreno: fb_ubwc: compressed frame %u: SSPP_UBWC_ERROR %#x\n", ubwcFrames, scanout_get(0x138u));
+			scanout_put(0x138u, 1u << 31);
 		}
 	} else if (scanout_ubwc.on) {
 		for (unsigned i = 0; i < SCANOUT_UBWC_REGS; i++) {
