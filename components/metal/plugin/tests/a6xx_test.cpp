@@ -392,6 +392,7 @@ TEST(a6xx_batch_start_words) {
     CHECK_EQ(kMagicVpcDbgEcoCntl, (kA618 ? 0u : 33554432u));
     CHECK_EQ(kMagicSpChickenBits, (kA618 ? 0x430u : 5120u));
     // KGSL adreno_a6xx.c:943 writes 1 on the A618 (the phone's own kernel); Mesa 25.0.7 writes 4
+    CHECK_EQ(kChipId, (kA618 ? 0x06010800u : 0x06030500u));
     CHECK_EQ(kMagicUcheClientPf, (kA618 ? 1u : 132u));
     CHECK_EQ(kMagicRbUnknown8E01, (kA618 ? 1u : 0u));   // Mesa 25.0.7's a618 entry; the A635's is 0
     CHECK_EQ(kBorderColorBytes, 32768u);
