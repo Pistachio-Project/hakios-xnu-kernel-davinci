@@ -633,6 +633,23 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  
  #if defined(APPLETYPHOON)
  		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
+@@ -693,6 +706,8 @@ cpu_idle_exit(boolean_t from_reset)
+ 	Idle_load_context();
+ }
+ 
++extern void mc_sha256_ce_check_cpu(void); /* hakios: crypto/mc_provider.c */
++
+ void
+ cpu_init(void)
+ {
+@@ -700,6 +715,7 @@ cpu_init(void)
+ 	arm_cpu_info_t *cpu_info_p;
+ 
+ 	assert(exception_stack_pointer() != 0);
++	mc_sha256_ce_check_cpu();
+ 
+ 	if (cdp->cpu_type != CPU_TYPE_ARM64) {
+ 		cdp->cpu_type = CPU_TYPE_ARM64;
 diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
 --- a/osfmk/arm64/kpc.c
 +++ b/osfmk/arm64/kpc.c

@@ -4,7 +4,8 @@
  * of the open-source release and cannot be loaded into this static kernel.
  *
  * Provided:
- *   - digests: MD5, SHA-1, SHA-256 (the kernel's built-in), SHA-384, SHA-512
+ *   - digests: MD5, SHA-1, SHA-256 (the kernel's built-in, or the ARMv8 instructions when the cores have
+ *     them: sha256_ce), SHA-384, SHA-512
  *   - HMAC over those digests
  *   - the kernel PRNG, an HMAC-DRBG (SHA-256) seeded from the boot seed and
  *     reseeded from the kernel entropy collector
@@ -39,6 +40,8 @@
 #include <corecrypto/ccrng.h>
 #include <corecrypto/ccsha2.h>
 #include <prng/random.h>
+#include <arm64/proc_reg.h>
+#include <pexpert/pexpert.h>
 #include <string.h>
 
 #include "minicrypto.h"
@@ -49,6 +52,50 @@
 
 extern void read_random(void *buffer, u_int numBytes);
 extern int printf(const char *format, ...) __printflike(1, 2);
+
+/* SHA-256 through the ARMv8 instructions: chosen once at EARLY_BOOT (mc_sha256_ce_init), then fixed */
+static bool mc_sha256_ce;
+
+static bool
+mc_cpu_has_sha256(void)
+{
+	return (__builtin_arm_rsr64("ID_AA64ISAR0_EL1") & ID_AA64ISAR0_EL1_SHA2_MASK) >= ID_AA64ISAR0_EL1_SHA2_EN;
+}
+
+static const struct ccdigest_info *
+mc_sha256_di(void)
+{
+	return mc_sha256_ce ? &mc_sha256_ce_di : ccsha256_di();
+}
+
+static void
+mc_sha256_ce_init(void)
+{
+	/* sha256_ce=0: SHA-256 stays in C, as it was (the page hashes of code signing and the APFS node checks use it) */
+	uint32_t enable = 1;
+
+	PE_parse_boot_argn("sha256_ce", &enable, sizeof(enable));
+	if (enable == 0 || !mc_cpu_has_sha256()) {
+		return;
+	}
+	if (!mc_sha256_ce_selftest()) {
+		printf("minicrypto: ARMv8 SHA-256 disagrees with the C code on the self test; kept the C code\n");
+		return;
+	}
+	mc_sha256_ce = true;
+}
+
+/*
+ * Called on every core as it comes up (cpu_init, osfmk/arm64/cpu.c): the descriptor chosen at boot is shared, so a
+ * core without the instructions must not come up with it in use.
+ */
+void
+mc_sha256_ce_check_cpu(void)
+{
+	if (mc_sha256_ce && !mc_cpu_has_sha256()) {
+		panic("minicrypto: a core without the SHA-256 instructions came up; the boot core has them (sha256_ce)");
+	}
+}
 
 /* ------------------------------------------------------- kernel PRNG --- */
 
@@ -358,7 +405,7 @@ mc_di_find(crypto_digest_alg_t alg)
 	case CRYPTO_DIGEST_ALG_SHA1:
 		return &mc_sha1_di;
 	case CRYPTO_DIGEST_ALG_SHA256:
-		return ccsha256_di();
+		return mc_sha256_di();
 	case CRYPTO_DIGEST_ALG_SHA384:
 		return &mc_sha384_di;
 	case CRYPTO_DIGEST_ALG_SHA512:
@@ -764,7 +811,8 @@ minicrypto_init(void)
 		panic("minicrypto: %s self-test failed", failed);
 	}
 
-	mc_funcs.ccsha256_di = ccsha256_di();
+	mc_sha256_ce_init();
+	mc_funcs.ccsha256_di = mc_sha256_di();
 	if (register_crypto_functions(&mc_funcs) != 0) {
 		return; /* a real provider got there first */
 	}
