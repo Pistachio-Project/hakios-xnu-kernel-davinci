@@ -302,6 +302,12 @@ int hakios_metal_texture_read_3d(hakios_metal_texture *texture, unsigned level, 
 /* -replaceRegion:mipmapLevel:withBytes:bytesPerRow: for level 0: H rows of W pixels from BYTES, the caller's rows
  * BYTES_PER_ROW apart, into the texture at (X, Y); the pitch conversion happens here. -1 with the reason: a region outside
  * the texture, a stride shorter than W pixels. */
+/*
+ * The whole of an RGBA8 texture from a '420f' (FULL) or '420v' surface's two planes, CHROMA_WIDTH x CHROMA_HEIGHT the second's
+ * in CbCr pairs: MATRIX 1 is BT.601's, 2 BT.709's, and 0 takes the planes as they are (R Cr, G Y, B Cb).
+ */
+int hakios_metal_texture_replace_ycbcr(hakios_metal_texture *texture, const uint8_t *luma, size_t luma_row, const uint8_t *chroma,
+				       size_t chroma_row, size_t chroma_width, size_t chroma_height, int matrix, int full);
 int hakios_metal_texture_replace(hakios_metal_texture *texture, unsigned x, unsigned y, unsigned w, unsigned h,
     const void *bytes, uint64_t bytes_per_row);
 /* -getBytes:bytesPerRow:fromRegion:mipmapLevel:, the other way */

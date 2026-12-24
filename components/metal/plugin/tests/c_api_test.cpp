@@ -1371,3 +1371,43 @@ TEST(c_api_a_queue_freed_inside_its_last_buffers_callback) {
         unsetenv("HAKIOS_METAL_HANDLER_THREAD");
     }
 }
+
+// A video frame's planes made RGBA8 in whole numbers: within one step of the formula in floats, whatever the matrix, the range
+// and an odd size, and the planes as they are where no matrix is asked for.
+TEST(c_api_a_two_plane_picture_becomes_rgba) {
+    hakios_metal_device* d = hakios_metal_open_fake();
+    const size_t sizes[3][2] = {{64, 32}, {37, 21}, {1, 1}};
+    for (const auto& size : sizes) {
+        const size_t w = size[0], h = size[1], cw = (w + 1) / 2, ch = (h + 1) / 2, yRow = w + 11, cRow = cw * 2 + 6;
+        std::vector<uint8_t> luma(yRow * h), chroma(cRow * ch), out(w * h * 4);
+        uint32_t seed = 1;
+        auto next = [&] { seed = seed * 1103515245u + 12345u; const uint32_t v = seed >> 16; return uint8_t(v % 5 == 0 ? 0 : v % 5 == 1 ? 255 : v >> 3); };
+        for (auto& v : luma) v = next();
+        for (auto& v : chroma) v = next();
+        hakios_metal_texture* t = hakios_metal_texture_new_levels(d, 2, 70, unsigned(w), unsigned(h), 1, 1);
+        for (int matrix = 0; matrix <= 2; matrix++) {
+            for (int full = 0; full <= 1; full++) {
+                CHECK_EQ(hakios_metal_texture_replace_ycbcr(t, luma.data(), yRow, chroma.data(), cRow, cw, ch, matrix, full), 0);
+                CHECK_EQ(hakios_metal_texture_read(t, 0, 0, unsigned(w), unsigned(h), out.data(), w * 4), 0);
+                const float kr = matrix == 2 ? 0.2126f : 0.299f, kb = matrix == 2 ? 0.0722f : 0.114f, kg = 1 - kr - kb;
+                int worst = 0;
+                for (size_t j = 0; j < h; j++) {
+                    for (size_t i = 0; i < w; i++) {
+                        const uint8_t yy = luma[j * yRow + i], u = chroma[j / 2 * cRow + i / 2 * 2], v = chroma[j / 2 * cRow + i / 2 * 2 + 1];
+                        const float y = (yy - (full ? 0.0f : 16.0f)) * (full ? 1.0f : 255.0f / 219), cs = full ? 1.0f : 255.0f / 224;
+                        const float r = y + 2 * (1 - kr) * (v - 128) * cs, b = y + 2 * (1 - kb) * (u - 128) * cs, g = (y - kr * r - kb * b) / kg;
+                        const float want[4] = {matrix == 0 ? v : r, matrix == 0 ? yy : g, matrix == 0 ? u : b, 255};
+                        for (int c = 0; c < 4; c++) {
+                            const int one = int(std::min(std::max(want[c], 0.0f), 255.0f) + 0.5f);
+                            worst = std::max(worst, std::abs(one - int(out[(j * w + i) * 4 + c])));
+                        }
+                    }
+                }
+                CHECK(worst <= (matrix == 0 ? 0 : 1));
+            }
+        }
+        CHECK_EQ(hakios_metal_texture_replace_ycbcr(t, luma.data(), yRow, nullptr, cRow, cw, ch, 1, 1), -1);
+        hakios_metal_texture_free(t);
+    }
+    hakios_metal_close(d);
+}

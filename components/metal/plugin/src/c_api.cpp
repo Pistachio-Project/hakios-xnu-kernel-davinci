@@ -13,6 +13,7 @@
 #include <TargetConditionals.h>
 #endif
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #if defined(__APPLE__)
@@ -1283,6 +1284,75 @@ int hakios_metal_format_linear_filterable(unsigned pixelFormat) { return formatL
 
 int hakios_metal_texture_replace(hakios_metal_texture* t, unsigned x, unsigned y, unsigned w, unsigned h, const void* bytes, uint64_t bytesPerRow) {
     return hakios_metal_texture_replace_level(t, 0, x, y, w, h, bytes, bytesPerRow);
+}
+
+namespace {
+
+uint8_t clamp8(int32_t v) { return uint8_t(std::min(std::max(v, 0), 255)); }
+
+// One row of luma with its chroma's part of each colour already in RC, GC and BC (16.16, the rounding in them too).
+// (one plain loop, for the compiler to take 16 pixels at a time)
+void ycbcrRow(uint8_t* __restrict out, const uint8_t* __restrict luma, const int32_t* __restrict rc, const int32_t* __restrict gc,
+              const int32_t* __restrict bc, size_t w, int32_t scale) {
+    for (size_t i = 0; i < w; i++) {
+        const int32_t y = luma[i] * scale;
+        out[4 * i] = clamp8((y + rc[i]) >> 16);
+        out[4 * i + 1] = clamp8((y + gc[i]) >> 16);
+        out[4 * i + 2] = clamp8((y + bc[i]) >> 16);
+        out[4 * i + 3] = 255;
+    }
+}
+
+}  // namespace
+
+int hakios_metal_texture_replace_ycbcr(hakios_metal_texture* t, const uint8_t* luma, size_t lumaRow, const uint8_t* chroma, size_t chromaRow,
+                                       size_t cw, size_t ch, int matrix, int full) {
+    const size_t w = t->texture->desc().width, h = t->texture->desc().height;
+    if (luma == nullptr || chroma == nullptr || cw == 0 || ch == 0) {
+        failed("a texture from the two planes of a surface that has none");
+        return -1;
+    }
+    // Kr, Kb of the matrix; G from Y = Kr R + Kg G + Kb B
+    const double kr = matrix == 2 ? 0.2126 : 0.299, kb = matrix == 2 ? 0.0722 : 0.114, kg = 1 - kr - kb;
+    const double one = 65536, cs = (full ? 1.0 : 255.0 / 224) * one;
+    const int32_t ys = int32_t(std::lround((full ? 1.0 : 255.0 / 219) * one));
+    const int32_t rcr = int32_t(std::lround(2 * (1 - kr) * cs)), bcb = int32_t(std::lround(2 * (1 - kb) * cs));
+    const int32_t gcr = int32_t(std::lround(2 * (1 - kr) * kr / kg * cs)), gcb = int32_t(std::lround(2 * (1 - kb) * kb / kg * cs));
+    const int32_t base = 32768 - (full ? 0 : 16 * ys);
+    // (two rows at a time, which share a row of chroma: they stay in the processor's cache, where a whole picture did not)
+    std::vector<int32_t> terms(matrix == 0 ? 0 : (w + 1) * 3);
+    int32_t *rc = terms.data(), *gc = rc + (w + 1), *bc = gc + (w + 1);
+    std::vector<uint8_t> rows(w * 4 * 2);
+    for (size_t j = 0; j < h; j += 2) {
+        const uint8_t* cl = chroma + std::min(j / 2, ch - 1) * chromaRow;
+        const size_t two = std::min<size_t>(2, h - j);
+        if (matrix != 0) {
+            for (size_t p = 0; p < (w + 1) / 2; p++) {   // (each pair of pixels takes its one chroma sample: the 4:2:0 siting)
+                const size_t c = std::min(p, cw - 1) * 2;
+                const int32_t cb = cl[c] - 128, cr = cl[c + 1] - 128;
+                rc[2 * p] = rc[2 * p + 1] = base + rcr * cr;
+                gc[2 * p] = gc[2 * p + 1] = base - gcr * cr - gcb * cb;
+                bc[2 * p] = bc[2 * p + 1] = base + bcb * cb;
+            }
+        }
+        for (size_t r = 0; r < two; r++) {
+            const uint8_t* yl = luma + (j + r) * lumaRow;
+            uint8_t* out = rows.data() + r * w * 4;
+            if (matrix != 0) {
+                ycbcrRow(out, yl, rc, gc, bc, w, ys);
+                continue;
+            }
+            for (size_t i = 0; i < w; i++) {
+                const size_t c = std::min(i / 2, cw - 1) * 2;
+                out[4 * i] = cl[c + 1];
+                out[4 * i + 1] = yl[i];
+                out[4 * i + 2] = cl[c];
+                out[4 * i + 3] = 255;
+            }
+        }
+        if (hakios_metal_texture_replace(t, 0, unsigned(j), unsigned(w), unsigned(two), rows.data(), uint64_t(w) * 4) != 0) return -1;
+    }
+    return 0;
 }
 
 int hakios_metal_texture_replace_level(hakios_metal_texture* t, unsigned level, unsigned x, unsigned y, unsigned w, unsigned h, const void* bytes,
