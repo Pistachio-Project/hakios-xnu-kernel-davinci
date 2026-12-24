@@ -12885,7 +12885,7 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	if (needTime && hm_spike_on()) [self hakiosSpikeAt:now];
 	/* hakios-metal's queue thread has no autorelease pool of its own, and the NSError built here and whatever a
 	 * handler autoreleases would otherwise leak, silently, once per command buffer */
-	if ([self hakiosDeferCompleted]) return;   /* (async submit: after the scheduled handlers, which let go of the reference) */
+	if ([self hakiosDeferCompleted]) return;   /* (the scheduled handlers have not all run: -hakiosScheduledNow runs them and lets go of the reference) */
 	@autoreleasepool {
 		[self hakiosCompletedNow];
 	}
@@ -12973,7 +12973,7 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 - (BOOL)hakiosDeferCompleted
 {
 	@synchronized (self) {
-		if (_schedLater && !_schedDelivered) {
+		if (!_schedDelivered) {
 			_completeWaiting = YES;
 			return YES;
 		}
@@ -12983,8 +12983,21 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 
 - (void)hakiosScheduledNow
 {
+	BOOL completeNow;
+
 	if (_sent != NULL) dispatch_semaphore_signal(_sent);
 	[self hakiosDeliverScheduled];
+	@synchronized (self) {
+		_schedDelivered = YES;
+		completeNow = _completeWaiting;
+		_completeWaiting = NO;
+	}
+	if (completeNow) {   /* the GPU was done first: hm_completed left the completion handlers to run after these */
+		@autoreleasepool {
+			[self hakiosCompletedNow];
+		}
+		[self release];   /* (the commit's reference, which hm_completed would have let go) */
+	}
 }
 
 /* The commit itself, on the committing thread or the queue's serial queue (a held one). With async submit the scheduled stage comes later, from
@@ -13190,7 +13203,7 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 	{
 		const double began = hm_fps_on() ? hm_now() : 0.0;
 
-		hakios_metal_cb_wait(_cb);   /* returns after the completion callback has run: the handlers are delivered by then */
+		hakios_metal_cb_wait(_cb);   /* returns after the completion callback has run; the completion handlers may run just after (hakiosDeferCompleted) */
 		if (began != 0.0) hm_fps_waited(hm_now() - began);
 	}
 }
@@ -13229,7 +13242,6 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 	NSArray *completed;
 
 	[self error];   /* built now, on the completing thread, so that a handler reading -error gets the sentence */
-	[self hakiosDeliverScheduled];   /* Metal runs scheduled handlers first; the core may complete a short buffer before -commit gets to them */
 	/* the events this buffer signals, now that its work is done: before its handlers, which may read them */
 	for (NSArray *sg in _signals) {
 		[[sg objectAtIndex:0] hakiosSignal:[[sg objectAtIndex:1] unsignedLongLongValue]];
