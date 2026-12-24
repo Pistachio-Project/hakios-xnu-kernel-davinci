@@ -2196,17 +2196,23 @@ TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
         closedir(dir);
     }
     CHECK(!file.empty());
-    // the file as compileStage wrote it, with N bytes at AT replaced
+    // the file as compileStage wrote it, with N bytes at AT replaced and its checksum (at 4, FNV-1a of what is behind the
+    // 12-byte header) set again: what the reader does with bytes that hold together is what is tested
     auto patched = [&](long at, const void* bytes, size_t n) {
         FILE* f = fopen(file.c_str(), "r+b");
         CHECK(f != nullptr);
         if (f == nullptr) return;
         CHECK(fseek(f, at, SEEK_SET) == 0);
         CHECK_EQ(fwrite(bytes, 1, n, f), n);
+        CHECK(fseek(f, 12, SEEK_SET) == 0);
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (int ch = fgetc(f); ch != EOF; ch = fgetc(f)) h = (h ^ uint8_t(ch)) * 0x100000001b3ull;
+        CHECK(fseek(f, 4, SEEK_SET) == 0);
+        CHECK_EQ(fwrite(&h, 1, sizeof(h), f), sizeof(h));
         fclose(f);
     };
-    const long words = long(4 + sizeof(Stage));                       // (the magic, the Stage, then the words' count)
-    const long inputs = long(4 + offsetof(Stage, numInputs));
+    const long words = long(12 + sizeof(Stage));                      // (the magic and checksum, the Stage, then the words' count)
+    const long inputs = long(12 + offsetof(Stage, numInputs));
     if (first != nullptr && !file.empty()) {
         const uint32_t huge = 0xfffffff0u, many = 1000;
         patched(words, &huge, 4);
@@ -2760,6 +2766,52 @@ TEST(the_stage_cache_directory_is_bounded_and_an_unwritable_one_is_counted) {
         CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
         chmod(base, 0700);
     }
+    removeCacheDir(base);
+}
+
+// A stage file of the right length with 64 bytes zeroed in its middle (a panic during the write) is not taken: the stage
+// compiles to the same words, and the new save replaces the file
+TEST(a_damaged_stage_file_is_not_taken_and_is_replaced) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the cache did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_flat_vs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    char base[] = "/tmp/hakios-metal-damaged-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    chmod(base, 0700);
+    setenv("HAKIOS_METAL_CACHE", base, 1);
+    unsetenv("HAKIOS_METAL_CACHE_SEED");
+    std::string why;
+    auto first = compileStage(bc.data(), bc.size(), &why);
+    CHECK(first != nullptr);
+    const auto files = cacheFilesIn(base);
+    CHECK_EQ(files.size(), size_t(1));
+    if (first != nullptr && files.size() == 1) {
+        const std::string p = std::string(base) + "/" + files[0];
+        FILE* f = fopen(p.c_str(), "r+b");
+        CHECK(f != nullptr);
+        if (f != nullptr) {
+            fseek(f, 0, SEEK_END);
+            const long n = ftell(f);
+            fseek(f, n / 2, SEEK_SET);
+            char was[64] = {};
+            CHECK(fread(was, 1, sizeof(was), f) == sizeof(was));
+            CHECK(std::any_of(was, was + sizeof(was), [](char c) { return c != 0; }));   // (zeroing changes something)
+            fseek(f, n / 2, SEEK_SET);
+            const char zeros[64] = {};
+            CHECK(fwrite(zeros, 1, sizeof(zeros), f) == sizeof(zeros));
+            fclose(f);
+        }
+        CHECK(cachedStage(bc.data(), bc.size()) == nullptr);   // not taken
+        auto again = compileStage(bc.data(), bc.size(), &why);
+        CHECK(again != nullptr && again->words == first->words);
+        CHECK(cachedStage(bc.data(), bc.size()) != nullptr);   // replaced whole by the save
+        CHECK_EQ(cacheFilesIn(base).size(), size_t(1));
+    }
+    unsetenv("HAKIOS_METAL_CACHE");
     removeCacheDir(base);
 }
 

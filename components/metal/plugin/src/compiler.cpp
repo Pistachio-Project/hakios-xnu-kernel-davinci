@@ -1996,6 +1996,7 @@ struct CacheWriter {
     std::string out;
     void raw(const void* p, size_t n) { out.append(static_cast<const char*>(p), n); }
     void u32(uint32_t v) { raw(&v, 4); }
+    void u64(uint64_t v) { raw(&v, 8); }
     void str(const std::string& v) { u32(uint32_t(v.size())); raw(v.data(), v.size()); }
 };
 struct CacheReader {
@@ -2009,6 +2010,7 @@ struct CacheReader {
         return true;
     }
     uint32_t u32() { uint32_t v = 0; raw(&v, 4); return v; }
+    uint64_t u64() { uint64_t v = 0; raw(&v, 8); return v; }
     // a count of things that take at least LEAST bytes each in what follows: 0, and the file refused, when what is left
     // cannot hold that many (a count is believed only after this: the file may be anyone's, and a vector resized to
     // four billion words is the process gone)
@@ -2028,7 +2030,14 @@ struct CacheReader {
         return v;
     }
 };
-constexpr uint32_t kCacheMagic = 0x53434d48;   // "HMCS"
+constexpr uint32_t kCacheMagic = 0x32434d48;   // "HMC2": a checksum follows it (HMCS had none)
+constexpr size_t kCacheHeader = 12;             // the magic, then the checksum of everything behind them
+// FNV-1a over a cache file's bytes behind its header: a block zeroed by a panic during the write does not hold to it
+uint64_t cacheChecksum(const uint8_t* p, size_t n) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+    return h;
+}
 // What the compiler is, for the cache's key: an explicit version of what it generates, and the Mesa archives linked in
 // (HAKIOS_METAL_CACHE_BUILD, the Makefile's hash of the archives alone). The version is NOT a hash of this source or the
 // driver's headers: a stats line or a log message added here emptied the phone's cache (var_store keeps it across boots) and
@@ -2114,6 +2123,7 @@ std::string stageCacheWritable(const std::string& name) {
 void stageCacheSave(const std::string& path, const CompiledStage& s) {
     CacheWriter w;
     w.u32(kCacheMagic);
+    w.u64(0);   // (the checksum of what follows, set at the end)
     w.raw(&s.stage, sizeof(s.stage));
     w.u32(uint32_t(s.words.size()));
     w.raw(s.words.data(), s.words.size() * 4);
@@ -2141,6 +2151,8 @@ void stageCacheSave(const std::string& path, const CompiledStage& s) {
     w.u32(s.writesMemory ? 1 : 0);
     w.str(s.name);
     w.str(s.listing);
+    const uint64_t sum = cacheChecksum(reinterpret_cast<const uint8_t*>(w.out.data()) + kCacheHeader, w.out.size() - kCacheHeader);
+    memcpy(&w.out[4], &sum, sizeof(sum));
     stageCacheWriteFile(path, w.out);
 }
 
@@ -2176,8 +2188,12 @@ bool stageCacheRead(const std::string& path, bool trusted, std::string* out) {
 std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trusted);
 std::unique_ptr<CompiledStage> stageCacheParse(const std::string& data) {
     CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + data.size()};
+    // the checksum is compared before anything behind it is read: a file with a block zeroed in it is not believed
+    const uint32_t magic = r.u32();
+    const uint64_t sum = r.u64();
+    if (!r.ok || magic != kCacheMagic || sum != cacheChecksum(r.p, size_t(r.end - r.p))) return nullptr;
     auto s = std::make_unique<CompiledStage>();
-    if (r.u32() != kCacheMagic || !r.raw(&s->stage, sizeof(s->stage))) return nullptr;
+    if (!r.raw(&s->stage, sizeof(s->stage))) return nullptr;
     s->words.resize(r.count(4));
     r.raw(s->words.data(), s->words.size() * 4);
     s->immediates.resize(r.count(4));
