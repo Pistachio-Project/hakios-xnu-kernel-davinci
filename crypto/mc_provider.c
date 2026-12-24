@@ -819,6 +819,6 @@ minicrypto_init(void)
 	/* The PRNG context is ours; the kernel only hands the pointer back to us. */
 	register_and_init_prng((struct cckprng_ctx *)(void *)&mc_prng, &mc_prng_funcs);
 	printf("minicrypto: registered (md5, sha1, sha2, hmac, aes-ecb/cbc/ctr, hmac-drbg prng); no xts/gcm, no RSA; "
-	    "des, 3des and chacha20-poly1305 refused\n");
+	    "des, 3des and chacha20-poly1305 refused; sha-256: %s\n", mc_sha256_ce ? "ARMv8 instructions" : "C");
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, minicrypto_init);
