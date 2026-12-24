@@ -4543,6 +4543,83 @@ static const uint32_t scanout_regs[] = { SSPP_SRC_SIZE, SSPP_SRC_IMG_SIZE, SSPP_
 	DPU_QSEED + QSEED_STEP(0), DPU_QSEED + QSEED_STEP(1), DPU_QSEED + QSEED_STEP(2), DPU_QSEED + QSEED_STEP(3) };
 #define SCANOUT_REGS (sizeof(scanout_regs) / sizeof(scanout_regs[0]))
 
+/*
+ * fb_video_pipe=1 (MiniIOMobileFramebuffer.cpp; iokit/fb_video.h): a video frame is shown with the surface of the frame on vig0, and the
+ * video on vig1 under it, in one flush. vig1 fetches a copy of the video's two planes (NV12, 8 bit, linear, in the driver's slot), scales
+ * it (QSEED3 lite at +0xa00, bilinear, as dpu_hw_setup_scaler3) and converts it to RGB in its CSC10 block (+0x1a00: BT.601 limited, Linux's
+ * dpu_csc10_YUV2RGB_601L, dpu_hw_util.c). Mixer 0 blends vig1 at stage 2 (DPU_STAGE_2: blend regs LM+0x50) and vig0 at stage 3 (LM+0x68)
+ * over it by vig0's premultiplied alpha (dpu_crtc.c _dpu_crtc_setup_blend_cfg: FG_CONST | BG_FG_PIXEL | BG_INV = 0x600). CTL_LAYER(lm0)
+ * field of a pipe is the stage's enum + 1 (dpu_hw_ctl.c setup_blendstage): vig1 field 4, vig0 field 5. The flush bits are the pipes', the
+ * mixer's and CTL_FLUSH_MASK_CTL (dpu_hw_ctl.c update_pending_flush_*): 0x20043, one CTL_FLUSH write for all of them.
+ * Left (the next frame without a video, the restore, the quiesce): vig1, the two stage blends and CTL_LAYER as they were saved, with the
+ * same flush. The registers are the firmware's as saved at hakios_display_video_open(); the QoS of vig1 is not programmed (the vig0 QoS
+ * is off by default, fb_qos), and CTL_FETCH_PIPE_ACTIVE is not written (Linux writes it from mdss 7 only).
+ */
+#define DPU_VIG1                0x7000u         /* vig1's pipe: the top block's 0x6000 */
+#define DPU_LM0                 0x45000u        /* lm_0: 0x44000 */
+#define TOP_CLK_FORCE_VIG1      0x2b4u          /* qcom,sde-sspp-clk-ctrl <0x2b4 0>, relative to the top block (DPU_TOP) */
+#define DPU_CTL_FLUSH_VIG1      (1u << 1)
+#define DPU_CTL_FLUSH_LM0       (1u << 6)
+#define DPU_CTL_FLUSH_CTL       (1u << 17)      /* CTL_FLUSH_MASK_CTL: set with any mixer */
+#define DPU_FLUSH_VIDEO         (DPU_FLUSH_VIG0 | DPU_CTL_FLUSH_VIG1 | DPU_CTL_FLUSH_LM0 | DPU_CTL_FLUSH_CTL)     /* 0x20043 */
+#define CTL_LAYER_LM0           0x000u          /* CTL_LAYER(lm0) at ctl0 */
+#define CTL_LAYER_BORDER        (1u << 24)      /* CTL_MIXER_BORDER_OUT */
+#define CTL_LAYER_VIG1_FIELD    (7u << 3)       /* vig1 bits 5:3, vig0 bits 2:0 */
+#define CTL_LAYER_VIDEO         (CTL_LAYER_BORDER | 4u << 3 | 5u)       /* vig1 at stage 2 (field 4), vig0 at stage 3 (field 5) */
+#define LM_STAGE2               0x050u          /* blend op at +0, const alpha at +4 (LM_BLEND0_OP, LM_BLEND0_CONST_ALPHA) */
+#define LM_STAGE3               0x068u
+#define LM_BLEND_VIDEO_OP       0x100u          /* opaque: BG_ALPHA_BG_CONST, bg factor 0: vig1 replaces what is under it */
+#define LM_BLEND_UI_OP          0x600u          /* FG_ALPHA_FG_CONST | BG_ALPHA_FG_PIXEL | BG_INV_ALPHA: out = fg + (1 - a) * bg */
+#define LM_CONST_ALPHA_OPAQUE   0x00ff0000u     /* fg alpha 0xff (bits 23:16), bg 0 */
+#define SRC_FORMAT_NV12         0x0192923fu     /* chroma 4:2:0 (3) << 23, pseudo-planar (2) << 19, bpc 8 in all, 2 elements, tight, YUV (bit 15) */
+#define SRC_UNPACK_NV12         0x00000201u     /* element 0: C1 (Cb), element 1: C2 (Cr) (mdp_format.c NV12) */
+#define SRC_OP_PE_OVERRIDE      0x80000000u
+#define SCALER_OP_NV12          0x83035001u     /* enable, bilinear luma and chroma, YUV, non-DX, blend (dpu_hw_setup_scaler3) */
+#define SCALER_OP_RGB_ALPHA     0xa0034401u     /* the surface with alpha: as above for RGB, plus alpha on (bit 10), bilinear alpha (bit 29) */
+#define CSC10_OP_YUV            0x3u            /* VIG_CSC_10_EN | VIG_CSC_10_SRC_DATAFMT (dpu_hw_sspp.c) */
+#define CSC_OP                  0x1a00u
+#define CSC_MATRIX_FIRST        0x1a04u         /* the 10-bit block (CSC_10BIT_OFFSET 4), 17 words: matrix 5, clamps 6, biases 6 */
+#define CSC_WORDS               17u
+#define SSPP_SRC1_ADDR          0x018u         /* the chroma plane (SRC0 is the luma) */
+#define SSPP_SRC_YSTRIDE1       0x028u
+#define SSPP_SRC_UNPACK         0x034u
+#define SSPP_SRC_OP_MODE        0x038u
+#define DISPCC_MDP_CLK_CFG      0x207cu         /* disp_cc_mdss_mdp_clk_src CFG (cmd_rcgr 0x2078 + 4), dispcc-sm6150.c */
+#define DISPCC_PLL0_L           0x004u          /* disp_cc_pll0_out_main's L (PLL_L_REG: the PLL at the clock block's offset 0) */
+
+/* dpu_csc10_YUV2RGB_601L, as the words at CSC_MATRIX_FIRST (S4.9 matrix: S15.16 >> 7 in each 16-bit half; clamps; biases) */
+static const uint32_t csc10_601l[CSC_WORDS] = {
+	0x00000254, 0x02540331, 0x1e601f37, 0x04090254, 0x00000000,       /* Y 1.164; R: Cr 1.596; G: Cb -0.392, Cr -0.813; B: Cb 2.017 */
+	0x004003ac, 0x004003c0, 0x004003c0,                               /* pre clamps: Y 64..940, Cb and Cr 64..960 */
+	0x000003ff, 0x000003ff, 0x000003ff,                               /* post clamps: 0..1023 */
+	0x0000ffc0, 0x0000fe00, 0x0000fe00,                               /* pre biases: -64 (Y), -512 (Cb, Cr) at 10 bits */
+	0x00000000, 0x00000000, 0x00000000,                               /* post biases */
+};
+
+/* the pipe's registers the video writes, relative to vig1: all of them are saved at open and put back when the video is left */
+static const uint32_t video_regs[] = { 0x000, 0x008, 0x00c, 0x010, 0x014, 0x018, 0x024, 0x028, 0x030, 0x034, 0x038,
+	0x100, 0x104, 0x108, 0x110, 0x114, 0x118, 0x120, 0x124, 0x128,
+	0xa04, 0xa10, 0xa14, 0xa18, 0xa1c, 0xa20, 0xa40, 0xa44, 0xa48, 0xa90, 0xa94, 0xa98, 0xa9c,
+	CSC_OP, 0x1a04, 0x1a08, 0x1a0c, 0x1a10, 0x1a14, 0x1a18, 0x1a1c, 0x1a20, 0x1a24, 0x1a28, 0x1a2c, 0x1a30, 0x1a34, 0x1a38,
+	0x1a3c, 0x1a40, 0x1a44 };
+#define VIDEO_WORDS (sizeof(video_regs) / sizeof(video_regs[0]))
+
+/* What vig1 is given for a frame: the same struct as iokit/fb_video.h's fb_video_plan (the .cpp fills it in) */
+struct fb_video_plan {
+	uint32_t luma, chroma;
+	uint32_t src_w, src_h;
+	uint32_t dst_x, dst_y, dst_w, dst_h;
+	uint32_t step[4];
+};
+
+static struct {
+	bool open, on, pending;         /* open: the registers saved; on: vig1 shows a video; pending: the next flush carries vig1, mixer and control */
+	uint32_t saved[VIDEO_WORDS];    /* vig1's, as the firmware left them */
+	uint32_t lm[4], ctl;            /* lm0 stage 2 and 3 (op, const alpha), CTL_LAYER(lm0) */
+	uint32_t shown;                 /* frames put on the pipe */
+	uint32_t mdp_hz;                /* the MDP clock the firmware set, read at open (0: not known) */
+} video;
+
 /* (the interrupt of the panel's refresh, below: it wakes a flip's wait and sees the flush taken over) */
 static bool te_on, te_given_up;
 static uint64_t te_count;
@@ -4553,6 +4630,7 @@ static bool scanout_irq_wait;           /* the flip waits sleep on the refresh i
 static struct {
 	bool open, on, broken;
 	uint32_t pend;                          /* 0: the last flush has been taken over; else the number of the kick not seen taken yet */
+	uint32_t mask;                          /* the CTL_FLUSH bits of the last kick: vig0 alone, or with the video's (DPU_FLUSH_VIDEO) */
 	uint32_t seq;
 	uint64_t kick_at;
 	struct block mdp;
@@ -4683,7 +4761,10 @@ scanout_kick(void)
 
 	hakios_barrier();
 	scanout.kick_at = mach_absolute_time();
-	wr(scanout.mdp.base + DPU_CTL0 + DPU_CTL_FLUSH, DPU_FLUSH_VIG0);
+	/* (the video's pipes, mixer and control go with the flush that first carries them, and that which takes them away) */
+	scanout.mask = video.on || video.pending ? DPU_FLUSH_VIDEO : DPU_FLUSH_VIG0;
+	video.pending = false;
+	wr(scanout.mdp.base + DPU_CTL0 + DPU_CTL_FLUSH, scanout.mask);
 	__atomic_store_n(&scanout.pend, n, __ATOMIC_SEQ_CST);
 	scanout_stats.flips++;
 }
@@ -4697,7 +4778,7 @@ scanout_try_latch(bool by_irq)
 	if (p == 0) {
 		return true;
 	}
-	if (rd(scanout.mdp.base + DPU_CTL0 + DPU_CTL_FLUSH) & DPU_FLUSH_VIG0) {
+	if (rd(scanout.mdp.base + DPU_CTL0 + DPU_CTL_FLUSH) & scanout.mask) {
 		return false;
 	}
 	if (__atomic_compare_exchange_n(&scanout.pend, &p, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
@@ -4812,6 +4893,59 @@ scanout_flush(bool may_sleep)
 	return scanout_wait(may_sleep);
 }
 
+/* vig1 and the mixer's and control's video registers (see DPU_VIG1): written and read with the pipe's clock forced on, as scanout_qos_program does */
+static void video_put(uint32_t offset, uint32_t value) { wr(scanout.mdp.base + DPU_VIG1 + offset, value); }
+static uint32_t video_get(uint32_t offset) { return rd(scanout.mdp.base + DPU_VIG1 + offset); }
+static uint32_t
+video_saved(uint32_t offset)            /* what was saved for a register of video_regs (0 for any other) */
+{
+	for (unsigned i = 0; i < VIDEO_WORDS; i++) {
+		if (video_regs[i] == offset) {
+			return video.saved[i];
+		}
+	}
+	return 0;
+}
+
+static uint32_t
+video_clock_on(void)
+{
+	uint32_t force = rd(scanout.mdp.base + DPU_TOP + TOP_CLK_FORCE_VIG1);
+
+	wr(scanout.mdp.base + DPU_TOP + TOP_CLK_FORCE_VIG1, force | 1u);
+	hakios_barrier();
+	return force;
+}
+
+static void
+video_clock_back(uint32_t force)
+{
+	hakios_barrier();
+	if (!(force & 1u)) {
+		wr(scanout.mdp.base + DPU_TOP + TOP_CLK_FORCE_VIG1, force);
+	}
+}
+
+/* the video left: vig1, the two blends and CTL_LAYER back as the firmware left them; the flush that takes it away carries them (scanout_kick) */
+static void
+video_restore(void)
+{
+	uint32_t force = video_clock_on();
+
+	for (unsigned i = 0; i < VIDEO_WORDS; i++) {
+		video_put(video_regs[i], video.saved[i]);
+	}
+	video_clock_back(force);
+	wr(scanout.mdp.base + DPU_LM0 + LM_STAGE2, video.lm[0]);
+	wr(scanout.mdp.base + DPU_LM0 + LM_STAGE2 + 4, video.lm[1]);
+	wr(scanout.mdp.base + DPU_LM0 + LM_STAGE3, video.lm[2]);
+	wr(scanout.mdp.base + DPU_LM0 + LM_STAGE3 + 4, video.lm[3]);
+	wr(scanout.mdp.base + DPU_CTL0 + CTL_LAYER_LM0, video.ctl);
+	video.pending = true;
+	hakios_barrier();
+	video.on = false;
+}
+
 /* Has the display taken the last flush over (the surface before it is not fetched any more)? Does not wait. */
 /* How many refresh interrupts so far, and whether they are coming (the display driver releases a surface one refresh after its successor latched). */
 uint64_t hakios_display_te_irqs(void);
@@ -4919,13 +5053,18 @@ hakios_display_scanout_settle(void)
 static void
 scanout_restore(bool may_sleep)
 {
-	if (!scanout.open || !scanout.on) {
+	if (!scanout.open || (!scanout.on && !video.on)) {
 		return;
 	}
 	scanout_dark = false;                   /* (the firmware's picture goes back for real: the loader, or a give-up) */
 	scanout_wait(may_sleep);                /* (a flip in flight lands first) */
-	for (unsigned i = 0; i < SCANOUT_REGS; i++) {
-		scanout_put(scanout_regs[i], scanout.saved[i]);
+	if (scanout.on) {
+		for (unsigned i = 0; i < SCANOUT_REGS; i++) {
+			scanout_put(scanout_regs[i], scanout.saved[i]);
+		}
+	}
+	if (video.on) {
+		video_restore();                /* (its flush is the one below: DPU_FLUSH_VIDEO) */
 	}
 	scanout.on = false;
 	if (!scanout_flush(may_sleep)) {
@@ -5138,7 +5277,8 @@ hakios_display_scanout_show(uint32_t phys, uint32_t stride, uint32_t width, uint
 	scanout_put(SSPP_OUT_XY, 0);
 	scanout_put(SSPP_SRC0_ADDR, phys);
 	scanout_put(SSPP_SRC_YSTRIDE0, stride);
-	scanout_put(SSPP_SRC_FORMAT, scanout.saved[7] & ~SRC_FORMAT_ALPHA);        /* (the surface's alpha is not the display's business) */
+	/* (the surface's alpha is not the display's business, unless the video is under it: then vig0 blends it by its alpha) */
+	scanout_put(SSPP_SRC_FORMAT, video.on ? scanout.saved[7] : scanout.saved[7] & ~SRC_FORMAT_ALPHA);
 	scanout_put(SSPP_REQ_PIXELS_C0, size);
 	scanout_put(SSPP_REQ_PIXELS_C12, size);
 	scanout_put(SSPP_REQ_PIXELS_C3, size);
@@ -5166,7 +5306,7 @@ hakios_display_scanout_show(uint32_t phys, uint32_t stride, uint32_t width, uint
 		for (uint32_t i = 0; i < 4; i++) {
 			scanout_put(DPU_QSEED + QSEED_PHASE_INIT_Y_H + 4 * i, 0);
 		}
-		scanout_put(DPU_QSEED + QSEED_OP_MODE, 1u | 3u << 16 | 1u << 14 | 1u << 31);
+		scanout_put(DPU_QSEED + QSEED_OP_MODE, video.on ? SCALER_OP_RGB_ALPHA : 1u | 3u << 16 | 1u << 14 | 1u << 31);
 	} else {
 		scanout_put(DPU_QSEED + QSEED_OP_MODE, scanout.saved[11] & ~1u);
 	}
@@ -5199,6 +5339,168 @@ hakios_display_scanout_show(uint32_t phys, uint32_t stride, uint32_t width, uint
 		}
 	}
 	scanout.shown++;
+	return true;
+}
+
+/*
+ * The MDP clock as the firmware set it, in Hz, read only (0: not known). Linux's clk_rcg2 (calc_rate: parent * 2 / (div + 1), where the
+ * source is CFG bits 10:8 through disp_cc_parent_map_3: 0 the 19.2 MHz crystal, 1 disp_cc_pll0_out_main) and the PLL at 19.2 MHz * L
+ * (clk-alpha-pll; its alpha is taken as 0: shortcut: the alpha of the PLL is ignored, upgrade if the rate printed is not the one
+ * measured). L must be in the PLL's range of 500 MHz to 1 GHz (dispcc-sm6150.c disp_cc_pll_vco), else not known.
+ */
+static uint32_t
+mdp_clock_hz(void)
+{
+	uint32_t cfg = rd(dispcc.base + DISPCC_MDP_CLK_CFG), src = (cfg >> 8) & 7, div = cfg & 0x1fu, parent = 0, l = 0;
+
+	if (src == 0) {
+		parent = 19200000;
+	} else if (src == 1) {
+		l = rd(dispcc.base + DISPCC_PLL0_L) & 0x3ffu;
+		parent = l >= 26 && l <= 52 ? 19200000 * l : 0;
+	}
+	if (parent == 0) {
+		return 0;
+	}
+	return div != 0 ? (uint32_t) ((uint64_t) parent * 2 / (div + 1)) : parent;
+}
+
+/* the MDP clock at open (mdp_clock_hz); fb_video_pipe's gate in MiniIOMobileFramebuffer.cpp refuses a scale the clock cannot draw */
+uint32_t hakios_display_video_mdp_hz(void);
+uint32_t
+hakios_display_video_mdp_hz(void)
+{
+	return video.open ? video.mdp_hz : 0;
+}
+
+/*
+ * fb_video_pipe=1: vig1, mixer 0's stages 2 and 3 and CTL_LAYER(lm0) are saved as the firmware left them, once. False (and nothing
+ * saved): scan-out is not open at mode 2, or the firmware has vig1 in its mixer already.
+ */
+bool hakios_display_video_open(void);
+bool
+hakios_display_video_open(void)
+{
+	uint32_t force, layer;
+
+	if (video.open) {
+		return true;
+	}
+	if (!scanout.open || scanout.mode != 2 || scanout.broken) {
+		return false;
+	}
+	layer = rd(scanout.mdp.base + DPU_CTL0 + CTL_LAYER_LM0);
+	if (layer & CTL_LAYER_VIG1_FIELD) {
+		printf("adreno: video: the firmware has vig1 in its mixer (ctl0 layer %#x): the video layer is not taken\n", layer);
+		return false;
+	}
+	force = video_clock_on();
+	for (unsigned i = 0; i < VIDEO_WORDS; i++) {
+		video.saved[i] = video_get(video_regs[i]);
+	}
+	video_clock_back(force);
+	video.lm[0] = rd(scanout.mdp.base + DPU_LM0 + LM_STAGE2);
+	video.lm[1] = rd(scanout.mdp.base + DPU_LM0 + LM_STAGE2 + 4);
+	video.lm[2] = rd(scanout.mdp.base + DPU_LM0 + LM_STAGE3);
+	video.lm[3] = rd(scanout.mdp.base + DPU_LM0 + LM_STAGE3 + 4);
+	video.ctl = layer;
+	video.mdp_hz = mdp_clock_hz();
+	video.open = true;
+	printf("adreno: video: vig1 as the firmware left it: src %#x out %#x format %#x csc %#x scaler %#x; lm0 stage 2 blend %#x %#x, "
+	    "stage 3 %#x %#x; ctl0 layer %#x\n", video_saved(SSPP_SRC_SIZE), video_saved(SSPP_OUT_SIZE), video_saved(SSPP_SRC_FORMAT),
+	    video_saved(CSC_OP), video_saved(DPU_QSEED + QSEED_OP_MODE), video.lm[0], video.lm[1], video.lm[2], video.lm[3], video.ctl);
+	printf("adreno: video: the MDP clock is %u Hz (disp_cc_mdss_mdp_clk_src CFG %#x; 0: not known)\n", video.mdp_hz,
+	    rd(dispcc.base + DISPCC_MDP_CLK_CFG));
+	return true;
+}
+
+/*
+ * fb_video_pipe=1, one frame's video: `p` (the slot's planes, the part copied, its place on the panel and the scaler's steps) is put on
+ * vig1 under the surface of the frame, and the next flush takes it over with the surface (hakios_display_scanout_show: the caller calls this
+ * first, once the flip before has latched). p NULL: the video is left (the next flush takes the firmware's registers back). False, and nothing
+ * written: scan-out is not open at mode 2, or it is marked broken, or the video was not saved.
+ */
+bool hakios_display_video_stage(const struct fb_video_plan * p);
+bool
+hakios_display_video_stage(const struct fb_video_plan * p)
+{
+	uint32_t force, w, h, dst_w, dst_h;
+
+	if (p == NULL) {
+		if (video.on) {
+			video_restore();
+		}
+		return true;
+	}
+	if (!video.open || !scanout.open || scanout.mode != 2 || scanout.broken) {
+		return false;
+	}
+	w = p->src_w;
+	h = p->src_h;
+	dst_w = p->dst_w;
+	dst_h = p->dst_h;
+	force = video_clock_on();
+	video_put(SSPP_SRC_SIZE, h << 16 | w);
+	video_put(SSPP_SRC_XY, 0);
+	video_put(SSPP_OUT_SIZE, dst_h << 16 | dst_w);
+	video_put(SSPP_OUT_XY, p->dst_y << 16 | p->dst_x);
+	video_put(SSPP_SRC0_ADDR, p->luma);
+	video_put(SSPP_SRC1_ADDR, p->chroma);
+	video_put(SSPP_SRC_YSTRIDE0, w | w << 16);              /* (pitch 0 low, pitch 1 high: the chroma row is as long as the luma one) */
+	video_put(SSPP_SRC_YSTRIDE1, 0);
+	video_put(SSPP_SRC_FORMAT, SRC_FORMAT_NV12);
+	video_put(SSPP_SRC_UNPACK, SRC_UNPACK_NV12);
+	video_put(SSPP_SRC_OP_MODE, SRC_OP_PE_OVERRIDE);
+	/* the pixel extension: no fetch and no repeat at the edges, a request of the whole part for each plane (dpu_hw_sspp.c setup_pe_config) */
+	video_put(0x100, 0);            /* C0 left/right, top/bottom */
+	video_put(0x104, 0);
+	video_put(0x110, 0);            /* C1, C2 */
+	video_put(0x114, 0);
+	video_put(0x120, 0);            /* C3 */
+	video_put(0x124, 0);
+	video_put(SSPP_REQ_PIXELS_C0, h << 16 | w);
+	video_put(SSPP_REQ_PIXELS_C12, (h / 2) << 16 | (w / 2));
+	video_put(SSPP_REQ_PIXELS_C3, h << 16 | w);
+	video_put(CSC_OP, video_get(CSC_OP) | CSC10_OP_YUV);
+	for (unsigned i = 0; i < CSC_WORDS; i++) {
+		video_put(CSC_MATRIX_FIRST + 4 * i, csc10_601l[i]);
+	}
+	video_put(DPU_QSEED + QSEED_STEP(0), p->step[0]);
+	video_put(DPU_QSEED + QSEED_STEP(1), p->step[1]);
+	video_put(DPU_QSEED + QSEED_STEP(2), p->step[2]);
+	video_put(DPU_QSEED + QSEED_STEP(3), p->step[3]);
+	video_put(DPU_QSEED + QSEED_PRELOAD, 4u | 3u << 8 | 4u << 16 | 3u << 24);
+	video_put(DPU_QSEED + QSEED_SRC_SIZE_Y_RGB_A, h << 16 | w);
+	video_put(DPU_QSEED + QSEED_SRC_SIZE_UV, (h / 2) << 16 | (w / 2));
+	video_put(DPU_QSEED + QSEED_DST_SIZE, dst_h << 16 | dst_w);
+	for (uint32_t i = 0; i < 4; i++) {
+		video_put(DPU_QSEED + QSEED_PHASE_INIT_Y_H + 4 * i, 0);
+	}
+	video_put(DPU_QSEED + QSEED_OP_MODE, SCALER_OP_NV12);
+	video_clock_back(force);
+	/* before the mixer and control writes, as scanout_show sets scanout.on first: a quiesce in between restores them */
+	video.on = true;
+	video.pending = true;
+	hakios_barrier();
+	wr(scanout.mdp.base + DPU_LM0 + LM_STAGE2, LM_BLEND_VIDEO_OP);
+	wr(scanout.mdp.base + DPU_LM0 + LM_STAGE2 + 4, LM_CONST_ALPHA_OPAQUE);
+	wr(scanout.mdp.base + DPU_LM0 + LM_STAGE3, LM_BLEND_UI_OP);
+	wr(scanout.mdp.base + DPU_LM0 + LM_STAGE3 + 4, LM_CONST_ALPHA_OPAQUE);
+	wr(scanout.mdp.base + DPU_CTL0 + CTL_LAYER_LM0, CTL_LAYER_VIDEO);
+	hakios_barrier();
+	if (video.shown++ < 3) {
+		printf("adreno: video: frame %u read back: vig1 src %#x out %#x/%#x luma %#x chroma %#x ystride %#x format %#x unpack %#x "
+		    "op %#x pe c0 req %#x; csc op %#x m %#x %#x; scaler op %#x steps %#x %#x %#x %#x dst %#x; lm0 stage 2 %#x %#x, stage 3 %#x %#x; "
+		    "ctl0 layer %#x\n", video.shown - 1, video_get(SSPP_SRC_SIZE), video_get(SSPP_OUT_SIZE), video_get(SSPP_OUT_XY),
+		    video_get(SSPP_SRC0_ADDR), video_get(SSPP_SRC1_ADDR), video_get(SSPP_SRC_YSTRIDE0), video_get(SSPP_SRC_FORMAT),
+		    video_get(SSPP_SRC_UNPACK), video_get(SSPP_SRC_OP_MODE), video_get(SSPP_REQ_PIXELS_C0), video_get(CSC_OP),
+		    video_get(CSC_MATRIX_FIRST), video_get(CSC_MATRIX_FIRST + 4), video_get(DPU_QSEED + QSEED_OP_MODE),
+		    video_get(DPU_QSEED + QSEED_STEP(0)), video_get(DPU_QSEED + QSEED_STEP(1)), video_get(DPU_QSEED + QSEED_STEP(2)),
+		    video_get(DPU_QSEED + QSEED_STEP(3)), video_get(DPU_QSEED + QSEED_DST_SIZE),
+		    rd(scanout.mdp.base + DPU_LM0 + LM_STAGE2), rd(scanout.mdp.base + DPU_LM0 + LM_STAGE2 + 4),
+		    rd(scanout.mdp.base + DPU_LM0 + LM_STAGE3), rd(scanout.mdp.base + DPU_LM0 + LM_STAGE3 + 4),
+		    rd(scanout.mdp.base + DPU_CTL0 + CTL_LAYER_LM0));
+	}
 	return true;
 }
 

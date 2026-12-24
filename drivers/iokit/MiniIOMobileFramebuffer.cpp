@@ -39,6 +39,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include <IOKit/IOBufferMemoryDescriptor.h>
 
 #include "MiniIOSurface.h"
+#include "fb_video.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 extern "C" uint64_t hakios_touch_first_take(void);      /* board/input.c: the first finger sample since the last call (0: none) */
@@ -332,6 +333,9 @@ extern "C" bool hakios_display_scanout_show(uint32_t phys, uint32_t stride, uint
 extern "C" bool hakios_display_scanout_latched(void);
 extern "C" bool hakios_display_scanout_settle(void);
 extern "C" void hakios_display_scanout_restore(void);
+extern "C" bool hakios_display_video_open(void);
+extern "C" bool hakios_display_video_stage(const struct fb_video_plan * p);
+extern "C" uint32_t hakios_display_video_mdp_hz(void);
 /*
  * Boot-arg fb_cpu_copy=1 (default 0): every frame is copied to the panel's memory by the CPU, as before scan-out was the default.
  * fb_scanout now defaults to 2 (ring 2: zero copy, released on the TE interrupt); a frame that does not qualify, or a board without
@@ -415,6 +419,39 @@ static uint64_t gScanoutCleanTime, gScanoutCleanMax, gScanoutShowTime, gScanoutS
 static unsigned gScanoutCleanDone, gScanoutCleanSkipped;
 /* fb_scanout_late=0 (default 1): the flip is waited for and kicked before the swap completes, as before (late: after it) */
 static TUNABLE(uint32_t, gScanoutLate, "fb_scanout_late", 1);
+/*
+ * Boot-arg fb_video_pipe=1 (default 0; needs fb_scanout=2 and fb_scanout_ring=2): a swap with a video in it is shown by the display itself.
+ * The video's two planes (NV12, 8 bit, video range) are copied, the part that is seen, into one of three slots of ours below 4 GB, and vig1
+ * fetches, scales and converts it to RGB under the surface of the swap, which vig0 shows as it does without a video (adreno.c, iokit/fb_video.h):
+ * one flush takes both. A swap the display cannot take that way is drawn by the CPU as before (fb_yuv), and counted by its reason in the 5 s
+ * line. 0: as before.
+ */
+static TUNABLE(uint32_t, gVideoPipe, "fb_video_pipe", 0);
+/* what a video frame could not go to the pipe for (gVideoWhy, the 5 s line) */
+enum {
+	kVideoWhyNone,
+	kVideoWhyScanout,       /* not zero copy: scan-out off, gave up, or the ring copy */
+	kVideoWhyTwo,           /* two videos in one swap */
+	kVideoWhyFormat,        /* not 8-bit NV12 video range: 10-bit, full range ('420f': no table for it), planes not 4:2:0 */
+	kVideoWhyLayers,        /* a layer that is neither the video nor a surface of 4 bytes a pixel, or no video */
+	kVideoWhyUI,            /* no surface on top of the video, or not the display's size in full */
+	kVideoWhyRect,          /* a rectangle off the panel, or a scale the pipe does not take */
+	kVideoWhySize,          /* the part shown is larger than a slot */
+	kVideoWhyMemory,        /* no slots below 4 GB */
+	kVideoWhyMemoryOut,     /* the video's planes are not in its surface's memory */
+	kVideoWhyPipe,          /* the pipe refused the frame (not open, or the flip was not taken over) */
+	kVideoWhyN
+};
+static const char * const kVideoWhyName[kVideoWhyN] = { "", "scan-out not zero copy", "two videos", "format", "other layers",
+	"no surface on top", "rectangle or scale", "part larger than a slot", "no slots below 4 GB", "planes not in memory", "pipe refused" };
+static uint32_t gVideoShown, gVideoWhy[kVideoWhyN], gVideoLogged[kVideoWhyN];
+static bool gVideoAsked;                /* hakios_display_video_open() has been asked (once) */
+static bool gVideoOpened;
+static uint32_t gScanoutLayer;          /* the layer of the surface on the panel (0, or the one on top of a video) */
+static IOBufferMemoryDescriptor * gVideoMemory[FB_VIDEO_RING];
+static uint32_t gVideoAddress[FB_VIDEO_RING];
+static uint32_t gVideoNext;             /* the slot the next video frame is copied into; advanced only by frames shown with a video */
+static bool gVideoFailed;
 static uint32_t gScanoutStride, gScanoutW, gScanoutH;   /* of the picture in the buffer waiting to be flipped to */
 static uint32_t gScanoutFlipK = ~0u;                    /* the ring buffer copied and waiting to be flipped to */
 #define SCANOUT_RING 3
@@ -802,6 +839,14 @@ swapWord(const uint8_t * swap, unsigned offset)
 
 struct RowJob;
 
+/* fb_video_pipe: what scanoutVideoGate found in a swap, for the copy and the flip (scanoutFrame) */
+struct videoPick {
+	MiniIOSurface * video;          /* the two-plane layer, and its layer */
+	uint32_t layer, ui;             /* (ui: the layer of the surface on top of it) */
+	struct fb_video_clip clip;      /* the part copied, and the part on the panel */
+	struct fb_video_plan plan;      /* what vig1 is given: the slot's addresses are filled in when it is copied */
+};
+
 class IOMobileFramebuffer : public IOService
 {
 	OSDeclareDefaultStructors(IOMobileFramebuffer);
@@ -893,6 +938,8 @@ public:
 	void present(const uint8_t * swap);
 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
 	bool scanoutFrame(const uint8_t * swap, MiniIOSurface ** surfaces);
+	MiniIOSurface * scanoutVideoGate(const uint8_t * swap, MiniIOSurface ** surfaces, struct videoPick * pick, const char ** why, unsigned * vwhy);
+	void videoCopy(MiniIOSurface * v, const struct fb_video_clip * c, uint8_t * to);
 	void ringCopy(uint8_t * to, const uint8_t * from, size_t bytes);
 	void cleanCopy(const uint8_t * from, size_t bytes);
 	void scanoutFlip(void);
@@ -1856,14 +1903,7 @@ outside(MiniIOSurface * s, const char * what)
 static bool
 panelSpan(int32_t at, int32_t length, uint32_t display, uint32_t panel, int32_t * p0, int32_t * p1)
 {
-	int64_t from = (int64_t) at * panel / display, to = ((int64_t) at + length) * panel / display;
-
-	if (to <= from || from < -(1LL << 30) || to > (1LL << 30)) {
-		return false;
-	}
-	*p0 = (int32_t) from;
-	*p1 = (int32_t) to;
-	return true;
+	return fb_video_span(at, length, display, panel, p0, p1);      /* (iokit/fb_video.h: the arithmetic, host-tested) */
 }
 
 /*
@@ -2454,6 +2494,231 @@ scanoutRingMake(uint32_t bytes)
 	return true;
 }
 
+/* fb_video_pipe: the display's video layer is asked for once (adreno.c: its registers are saved then); false: it is not there */
+static bool
+videoOpened(void)
+{
+	if (!gVideoAsked) {
+		gVideoAsked = true;
+		gVideoOpened = hakios_display_video_open();
+		if (!gVideoOpened) {
+			IOLog("MiniIOMobileFramebuffer: fb_video_pipe=1: the display's video layer is not taken: videos are drawn by the CPU\n");
+		}
+	}
+	return gVideoOpened;
+}
+
+/*
+ * fb_video_pipe: the video slots, FB_VIDEO_RING buffers of the largest part (FB_VIDEO_MAX_W x FB_VIDEO_MAX_H, NV12) below 4 GB and mapped to
+ * themselves by the display's SMMU context, as the scan-out ring is. Once; false: not to be had (and not tried again).
+ */
+static bool
+videoMake(void)
+{
+	const uint32_t bytes = fb_video_layout_of(FB_VIDEO_MAX_W, FB_VIDEO_MAX_H).bytes;
+
+	if (gVideoMemory[0] != NULL) {
+		return true;
+	}
+	if (gVideoFailed) {
+		return false;
+	}
+	gVideoFailed = true;
+	for (unsigned i = 0; i < FB_VIDEO_RING; i++) {
+		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0xfffff000ULL);
+		IOByteCount length = 0;
+		addr64_t phys = memory != NULL ? memory->getPhysicalSegment(0, &length, kIOMemoryMapperNone) : 0;
+
+		if (memory == NULL || phys == 0 || length < bytes || phys + bytes > (1ULL << 32) || !hakios_display_scanout_reaches(phys, bytes)) {
+			IOLog("MiniIOMobileFramebuffer: fb_video_pipe: video slot %u of %u bytes: %s\n", i, bytes,
+			    memory == NULL ? "no contiguous memory below 4 GB" : phys == 0 ? "no address" : "not mapped to itself by the display's SMMU context");
+			OSSafeReleaseNULL(memory);
+			for (unsigned j = 0; j < i; j++) {
+				OSSafeReleaseNULL(gVideoMemory[j]);
+			}
+			return false;
+		}
+		bzero(memory->getBytesNoCopy(), bytes);
+		gVideoMemory[i] = memory;
+		gVideoAddress[i] = (uint32_t) phys;
+	}
+	gVideoFailed = false;
+	IOLog("MiniIOMobileFramebuffer: fb_video_pipe: %u video slots of %u bytes at %#x %#x %#x\n", FB_VIDEO_RING, bytes,
+	    gVideoAddress[0], gVideoAddress[1], gVideoAddress[2]);
+	return true;
+}
+
+static bool
+videoInSwap(MiniIOSurface ** surfaces)
+{
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		if (surfaces[layer] != NULL && surfaces[layer]->info.planeCount == 2) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * fb_video_pipe: the layers of a swap with a video in it, for the display to show it: exactly one video (8-bit NV12, video range, planes
+ * 4:2:0) whose part fits a slot and whose scale the pipe takes, and exactly one surface of 4 bytes a pixel on top of it, and no other layer;
+ * zero copy (fb_scanout=2, ring 2), the pipe open and a slot to be had. Returns the surface on top (scanoutFrame checks it as it checks any
+ * surface of the display), or NULL with why, and vwhy the reason (kVideoWhy...): the frame is then copied as before.
+ */
+MiniIOSurface *
+IOMobileFramebuffer::scanoutVideoGate(const uint8_t * swap, MiniIOSurface ** surfaces, struct videoPick * pick, const char ** why, unsigned * vwhy)
+{
+	unsigned videos = 0, tops = 0, vr = kVideoWhyLayers;
+	const char * fail = NULL;
+
+	pick->video = NULL;
+	pick->layer = pick->ui = 0;
+	for (unsigned layer = 0; fail == NULL && layer < SWAP_LAYERS; layer++) {
+		MiniIOSurface * t = surfaces[layer];
+
+		if (swapWord(swap, SWAP_SURFACE(layer)) == 0) {
+			continue;
+		}
+		if (t == NULL) {
+			fail = "a layer's surface is missing";
+		} else if (t->info.planeCount == 2) {
+			videos++;
+			pick->video = t;
+			pick->layer = layer;
+		} else if (t->info.planeCount == 0 && t->info.bytesPerElement == 4) {
+			tops++;
+			pick->ui = layer;
+		} else {
+			fail = "another layer";
+		}
+	}
+	if (fail == NULL && videos != 1) {
+		fail = videos > 1 ? "two videos in one swap" : "no video";
+		vr = videos > 1 ? kVideoWhyTwo : kVideoWhyLayers;
+	}
+	if (fail == NULL && tops != 1) {
+		fail = "no surface on top of the video";
+		vr = kVideoWhyUI;
+	}
+	const minisurf_plane * luma = fail == NULL ? &pick->video->planes[0] : NULL, * chroma = fail == NULL ? &pick->video->planes[1] : NULL;
+
+	if (fail == NULL && pick->video->info.pixelFormat == FOURCC('4', '2', '0', 'f')) {
+		fail = "a full-range video (the pipe has no table for it)";
+		vr = kVideoWhyFormat;
+	} else if (fail == NULL && (pick->video->info.pixelFormat != FOURCC('4', '2', '0', 'v') || luma->width == 0 || luma->height == 0 ||
+	    chroma->bytesPerElement != 2 || chroma->width * 2 != luma->width || chroma->height * 2 != luma->height)) {
+		fail = "not 8-bit NV12 in video range";
+		vr = kVideoWhyFormat;
+	}
+	if (fail == NULL) {
+		int32_t src[4], dst[4], x0, x1, y0, y1;
+		struct fb_video_geom g;
+
+		memcpy(src, swap + SWAP_SOURCE(pick->layer), sizeof(src));
+		memcpy(dst, swap + SWAP_DEST(pick->layer), sizeof(dst));
+		if (dst[2] <= 0 || dst[3] <= 0) {
+			dst[0] = dst[1] = 0;            /* (as drawYUV: the whole display) */
+			dst[2] = (int32_t) fWidth;
+			dst[3] = (int32_t) fHeight;
+		}
+		g.width = luma->width;
+		g.height = luma->height;
+		g.sx = src[0];
+		g.sy = src[1];
+		g.sw = src[2];
+		g.sh = src[3];
+		if (!panelSpan(dst[0], dst[2], fWidth, fPanelWidth, &x0, &x1) || !panelSpan(dst[1], dst[3], fHeight, fPanelHeight, &y0, &y1)) {
+			fail = "the destination is off the panel";
+			vr = kVideoWhyRect;
+		} else {
+			g.dx = x0;
+			g.dw = x1 - x0;
+			g.dy = y0;
+			g.dh = y1 - y0;
+			g.panel_w = fPanelWidth;
+			g.panel_h = fPanelHeight;
+			if (!fb_video_clip(&g, &pick->clip)) {
+				fail = "the part shown is not a scale the pipe takes";
+				vr = kVideoWhyRect;
+			}
+		}
+	}
+	if (fail == NULL && !fb_video_fits(pick->clip.src_w, pick->clip.src_h)) {
+		fail = "the part shown is larger than a slot";
+		vr = kVideoWhySize;
+	}
+	/* (the MDP clock as the firmware left it; 0 when it could not be read: nothing is refused then, and the underrun count says.
+	 * The vtotal is the panel timing's: vSync 8, vBack 42, vFront 32 lines below the active area, as the timing above gives them) */
+	if (fail == NULL && hakios_display_video_mdp_hz() != 0 &&
+	    fb_video_clock_need(pick->clip.dst_w, pick->clip.dst_h, pick->clip.src_h, fHeight + 8 + 42 + 32, refreshHz()) >
+	    hakios_display_video_mdp_hz()) {
+		fail = "the MDP clock is too slow for the video's scale";
+		vr = kVideoWhyRect;
+	}
+	if (fail == NULL) {
+		/* (the rows the copy reads, from the surface's planes: the luma rows, then the chroma rows, each to the part's right edge) */
+		const uint32_t sx = pick->clip.src_x, sy = pick->clip.src_y, sw = pick->clip.src_w, sh = pick->clip.src_h;
+
+		if (!pick->video->holds(luma->offset + (uint64_t) sy * luma->bytesPerRow, (uint64_t) (sh - 1) * luma->bytesPerRow + sx + sw) ||
+		    !pick->video->holds(chroma->offset + (uint64_t) (sy / 2) * chroma->bytesPerRow,
+		    (uint64_t) (sh / 2 - 1) * chroma->bytesPerRow + sx + sw)) {
+			outside(pick->video, "a video for the pipe");
+			fail = "the video's planes are not in its surface's memory";
+			vr = kVideoWhyMemoryOut;
+		}
+	}
+	if (fail == NULL && (gScanout != 2 || gScanoutRing != 2)) {
+		fail = "not zero copy (fb_scanout=2 and fb_scanout_ring=2)";
+		vr = kVideoWhyScanout;
+	}
+	if (fail == NULL && !videoOpened()) {
+		fail = "the pipe's video layer is not open";
+		vr = kVideoWhyPipe;
+	}
+	if (fail == NULL && !videoMake()) {
+		fail = "no video slots below 4 GB";
+		vr = kVideoWhyMemory;
+	}
+	if (fail != NULL) {
+		*why = fail;
+		*vwhy = vr;
+		return NULL;
+	}
+	fb_video_steps(pick->clip.src_w, pick->clip.src_h, pick->clip.dst_w, pick->clip.dst_h, pick->plan.step);
+	pick->plan.src_w = pick->clip.src_w;
+	pick->plan.src_h = pick->clip.src_h;
+	pick->plan.dst_x = pick->clip.dst_x;
+	pick->plan.dst_y = pick->clip.dst_y;
+	pick->plan.dst_w = pick->clip.dst_w;
+	pick->plan.dst_h = pick->clip.dst_h;
+	return surfaces[pick->ui];
+}
+
+/*
+ * The video's part (pick->clip) out of its two planes into a slot: the luma rows, then the chroma rows, each as wide as the part (so the
+ * pipe's pitch is the part's width), and cleaned out of the cache for the display. The planes are read with the surface held in use.
+ */
+void
+IOMobileFramebuffer::videoCopy(MiniIOSurface * v, const struct fb_video_clip * c, uint8_t * to)
+{
+	const minisurf_plane * luma = &v->planes[0], * chroma = &v->planes[1];
+	const uint8_t * base = v->pixels();
+	const struct fb_video_layout l = fb_video_layout_of(c->src_w, c->src_h);
+
+	OSIncrementAtomic((volatile SInt32 *) &v->shownReading);
+	for (uint32_t r = 0; r < c->src_h; r++) {
+		memcpy(to + (size_t) r * c->src_w, base + luma->offset + (size_t) (c->src_y + r) * luma->bytesPerRow + c->src_x, c->src_w);
+	}
+	for (uint32_t r = 0; r < c->src_h / 2; r++) {
+		memcpy(to + l.uv_offset + (size_t) r * c->src_w, base + chroma->offset + (size_t) (c->src_y / 2 + r) * chroma->bytesPerRow + c->src_x,
+		    c->src_w);
+	}
+	OSDecrementAtomic((volatile SInt32 *) &v->shownReading);
+	SCANOUT_WAKE();
+	cleanCopy(to, l.bytes);
+}
+
 bool
 IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
@@ -2461,15 +2726,27 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 	bool fit = gScanoutReady && !gScanoutGaveUp;
 	const char * why = NULL;
 	unsigned reason = 0;
+	/* fb_video_pipe: a swap with a video in it is gated as a whole (videoGate); the rest of this is the same for both */
+	bool video = gVideoPipe != 0 && videoInSwap(surfaces);
+	struct videoPick pick;
+	unsigned vwhy = kVideoWhyNone;
+	uint32_t uiLayer = 0;
 
 	if (!fit) {
+		if (video) {
+			gVideoWhy[kVideoWhyScanout]++;
+		}
 		return false;
 	}
-	if (s == NULL || (swapWord(swap, SWAP_LAYERS_SET) & 1) == 0) {
+	if (video) {
+		s = scanoutVideoGate(swap, surfaces, &pick, &why, &vwhy);
+		uiLayer = pick.ui;
+	}
+	if (!video && (s == NULL || (swapWord(swap, SWAP_LAYERS_SET) & 1) == 0)) {
 		why = "no surface in the bottom layer";
 		reason = 0;
 	}
-	for (unsigned layer = 1; why == NULL && layer < SWAP_LAYERS; layer++) {
+	for (unsigned layer = 1; !video && why == NULL && layer < SWAP_LAYERS; layer++) {
 		if (surfaces[layer] != NULL || swapWord(swap, SWAP_SURFACE(layer)) != 0) {
 			why = "another layer";
 			reason = 1;
@@ -2482,8 +2759,8 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 	if (why == NULL) {
 		int32_t src[4], dst[4];
 
-		memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
-		memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
+		memcpy(src, swap + SWAP_SOURCE(uiLayer), sizeof(src));
+		memcpy(dst, swap + SWAP_DEST(uiLayer), sizeof(dst));
 		if (s->info.width != fWidth || s->info.height != fHeight || s->info.bytesPerElement != 4 || s->info.planeCount != 0 ||
 		    !s->holds(0, (uint64_t) s->info.bytesPerRow * s->info.height)) {
 			why = "not a plain surface of the display's size";
@@ -2522,7 +2799,17 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 			IOLog("MiniIOMobileFramebuffer: fb_scanout: back to copying (%s)\n", why);
 		}
 		IOLockUnlock(gScanoutLock);
-		scanoutWhy(reason, why, s != NULL ? s->sid : 0);
+		if (video) {
+			if (vwhy == kVideoWhyNone) {
+				vwhy = reason == 2 ? kVideoWhyScanout : kVideoWhyUI;     /* (the common checks: the light or a backbuffer, else the surface) */
+			}
+			gVideoWhy[vwhy]++;
+			if (gVideoLogged[vwhy]++ < 2) {
+				IOLog("MiniIOMobileFramebuffer: fb_video_pipe: a video frame is copied: %s\n", why);
+			}
+		} else {
+			scanoutWhy(reason, why, s != NULL ? s->sid : 0);
+		}
 		gScanoutCopied++;
 		return false;
 	}
@@ -2612,6 +2899,7 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 		gScanoutCleanTime += cleanBegan;
 		gScanoutCleanMax = cleanBegan > gScanoutCleanMax ? cleanBegan : gScanoutCleanMax;
 	}
+	gScanoutLayer = uiLayer;                /* (the surface on the panel, for record() and the log: show() reads it) */
 	/* the flip before this one has latched (or is waited for, here, before the pipe's registers are written) */
 	uint64_t waitBegan = mach_absolute_time();
 	bool latched = hakios_display_scanout_latched();
@@ -2647,8 +2935,25 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 			return true;
 		}
 	}
+	/*
+	 * fb_video_pipe: once the flip before has latched (settled) the video is copied into the next slot and staged on vig1, which the
+	 * flush below takes over with the surface; a frame without a video takes the one before away with the same flush (adreno.c).
+	 */
+	unsigned slot = gVideoNext;
+	bool staged = true;
+
+	if (gVideoPipe != 0 && settled) {
+		if (video) {
+			videoCopy(pick.video, &pick.clip, (uint8_t *) gVideoMemory[slot]->getBytesNoCopy());
+			pick.plan.luma = gVideoAddress[slot];
+			pick.plan.chroma = gVideoAddress[slot] + fb_video_layout_of(pick.clip.src_w, pick.clip.src_h).uv_offset;
+			staged = hakios_display_video_stage(&pick.plan);
+		} else {
+			hakios_display_video_stage(NULL);
+		}
+	}
 	uint64_t showBegan = mach_absolute_time();
-	bool shown = settled && hakios_display_scanout_show(s->scanoutAddr, s->info.bytesPerRow, s->info.width, s->info.height,
+	bool shown = settled && staged && hakios_display_scanout_show(s->scanoutAddr, s->info.bytesPerRow, s->info.width, s->info.height,
 	    gScanoutAsync == 0);
 
 	showBegan = mach_absolute_time() - showBegan;
@@ -2658,6 +2963,9 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 		/* a miss is not for good: the pipe goes back to the firmware's picture, this frame is copied, the next tries again */
 		const char * reason = hakios_display_scanout_why();
 
+		if (video) {
+			gVideoWhy[kVideoWhyPipe]++;
+		}
 		gScanoutFails++;
 		scanoutRelease();
 		hakios_display_scanout_restore();
@@ -2680,6 +2988,19 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 		return false;
 	}
 	gScanoutFails = 0;
+	if (video) {
+		gVideoShown++;
+		gVideoNext = (slot + 1) % FB_VIDEO_RING;
+		if (gVideoShown <= 3) {
+			IOLog("MiniIOMobileFramebuffer: fb_video_pipe: frame %u: video %u '%c%c%c%c' %ux%u, part %u,%u %ux%u shown at %u,%u %ux%u on the panel "
+			    "(slot %u at %#x, chroma %#x), surface %u on top\n", gVideoShown - 1, surfaces[pick.layer]->sid,
+			    (int) (surfaces[pick.layer]->info.pixelFormat >> 24 & 0xff), (int) (surfaces[pick.layer]->info.pixelFormat >> 16 & 0xff),
+			    (int) (surfaces[pick.layer]->info.pixelFormat >> 8 & 0xff), (int) (surfaces[pick.layer]->info.pixelFormat & 0xff),
+			    surfaces[pick.layer]->info.width, surfaces[pick.layer]->info.height, pick.clip.src_x, pick.clip.src_y, pick.clip.src_w,
+			    pick.clip.src_h, pick.clip.dst_x, pick.clip.dst_y, pick.clip.dst_w, pick.clip.dst_h, slot, gVideoAddress[slot],
+			    pick.plan.chroma, s->sid);
+		}
+	}
 	if (!fGraphics) {
 		/* the first picture: the kernel's text console must stop drawing over it */
 		fGraphics = true;
@@ -2976,9 +3297,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	fOver = false;
 	if (direct && gScanoutFrames <= 3) {
 		printf("MiniIOMobileFramebuffer: swap %u: surface %u goes to the panel without a copy (fb_scanout, frame %u)\n",
-		    swapWord(swap, SWAP_ID), surfaces[0]->sid, gScanoutFrames);
+		    swapWord(swap, SWAP_ID), surfaces[gScanoutLayer]->sid, gScanoutFrames);
 	}
-	recorded = direct ? surfaces[0] : NULL;
+	recorded = direct ? surfaces[gScanoutLayer] : NULL;
 	/* fb_yuv: the video layers first, under the rest (see gYUV) */
 	for (unsigned layer = 0; !direct && gYUV != 0 && layer < SWAP_LAYERS; layer++) {
 		MiniIOSurface * s = surfaces[layer];
@@ -3214,6 +3535,19 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		if (gScanout != 0) {
 			IOLog("MiniIOMobileFramebuffer: fb_scanout=%u: %u frames fetched by the display itself, %u copied%s\n", gScanout,
 			    gScanoutFrames, gScanoutCopied, gScanoutGaveUp ? " (the display did not take a frame: off)" : "");
+			if (gVideoPipe != 0) {
+				IOLog("MiniIOMobileFramebuffer: fb_video_pipe=1: %u video frames shown by the pipe, %u copied by the CPU (%s %u, %s %u, %s %u, "
+				    "%s %u, %s %u, %s %u, %s %u, %s %u, %s %u, %s %u)\n", gVideoShown, gVideoWhy[kVideoWhyScanout] + gVideoWhy[kVideoWhyTwo] +
+				    gVideoWhy[kVideoWhyFormat] + gVideoWhy[kVideoWhyLayers] + gVideoWhy[kVideoWhyUI] + gVideoWhy[kVideoWhyRect] +
+				    gVideoWhy[kVideoWhySize] + gVideoWhy[kVideoWhyMemory] + gVideoWhy[kVideoWhyMemoryOut] + gVideoWhy[kVideoWhyPipe],
+				    kVideoWhyName[kVideoWhyScanout], gVideoWhy[kVideoWhyScanout], kVideoWhyName[kVideoWhyTwo], gVideoWhy[kVideoWhyTwo],
+				    kVideoWhyName[kVideoWhyFormat], gVideoWhy[kVideoWhyFormat], kVideoWhyName[kVideoWhyLayers], gVideoWhy[kVideoWhyLayers],
+				    kVideoWhyName[kVideoWhyUI], gVideoWhy[kVideoWhyUI], kVideoWhyName[kVideoWhyRect], gVideoWhy[kVideoWhyRect],
+				    kVideoWhyName[kVideoWhySize], gVideoWhy[kVideoWhySize], kVideoWhyName[kVideoWhyMemory], gVideoWhy[kVideoWhyMemory],
+				    kVideoWhyName[kVideoWhyMemoryOut], gVideoWhy[kVideoWhyMemoryOut], kVideoWhyName[kVideoWhyPipe], gVideoWhy[kVideoWhyPipe]);
+				gVideoShown = 0;
+				memset(gVideoWhy, 0, sizeof(gVideoWhy));
+			}
 			IOLog("MiniIOMobileFramebuffer: fb_scanout%s: %u flips found the one before latched, %u waited for it, %llu us on average (%llu at most)\n",
 			    gScanoutAsync ? " (async)" : "", gScanoutSettled, gScanoutWaits,
 			    gScanoutSettled + gScanoutWaits ? micros(gScanoutWaited / (gScanoutSettled + gScanoutWaits)) : 0, micros(gScanoutWaitedMax));
