@@ -1578,6 +1578,7 @@ static BOOL hm_fnptr_render_on(void);
 	BOOL _waitsAfterSignal;                  /* a wait encoded after a signal: the signal comes only when all is done, so the two may wait for each other for ever */
 	dispatch_semaphore_t _sent;              /* a held commit: signalled once it has reached the GPU */
 	NSMutableArray *_turned;                 /* HakiosMetalTexture: turned framebuffers drawn here, copied into their surfaces at commit */
+	NSMutableArray *_shadowRoots;            /* HakiosMetalTexture: the shadow roots written here, each one write-back claimed once */
 	NSMutableArray *_arenas;                 /* HakiosMetalBuffer: the arenas its encoders' small bytes are in (hm_arena_*) */
 	NSUInteger _arenaUsed;                   /* ...of the last of them */
 	NSMutableArray *_glyphPasses;            /* metal_glyphdump: the glyph-chain passes recorded (HMGlyphPass); nil when off or not claimed */
@@ -1587,6 +1588,7 @@ static BOOL hm_fnptr_render_on(void);
 - (instancetype)initWithHakiosQueue:(HakiosMetalCommandQueue *)queue;
 - (HakiosMetalBuffer *)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
 - (void)hakiosTurnAtCommit:(id)texture;
+- (BOOL)hakiosClaimShadowRoot:(id)root;
 - (hakios_metal_cb *)hakiosCommandBuffer;
 - (double)hakiosCreatedAt;
 - (void)hakiosSpikeAt:(double)now;
@@ -10617,6 +10619,7 @@ HM_REFUSES_OUT_LOUD
 	[_completed release];
 	[_signals release];
 	[_turned release];
+	[_shadowRoots release];
 	[_waits release];
 	if (_sent != NULL) {
 		dispatch_release(_sent);
@@ -10984,6 +10987,7 @@ hm_spend_clears(struct hakios_metal_render_pass *pass)
 static void
 hm_shadow_written(HakiosMetalTexture *t, HakiosMetalCommandBuffer *cb)
 {
+	if (![cb hakiosClaimShadowRoot:[t hakiosShadowRoot]]) return;
 	HakiosShadowWrite *write = [[HakiosShadowWrite alloc] initWithTexture:t];
 
 	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
@@ -11000,7 +11004,14 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 {
 	for (NSUInteger i = 0; i < 8; i++) {
 		id t = [[[d colorAttachments] objectAtIndexedSubscript:i] texture];
+		id r = [[[d colorAttachments] objectAtIndexedSubscript:i] resolveTexture];
 
+		/* a resolve lands in its copy too: the same refresh and write-back as a draw (before the skips below) */
+		if (r != nil && [r isKindOfClass:[HakiosMetalTexture class]] && [(HakiosMetalTexture *)r hakiosIsShadow]) {
+			[(HakiosMetalTexture *)r hakiosRefreshShadow];
+			[(HakiosMetalTexture *)r hakiosKernelWritesShadow];   /* (a copy made without RenderTarget still gets its write-back) */
+			hm_shadow_written((HakiosMetalTexture *)r, (HakiosMetalCommandBuffer *)cb);
+		}
 		if (t != nil && [t isKindOfClass:[HakiosMetalTexture class]] && [(HakiosMetalTexture *)t hakiosIsTurned]) {
 			[(HakiosMetalCommandBuffer *)cb hakiosTurnAtCommit:t];
 			continue;
@@ -13192,6 +13203,15 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 	if (![_turned containsObject:texture]) [_turned addObject:texture];
 }
 
+/* YES the first time this buffer writes into ROOT: its write-back copies the whole surface, so one claim covers them all */
+- (BOOL)hakiosClaimShadowRoot:(id)root
+{
+	if (_shadowRoots == nil) _shadowRoots = [[NSMutableArray alloc] init];
+	if ([_shadowRoots containsObject:root]) return NO;
+	[_shadowRoots addObject:root];
+	return YES;
+}
+
 - (void)commit
 {
 	BOOL met = YES;
@@ -13235,6 +13255,7 @@ hm_scheduled(hakios_metal_cb *cb, void *context)
 					/* shortcut: a wait for a value this buffer or another queue signals only after it is done is given up after 5 s
 					 * and the buffer is failed; splitting the buffer at the event is the full answer */
 					hm_print("refused: a command buffer waited 5 s for an event that signals after it, its own signals included; it is failed\n");
+					hakios_metal_cb_skip_refused(_cb, 0);   /* (else the refusal only counts, and the buffer runs on) */
 					hakios_metal_cb_refuse(_cb, "a wait for an event that did not come within 5 s, after a signal of the same buffer");
 					break;
 				}
