@@ -1389,6 +1389,22 @@ HM_REFUSES_OUT_LOUD
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
 
+static unsigned hm_boot_arg_uint(const char *name);
+
+/* boot-arg metal_heap_reuse=0|1: whether a freed resource's size goes back to its heap. On, but off in the window server:
+ * CoreAnimation makes its passes' textures from a heap while it has room, and reuses its own when the heap refuses. A texture
+ * from a heap costs a whole allocation here, so a heap that never fills made 13 times the textures (2026-12-24). */
+static bool
+hm_heap_reuse(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		on = hm_boot_arg_set("metal_heap_reuse=") ? hm_boot_arg_uint("metal_heap_reuse=") != 0 : strcmp(getprogname(), "backboardd") != 0;
+	}
+	return on != 0;
+}
+
 /* a resource from the budget: the device's own allocation, refused (nil) when it would overrun the heap, as Metal's is */
 - (id)hakiosCounted:(id)resource
 {
@@ -1401,7 +1417,7 @@ HM_REFUSES_OUT_LOUD
 		[resource release];
 		return nil;
 	}
-	[[[HakiosHeapShare alloc] initWithHeap:self size:size] hakiosCounted:resource];
+	if (hm_heap_reuse()) [[[HakiosHeapShare alloc] initWithHeap:self size:size] hakiosCounted:resource];
 	return resource;
 }
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
@@ -2774,8 +2790,6 @@ hm_shown(const char *name)
 	}
 	return false;
 }
-
-static unsigned hm_boot_arg_uint(const char *name);
 
 /*
  * boot-arg metal_unstick=1 (default 0: nothing is installed): CAMetalLayer drawable stall recovery. An app with a 3-drawable pool can
