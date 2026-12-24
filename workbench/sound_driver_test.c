@@ -962,6 +962,8 @@ the_protection(void)
 	CHECK(!tfadsp_on() && dsp_asked == 0, "not asked for: %u messages", dsp_asked);
 	tfadsp.wanted = 1;
 	CHECK(!tfadsp_on() && dsp_asked == 0 && logged("no fw/tfadsp.bin"), "no file: %u messages", dsp_asked);
+	tfadsp_start();
+	CHECK(logged("DID NOT START, try 3 of 3") && !tfadsp.on, "tried three times: %s", log_text);
 	fw_file = file;
 	fw_file_size = sizeof(file);
 	dsp_will(DSP_OWN_ANSWER, 0);
@@ -988,6 +990,12 @@ the_protection(void)
 		}
 		tfadsp.on = true;
 		tfadsp.louder = 72;
+		for (int i = 0; i < 2 * TFADSP_STREAK; i++) {
+			tfadsp_judge(30 * TFADSP_DEGREE + i, true);
+		}
+		CHECK(!tfadsp.trusted, "louder without the speaker's own calibration");
+		tfadsp.streak = 0;
+		tfadsp.calibrated = true;
 		CHECK(tfadsp_lift() == 0, "louder with nothing measured");
 		for (int i = 0; i < TFADSP_STREAK; i++) {
 			CHECK(!tfadsp.trusted, "trusted after %d", i);
@@ -1017,6 +1025,17 @@ the_protection(void)
 			tfadsp_judge(55 * TFADSP_DEGREE + i, true);
 		}
 		CHECK(!tfadsp.trusted, "not before it is cool");
+		/* loud and unmeasured: the feedback started again, three times and no more */
+		tfadsp.last_look = 0;
+		for (unsigned i = 1; i <= TFADSP_REPAIRS + 1; i++) {
+			unsigned asked = dsp_asked = 1; /* (past the one answer that is not a plain result) */
+
+			tfadsp.blind_ms = TFADSP_BLIND_MS;
+			tfadsp.turn = 1000;
+			tfadsp_tick(i * 1000000ull, 0);
+			CHECK((tfadsp.repairs == i && tfadsp.feedback_on && dsp_asked > asked) || i > TFADSP_REPAIRS, "repair %u: %u", i, tfadsp.repairs);
+		}
+		CHECK(tfadsp.repairs == TFADSP_REPAIRS, "no more than that: %u", tfadsp.repairs);
 		bzero(&tfadsp, sizeof(tfadsp));
 	}
 	mi2s = false;

@@ -277,6 +277,11 @@ if [ -n "$BOARD" ] && [ -d "$IOS_REPO/firmware/$BOARD/fw" ]; then
 		fi
 	fi
 	PLAIN=(--plain fw)
+	# (the TFA9874's speaker protection: without its file the speaker is 6 dB quieter, so not left out unnoticed)
+	if [ -f "$T/fw/tfa9874.seq" ] && [ "$(stat -c %s "$T/fw/tfadsp.bin" 2>/dev/null)" != 3096 ]; then
+		echo "no fw/tfadsp.bin of 3096 bytes beside tfa9874.seq: make it with tools/tfadsp-extract.py" >&2
+		exit 1
+	fi
 	echo "  firmware of $BOARD: $(find "$T/fw" -type f | wc -l) files"
 else
 	echo "root26-darwin.sh: no phone's firmware in the image (board: ${BOARD:-none}; firmware/BOARD/fw/): no GPU, no Wi-Fi" >&2

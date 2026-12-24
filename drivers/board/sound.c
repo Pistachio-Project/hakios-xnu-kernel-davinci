@@ -458,7 +458,7 @@ afe_port_param(const char *what, uint16_t port, uint32_t module, uint32_t param,
 }
 
 static bool clock_on, group_on, port_on;
-static bool tfadsp_on(void);    /* (the speaker protection: included below) */
+static void tfadsp_start(void); /* (the speaker protection: included below) */
 static void tfadsp_off(void);
 
 static bool
@@ -506,7 +506,7 @@ afe_on(void)
 		if (!clock_on) {
 			return false;
 		}
-		(void)tfadsp_on();      /* (without it the sound goes on as it was: the level is no louder with it) */
+		tfadsp_start();         /* (without it the sound goes on, no louder than HAKIOS_TFA_LEAST_BELOW) */
 		if (!afe_port_param("the port: 2 channels of 24 bits (32-bit slots) at 48 kHz, I2S master, data line 0", PORT,
 		    AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s))) {
 			return false;

@@ -65,6 +65,8 @@ static struct {
 	volatile bool trusted;          /* the coil is being measured: the lift may be there */
 	volatile uint32_t blind_ms;     /* loud sound sent since the last measurement */
 	uint32_t streak, fell;          /* measurements in a row; times the trust was lost */
+	uint32_t repairs;               /* tfadsp_repair() since the coil was last trusted */
+	bool calibrated;                /* the module has this speaker's own resistance (the tuning's 7.4 ohm would read 26 C too cool) */
 	uint64_t last_look, trusted_since;
 } tfadsp;
 
@@ -72,7 +74,8 @@ static struct {
 #define TFADSP_LOUD             40000           /* a period's mean square, -44 dBFS as sent: noise at -38 is always measured by */
 /*
  * A coil that has settled gives the same temperature for up to 3 s of loud music (logs/094900-run.log): 10 s. The guard alone holds
- * the power meanwhile, at any level: 0.5, 0.25 and 0.1 W over 0.2, 3 and 60 s (10 V, 6.7 ohm), for a speaker of 0.5 W (assumed).
+ * the power meanwhile, at any level: 0.5, 0.25 and 0.1 W over 0.2, 3 and 60 s (10 V, 6.7 ohm), for a speaker of 0.5 W (no rating of the
+ * Mi 9T's 0.9 cc one is published; other makers' 11 x 15 mm ones are rated 0.5 to 0.7 W in 1 cc, 0.8 to 1 W at most).
  */
 #define TFADSP_BLIND_MS         10000
 #define TFADSP_HOT              60              /* C */
@@ -125,8 +128,9 @@ tfadsp_judge(int32_t celsius, bool measured)
 	}
 	tfadsp.blind_ms = 0;
 	tfadsp.streak = celsius < TFADSP_COOL * TFADSP_DEGREE ? tfadsp.streak + 1 : 0;
-	if (!tfadsp.trusted && tfadsp.louder != 0 && tfadsp.streak >= (tfadsp.fell != 0 ? TFADSP_STREAK_AGAIN : TFADSP_STREAK)) {
+	if (!tfadsp.trusted && tfadsp.louder != 0 && tfadsp.calibrated && tfadsp.streak >= (tfadsp.fell != 0 ? TFADSP_STREAK_AGAIN : TFADSP_STREAK)) {
 		tfadsp.trusted_since = now_us();
+		tfadsp.repairs = 0;
 		tfadsp.trusted = true;
 		say("sound: tfadsp: the coil is measured: LOUDER, %u eighths of a dB under full scale\n", HAKIOS_TFA_LEAST_BELOW - tfadsp.louder);
 	}
@@ -267,14 +271,29 @@ tfadsp_load(void)
 	return tfadsp.known;
 }
 
-/* The feedback port up, and the speaker's port given its topology and tuning: the bit clock on, before the speaker's port is set up. */
+/* The feedback port, set up from nothing (a stop takes all of it away) and started. */
 static bool
-tfadsp_on(void)
+tfadsp_feedback(void)
 {
 	uint32_t feedback[7] = { 1, MI2S_PORT, 2, 1, 2, 0, 0 }, enable = 1;
 	struct afe_i2s_cfg i2s = { .version = 1, .rate = RATE, .bits = MI2S_BITS, .channel_mode = 2 /* SD1: qcom,msm-mi2s-tx-lines */,
 		                   .mono_stereo = 1, .ws_source = 1 };
 	uint16_t start[2] = { TFADSP_FEEDBACK_PORT, 0 };
+
+	tfadsp.feedback_on = afe_port_param("tfadsp: the feedback goes to the speaker's port", TFADSP_FEEDBACK_PORT, AFE_MODULE_FEEDBACK,
+	        AFE_PARAM_ID_FEEDBACK_PATH_CFG, feedback, sizeof(feedback)) &&
+	    tfadsp_topology("tfadsp: the feedback port's topology", TFADSP_FEEDBACK_PORT, TFADSP_TX_TOPOLOGY) &&
+	    afe_port_param("tfadsp: the feedback module, on", TFADSP_FEEDBACK_PORT, TFADSP_TX, TFADSP_ENABLE, &enable, sizeof(enable)) &&
+	    afe_port_param("tfadsp: the feedback port: 2 channels of 24 bits at 48 kHz, data line 1", TFADSP_FEEDBACK_PORT,
+	        AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s)) &&
+	    command("tfadsp: the feedback port, started", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
+	return tfadsp.feedback_on;
+}
+
+/* The feedback port up, and the speaker's port given its topology and tuning: the bit clock on, before the speaker's port is set up. */
+static bool
+tfadsp_on(void)
+{
 	struct {
 		uint16_t port, size;
 		uint32_t low, high, handle;
@@ -284,22 +303,13 @@ tfadsp_on(void)
 	tfadsp.on = false;
 	tfadsp.trusted = false;
 	tfadsp.streak = 0;
+	tfadsp.calibrated = false;
 	tfadsp.turn = 0;
 	if (tfadsp.wanted == 0 || !(space_users & 1u) || space.passed || !tfadsp_load()) {
 		return false;
 	}
 	tuning.handle = tfadsp.handle;
-	if (!afe_port_param("tfadsp: the feedback goes to the speaker's port", TFADSP_FEEDBACK_PORT, AFE_MODULE_FEEDBACK,
-	        AFE_PARAM_ID_FEEDBACK_PATH_CFG, feedback, sizeof(feedback)) ||
-	    !tfadsp_topology("tfadsp: the feedback port's topology", TFADSP_FEEDBACK_PORT, TFADSP_TX_TOPOLOGY) ||
-	    !afe_port_param("tfadsp: the feedback module, on", TFADSP_FEEDBACK_PORT, TFADSP_TX, TFADSP_ENABLE, &enable, sizeof(enable)) ||
-	    !afe_port_param("tfadsp: the feedback port: 2 channels of 24 bits at 48 kHz, data line 1", TFADSP_FEEDBACK_PORT,
-	        AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s))) {
-		return false;
-	}
-	tfadsp.feedback_on = command("tfadsp: the feedback port, started", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, start,
-	    sizeof(start), 0, NULL);
-	if (!tfadsp.feedback_on || !tfadsp_topology("tfadsp: the speaker's port's topology", MI2S_PORT, TFADSP_RX_TOPOLOGY)) {
+	if (!tfadsp_feedback() || !tfadsp_topology("tfadsp: the speaker's port's topology", MI2S_PORT, TFADSP_RX_TOPOLOGY)) {
 		return false;
 	}
 	tfadsp.on = command("tfadsp: the speaker's tuning, 17 parameters", APR_SVC_AFE, 0, AFE_PORT_CMD_SET_PARAM_V2, &tuning,
@@ -318,6 +328,15 @@ tfadsp_off(void)
 	}
 	tfadsp.on = false;
 	tfadsp.trusted = false;
+}
+
+static void
+tfadsp_start(void)
+{
+	for (unsigned tries = 1; tfadsp.wanted != 0 && tries <= 3 && !tfadsp_on(); tries++) {
+		say("sound: tfadsp: THE PROTECTION DID NOT START, try %u of 3\n", tries);
+		tfadsp_off();
+	}
 }
 
 /* The page taken back from the DSP: before the SMMU's context goes. */
@@ -367,7 +386,12 @@ tfadsp_look(void)
 				          (uint8_t)(re >> 16), (uint8_t)(re >> 8), (uint8_t)re };
 
 			say("sound: tfadsp: the coil at 25 C, from the amplifier's own memory: %u mohm\n", re25);
-			tfadsp_message("tfadsp: the coil's resistance", set, sizeof(set));
+			tfadsp.calibrated = tfadsp_message("tfadsp: the coil's resistance", set, sizeof(set));
+			if (!tfadsp.calibrated) {
+				tfadsp.turn = 0;        /* (again at the next look: never louder without it) */
+			}
+		} else {
+			say("sound: tfadsp: the amplifier has no calibration of the coil: no louder\n");
 		}
 		return;
 	}
@@ -423,6 +447,35 @@ tfadsp_break(void)
 	tfadsp.fault = 0;
 }
 
+/*
+ * Loud sound and nothing measured, with the speaker's port running: first the module is only told to work, then (or at once, with the
+ * feedback port known to be down) that port is set up anew; the resistance is sent again. Three times, until the coil is measured again.
+ */
+#define TFADSP_REPAIRS          3
+
+static void
+tfadsp_repair(void)
+{
+	uint16_t port[2] = { TFADSP_FEEDBACK_PORT, 0 };
+	uint32_t bypass = 0;
+
+	if (tfadsp.repairs >= TFADSP_REPAIRS) {
+		return;
+	}
+	tfadsp.repairs++;
+	say("sound: tfadsp: put right, try %u of %u\n", tfadsp.repairs, TFADSP_REPAIRS);
+	if (tfadsp.repairs > 1 || !tfadsp.feedback_on) {
+		if (tfadsp.feedback_on) {
+			command("tfadsp: the feedback port, stopped", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_STOP, port, sizeof(port), 0, NULL);
+		}
+		tfadsp_feedback();
+	}
+	afe_port_param("tfadsp: the module, not bypassed", MI2S_PORT, TFADSP_RX, TFADSP_BYPASS, &bypass, sizeof(bypass));
+	tfadsp.calibrated = false;
+	tfadsp.turn = 0;
+	tfadsp.blind_ms = 0;
+}
+
 /* While the amplifiers play (since `began'), as often as the caller likes. */
 static void
 tfadsp_tick(uint64_t now, uint64_t began)
@@ -431,8 +484,9 @@ tfadsp_tick(uint64_t now, uint64_t began)
 		return;
 	}
 	tfadsp.last_look = now;
-	if (tfadsp.trusted && tfadsp.blind_ms >= TFADSP_BLIND_MS) {
+	if (tfadsp.blind_ms >= TFADSP_BLIND_MS) {
 		tfadsp_distrust("nothing measured");
+		tfadsp_repair();
 	}
 	if (tfadsp.fault != 0 && (tfadsp.louder == 0 || tfadsp.trusted) &&
 	    now - (tfadsp.louder == 0 ? began : tfadsp.trusted_since) >= 3000000) {
