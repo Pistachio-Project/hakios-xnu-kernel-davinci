@@ -249,6 +249,11 @@ hevc_is_main8(CMVideoFormatDescriptionRef format, const char **why)
 
 	if (hvcc != NULL && CFGetTypeID(hvcc) == CFDataGetTypeID()) {       /* (a short one is refused, not read as an SPS) */
 		*why = hevc_hvcc_refused(CFDataGetBytePtr(hvcc), (size_t)CFDataGetLength(hvcc));
+		/* (and the stream's own word on its profile, where it can be had: the firmware goes by that one) */
+		if (*why == NULL && CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 1, &sps, &sps_len, NULL, NULL) == 0 &&
+		    sps != NULL && sps_len > 0 && ((sps[0] >> 1) & 0x3f) == 33) {
+			*why = hevc_sps_refused(sps, sps_len);
+		}
 	} else if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 1, &sps, &sps_len, NULL, NULL) != 0 ||
 	    sps == NULL) {
 		*why = "no hvcC and no SPS to read the profile from";
