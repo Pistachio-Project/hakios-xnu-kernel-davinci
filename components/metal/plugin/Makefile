@@ -26,7 +26,7 @@ SAN       ?=
 ifneq ($(SAN),)
 override CXXFLAGS += -fsanitize=$(SAN) -fno-omit-frame-pointer
 endif
-HOSTOUT   = out/host$(if $(SAN),-$(SAN))
+HOSTOUT   = out/host$(if $(filter 618,$(strip $(CHIP))),-618)$(if $(SAN),-$(SAN))
 .DEFAULT_GOAL := test
 
 # The host tools that make shader kernels into fixtures (tools/kernels.mk), and the link of Mesa's compiler libraries
@@ -48,7 +48,7 @@ IOS_ARCH  ?= arm64
 ifneq ($(strip $(MESA)),)
 override CXXFLAGS += -DHAKIOS_METAL_MESA $(HAKIOS_METAL_MESA_CXXFLAGS)
 HOSTLIBS  += $(HAKIOS_METAL_MESA_LIBS)
-HOSTOUT   = out/host-mesa$(if $(SAN),-$(SAN))
+HOSTOUT   = out/host-mesa$(if $(filter 618,$(strip $(CHIP))),-618)$(if $(SAN),-$(SAN))
 endif
 # the SDK: DARWIN_SDK (as kernel/build.sh takes it), or as hakios lays it out: theos, or on macOS xnu-deps/theos-mac
 SDK       ?= $(abspath $(firstword $(wildcard $(DARWIN_SDK) $(THEOS)/sdks/iPhoneOS16.5.sdk $(HAKIOS)/xnu-deps/theos-mac/sdks/iPhoneOS16.5.sdk $(HOME)/theos/sdks/iPhoneOS16.5.sdk)))
