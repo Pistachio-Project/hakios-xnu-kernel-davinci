@@ -1125,7 +1125,7 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `hakios_vdec` | hakios_vdec=1 (off by default; with venus=7): used. |
-| `hakios_vhevc` | HEVC (boot-arg hakios_vhevc=1 as well, off by default: without it HEIC images and HEVC video stay VideoToolbox's software decoder's, as before): 'hvc1' and 'hev1' are registered as well (the format's parameter sets, VPS, SPS and PPS, go to the kernel as Annex B as H.264's SPS and PPS do; the NAL len… |
+| `hakios_vhevc` | HEVC (on by default; boot-arg hakios_vhevc=0: HEVC video stays VideoToolbox's software decoder's): 'hvc1' and 'hev1' are registered as well (the format's parameter sets, VPS, SPS and PPS, go to the kernel as Annex B as H.264's SPS and PPS do; the NAL length size is the hvcC's). |
 | `hakios_vzc` | hakios_vzc=0: the kernel copies each frame instead (to compare) |
 
 ### `components/video/video_encoder.c`

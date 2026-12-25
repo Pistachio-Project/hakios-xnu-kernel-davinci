@@ -466,6 +466,7 @@ static IOBufferMemoryDescriptor * gVideoMemory[FB_VIDEO_RING];
 static uint32_t gVideoAddress[FB_VIDEO_RING];
 static uint32_t gVideoNext;             /* the slot the next video frame is copied into; advanced only by frames shown with a video */
 static bool gVideoFailed;
+static bool videoMake(void);
 static uint32_t gScanoutStride, gScanoutW, gScanoutH;   /* of the picture in the buffer waiting to be flipped to */
 static uint32_t gScanoutFlipK = ~0u;                    /* the ring buffer copied and waiting to be flipped to */
 #define SCANOUT_RING 3
@@ -1274,6 +1275,9 @@ IOMobileFramebuffer::start(IOService * provider)
 		}
 		if (gScanoutReady) {
 			MiniIOSurfaceScanoutSize(fWidth, fHeight);
+			if (gVideoPipe != 0) {
+				videoMake();            /* (now: once iOS runs, no memory is left in pieces this large below 4 GB) */
+			}
 		}
 		loader_log_line(gScanoutReady ? "fb: scan-out on, no CPU copy of frames (fb_cpu_copy=1 to copy)" : "fb: scan-out unavailable, frames are copied");
 		IOLog("MiniIOMobileFramebuffer: fb_scanout=%u: %s (surfaces of %ux%u made in one piece below 4 GB)\n", gScanout,
@@ -2525,7 +2529,7 @@ videoOpened(void)
 
 /*
  * fb_video_pipe: the video slots, FB_VIDEO_RING buffers of the largest part (FB_VIDEO_MAX_W x FB_VIDEO_MAX_H, NV12) below 4 GB and mapped to
- * themselves by the display's SMMU context, as the scan-out ring is. Once; false: not to be had (and not tried again).
+ * themselves by the display's SMMU context, as the scan-out ring is. Once, at start; false: not to be had (and not tried again).
  */
 static bool
 videoMake(void)

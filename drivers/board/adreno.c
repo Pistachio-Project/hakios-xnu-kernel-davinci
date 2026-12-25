@@ -4592,7 +4592,7 @@ static const uint32_t scanout_regs[] = { SSPP_SRC_SIZE, SSPP_SRC_IMG_SIZE, SSPP_
 #define SSPP_SRC_YSTRIDE1       0x028u
 #define SSPP_SRC_UNPACK         0x034u
 #define SSPP_SRC_OP_MODE        0x038u
-#define DISPCC_MDP_CLK_CFG      0x207cu         /* disp_cc_mdss_mdp_clk_src CFG (cmd_rcgr 0x2078 + 4), dispcc-sm6150.c */
+#define DISPCC_MDP_CLK_CFG      0x20ccu         /* disp_cc_mdss_mdp_clk_src CFG (cmd_rcgr 0x20c8 + 4), dispcc-sdmmagpie.c (SM7150) */
 #define DISPCC_PLL0_L           0x004u          /* disp_cc_pll0_out_main's L (PLL_L_REG: the PLL at the clock block's offset 0) */
 
 /* dpu_csc10_YUV2RGB_601L, as the words at CSC_MATRIX_FIRST (S4.9 matrix: S15.16 >> 7 in each 16-bit half; clamps; biases) */
@@ -5500,9 +5500,9 @@ hakios_display_scanout_firmware(uint32_t *format, uint32_t *opmode)
 
 /*
  * The MDP clock as the firmware set it, in Hz, read only (0: not known). Linux's clk_rcg2 (calc_rate: parent * 2 / (div + 1), where the
- * source is CFG bits 10:8 through disp_cc_parent_map_3: 0 the 19.2 MHz crystal, 1 disp_cc_pll0_out_main) and the PLL at 19.2 MHz * L
- * (clk-alpha-pll; its alpha is taken as 0: shortcut: the alpha of the PLL is ignored, upgrade if the rate printed is not the one
- * measured). L must be in the PLL's range of 500 MHz to 1 GHz (dispcc-sm6150.c disp_cc_pll_vco), else not known.
+ * source is CFG bits 10:8 through dispcc-sdmmagpie.c's disp_cc_parent_map_3: 0 the 19.2 MHz crystal, 1 disp_cc_pll0_out_main, 4 gpll0
+ * at 600 MHz) and the PLL at 19.2 MHz * L (clk-alpha-pll; its alpha is taken as 0: shortcut: the alpha of the PLL is ignored, upgrade if
+ * the rate printed is not the one measured). L must give 500 MHz to 1 GHz (the vendor sets 860 MHz), else not known.
  */
 static uint32_t
 mdp_clock_hz(void)
@@ -5514,6 +5514,8 @@ mdp_clock_hz(void)
 	} else if (src == 1) {
 		l = rd(dispcc.base + DISPCC_PLL0_L) & 0x3ffu;
 		parent = l >= 26 && l <= 52 ? 19200000 * l : 0;
+	} else if (src == 4) {
+		parent = 600000000;
 	}
 	if (parent == 0) {
 		return 0;
