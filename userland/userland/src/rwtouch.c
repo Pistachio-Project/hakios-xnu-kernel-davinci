@@ -332,6 +332,9 @@ bench(void)
 		 * old place, third row second, is Games now, and the drags after it pulled down Spotlight's search) */
 		/* (a tap 2 s after the home button that closed Control Center was lost once, run 220051: a second more
 		 * for SpringBoard to settle, and a press of 100 ms) */
+		/* a lost page swipe leaves the second page up, where the tap opened VoiceMemos (runs 124247..144724): HOME goes
+		 * to the first page, and does nothing there */
+		button(HAKIOS_BUTTON_HOME, 80);
 		usleep(1000000);
 		mark("open Settings (tap its icon: fourth row, first)");
 		post(HAKIOS_TOUCH_DOWN, 0.16, 0.685);
