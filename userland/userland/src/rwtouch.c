@@ -298,12 +298,15 @@ bench(void)
 	usleep(60000);
 	post(HAKIOS_TOUCH_UP, 0.27, 0.582);
 	/* The unlock swipe is lost when the start is busy (logs/132804..135909): the swipes of round 1 then opened Today View on
-	 * the lock screen, and the tap on Settings hit its Tips widget. On the home screen this swipe changes nothing. */
-	for (int k = 0; k < 2; k++) {
-		usleep(8000000);
-		drag(0.5, 0.985, 0.5, 0.3, 250, 0, 0);
-	}
-	usleep(13500000);
+	 * the lock screen, and the tap on Settings hit its Tips widget. So it is made again. With an app left open by an earlier
+	 * boot (Safari, after a video test) that swipe opens the app switcher: HOME then leads to the home screen. */
+	usleep(8000000);
+	drag(0.5, 0.985, 0.5, 0.3, 250, 0, 0);
+	usleep(3000000);
+	button(HAKIOS_BUTTON_HOME, 100);
+	usleep(3000000);
+	button(HAKIOS_BUTTON_HOME, 100);
+	usleep(15500000);
 	notify_post("com.hakios.ui_bench.start");
 	mark("window start");
 	for (int r = 1; r <= rounds; r++) {
