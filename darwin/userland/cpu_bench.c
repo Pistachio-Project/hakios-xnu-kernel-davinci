@@ -17,7 +17,9 @@
  * (EXTRA_BIN=$OBJ/cpu_test root26-darwin.sh, and a line of the job list)
  */
 #include <mach/mach_time.h>
+#include <pthread/qos.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdint.h>
@@ -114,7 +116,10 @@ copy_gbs(void)
 	memset(a, 1, size);
 	memset(b, 2, size);
 	t0 = mach_absolute_time();
-	for (int i = 0; i < 8; i++) memcpy(i & 1 ? a : b, i & 1 ? b : a, size);
+	for (int i = 0; i < 8; i++) {
+		memcpy(i & 1 ? a : b, i & 1 ? b : a, size);
+		__asm__ volatile("" :: "r"(a), "r"(b) : "memory");   /* (or the copy is dropped) */
+	}
 	double ns = ns_since(t0);
 
 	free(a);
@@ -191,6 +196,51 @@ big_malloc_us(int rounds)
 	return ns_since(t0) / 1e3 / rounds;
 }
 
+/* one load a page in random order, each at another line of its page so the data stays in the caches (PAGES lines of 64
+ * bytes): what is left over an L2/L3 hit is the address translation. The walk of the page tables must itself be cached. */
+static void
+tlb_line(int round)
+{
+	const size_t page = (size_t)getpagesize();
+	static const size_t counts[] = { 32, 256, 1024, 4096 };
+	char line[256];
+	int used = snprintf(line, sizeof(line), "cpu_test %d: one load a %zu KB page, ns, by pages:", round, page >> 10);
+
+	for (unsigned c = 0; c < sizeof(counts) / sizeof(counts[0]); c++) {
+		const size_t n = counts[c];
+		char *m = mmap(NULL, n * page, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+		size_t *order = malloc(n * sizeof(size_t));
+		const long steps = 1000000;
+
+		if (m == MAP_FAILED || order == NULL) return;
+		for (size_t i = 0; i < n; i++) order[i] = i;
+		for (size_t i = n - 1; i > 0; i--) {
+			size_t j = (size_t)arc4random_uniform((uint32_t)(i + 1)), t = order[i];
+
+			order[i] = order[j];
+			order[j] = t;
+		}
+#define SLOT(k) ((uintptr_t *)(m + (k) * page + ((k) * 64) % page))
+		for (size_t i = 0; i < n; i++) *SLOT(order[i]) = (uintptr_t)SLOT(order[(i + 1) % n]);
+		uintptr_t q = (uintptr_t)SLOT(order[0]);
+		double ns[3];
+
+		for (int pass = 0; pass < 3; pass++) {   /* three: a fault to note a page as used would show in the first only */
+			const uint64_t t0 = mach_absolute_time();
+			const long k = pass == 0 ? (long)n : steps;
+
+			for (long i = 0; i < k; i++) q = *(uintptr_t *)q;
+			ns[pass] = ns_since(t0) / k;
+		}
+		__asm__ volatile("" :: "r"(q));
+		used += snprintf(line + used, sizeof(line) - (size_t)used, " %zu %.0f/%.0f/%.0f", n, ns[0], ns[1], ns[2]);
+		free(order);
+		munmap(m, n * page);
+#undef SLOT
+	}
+	printf("%s\n", line);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -198,6 +248,8 @@ main(int argc, char **argv)
 	static const size_t sizes[] = { 16 << 10, 48 << 10, 256 << 10, 1 << 20, 3 << 20, 16 << 20, 128 << 20 };
 
 	mach_timebase_info(&tb);
+	/* what an application's main thread has: the scheduler puts it on a big core */
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 	for (int r = 0; r < rounds; r++) {
 		char line[512];
 		int used = snprintf(line, sizeof(line), "cpu_test %d: %.0f MHz; timer read %.1f ns (mach_absolute_time), %.1f ns "
@@ -213,6 +265,7 @@ main(int argc, char **argv)
 		const double fault = fault_us(4096, &again);
 		printf("cpu_test %d: a fresh 16 KB page touched %.2f us (64 MB of them), touched again %.0f ns; a 1 MB malloc written "
 		    "and freed %.0f us\n", r, fault, again, big_malloc_us(64));
+		tlb_line(r);
 		fflush(stdout);
 	}
 	return 0;
