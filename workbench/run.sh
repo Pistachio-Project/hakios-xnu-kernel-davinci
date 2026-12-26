@@ -471,7 +471,7 @@ run synaptics_report_test -I"$SRC" "$HERE/synaptics_report_test.c"
 run var_store_test -I"$HERE/../lib/libmini" "$HERE/var_store_test.c"
 # process 1 (init/init.c), the same way, its files under a directory of the test's and its children only noted
 run init_test -I"$HERE/../lib/libmini" "$HERE/init_test.c"
-# audiomxd's CoreAudio host clock patch (userland/userland/src/audio_clock.h, used by inject.c): the matcher over the cache's own
+# audiomxd's CoreAudio host clock patch (userland/userland/src/audio_clock.h, used by inject_audioclock.c): the matcher over the cache's own
 # instruction words, the constants, a Mach-O image and the page writer with a page opener that fails
 run audio_clock_test -I"$HERE/../userland/userland/src" "$HERE/audio_clock_test.c"
 # the rules of XNU's mappings that drivers/iokit/BoardGPU.cpp dropUserMaps() depends on (an IOSurface's memory held after surface and buffer are gone), as a model

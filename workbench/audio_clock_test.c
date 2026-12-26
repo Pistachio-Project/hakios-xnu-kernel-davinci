@@ -1,5 +1,5 @@
 /*
- * The audio clock patch of audiomxd (userland/userland/src/audio_clock.h, which inject.c's audio_clock_patch() uses), as a
+ * The audio clock patch of audiomxd (userland/userland/src/audio_clock.h, which inject_audioclock.c's audio_clock_patch() uses), as a
  * host program: what it finds in code and constants that take the host clock for Apple's 24 MHz, what it writes for this
  * phone's 19.2 MHz counter (mach_timebase_info 625/12), and that it writes nothing it was not sure of.
  *

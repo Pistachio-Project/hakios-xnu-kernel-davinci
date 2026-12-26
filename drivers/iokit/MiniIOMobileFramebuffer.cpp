@@ -2800,12 +2800,17 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 		s = scanoutVideoGate(swap, surfaces, &pick, &why, &vwhy);
 		uiLayer = pick.ui;
 	}
-	if (!video && (s == NULL || (swapWord(swap, SWAP_LAYERS_SET) & 1) == 0)) {
+	/* the UI alone on a higher layer (layer 0 cleared, as around a video): that surface is the picture */
+	for (unsigned layer = 1; !video && s == NULL && swapWord(swap, SWAP_SURFACE(0)) == 0 && layer < SWAP_LAYERS; layer++) {
+		s = surfaces[layer];
+		uiLayer = s != NULL ? layer : 0;
+	}
+	if (!video && (s == NULL || (swapWord(swap, SWAP_LAYERS_SET) & (1u << uiLayer)) == 0)) {
 		why = "no surface in the bottom layer";
 		reason = 0;
 	}
-	for (unsigned layer = 1; !video && why == NULL && layer < SWAP_LAYERS; layer++) {
-		if (surfaces[layer] != NULL || swapWord(swap, SWAP_SURFACE(layer)) != 0) {
+	for (unsigned layer = 0; !video && why == NULL && layer < SWAP_LAYERS; layer++) {
+		if (layer != uiLayer && (surfaces[layer] != NULL || swapWord(swap, SWAP_SURFACE(layer)) != 0)) {
 			why = "another layer";
 			reason = 1;
 		}
@@ -3292,9 +3297,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			scanoutRelease();
 		}
 		IOLockUnlock(gScanoutLock);
-		if (droppedLogged++ < 4) {
-			IOLog("MiniIOMobileFramebuffer: fb_ubwc: swap %u is dropped: a compressed surface is not copied (scan-out did not take it)\n",
-			    swapWord(swap, SWAP_ID));
+		if (droppedLogged++ < 4 || droppedLogged % 256 == 0) {
+			IOLog("MiniIOMobileFramebuffer: fb_ubwc: swap %u is dropped: a compressed surface is not copied (scan-out did not take it): "
+			    "%u so far, surfaces %u %u %u %u (found %d %d %d %d), set %#x cleared %#x\n", swapWord(swap, SWAP_ID), droppedLogged,
+			    swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)), swapWord(swap, SWAP_SURFACE(2)),
+			    swapWord(swap, SWAP_SURFACE(3)), surfaces[0] != NULL, surfaces[1] != NULL, surfaces[2] != NULL, surfaces[3] != NULL,
+			    swapWord(swap, SWAP_LAYERS_SET), swapWord(swap, 0x108));
 		}
 		IOLockLock(fSwapLock);
 		fSwapDone = fSwapDone < swapWord(fSwap[fSwapFirst], SWAP_ID) ? swapWord(fSwap[fSwapFirst], SWAP_ID) : fSwapDone;

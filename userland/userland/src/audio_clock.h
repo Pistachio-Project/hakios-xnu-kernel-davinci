@@ -1,5 +1,5 @@
 /*
- * The part of libhakios.dylib's audio clock patch (inject.c, audio_clock_patch) that does not need Darwin: finding the
+ * The part of libhakios.dylib's audio clock patch (inject_audioclock.c, audio_clock_patch) that does not need Darwin: finding the
  * places in CoreAudio, AudioToolbox, AudioToolboxCore and caulk that take the host clock for Apple's 24 MHz, and
  * writing the new values through a page opener it is given. Header only, so that workbench/audio_clock_test.c builds
  * it on the host and runs it over synthetic code and a synthetic Mach-O image.
@@ -25,7 +25,7 @@
  *
  * The scale is that of the real timebase: N/D = numer/denom of mach_timebase_info (625/12 here: 1e9 ns divided by a
  * 19.2 MHz counter), so ticks -> ns is ticks * N / D and the host clock is 1e9 * D / N = 19200000.0 Hz. Only 625/12
- * has been looked at (AC_TESTED_*); inject.c leaves any other timebase alone.
+ * has been looked at (AC_TESTED_*); inject_audioclock.c leaves any other timebase alone.
  */
 #ifndef AUDIO_CLOCK_H
 #define AUDIO_CLOCK_H

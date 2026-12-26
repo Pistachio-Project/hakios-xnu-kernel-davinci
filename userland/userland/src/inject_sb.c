@@ -3696,6 +3696,149 @@ ccreuse_init(id self, SEL selector, CGRect frame, id scene)
 	return original_ccsb_init(self, selector, frame, scene);
 }
 
+/*
+ * Control Center's modules made ready once after the start (default on; sb_ccwarm=0 off). The first open after a boot
+ * builds the modules' controls and freezes for ~440 ms (~350 with this: 12-26, 4+4 boots); here each module is shown and hidden once, one per CCWARM_STEP_MS,
+ * while Control Center's window is hidden.
+ * A module that raises ends SpringBoard (this file is C, no handler), so it is tried once a boot: the next SpringBoard skips it.
+ */
+#define CCWARM_DELAY_S  20
+#define CCWARM_STEP_MS  150
+
+#define CCWARM_MARK     "/private/var/mobile/Library/hakios-ccwarm.boot"
+
+static id ccwarm_window;
+static CFMutableArrayRef ccwarm_modules;
+static unsigned ccwarm_done, ccwarm_skipped;
+static double ccwarm_spent;
+
+static void
+ccwarm_collect(id controller)
+{
+	id children = SEND(id, controller, "childViewControllers");
+	unsigned long n = SEND(unsigned long, children, "count");
+
+	for (unsigned long i = 0; i < n; i++) {
+		id child = SEND1(id, children, "objectAtIndex:", unsigned long, i);
+
+		if (strcmp(object_getClassName(child), "CCUIContentModuleContainerViewController") != 0) {
+			ccwarm_collect(child);
+			continue;
+		}
+		id content = SEND(id, child, "childViewControllers");
+		for (unsigned long j = 0, m = SEND(unsigned long, content, "count"); j < m; j++) {
+			CFArrayAppendValue(ccwarm_modules, SEND1(id, content, "objectAtIndex:", unsigned long, j));
+		}
+	}
+}
+
+static void
+ccwarm_step(void *unused)
+{
+	(void)unused;
+	long left = CFArrayGetCount(ccwarm_modules);
+
+	/* done, or somebody pulled Control Center down: the rest is left to iOS */
+	if (left == 0 || !SEND(BOOL, ccwarm_window, "isHidden")) {
+		say("hakios: sb_ccwarm: %u modules made ready in %.0f ms (%u not hidden or not loaded, %ld left)\n",
+		    ccwarm_done, ccwarm_spent * 1e3, ccwarm_skipped, left);
+		CFRelease(ccwarm_modules);
+		CFRelease(ccwarm_window);
+		ccwarm_modules = NULL;
+		ccwarm_window = NULL;
+		return;
+	}
+	id module = (id)CFRetain(CFArrayGetValueAtIndex(ccwarm_modules, 0));
+	CFArrayRemoveValueAtIndex(ccwarm_modules, 0);
+	/* _appearState 0: disappeared */
+	if (class_respondsToSelector(object_getClass(module), sel_registerName("_appearState")) &&
+	    SEND(int, module, "_appearState") == 0 && SEND(BOOL, module, "isViewLoaded")) {
+		void (*appear)(id, SEL, BOOL, BOOL) = (void (*)(id, SEL, BOOL, BOOL))objc_msgSend;
+		SEL begin = sel_registerName("beginAppearanceTransition:animated:");
+		double start = CFAbsoluteTimeGetCurrent();
+		id view = SEND(id, module, "view");
+
+		appear(module, begin, YES, NO);
+		SEND(void, view, "setNeedsLayout");
+		SEND(void, view, "layoutIfNeeded");
+		SEND(void, module, "endAppearanceTransition");
+		appear(module, begin, NO, NO);
+		SEND(void, module, "endAppearanceTransition");
+		ccwarm_spent += CFAbsoluteTimeGetCurrent() - start;
+		ccwarm_done++;
+	} else {
+		ccwarm_skipped++;
+	}
+	CFRelease(module);
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, CCWARM_STEP_MS * NSEC_PER_MSEC), dispatch_get_main_queue(), NULL, ccwarm_step);
+}
+
+/* true once a boot: the mark holds the boot's start time. A mark that cannot be written counts as tried. */
+static bool
+ccwarm_first_this_boot(void)
+{
+	struct timeval boot = { 0 }, was = { 0 };
+	size_t size = sizeof(boot);
+	int fd;
+	bool first;
+
+	if (sysctlbyname("kern.boottime", &boot, &size, NULL, 0) != 0 || (fd = open(CCWARM_MARK, O_RDWR | O_CREAT, 0644)) < 0) {
+		return false;
+	}
+	first = pread(fd, &was, sizeof(was), 0) != sizeof(was) || was.tv_sec != boot.tv_sec || was.tv_usec != boot.tv_usec;
+	first = first && pwrite(fd, &boot, sizeof(boot), 0) == sizeof(boot) && fsync(fd) == 0;
+	close(fd);
+	return first;
+}
+
+static void
+ccwarm_start(void *unused)
+{
+	(void)unused;
+	id app = SEND(id, objc_getClass("UIApplication"), "sharedApplication");
+	id scenes = SEND(id, SEND(id, app, "connectedScenes"), "allObjects");
+
+	for (unsigned long i = 0, n = SEND(unsigned long, scenes, "count"); i < n; i++) {
+		id scene = SEND1(id, scenes, "objectAtIndex:", unsigned long, i);
+
+		if (!class_respondsToSelector(object_getClass(scene), sel_registerName("windows"))) {
+			continue;
+		}
+		id windows = SEND(id, scene, "windows");
+		for (unsigned long j = 0, m = SEND(unsigned long, windows, "count"); j < m; j++) {
+			id window = SEND1(id, windows, "objectAtIndex:", unsigned long, j);
+
+			if (strcmp(object_getClassName(window), "SBControlCenterWindow") != 0) {
+				continue;
+			}
+			id root = SEND(id, window, "rootViewController");
+			if (root == NULL || !SEND(BOOL, window, "isHidden")) {
+				say("hakios: sb_ccwarm: Control Center's window in use or empty; nothing done\n");
+				return;
+			}
+			if (!ccwarm_first_this_boot()) {
+				say("hakios: sb_ccwarm: already tried this boot, or no mark could be written; nothing done\n");
+				return;
+			}
+			ccwarm_window = (id)CFRetain(window);
+			ccwarm_modules = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+			ccwarm_collect(root);
+			say("hakios: sb_ccwarm: %ld modules found\n", (long)CFArrayGetCount(ccwarm_modules));
+			ccwarm_step(NULL);
+			return;
+		}
+	}
+	say("hakios: sb_ccwarm: no SBControlCenterWindow yet; nothing done\n");
+}
+
+static void
+cc_warm(void)
+{
+	if (!boot_arg_is_set("sb_ccwarm=0")) {
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, CCWARM_DELAY_S * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, ccwarm_start);
+	}
+}
+
 static void
 cc_status_bar_reuse(void)
 {
@@ -4180,6 +4323,7 @@ hakios_springboard_init(void)
 	cc_status_bar_reuse();
 	control_center_keep_window();
 	control_center_keep_pages();
+	cc_warm();
 	cc_background_skip();
 	trait_collection_probe();
 	keyboard_reload_skip();

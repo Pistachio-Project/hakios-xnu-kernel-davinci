@@ -146,16 +146,34 @@ tfa_reset(bool asserted)
 	tfa.reset_released = !asserted;
 }
 
+/*
+ * A transfer nobody answered is tried again: one write NACKed while the chip was set up again after a pause left the speaker
+ * given up for the rest of the run (logs/002940-run.log), and Linux's tfa98xx driver retries its transfers likewise.
+ */
+#define TFA_I2C_TRIES 5
+
 static bool
 tfa_get(uint8_t reg, uint16_t *value)
 {
-	return register_read(TFA_ADDRESS, reg, value);
+	for (unsigned tries = 1; !register_read(TFA_ADDRESS, reg, value); tries++) {
+		if (tries == TFA_I2C_TRIES) {
+			return false;
+		}
+		wait_ms(1);
+	}
+	return true;
 }
 
 static bool
 tfa_put(uint8_t reg, uint16_t value)
 {
-	return register_write(TFA_ADDRESS, reg, value);
+	for (unsigned tries = 1; !register_write(TFA_ADDRESS, reg, value); tries++) {
+		if (tries == TFA_I2C_TRIES) {
+			return false;
+		}
+		wait_ms(1);
+	}
+	return true;
 }
 
 /* ---- the script ---------------------------------------------------------------------------------------- */

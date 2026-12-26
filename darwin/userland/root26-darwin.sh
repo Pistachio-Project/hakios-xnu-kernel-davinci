@@ -268,6 +268,9 @@ CONF
 # thread_info per thread every 5 s until a thread is that busy, then 2 s of sampling at most 6 times a boot. It is on by default
 # because the spin is intermittent and a run made without it would miss it; audiosample=0 in the boot-args stops it.
 [ "${WAITSTACK_AUDIO:-1}" = 0 ] || echo "/hakios/lib/libhakios.dylib audiomxd" >> "$T/etc/inject.conf"
+# libhakios-audioclock.dylib (inject_audioclock.c): the audio frameworks' 24 MHz host clock constants rewritten for this counter,
+# in the audio server, the media server and Safari's GPU process; boot-arg audio_clock=0 leaves them as Apple wrote them
+echo "/hakios/lib/libhakios-audioclock.dylib audiomxd mediaplaybackd com.apple.WebKit.GPU" >> "$T/etc/inject.conf"
 # airplayd (with its job, AIRPLAYD below, default on): libhakios.dylib for airplay_ugl_patch (inject.c), the NULL test its UGL
 # port start/stop lacks -- without it airplayd died with SIGSEGV (far 0x18) every 5 s once launchd started it. It does
 # nothing else there; boot-arg airplay_ugl=0 leaves airplayd as Apple wrote it.

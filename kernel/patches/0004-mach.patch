@@ -2172,7 +2172,22 @@ diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
  #endif /* MACH_BSD */
  
  #define QOS_EXTRACT(q)        ((q) & 0xff)
-@@ -1156,6 +1158,14 @@ thread_recompute_priority(
+@@ -405,6 +407,14 @@ thread_policy_set_internal(
+ 		info = (thread_time_constraint_with_priority_policy_t)policy_info;
+ 
+ 
++		/*
++		 * hakios: the audio frameworks hold 50 ms as 1200000 ticks of a 24 MHz counter, 62.5 ms on a 19.2 MHz one. Refused,
++		 * audiomxd's I/O thread dies and audio with a large buffer never starts (error -66681): cut to the maximum.
++		 */
++		if (info->computation > max_rt_quantum && info->computation <= max_rt_quantum + max_rt_quantum / 4) {
++			info->computation = max_rt_quantum;
++		}
++
+ 		if (info->constraint < info->computation ||
+ 		    info->computation > max_rt_quantum ||
+ 		    info->computation < min_rt_quantum) {
+@@ -1156,6 +1166,14 @@ thread_recompute_priority(
  		priority = DEPRESSPRI;
  	}
  
