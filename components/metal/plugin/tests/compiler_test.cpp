@@ -3072,3 +3072,25 @@ TEST(metal_f32_compiles_the_hero_clock_filter_stages_and_mode_2_takes_their_name
         CHECK(two.stage->words == on.stage->words);   // all five names are in mode 2's list
     }
 }
+
+TEST(promote_const_scratch_to_ssa_eliminates_pvtmem_after_known_buffer_folding) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("scratch_fold_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    // Only flag (bytes 0..3) is folded to 0; idx (bytes 4..7) stays dynamic.
+    const uint32_t data[4] = {0, 0, 0, 0};
+    KnownBuffer known;
+    known.binding = 0;
+    known.bytes.assign(reinterpret_cast<const uint8_t*>(data), reinterpret_cast<const uint8_t*>(data) + 16);
+    known.fold.assign(16, 0);
+    known.fold[0] = known.fold[1] = known.fold[2] = known.fold[3] = 1;
+    std::string why;
+    auto st = compileStage(bc.data(), bc.size(), &why, {}, 0, &known);
+    CHECK(st != nullptr);
+    if (st == nullptr) {
+        std::printf("       scratch_fold_fs: %s\n", why.c_str());
+        return;
+    }
+    CHECK_EQ(st->stage.k.pvtmemSize, 0u);
+}

@@ -833,3 +833,48 @@ TEST(handler_thread_a_handler_may_commit_without_back_pressure) {
     second->waitUntilCompleted();
     CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1));
 }
+
+TEST(program_slice_suballocates_aligned_from_slab_and_detects_modified_words) {
+    Rig r(true, 0);
+    std::vector<uint32_t> w1(17, 0x11111111u);   // 68 bytes -> padded to 128 bytes
+    std::vector<uint32_t> w2(33, 0x22222222u);   // 132 bytes -> padded to 256 bytes
+    std::vector<uint32_t> w3(8, 0x33333333u);    // 32 bytes -> padded to 128 bytes
+    Kernel k1{}, k2{}, k3{};
+    k1.words = w1.data(); k1.numWords = uint32_t(w1.size());
+    k2.words = w2.data(); k2.numWords = uint32_t(w2.size());
+    k3.words = w3.data(); k3.numWords = uint32_t(w3.size());
+    std::string why;
+    auto s1 = r.queue->programSlice(k1, &why);
+    auto s2 = r.queue->programSlice(k2, &why);
+    auto s3 = r.queue->programSlice(k3, &why);
+    CHECK(s1.buffer != nullptr && s2.buffer != nullptr && s3.buffer != nullptr);
+    CHECK(s1.buffer == s2.buffer && s2.buffer == s3.buffer);
+    CHECK_EQ(s1.gpuAddress % 128, 0u);
+    CHECK_EQ(s2.gpuAddress % 128, 0u);
+    CHECK_EQ(s3.gpuAddress % 128, 0u);
+    CHECK_EQ(s2.gpuAddress - s1.gpuAddress, 128u);
+    CHECK_EQ(s3.gpuAddress - s2.gpuAddress, 256u);
+    // Repeated lookup returns exact same slice
+    auto s1b = r.queue->programSlice(k1, &why);
+    CHECK(s1b.buffer == s1.buffer && s1b.gpuAddress == s1.gpuAddress);
+    // Modifying a middle word at the same pointer must invalidate the stale entry and upload new words
+    w2[15] = 0xdeadbeefu;
+    auto s2b = r.queue->programSlice(k2, &why);
+    CHECK(s2b.buffer == s1.buffer);
+    CHECK_EQ(s2b.gpuAddress % 128, 0u);
+    CHECK(s2b.gpuAddress != s2.gpuAddress);
+    const uint64_t off = s2b.gpuAddress - s2b.buffer->gpuAddress();
+    const uint32_t* uploaded = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(s2b.buffer->contents()) + off);
+    CHECK_EQ(uploaded[15], 0xdeadbeefu);
+    // Repeated lookup after update returns the new slice without allocating again
+    auto s2c = r.queue->programSlice(k2, &why);
+    CHECK(s2c.buffer == s2b.buffer && s2c.gpuAddress == s2b.gpuAddress);
+    // Larger than one slab falls back cleanly to a 128-byte aligned buffer of its own
+    std::vector<uint32_t> big(70000, 0x44444444u);   // 280 KB > 256 KB slab
+    Kernel kBig{};
+    kBig.words = big.data(); kBig.numWords = uint32_t(big.size());
+    auto sBig = r.queue->programSlice(kBig, &why);
+    CHECK(sBig.buffer != nullptr && sBig.buffer != s1.buffer);
+    CHECK_EQ(sBig.gpuAddress % 128, 0u);
+    CHECK_EQ(sBig.gpuAddress, sBig.buffer->gpuAddress());
+}

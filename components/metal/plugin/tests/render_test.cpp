@@ -6617,7 +6617,8 @@ TEST(the_gmem_plan_fits_the_bins_in_gmem_and_covers_the_target) {
         a.color0 = t.get();
         render::GmemPlan p;
         CHECK(render::gmemPlan(a, &p, nullptr));
-        CHECK(p.cols == 2 && p.rows == (a6xx::kA618 ? 13u : 12u) && p.binW == 576 && p.binH == (a6xx::kA618 ? 192u : 208u));
+        CHECK(p.cols == (a6xx::kA618 ? 3u : 2u) && p.rows == (a6xx::kA618 ? 8u : 12u) && p.binW == (a6xx::kA618 ? 384u : 576u) &&
+              p.binH == (a6xx::kA618 ? 320u : 208u));
     }
     // what stays in sysmem: a second colour attachment of another size, an integer target
     {
@@ -6793,7 +6794,7 @@ TEST(a_pass_of_two_attachments_in_gmem_loads_and_stores_those_drawn) {
         a.more[0].load = LoadAction::kLoad;
         render::GmemPlan p;
         CHECK(render::gmemPlan(a, &p, nullptr));
-        CHECK(p.binW == 576 && p.binH == 96 && p.base[0] == 0 && p.base[1] == 0x3c000 && p.room[0] == 0x3c000 &&
+        CHECK(p.binW == 384u && p.binH == 160u && p.base[0] == 0 && p.base[1] == 0x3c000 && p.room[0] == 0x3c000 &&
               p.room[1] == (a6xx::kA618 ? 0x40000u : 0x3c000u));
         auto cb = r.queue->commandBuffer();
         CHECK(cb->draw(both ? mrt : flatProgram(), a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}));
@@ -6806,8 +6807,8 @@ TEST(a_pass_of_two_attachments_in_gmem_loads_and_stores_those_drawn) {
         if (s.faults) std::printf("       %s\n", s.lastFault.c_str());
         CHECK_EQ(cb->counts().gmemPasses, 1u);
         const uint32_t per = both ? 2 : 1;
-        const uint32_t tiles = both ? p.tiles() : (a6xx::kA618 ? 26u : 24u);
-        CHECK_EQ(p.tiles(), 52u);
+        const uint32_t tiles = both ? p.tiles() : 24u;
+        CHECK_EQ(p.tiles(), 48u);
         CHECK(s.tiles == tiles && s.tileLoads == per * tiles && s.tileStores == per * tiles);
         CHECK_EQ(coordsWrong(*t), 0u);
         CHECK_EQ(coordsWrong(*u, 0x80000000u), 0u);
@@ -6872,7 +6873,8 @@ TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
         render::gmemShare(&two, 3);
         CHECK(render::gmemTiles(&all, whole) && render::gmemTiles(&two, whole));
         CHECK(all.tiles() == 56 && all.binH == 32);
-        CHECK(two.tiles() == (a6xx::kA618 ? 56u : 38u) && two.binH == (a6xx::kA618 ? 32u : 48u));
+        CHECK(two.tiles() == 38u && two.binH == (a6xx::kA618 ? 96u : 48u));
+        if (a6xx::kA618) CHECK(two.cols == 2 && two.rows == 19 && two.binW == 416);
         CHECK(two.room[0] >= two.binW * two.binH * 4 && two.room[1] >= two.binW * two.binH * 8 && two.base[0] + two.room[0] <= two.base[1]);
     }
     auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
@@ -6903,16 +6905,16 @@ TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
         tilesBefore = s.tiles;
         return std::make_pair(cb->counts(), tiles);
     };
-    // the first time, no like: shared among all three (102 bins of 48 rows; the A618: 154 of 32); then among the two it drew into
+    // the first time, no like: shared among all three (102 bins of 48 rows; the A618: 4x26=104 bins of 288x96); then among the two it drew into
     // (78 of 64 on both)
     auto [c1, tiles1] = frame({&mrt, &mrt}, 0);
     auto [c2, tiles2] = frame({&mrt, &mrt}, 0);
     CHECK(c1.gmemPasses == 1 && c2.gmemPasses == 1 && c2.passes == 1);
-    CHECK_EQ(tiles1, (a6xx::kA618 ? 154u : 102u));   // (A618: 77 rows of 32)
+    CHECK_EQ(tiles1, (a6xx::kA618 ? 104u : 102u));   // (A618: 4x26 of 288x96)
     CHECK_EQ(tiles2, 78u);
     // ...as before with metal_gmem_off 65536
     auto [c3, tiles3] = frame({&mrt, &mrt}, CommandBuffer::kGmemNoLikely);
-    CHECK_EQ(tiles3, (a6xx::kA618 ? 154u : 102u));
+    CHECK_EQ(tiles3, (a6xx::kA618 ? 104u : 102u));
     // a like that drew into the screen alone for a while (kLikelyTimes), then a draw into the second: the pass ends at it
     for (uint32_t i = 0; i < CommandQueue::kLikelyTimes; i++) frame({&flat, &flat}, 0);
     auto [c4, tiles4] = frame({&flat, &mrt, &mrt}, 0);
@@ -6926,6 +6928,50 @@ TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
     CHECK_EQ(coordsWrong(*u, 0x80000000u), 0u);
     CHECK_EQ(coordsWrong(*w, 0x40000000u), 0u);
     (void)tiles4;
+}
+
+TEST(gmem_828x1792_two_likely_attachments_uses_38_binned_tiles_with_fetch_on_a618) {
+    Rig r;
+    auto t = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    auto u = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+    auto w = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kR32Float);
+    fillCoords(*t);
+    fillCoords(*u, 0x80000000u);
+    fillCoords(*w, 0x40000000u);
+    const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "tri_mrt"};
+    const Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+    RenderPass a;
+    a.color0 = t.get();
+    a.more[0].texture = u.get();
+    a.more[0].load = LoadAction::kLoad;
+    a.more[1].texture = w.get();
+    a.more[1].load = LoadAction::kLoad;
+    render::Options o;
+    o.gmem = true;
+    o.gmemBinning = true;
+    auto runFrame = [&]() {
+        const uint32_t before = r.fake->stats().tiles;
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemMinDraws(1);
+        CHECK(cb->draw(mrt, a, wholeDraw(3, 828, 1792), Bindings{}, Bindings{}, o));
+        CHECK(cb->draw(fb, a, wholeDraw(3, 828, 1792), Bindings{}, Bindings{}, o));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto s = r.fake->stats();
+        CHECK_EQ(s.faults, 0u);
+        if (s.faults) std::printf("       %s\n", s.lastFault.c_str());
+        return std::make_pair(cb->counts(), s.tiles - before);
+    };
+    auto [c1, tiles1] = runFrame();
+    auto [c2, tiles2] = runFrame();
+    CHECK(c1.gmemPasses == 1 && c1.binnedPasses == 1);
+    CHECK(c2.gmemPasses == 1 && c2.binnedPasses == 1);
+    CHECK_EQ(tiles1, 56u);
+    CHECK_EQ(tiles2, 38u);
+    CHECK_EQ(coordsWrong(*t), 0u);
+    CHECK_EQ(coordsWrong(*u, 0x80000000u), 0u);
+    CHECK_EQ(coordsWrong(*w, 0x40000000u), 0u);
 }
 
 // A pass whose draws touch a corner is tiled over that corner alone: tri_flat at a 100 x 50 viewport at (300, 1000)

@@ -24,11 +24,18 @@
 
 namespace hakios::metal {
 
+long boot_arg_number(const char* name, long dflt);   // (gpu.cpp)
+
 namespace render {
 
 namespace {
 
 using namespace a6xx;
+
+bool gmemColsOptOn() {
+    static const bool on = boot_arg_number("metal_gmem_cols", 1) != 0;
+    return on;
+}
 
 // metal_glass_lod / metal_glass_nearmip (the plug-in's boot-args): the samplers of the blur and glass fragment programs read a coarser mip
 std::atomic<uint32_t> gGlassLod88{0};      // levels added to the sampler's minimum LOD, 4.8 fixed point (0: off)
@@ -2852,19 +2859,63 @@ bool gmemTiles(GmemPlan* plan, const uint32_t area[4]) {
     // The bin width is fixed once a plan has one: a framebuffer fetch's descriptor holds it as its pitch (encodeInPass,
     // written before the area was known), and a tile laid out narrower read through it as sheared rows (the screen in
     // stripes over two tile columns). Only the grid's corner, the columns, the rows and the bin height follow the area.
+    auto fitFor = [&](uint32_t binW) -> uint32_t {
+        uint32_t fit = kTileMaxH;
+        for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+            if (p.bpp[i] != 0 && ((p.unplanned >> i) & 1) == 0) fit = std::min(fit, p.room[i] / (binW * p.bpp[i]) / kTileAlignH * kTileAlignH);
+        }
+        return fit;
+    };
     if (p.binW == 0) {
-        p.cols = divUp(alignUp(w, kTileAlignW), kTileMaxW);
-        p.binW = alignUp(divUp(w, p.cols), kTileAlignW);
+        const uint32_t minCols = divUp(alignUp(w, kTileAlignW), kTileMaxW);
+        if (!gmemColsOptOn()) {
+            p.cols = minCols;
+            p.binW = alignUp(divUp(w, p.cols), kTileAlignW);
+            const uint32_t fit = fitFor(p.binW);
+            if (fit < kTileAlignH) return false;
+            p.rows = divUp(h, fit);
+            p.binH = alignUp(divUp(h, p.rows), kTileAlignH);
+        } else {
+            uint64_t bestTiles = ~uint64_t(0);
+            uint32_t bestCols = 0, bestBinW = 0, bestRows = 0;
+            // Prefer bins at least 256 px wide to avoid narrow vertical strips that hurt cache/VSC locality;
+            // fall back to narrower widths only if no >=256 px bin fits in GMEM.
+            auto search = [&](uint32_t minBw) {
+                uint32_t lastBw = 0;
+                const uint32_t maxCols = std::min(divUp(w, kTileAlignW), 1023u);
+                for (uint32_t c = minCols; c <= maxCols; c++) {
+                    const uint32_t bw = alignUp(divUp(w, c), kTileAlignW);
+                    if (bw > kTileMaxW || bw < minBw || bw == lastBw) continue;
+                    lastBw = bw;
+                    const uint32_t ac = divUp(w, bw);
+                    const uint32_t fit = fitFor(bw);
+                    if (fit < kTileAlignH) continue;
+                    const uint32_t rows = divUp(h, fit);
+                    if (ac > 1023 || rows > 1023) continue;
+                    const uint64_t tiles = uint64_t(ac) * rows;
+                    if (tiles < bestTiles) {
+                        bestTiles = tiles;
+                        bestCols = ac;
+                        bestBinW = bw;
+                        bestRows = rows;
+                    }
+                }
+            };
+            search(256);
+            if (bestTiles == ~uint64_t(0)) search(kTileAlignW);
+            if (bestTiles == ~uint64_t(0)) return false;
+            p.cols = bestCols;
+            p.binW = bestBinW;
+            p.rows = bestRows;
+            p.binH = alignUp(divUp(h, bestRows), kTileAlignH);
+        }
     } else {
         p.cols = divUp(w, p.binW);
+        const uint32_t fit = fitFor(p.binW);
+        if (fit < kTileAlignH) return false;
+        p.rows = divUp(h, fit);
+        p.binH = alignUp(divUp(h, p.rows), kTileAlignH);
     }
-    uint32_t fit = kTileMaxH;
-    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
-        if (p.bpp[i] != 0 && ((p.unplanned >> i) & 1) == 0) fit = std::min(fit, p.room[i] / (p.binW * p.bpp[i]) / kTileAlignH * kTileAlignH);
-    }
-    if (fit < kTileAlignH) return false;
-    p.rows = divUp(h, fit);
-    p.binH = alignUp(divUp(h, p.rows), kTileAlignH);
     for (uint32_t k = 0; k < 4; k++) p.area[k] = area[k];
     *plan = p;
     return true;
@@ -4613,7 +4664,7 @@ void CommandBuffer::closePass() {
         Piece ib;
         std::string why;
         const std::vector<uint32_t>& w = open_->bodies.words();
-        if (!piece(4 * w.size(), &ib, &why)) {
+        if (!piece(4 * w.size(), &ib, &why, false)) {
             // (the draws were encoded for tiles: they cannot run in sysmem instead)
             retirePass();
             fail(std::string("no memory for a GMEM pass's draws: ") + why);

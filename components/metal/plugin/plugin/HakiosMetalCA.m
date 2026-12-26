@@ -14964,6 +14964,21 @@ hm_fold_save(NSData *air, const hakios_metal_constant *constants, unsigned count
 			__atomic_fetch_add(&hm_spec_why[1], 1, __ATOMIC_RELAXED);
 			return _program;
 		}
+		if (hm_fps_on()) {
+			const unsigned fw = hakios_metal_program_stage_words(p, 1);
+			int ff = 0, fh = 0;
+			unsigned fp = 0, fb = 0;
+			hakios_metal_program_stage_regs(p, 1, &ff, &fh, &fp, &fb);
+			static unsigned specDiagTold;
+			if ((fw >= 256 || fp > 0) && __atomic_fetch_add(&specDiagTold, 1, __ATOMIC_RELAXED) < 32) {
+				char hex[2 * 256 + 1] = "";
+				const uint8_t *kb = [key bytes];
+				for (NSUInteger i = 0; i < [key length] && i < 256; i++) snprintf(hex + 2 * i, 3, "%02x", kb[i]);
+				hm_print("ir3 spec: %s: fs %u words, %d full %d half regs, %u B pvtmem, bstack %u | %s | key %s\n",
+					 hakios_metal_program_name(_program), fw, ff, fh, fp, fb,
+					 hakios_metal_program_stage_mix(p, 1), hex);
+			}
+		}
 		hm_spec_compiled(0, took, YES);
 		@synchronized(self) {
 			[_specialised setObject:[NSValue valueWithPointer:p] forKey:key];
@@ -14979,6 +14994,21 @@ hm_fold_save(NSData *air, const hakios_metal_constant *constants, unsigned count
 										 [key length]);
 
 		if (p != NULL) {
+			if (hm_fps_on()) {
+				const unsigned fw = hakios_metal_program_stage_words(p, 1);
+				int ff = 0, fh = 0;
+				unsigned fp = 0, fb = 0;
+				hakios_metal_program_stage_regs(p, 1, &ff, &fh, &fp, &fb);
+				static unsigned specDiagTold;
+				if ((fw >= 256 || fp > 0) && __atomic_fetch_add(&specDiagTold, 1, __ATOMIC_RELAXED) < 32) {
+					char hex[2 * 256 + 1] = "";
+					const uint8_t *kb = [key bytes];
+					for (NSUInteger i = 0; i < [key length] && i < 256; i++) snprintf(hex + 2 * i, 3, "%02x", kb[i]);
+					hm_print("ir3 spec: %s: fs %u words, %d full %d half regs, %u B pvtmem, bstack %u | %s | key %s\n",
+						 hakios_metal_program_name(_program), fw, ff, fh, fp, fb,
+						 hakios_metal_program_stage_mix(p, 1), hex);
+				}
+			}
 			hm_spec_compiled(0, hm_spec_now() - t0, YES);
 			@synchronized(self) {
 				[_specialised setObject:[NSValue valueWithPointer:p] forKey:key];

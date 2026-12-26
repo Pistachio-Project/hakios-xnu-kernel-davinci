@@ -210,25 +210,33 @@ uint32_t envDirtyGroups() {
 }
 
 uint64_t CommandBuffer::programAddress(const Kernel& k, std::string* why) {
-    const uint32_t n = std::max<uint32_t>(k.numWords, 1);
-    auto same = [&](const Uploaded& u) {
-        if (u.words.size() != k.numWords) return false;
-        for (uint32_t i = 0; i < k.numWords; i += 64) {
-            if (u.words[i] != k.words[i]) return false;
-        }
-        return k.numWords == 0 || u.words.back() == k.words[k.numWords - 1];
+    auto mix = [](uint64_t h, uint64_t v) -> uint64_t {
+        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return h;
     };
+    uint64_t h1 = 0xcbf29ce484222325ull ^ k.numWords;
+    uint64_t h2 = 0x84222325cbf29ce4ull ^ (uint64_t(k.numWords) << 32);
+    for (uint32_t i = 0; i < k.numWords; i += 64) {
+        const uint32_t w = k.words[i];
+        h1 = (h1 ^ w) * 0x100000001b3ull;
+        h2 = mix(h2, w);
+    }
+    if (k.numWords != 0) {
+        const uint32_t lastW = k.words[k.numWords - 1];
+        h1 = (h1 ^ lastW) * 0x100000001b3ull;
+        h2 = mix(h2, lastW);
+    }
     const auto [first, last] = uploaded_.equal_range(k.words);
     for (auto it = first; it != last; ++it) {
-        if (same(it->second)) return it->second.gpuAddress;
+        const Uploaded& u = it->second;
+        if (u.numWords == k.numWords && u.sampleHash1 == h1 && u.sampleHash2 == h2) return u.gpuAddress;
     }
-    (void)n;
-    std::shared_ptr<Buffer> b = queue_.programBuffer(k, why);
-    if (b == nullptr) return 0;
-    use(*b, false);
-    keep(b);
-    uploaded_.emplace(k.words, Uploaded{std::vector<uint32_t>(k.words, k.words + k.numWords), b->gpuAddress()});
-    return b->gpuAddress();
+    CommandQueue::ProgramSlice s = queue_.programSlice(k, why);
+    if (s.buffer == nullptr) return 0;
+    use(*s.buffer, false);
+    keep(s.buffer);
+    uploaded_.emplace(k.words, Uploaded{k.numWords, h1, h2, s.gpuAddress});
+    return s.gpuAddress;
 }
 
 namespace {
@@ -395,26 +403,96 @@ void CommandQueue::giveSlabs(std::vector<std::shared_ptr<Buffer>>* slabs) {
     slabs->clear();
 }
 
-std::shared_ptr<Buffer> CommandQueue::programBuffer(const Kernel& k, std::string* why) {
-    std::lock_guard<std::mutex> g(lock_);
-    const auto [first, last] = resident_.equal_range(k.words);
-    for (auto it = first; it != last;) {
-        const Resident& r = it->second;
-        if (r.words.size() == k.numWords && std::memcmp(r.words.data(), k.words, 4ull * k.numWords) == 0) return r.buffer;
-        residentBytes_ -= 4ull * r.words.size();
-        it = resident_.erase(it);   // (the pointer's words have changed: a freed program's)
+namespace {
+std::pair<uint64_t, uint64_t> hashKernelWords(const uint32_t* words, uint32_t numWords) {
+    auto mix = [](uint64_t h, uint64_t v) -> uint64_t {
+        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return h;
+    };
+    uint64_t h1 = 0xcbf29ce484222325ull ^ numWords;
+    uint64_t h2 = 0x84222325cbf29ce4ull ^ (uint64_t(numWords) << 32);
+    for (uint32_t i = 0; i < numWords; i++) {
+        const uint32_t w = words[i];
+        h1 = (h1 ^ w) * 0x100000001b3ull;
+        h2 = mix(h2, w);
     }
+    return {h1, h2};
+}
+
+constexpr uint64_t kProgramAlign = 128;   // SP_xx_OBJ_START alignment required by A6xx HLSQ preload
+uint64_t programAllocBytes(uint32_t numWords) {
+    const uint64_t raw = 4ull * std::max<uint32_t>(numWords, 1);
+    return (raw + kProgramAlign - 1) & ~(kProgramAlign - 1);
+}
+}  // namespace
+
+CommandQueue::ProgramSlice CommandQueue::programSlice(const Kernel& k, std::string* why) {
+    const auto [h1, h2] = hashKernelWords(k.words, k.numWords);
+    const uint64_t allocBytes = programAllocBytes(k.numWords);
+    auto lookupLocked = [&]() -> ProgramSlice {
+        const auto [first, last] = resident_.equal_range(k.words);
+        for (auto it = first; it != last;) {
+            const Resident& r = it->second;
+            if (r.numWords == k.numWords && r.hash1 == h1 && r.hash2 == h2) return r.slice;
+            const uint64_t oldBytes = programAllocBytes(r.numWords);
+            residentBytes_ = residentBytes_ >= oldBytes ? residentBytes_ - oldBytes : 0;
+            it = resident_.erase(it);   // (the pointer's words have changed: a freed program's)
+        }
+        return {};
+    };
+    std::unique_lock<std::mutex> g(programLock_);
+    if (ProgramSlice hit = lookupLocked(); hit.buffer != nullptr) return hit;
     // (past 64 MB of programs, the ones kept are let go: a command buffer in flight keeps its own)
     if (residentBytes_ > (64ull << 20)) {
         resident_.clear();
+        programSlab_.reset();
+        programSlabUsed_ = 0;
         residentBytes_ = 0;
     }
-    std::shared_ptr<Buffer> b = newBuffer(gpu_, 4ull * std::max<uint32_t>(k.numWords, 1), why);
-    if (b == nullptr || b->contents() == nullptr) return nullptr;
-    memcpy(b->contents(), k.words, 4ull * k.numWords);
-    resident_.emplace(k.words, Resident{std::vector<uint32_t>(k.words, k.words + k.numWords), b});
-    residentBytes_ += 4ull * k.numWords;
-    return b;
+    if (allocBytes <= kSlabBytes) {
+        for (;;) {
+            if (programSlab_ != nullptr && programSlabUsed_ + allocBytes <= programSlab_->length()) {
+                const uint64_t off = programSlabUsed_;
+                programSlabUsed_ += allocBytes;
+                if (k.numWords != 0) memcpy(static_cast<uint8_t*>(programSlab_->contents()) + off, k.words, 4ull * k.numWords);
+                ProgramSlice slice{programSlab_, programSlab_->gpuAddress() + off};
+                resident_.emplace(k.words, Resident{k.numWords, h1, h2, slice});
+                residentBytes_ += allocBytes;
+                return slice;
+            }
+            g.unlock();
+            std::shared_ptr<Buffer> slab = takeSlab(kSlabBytes, why, nullptr);
+            if (slab == nullptr || slab->contents() == nullptr) return {};
+            g.lock();
+            if (ProgramSlice hit = lookupLocked(); hit.buffer != nullptr) {
+                g.unlock();
+                giveBuffer(std::move(slab));
+                return hit;
+            }
+            if (programSlab_ != nullptr && programSlabUsed_ + allocBytes <= programSlab_->length()) {
+                g.unlock();
+                giveBuffer(std::move(slab));
+                g.lock();
+                continue;
+            }
+            programSlab_ = std::move(slab);
+            programSlabUsed_ = 0;
+        }
+    }
+    g.unlock();
+    std::shared_ptr<Buffer> b = takeBuffer(allocBytes, why, false);
+    if (b == nullptr || b->contents() == nullptr) return {};
+    g.lock();
+    if (ProgramSlice hit = lookupLocked(); hit.buffer != nullptr) {
+        g.unlock();
+        giveBuffer(std::move(b));
+        return hit;
+    }
+    if (k.numWords != 0) memcpy(b->contents(), k.words, 4ull * k.numWords);
+    ProgramSlice slice{b, b->gpuAddress()};
+    resident_.emplace(k.words, Resident{k.numWords, h1, h2, slice});
+    residentBytes_ += allocBytes;
+    return slice;
 }
 
 namespace {

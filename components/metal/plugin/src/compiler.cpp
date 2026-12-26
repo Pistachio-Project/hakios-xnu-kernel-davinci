@@ -45,6 +45,8 @@ static inline const char* hmProgname() { return getprogname(); }
 
 namespace hakios::metal {
 
+long boot_arg_number(const char* name, long dflt);   // (gpu.cpp)
+
 namespace {
 thread_local std::vector<LinkedFunction> tLinked;   // LinkedScope's
 }
@@ -556,6 +558,145 @@ bool dropUnreadScratch(nir_shader* nir) {
     return true;
 }
 
+bool scratchSsaOn() {
+    static const bool on = boot_arg_number("metal_scratch_ssa", 1) != 0;
+    return on;
+}
+
+// Promote remaining constant-offset load_scratch / store_scratch accesses to NIR local uint32
+// variables + nir_lower_vars_to_ssa. air_to_nir's scratch_to_words runs before KnownBuffer folding
+// and dead-CF removal (and skips 64-bit / >4096 B scratch), so specialized uber-shader branches
+// that leave even 1-2 constant-offset scratch ops behind still trigger a 512 B/fiber pvtmem buffer.
+bool promoteConstScratchToSsa(nir_shader* nir) {
+    if (nir->scratch_size == 0) return false;
+    nir_function_impl* impl = nir_shader_get_entrypoint(nir);
+    if (impl == nullptr) return false;
+    std::unordered_map<uint32_t, nir_variable*> words;
+    nir_foreach_block(block, impl) {
+        nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+            nir_src* off = nullptr;
+            unsigned bits = 0, comps = 0;
+            if (intr->intrinsic == nir_intrinsic_load_scratch) {
+                off = &intr->src[0];
+                bits = intr->def.bit_size;
+                comps = intr->def.num_components;
+            } else if (intr->intrinsic == nir_intrinsic_store_scratch) {
+                off = &intr->src[1];
+                bits = intr->src[0].ssa->bit_size;
+                comps = intr->src[0].ssa->num_components;
+            } else {
+                continue;
+            }
+            if (!nir_src_is_const(*off) || (bits != 8 && bits != 16 && bits != 32 && bits != 64)) return false;
+            const uint64_t o = nir_src_as_uint(*off);
+            const uint64_t nbytes = uint64_t(comps) * (bits / 8);
+            if (nbytes == 0) continue;
+            const uint64_t first = o / 4;
+            const uint64_t last = (o + nbytes - 1) / 4;
+            for (uint64_t w = first; w <= last; w++) {
+                words.emplace(uint32_t(w), nullptr);
+                if (words.size() > 256) return false;
+            }
+        }
+    }
+    if (words.empty()) {
+        nir->scratch_size = 0;
+        return true;
+    }
+    for (auto& kv : words) {
+        kv.second = nir_local_variable_create(impl, glsl_uint_type(), "scratch_word");
+    }
+    auto readWordByte = [&](nir_builder* b, uint32_t o) -> nir_def* {
+        return nir_iand_imm(b, nir_ushr_imm(b, nir_load_var(b, words.at(o / 4)), (o % 4) * 8), 0xff);
+    };
+    auto readElem32 = [&](nir_builder* b, uint32_t o, unsigned bytes) -> nir_def* {
+        if (bytes == 4 && o % 4 == 0) return nir_load_var(b, words.at(o / 4));
+        nir_def* v = nullptr;
+        if (o % 4 + bytes <= 4) {
+            v = nir_ushr_imm(b, nir_load_var(b, words.at(o / 4)), (o % 4) * 8);
+        } else {
+            v = nir_imm_int(b, 0);
+            for (unsigned i = 0; i < bytes; i++) {
+                v = nir_ior(b, v, nir_ishl_imm(b, readWordByte(b, o + i), 8 * i));
+            }
+        }
+        return bytes == 4 ? v : nir_u2uN(b, v, bytes * 8);
+    };
+    auto readElem = [&](nir_builder* b, uint32_t o, unsigned bytes) -> nir_def* {
+        if (bytes == 8) return nir_pack_64_2x32_split(b, readElem32(b, o, 4), readElem32(b, o + 4, 4));
+        return readElem32(b, o, bytes);
+    };
+    auto writeInWord = [&](nir_builder* b, uint32_t o, unsigned bytes, nir_def* v32) {
+        const unsigned shift = (o % 4) * 8;
+        const uint32_t mask = (bytes == 4 ? 0xffffffffu : ((1u << (bytes * 8)) - 1u)) << shift;
+        if (bytes == 4) {
+            nir_store_var(b, words.at(o / 4), v32, 1);
+            return;
+        }
+        nir_def* old = nir_load_var(b, words.at(o / 4));
+        nir_def* part = nir_iand_imm(b, nir_ishl_imm(b, v32, shift), mask);
+        nir_store_var(b, words.at(o / 4), nir_ior(b, nir_iand_imm(b, old, ~mask), part), 1);
+    };
+    auto writeElem32 = [&](nir_builder* b, uint32_t o, unsigned bytes, nir_def* v) {
+        nir_def* v32 = v->bit_size == 32 ? v : nir_u2u32(b, v);
+        if (o % 4 + bytes <= 4) {
+            writeInWord(b, o, bytes, v32);
+            return;
+        }
+        for (unsigned i = 0; i < bytes; i++) {
+            writeInWord(b, o + i, 1, nir_ushr_imm(b, v32, 8 * i));
+        }
+    };
+    auto writeElem = [&](nir_builder* b, uint32_t o, unsigned bytes, nir_def* v) {
+        if (bytes == 8) {
+            writeElem32(b, o, 4, nir_unpack_64_2x32_split_x(b, v));
+            writeElem32(b, o + 4, 4, nir_unpack_64_2x32_split_y(b, v));
+            return;
+        }
+        writeElem32(b, o, bytes, v);
+    };
+    nir_builder b = nir_builder_create(impl);
+    nir_foreach_block(block, impl) {
+        nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+            b.cursor = nir_before_instr(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scratch) {
+                const uint32_t o = uint32_t(nir_src_as_uint(intr->src[0]));
+                const unsigned bytes = intr->def.bit_size / 8;
+                nir_def* comps[NIR_MAX_VEC_COMPONENTS];
+                for (unsigned k = 0; k < intr->def.num_components; k++) {
+                    comps[k] = readElem(&b, o + k * bytes, bytes);
+                }
+                nir_def_replace(&intr->def, nir_vec(&b, comps, intr->def.num_components));
+            } else if (intr->intrinsic == nir_intrinsic_store_scratch) {
+                const uint32_t o = uint32_t(nir_src_as_uint(intr->src[1]));
+                const unsigned bytes = intr->src[0].ssa->bit_size / 8;
+                const unsigned mask = nir_intrinsic_write_mask(intr);
+                for (unsigned k = 0; k < intr->src[0].ssa->num_components; k++) {
+                    if ((mask & (1u << k)) != 0) {
+                        writeElem(&b, o + k * bytes, bytes, nir_channel(&b, intr->src[0].ssa, k));
+                    }
+                }
+                nir_instr_remove(instr);
+            }
+        }
+    }
+    nir->scratch_size = 0;
+    nir_metadata_preserve(impl, nir_metadata_none);
+    nir_lower_vars_to_ssa(nir);
+    nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+    for (bool p = true; p;) {
+        p = nir_copy_prop(nir);
+        p = nir_opt_constant_folding(nir) || p;
+        p = nir_opt_dead_cf(nir) || p;
+        p = nir_opt_dce(nir) || p;
+    }
+    return true;
+}
+
 // HAKIOS_METAL_PHASES=1: each phase of a stage's compile timed, on standard error (where a specialisation's time goes)
 void phase(const char* what) {
     static const bool on = getenv("HAKIOS_METAL_PHASES") != nullptr;
@@ -653,6 +794,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         // store has an effect DCE keeps. With no load left the stores are dead, and so is the private memory the
         // module asked for -- left, ir3 gave a stage of 64 words 512 bytes a fiber, and compileStage compiled it a
         // second time without its preamble for that)
+        if (scratchSsaOn()) promoteConstScratchToSsa(t.nir);
         dropUnreadScratch(t.nir);
     }
     phase("the known buffer folded");
@@ -1454,6 +1596,10 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     ir3_nir_lower_io_to_temporaries(nir);
     ir3_finalize_nir(compiler, &nirOptions, nir);
     phase("ir3_finalize_nir");
+    bool scratchDropped = false;
+    if (scratchSsaOn() && nir->scratch_size != 0) scratchDropped = promoteConstScratchToSsa(nir);
+    if (nir->scratch_size != 0) scratchDropped = dropUnreadScratch(nir) || scratchDropped;
+    if (scratchDropped) ir3_optimize_loop(compiler, &nirOptions, nir);
     if (!lowerFbRead(nir, t.fbTargets, why)) return false;
 
     t.shader = static_cast<ir3_shader*>(rzalloc_size(nullptr, sizeof(ir3_shader)));
@@ -2046,7 +2192,7 @@ uint64_t cacheChecksum(const uint8_t* p, size_t n) {
 // the window server paid its hundreds of compiles again. BUMP kCompilerVersion whenever the code a stage compiles to can
 // change: the AIR front end or ir3 options in this file, the stage/kernel layouts the cache file holds (their sizes are in
 // the key already), the encoding of a resource, the key's own inputs. Without the Mesa hash define: a build is its own.
-#define HM_COMPILER_VERSION "v11"   // v11: a constant's upper 8 bytes are in the key; v10: dfdx/dfdy/fwidth fine (dsxpp), colour outputs narrower than four padded (0,0,0,1); v9: air.fast_sincos (a stage that was refused now compiles); v8: one inline sampler index per distinct state word (a stage's sampler numbering changes); v7: the slice loop carries (x, y) instead of dividing each iteration, the parallel form needs an unconditional way into the guard (a per-thread return keeps it serial), the zero pass is kept where a helper is called; v6: the imageblock slice write spread over the group where the AIR guards it by thread (0,0), and the zero pass skipped at run time where every element is overwritten (v5: an explicit imageblock has a spare element for out-of-tile coordinates and is zeroed at entry (v4: a fragment stage with images shifts its IBO slots, the table is sized by num_ssbos + num_images)
+#define HM_COMPILER_VERSION "v12"   // v12: promote constant-offset scratch accesses to SSA after KnownBuffer folding and ir3_finalize_nir; v11: a constant's upper 8 bytes are in the key; v10: dfdx/dfdy/fwidth fine (dsxpp), colour outputs narrower than four padded (0,0,0,1); v9: air.fast_sincos (a stage that was refused now compiles); v8: one inline sampler index per distinct state word (a stage's sampler numbering changes); v7: the slice loop carries (x, y) instead of dividing each iteration, the parallel form needs an unconditional way into the guard (a per-thread return keeps it serial), the zero pass is kept where a helper is called; v6: the imageblock slice write spread over the group where the AIR guards it by thread (0,0), and the zero pass skipped at run time where every element is overwritten (v5: an explicit imageblock has a spare element for out-of-tile coordinates and is zeroed at entry (v4: a fragment stage with images shifts its IBO slots, the table is sized by num_ssbos + num_images)
 #ifdef HAKIOS_METAL_CACHE_BUILD
 const char* const kCacheBuild = HM_COMPILER_VERSION " " HAKIOS_METAL_CACHE_BUILD;
 #else

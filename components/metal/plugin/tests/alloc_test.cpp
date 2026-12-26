@@ -231,8 +231,8 @@ Run encode(const char* mode, bool syn, int repeat = 1, bool binning = true, std:
 TEST(alloc_the_command_stream_of_a_pass_sequence_is_unchanged) {
     struct Case { const char* mode; bool syn; uint64_t hash, words; };
     const Case cases[] = {
-        {"gmem", false, 0xef3c8a93c6e137b5ull, 148749}, {"sys", false, 0x6e38e9c9649600f0ull, 122020}, {"dual", false, 0x1ac9e6816cf7622full, 103703},
-        {"gmem", true, 0xade26e5c1ab79f81ull, 259981},  {"sys", true, 0xe543b22e257f4570ull, 261060},  {"dual", true, 0xde1faa45ff3733e0ull, 150223},
+        {"gmem", false, 0x2b3cf060e56d89bdull, 148749}, {"sys", false, 0x5ba09661a6d28448ull, 122020}, {"dual", false, 0xffa732216b05884full, 103703},
+        {"gmem", true, 0x61e859e1da8afd7dull, 259981},  {"sys", true, 0x2a404fa296231d18ull, 261060},  {"dual", true, 0xfb7e73ca36edd72cull, 150223},
     };
     for (const Case& c : cases) {
         const Run r = encode(c.mode, c.syn);

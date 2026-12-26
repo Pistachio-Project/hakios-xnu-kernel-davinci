@@ -529,7 +529,9 @@ private:
     // once a draw, was 7-10 us of a draw's 50 on the phone, and CoreAnimation's uber shader is 31 000 words. (The copy
     // compared is a CPU one: reading the piece back is uncached memory.)
     struct Uploaded {
-        std::vector<uint32_t> words;
+        uint32_t numWords;
+        uint64_t sampleHash1;
+        uint64_t sampleHash2;
         uint64_t gpuAddress;
     };
     // the GPU address of K's words in this buffer, uploading them when they are not there; 0 with *WHY when out of memory
@@ -647,11 +649,13 @@ public:
     // the visibility streams' memory binned GMEM passes share (render::vscBytes): one is enough, the GPU running one
     // submission at a time and each pass's binning before its tiles; nullptr with *why
     std::shared_ptr<Buffer> vscBuffer(std::string* why);
-    // K's words in a buffer of their own, made the first time a command buffer of this queue draws with them and kept
-    // for the next: copying them into each command buffer was most of a draw's first cost (CoreAnimation's uber shader is
-    // 124 KB, into write-combined memory). Found by the words' pointer and taken only when every word is the same -- a
-    // freed program's pointer may come back with other words, and then its entry goes. nullptr with *why.
-    std::shared_ptr<Buffer> programBuffer(const Kernel& k, std::string* why);
+    // K's words in a buffer of their own (sub-allocated from a 256 KB slab when they fit, 128-byte aligned as the HLSQ
+    // preload unit expects), made the first time a command buffer of this queue draws with them and kept for the next:
+    // copying them into each command buffer was most of a draw's first cost (CoreAnimation's uber shader is 124 KB, into
+    // write-combined memory). Found by the words' pointer and taken only when the full 128-bit hash of the words matches --
+    // a freed program's pointer may come back with other words, and then its entry goes. Empty slice with *why.
+    struct ProgramSlice { std::shared_ptr<Buffer> buffer; uint64_t gpuAddress = 0; };
+    ProgramSlice programSlice(const Kernel& k, std::string* why);
     // A slab for draw tables (CommandBuffer::piece): one a completed command buffer gave back, zeroed as a new one comes,
     // or a new one. The kernel's making of a 256 KB buffer, once every 32 draws, was most of a draw's CPU time on the
     // phone (40 us a draw on a fast core, where the same encoding on the host takes 5).
@@ -749,8 +753,11 @@ private:
     void submitEarly(CommandBuffer& cb);       // a closed pass's words given to the GPU before the commit (metal_overlap)
     unsigned splitDraws_ = 0;                  // HAKIOS_METAL_SPLIT_DRAWS: a buffer's passes given to the GPU in slices of about this many draws
     int64_t finishFrom_ = 0, finishTo_ = 0;    // the waiter's last finish() (the next buffer's notice waits behind it)
-    struct Resident { std::vector<uint32_t> words; std::shared_ptr<Buffer> buffer; };
-    std::unordered_multimap<const uint32_t*, Resident> resident_;   // (under lock_) programBuffer's
+    struct Resident { uint32_t numWords = 0; uint64_t hash1 = 0; uint64_t hash2 = 0; ProgramSlice slice; };
+    std::mutex programLock_;
+    std::shared_ptr<Buffer> programSlab_;
+    uint64_t programSlabUsed_ = 0;
+    std::unordered_multimap<const uint32_t*, Resident> resident_;   // (under programLock_) programSlice's
     uint64_t residentBytes_ = 0;
     std::atomic<bool> vscOverflowed_{false};
     std::vector<std::shared_ptr<Buffer>> private_[2];   // (under lock_) privateMemory's, by layout, the last the current one
