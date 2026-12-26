@@ -466,6 +466,7 @@ static IOBufferMemoryDescriptor * gVideoMemory[FB_VIDEO_RING];
 static uint32_t gVideoAddress[FB_VIDEO_RING];
 static uint32_t gVideoNext;             /* the slot the next video frame is copied into; advanced only by frames shown with a video */
 static bool gVideoFailed;
+static uint32_t gVideoLayer, gVideoKept; /* the swap layer the video on the pipe came from; swaps that left it there */
 static bool videoMake(void);
 static uint32_t gScanoutStride, gScanoutW, gScanoutH;   /* of the picture in the buffer waiting to be flipped to */
 static uint32_t gScanoutFlipK = ~0u;                    /* the ring buffer copied and waiting to be flipped to */
@@ -3014,6 +3015,9 @@ IOMobileFramebuffer::scanoutFrame(const uint8_t * swap, MiniIOSurface ** surface
 			pick.plan.luma = gVideoAddress[slot];
 			pick.plan.chroma = gVideoAddress[slot] + fb_video_layout_of(pick.clip.src_w, pick.clip.src_h).uv_offset;
 			staged = hakios_display_video_stage(&pick.plan);
+			gVideoLayer = pick.layer;
+		} else if ((swapWord(swap, SWAP_LAYERS_SET) & (1u << gVideoLayer)) == 0) {
+			gVideoKept++; /* (a layer the swap does not name stays as it is: taking the video away here made it flicker) */
 		} else {
 			hakios_display_video_stage(NULL);
 		}
@@ -3648,15 +3652,16 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			    gScanoutFrames, gScanoutCopied, gScanoutGaveUp ? " (the display did not take a frame: off)" : "");
 			if (gVideoPipe != 0) {
 				IOLog("MiniIOMobileFramebuffer: fb_video_pipe=1: %u video frames shown by the pipe, %u copied by the CPU (%s %u, %s %u, %s %u, "
-				    "%s %u, %s %u, %s %u, %s %u, %s %u, %s %u, %s %u)\n", gVideoShown, gVideoWhy[kVideoWhyScanout] + gVideoWhy[kVideoWhyTwo] +
+				    "%s %u, %s %u, %s %u, %s %u, %s %u, %s %u, %s %u); %u swaps without the video left it on the pipe\n", gVideoShown, gVideoWhy[kVideoWhyScanout] + gVideoWhy[kVideoWhyTwo] +
 				    gVideoWhy[kVideoWhyFormat] + gVideoWhy[kVideoWhyLayers] + gVideoWhy[kVideoWhyUI] + gVideoWhy[kVideoWhyRect] +
 				    gVideoWhy[kVideoWhySize] + gVideoWhy[kVideoWhyMemory] + gVideoWhy[kVideoWhyMemoryOut] + gVideoWhy[kVideoWhyPipe],
 				    kVideoWhyName[kVideoWhyScanout], gVideoWhy[kVideoWhyScanout], kVideoWhyName[kVideoWhyTwo], gVideoWhy[kVideoWhyTwo],
 				    kVideoWhyName[kVideoWhyFormat], gVideoWhy[kVideoWhyFormat], kVideoWhyName[kVideoWhyLayers], gVideoWhy[kVideoWhyLayers],
 				    kVideoWhyName[kVideoWhyUI], gVideoWhy[kVideoWhyUI], kVideoWhyName[kVideoWhyRect], gVideoWhy[kVideoWhyRect],
 				    kVideoWhyName[kVideoWhySize], gVideoWhy[kVideoWhySize], kVideoWhyName[kVideoWhyMemory], gVideoWhy[kVideoWhyMemory],
-				    kVideoWhyName[kVideoWhyMemoryOut], gVideoWhy[kVideoWhyMemoryOut], kVideoWhyName[kVideoWhyPipe], gVideoWhy[kVideoWhyPipe]);
+				    kVideoWhyName[kVideoWhyMemoryOut], gVideoWhy[kVideoWhyMemoryOut], kVideoWhyName[kVideoWhyPipe], gVideoWhy[kVideoWhyPipe], gVideoKept);
 				gVideoShown = 0;
+				gVideoKept = 0;
 				memset(gVideoWhy, 0, sizeof(gVideoWhy));
 			}
 			IOLog("MiniIOMobileFramebuffer: fb_scanout%s: %u flips found the one before latched, %u waited for it, %llu us on average (%llu at most)\n",
