@@ -2107,13 +2107,14 @@ home_screen_pages(void)
 	icon_view_class = objc_getClass("SBIconView");
 	icon_location = sel_registerName("iconLocation");
 	icon_visibility = icon_view_class ? class_getInstanceMethod(icon_view_class, sel_registerName("setContentVisibility:")) : NULL;
-	bool keep_widgets_paused;
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
-		return;
-	}
-	keep_widgets_paused = boot_arg(arguments, "sb_pages=3");
-	if (!boot_arg(arguments, "sb_pages=1") && !keep_widgets_paused) {
-		return;
+	bool keep_widgets_paused = true;
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+		if (boot_arg(arguments, "sb_pages=0")) {
+			return;
+		}
+		if (boot_arg(arguments, "sb_pages=1")) {
+			keep_widgets_paused = false;
+		}
 	}
 	if (cells == NULL || idle == NULL || update == NULL || list_visibility == NULL || icon_visibility == NULL || index_set == NULL ||
 	    root_folder_view == NULL || !class_respondsToSelector(list, icon_location)) {

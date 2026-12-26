@@ -4,7 +4,7 @@
  * repeatedly queries -[_TtC5UIKit44_UINavigationBarVisualProviderModernIOSSwift topItemHasVariableHeight] and
  * layoutHeightsFittingWidth:, which do Swift metadata/layout work on every scroll tick.
  *
- * Boot-arg ui_nav_cache=1 turns this on; default off.
+ * Boot-arg ui_nav_cache=0 turns this off; default on.
  * Caching is active only on the main thread while inside _observeScrollViewDidScroll:topLayoutType:, with a 500 ms TTL
  * and invalidation on stackDidChangeFrom:, changeLayout, prepareForStackChange, traitCollectionDidChange:, and
  * updateSearchBarForPlacementChangeIfApplicable.
@@ -346,7 +346,7 @@ ui_nav_cache_init(void)
 	char args[1024] = "";
 	size_t size = sizeof(args) - 1;
 
-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 || !nav_boot_arg(args, "ui_nav_cache=1")) {
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && nav_boot_arg(args, "ui_nav_cache=0")) {
 		return;
 	}
 	atomic_store(&nav_enabled, true);
