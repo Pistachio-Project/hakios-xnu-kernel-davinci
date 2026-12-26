@@ -2107,7 +2107,12 @@ home_screen_pages(void)
 	icon_view_class = objc_getClass("SBIconView");
 	icon_location = sel_registerName("iconLocation");
 	icon_visibility = icon_view_class ? class_getInstanceMethod(icon_view_class, sel_registerName("setContentVisibility:")) : NULL;
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || !boot_arg(arguments, "sb_pages=1")) {
+	bool keep_widgets_paused;
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
+		return;
+	}
+	keep_widgets_paused = boot_arg(arguments, "sb_pages=3");
+	if (!boot_arg(arguments, "sb_pages=1") && !keep_widgets_paused) {
 		return;
 	}
 	if (cells == NULL || idle == NULL || update == NULL || list_visibility == NULL || icon_visibility == NULL || index_set == NULL ||
@@ -2139,14 +2144,18 @@ home_screen_pages(void)
 		}
 	}
 	custom_controller = sel_registerName("customIconImageViewController");
-	{
+	if (!keep_widgets_paused) {
 		Method effective = class_getInstanceMethod(icon_view_class, sel_registerName("effectiveContentVisibility"));
 
 		if (effective != NULL && class_respondsToSelector(icon_view_class, custom_controller)) {
 			original_effective_visibility = (long (*)(id, SEL))method_setImplementation(effective, (IMP)effective_visibility);
 		}
 	}
-	say("hakios: the home screen keeps its pages' icons and their visibility through swipes (sb_pages=1)\n");
+	if (keep_widgets_paused) {
+		say("hakios: the home screen keeps its pages' icons and their visibility through swipes, widgets stay paused (sb_pages=3)\n");
+	} else {
+		say("hakios: the home screen keeps its pages' icons and their visibility through swipes (sb_pages=1)\n");
+	}
 }
 
 /*
