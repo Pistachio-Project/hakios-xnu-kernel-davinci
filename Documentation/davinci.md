@@ -26,6 +26,11 @@ None of these are in the repository, and nobody else's copy will do.
 ```sh
 git clone https://github.com/Pistachio-Project/hakios-xnu-kernel-davinci
 cd hakios-xnu-kernel-davinci
+# Ubuntu or Debian: installs some of the programs of step 1 (not 7z, ipsw, ldid or theos)
+scripts/setup-ubuntu.sh kernel loader phone
+export XNU_CLANG_DIR=/usr/lib/llvm-20/bin
+# the IPSW, from Apple
+curl -LO https://updates.cdn-apple.com/2026FallFCS/22a2de9b-5ef9-44b7-9ace-62f861167fd8/iPhone12,1_27.2_24B119_Restore.ipsw
 scripts/davinci.sh check
 scripts/davinci.sh unpack PATH/TO/IPSW     # once
 scripts/davinci.sh build                   # fetches the board package; the first time takes long
