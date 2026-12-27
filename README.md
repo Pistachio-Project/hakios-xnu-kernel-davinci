@@ -47,7 +47,8 @@ A day with a phone, the runs in order and what each must say: [Documentation/pho
 2. The loader: `arch/arm64/boot/build.sh`.
 3. Darwin's images: `darwin/userland/root26-darwin.sh` after `darwin/userland/inj26.sh` (`build.config.darwin27`).
 
-What each needs: [Documentation/building.md](Documentation/building.md).
+What each needs: [Documentation/building.md](Documentation/building.md). Xiaomi Mi 9T with iOS 27:
+[Documentation/davinci.md](Documentation/davinci.md), one script.
 
 ## How do I run it
 

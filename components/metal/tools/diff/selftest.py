@@ -2,8 +2,8 @@
 same shaders with ONE input changed on our side only (negative controls: the comparison must see it)."""
 import argparse, copy, os, sys
 
-CELOSIA = os.environ.get('CELOSIA_DIR', '/home/emurat/Projects/ios/davinci-data/work/celosia')
-CHAIN = os.environ.get('CHAIN_DIR', '/home/emurat/Projects/ios/davinci-data/work/heroclock/chain')
+CELOSIA = os.environ.get('CELOSIA_DIR', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', '..', 'davinci-data/work/celosia'))
+CHAIN = os.environ.get('CHAIN_DIR', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', '..', 'davinci-data/work/heroclock/chain'))
 KERNELS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'plugin/tools/kernels')
 
 # (label, module, extra args, seeds)

@@ -2787,7 +2787,7 @@ static volatile bool link_wanted, link_runs;
  * The link thread's idle backoff. Nothing interrupts it (the doorbells' interrupt is not taken), so it looked every millisecond for ever.
  * Now each look that finds nothing doubles the wait to a cap, and any traffic (or a send or a lookup from another thread, which kicks
  * it awake) puts it back to 1 ms at once. The cap is 8 ms while traffic was seen in the last 200 ms, else 100 ms: a quiet link costs
- * ~10 wakeups/s, not ~125 (the 12-18 savings sweep, /home/emurat/Projects/ios/davinci-data/work/savings-1218/REPORT.md, row 13). The
+ * ~10 wakeups/s, not ~125 (the 12-18 savings sweep, row 13). The
  * 100 ms is the safety wait until the radio's interrupt is attached; a packet that arrives on a quiet link waits up to that long.
  *   boot-arg link_idle=0 (default 1)     the old fixed millisecond
  *   boot-arg wifi_link_poll=1 (default 0) the old caps exactly: 8 ms while lit, 50 ms while dark (hakios_screen_dark), no quiet cap

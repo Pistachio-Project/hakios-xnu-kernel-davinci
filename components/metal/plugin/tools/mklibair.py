@@ -1,7 +1,7 @@
 # build a private libair.a from TREE's components/metal/plugin/tools/mesa/air, with the host Mesa build's own flags
 # usage: python3 -I mklibair.py TREE OUTDIR
 import json, os, shlex, subprocess, sys
-M = sys.argv[3] if len(sys.argv) > 3 else '/home/emurat/Projects/ios/xnu-12377-hakios-deps/build/mesa-host/build'
+M = sys.argv[3] if len(sys.argv) > 3 else os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', '..', 'xnu-12377-hakios-deps/build/mesa-host/build')
 tree, out = sys.argv[1], os.path.abspath(sys.argv[2])
 air = os.path.join(tree, 'components/metal/plugin/tools/mesa/air')
 os.makedirs(out + '/src/compiler/air', exist_ok=True)

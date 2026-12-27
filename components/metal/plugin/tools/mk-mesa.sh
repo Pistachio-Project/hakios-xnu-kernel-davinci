@@ -15,7 +15,7 @@
 # Mesa's release archive is taken from $XNUDEPS/build/mesa when it is there, else fetched from
 # archive.mesa3d.org; either way it is checked against the hash below. The sources are unpacked and patched
 # again whenever a patch changes; the front end is copied in at every run, so an edit of tools/mesa/air is
-# always in the next build. Needs meson, ninja, bison, flex, python3 with venv (Mako and PyYAML go into a
+# always in the next build. Needs bison, flex, python3 with venv (meson, ninja, Mako and PyYAML go into a
 # private environment), llvm-ar.
 set -euo pipefail
 VERSION=25.0.7
@@ -63,7 +63,7 @@ cp -r "$HERE/mesa/hakios-drm" mesa-$VERSION/src/hakios-drm
 
 if [ ! -x venv/bin/python3 ]; then
 	python3 -m venv venv
-	venv/bin/pip -q install mako pyyaml packaging
+	venv/bin/pip -q install mako pyyaml packaging meson ninja
 fi
 export PATH=$B/venv/bin:$PATH
 cat > cross-$VARIANT.ini <<INI

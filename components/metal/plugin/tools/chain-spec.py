@@ -19,7 +19,7 @@ Calls of a visible function nothing links (RenderBox's custom_blend, behind has_
 import argparse, collections, concurrent.futures as cf, os, re, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LIB = '/home/emurat/Projects/ios/ios27/image-tree-full/System/Library/PrivateFrameworks/RenderBox.framework/default.metallib'
+LIB = os.path.join(os.environ.get('IOS') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', '..', 'ios27'), 'image-tree-full/System/Library/PrivateFrameworks/RenderBox.framework/default.metallib')
 # fragment words the phone's "ir3:" lines report (logs 232247.. : only stages of 300 words or more, or with spills, are logged)
 PHONE = {'filter_blur_fragment': {256, 288, 384, 416, 512, 544}, 'filter_distance_fragment': {352}, 'primitive_image_fragment': {320}}
 

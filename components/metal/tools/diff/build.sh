@@ -7,7 +7,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PLUGIN=$(cd "$HERE/../../plugin" && pwd)
 OUT=$(realpath -m "${1:-out}")
-M=${MESA_HOST_BUILD:-${XNUDEPS:-/home/emurat/Projects/ios/xnu-12377-hakios-deps}/build/mesa-host/build}
+M=${MESA_HOST_BUILD:-${XNUDEPS:-$(dirname "${BASH_SOURCE[0]}")/../../../../../xnu-12377-hakios-deps}/build/mesa-host/build}
 S=$(dirname "$M")/mesa-25.0.7
 mkdir -p "$OUT"
 python3 -I "$PLUGIN/tools/mklibair.py" "$PLUGIN/../../.." "$OUT/libair" "$M" >/dev/null

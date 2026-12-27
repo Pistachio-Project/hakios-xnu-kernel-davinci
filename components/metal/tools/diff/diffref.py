@@ -19,7 +19,7 @@ What it does NOT do: it does not use our front end or Mesa in any way; LLVM deci
 import argparse, os, re, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-AIR2NIR = os.environ.get('AIR2NIR', '/home/emurat/Projects/ios/xnu-12377-hakios-deps/build/mesa-host/build/src/compiler/air/air2nir')
+AIR2NIR = os.environ.get('AIR2NIR', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', '..', 'xnu-12377-hakios-deps/build/mesa-host/build/src/compiler/air/air2nir'))
 OUT = os.environ.get('DIFF_OUT', os.path.join(os.getcwd(), 'out'))
 
 

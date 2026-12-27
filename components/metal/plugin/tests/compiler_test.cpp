@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -3047,7 +3048,8 @@ TEST(metal_f32_leaves_no_half_register_in_a_half_math_stage_and_off_changes_noth
 TEST(metal_f32_compiles_the_hero_clock_filter_stages_and_mode_2_takes_their_names) {
     if (!hasCompiler()) return;
     for (const char* name : {"filter_blur_fragment", "filter_distance_fragment", "path_interior_fragment", "path_distance_fragment", "accumulator_color_fragment"}) {
-        const std::string path = std::string("/home/emurat/Projects/ios/davinci-data/work/heroclock/chain/") + name + ".air.bc";
+        const char* chain = std::getenv("CHAIN_DIR");
+        const std::string path = std::string(chain ? chain : "chain") + "/" + name + ".air.bc";
         std::vector<uint8_t> bc;
         if (FILE* f = fopen(path.c_str(), "rb")) {
             uint8_t buffer[4096];
