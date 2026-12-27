@@ -8613,3 +8613,27 @@ TEST(memoryless_real_mode_binds_a_scratch_and_stores_what_the_tiles_wrote) {
     CHECK(t->hasBacking() && t->memoryValid());
     CHECK_EQ(s.tileStores, 1u);
 }
+
+TEST(overlap_async_submits_early_slices_on_worker_before_commit) {
+    Rig r;
+    r.queue->setOverlapAsync(true);
+    auto t1 = target(r, 64, 64);
+    auto t2 = target(r, 64, 64);
+    RenderPass p1, p2;
+    p1.color0 = t1.get();
+    p1.load = LoadAction::kClear;
+    p1.store = StoreAction::kStore;
+    p2.color0 = t2.get();
+    p2.load = LoadAction::kClear;
+    p2.store = StoreAction::kStore;
+    auto cb = r.queue->commandBuffer();
+    cb->setOverlap(1);
+    const size_t before = r.fake->stats().submits;
+    CHECK(cb->draw(flatProgram(), p1, wholeDraw(), Bindings{}, Bindings{}));
+    CHECK(cb->draw(flatProgram(), p2, wholeDraw(), Bindings{}, Bindings{}));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK(r.fake->stats().submits - before >= 2u);
+}

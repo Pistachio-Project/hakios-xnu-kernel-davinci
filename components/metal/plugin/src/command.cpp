@@ -958,8 +958,52 @@ void CommandBuffer::setOverlap(unsigned draws) {
     overlapSeq_ = queue_.commitSeq_.load();
 }
 
+void CommandQueue::drainEarly(std::unique_lock<std::mutex>& g) {
+    if (earlyThread_.get_id() != std::this_thread::get_id()) {
+        changed_.wait(g, [this] { return quit_ || earlyPending_ == 0; });
+    }
+}
+
 void CommandQueue::waitEarly(CommandBuffer& cb) {
-    if (cb.earlySubmitted_ && cb.fence_ != 0) gpu_.wait(id_, cb.fence_, kPatienceNs);
+    uint32_t fence = 0;
+    {
+        std::unique_lock<std::mutex> g(lock_);
+        drainEarly(g);
+        if (cb.earlySubmitted_) fence = cb.fence_;
+    }
+    if (fence != 0) gpu_.wait(id_, fence, kPatienceNs);
+}
+
+static void setThreadPriority(const char* what, bool allowFixed);
+
+void CommandQueue::earlySubmitter(const std::shared_ptr<bool>& orphaned) {
+    setThreadPriority("the early submitter", true);
+    std::unique_lock<std::mutex> g(lock_);
+    for (;;) {
+        earlyCv_.wait(g, [this] { return quit_ || !earlyQueue_.empty(); });
+        if (earlyQueue_.empty()) return;
+        EarlySlice s = std::move(earlyQueue_.front());
+        earlyQueue_.pop_front();
+        std::shared_ptr<CommandQueue> self = s.cb->owner_;
+        uint32_t fence = s.cb->fence_;
+        g.unlock();
+        const int e = gpu_.submit(id_, *s.bo, s.runs, s.uses, &fence);
+        g.lock();
+        if (e == 0) {
+            s.cb->fence_ = fence;
+            s.cb->earlyBos_.push_back(std::move(s.bo));
+        } else {
+            idle_.push_back(std::move(s.bo));
+            if (s.cb->earlyError_.empty()) s.cb->earlyError_ = std::string("early slice submit failed: ") + strerror(e);
+        }
+        earlyPending_--;
+        if (earlyPending_ == 0) changed_.notify_all();
+        g.unlock();
+        s = EarlySlice{};
+        self.reset();
+        if (*orphaned) return;
+        g.lock();
+    }
 }
 
 void CommandQueue::submitEarly(CommandBuffer& cb) {
@@ -971,7 +1015,7 @@ void CommandQueue::submitEarly(CommandBuffer& cb) {
     {
         // (metal_async_submit: a buffer committed before this one began may still be waiting for the submitter: a slice given now would pass it)
         std::lock_guard<std::mutex> g(lock_);
-        if (pendingSubmits_ != 0) { cb.overlapDraws_ = 0; return; }
+        if (pendingSubmits_ != 0 || !cb.earlyError_.empty()) { cb.overlapDraws_ = 0; return; }
     }
     std::vector<uint32_t> sub(w.begin() + cb.sentWords_, w.end());
     std::vector<std::pair<uint32_t, uint32_t>> runs = pm4::ibRuns(sub);
@@ -982,11 +1026,23 @@ void CommandQueue::submitEarly(CommandBuffer& cb) {
     if (bo == nullptr) { cb.overlapDraws_ = 0; return; }
     memcpy(bo->cpu(), sub.data(), 4 * sub.size());
     std::lock_guard<std::mutex> g(lock_);
-    if (pendingSubmits_ != 0) {
-        // (metal_async_submit, checked again: lock_ was let go of since the test above, and a buffer committed in between is pending, or in the
-        // submitter's driver call with lock_ let go of -- pendingSubmits_ counts that one too. A slice given now would pass it.)
+    if (pendingSubmits_ != 0 || commitSeq_.load() != cb.overlapSeq_ || !cb.earlyError_.empty()) {
+        // (metal_async_submit / commitSeq checked again: lock_ was let go of since the test above)
         idle_.push_back(std::move(bo));
         cb.overlapDraws_ = 0;
+        return;
+    }
+    if (overlapAsync_) {
+        if (!earlyThread_.joinable()) {
+            earlyThread_ = std::thread([p = this, orphaned = orphanedEarly_] { p->earlySubmitter(orphaned); });
+        }
+        std::vector<BoUse> uses = cb.uses_;
+        earlyPending_++;
+        cb.earlySubmitted_ = true;
+        cb.sentWords_ = uint32_t(w.size());
+        cb.earlyDraws_ = cb.passEnds_.back().draws;
+        earlyQueue_.push_back(EarlySlice{cb.shared_from_this(), std::move(bo), std::move(runs), std::move(uses)});
+        earlyCv_.notify_one();
         return;
     }
     uint32_t fence = cb.fence_;
@@ -1303,6 +1359,12 @@ void CommandQueue::handlerLoop(std::shared_ptr<HandlerState> hs) {
     }
 }
 
+static bool overlapAsyncWanted() {
+    const char* e = getenv("HAKIOS_METAL_OVERLAP_ASYNC");
+    if (e != nullptr && e[0] != 0) return e[0] != '0';
+    return boot_arg_number("metal_overlap_async", 1) != 0;
+}
+
 // --- CommandQueue -----------------------------------------------------------------------------------------------
 
 std::shared_ptr<CommandQueue> CommandQueue::make(Gpu& gpu, std::string* why) {
@@ -1324,6 +1386,13 @@ std::shared_ptr<CommandQueue> CommandQueue::make(Gpu& gpu, std::string* why) {
     {
         const char* as = getenv("HAKIOS_METAL_ASYNC_SUBMIT");   // (the plug-in's boot-arg metal_async_submit=1)
         q->asyncSubmit_ = as != nullptr && as[0] != 0 && as[0] != '0';
+    }
+    if (overlapAsyncWanted() && windowServerProcess()) {
+        q->overlapAsync_ = true;
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) {
+            fprintf(stderr, "HakiosMetal: overlap async: on (early slices on dedicated thread)\n");
+        }
     }
     if (handlerThreadWanted()) {
         logHandlerThreadOnce();
@@ -1558,6 +1627,13 @@ CommandQueue::~CommandQueue() {
     }
     changed_.notify_all();
     submitCv_.notify_all();
+    earlyCv_.notify_all();
+    if (earlyThread_.get_id() == std::this_thread::get_id()) {
+        *orphanedEarly_ = true;
+        earlyThread_.detach();
+    } else if (earlyThread_.joinable()) {
+        earlyThread_.join();
+    }
     if (submitThread_.get_id() == std::this_thread::get_id()) {
         // (the same on the submitter's thread: nothing is pending, each buffer pending holds the queue)
         *orphanedSubmit_ = true;
@@ -1752,6 +1828,15 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     // the stream is written in order, as write-combined memory wants it, and read back by nobody
     memcpy(cb->commands_->cpu(), w.data() + from, 4 * (w.size() - from));
     std::unique_lock<std::mutex> g(lock_);  // the fences of one queue are handed out in commit order
+    drainEarly(g);
+    if (!cb->earlyError_.empty()) {
+        cb->error_ = cb->earlyError_;
+        idle_.push_back(std::move(cb->commands_));
+        g.unlock();
+        waitEarly(*cb);
+        cb->finish(CommandBuffer::kError);
+        return;
+    }
     const bool async = asyncSubmit_;
     const bool onOwnThreads = thread_.get_id() == std::this_thread::get_id() || submitThread_.get_id() == std::this_thread::get_id() ||
                               handlerThread_.get_id() == std::this_thread::get_id();

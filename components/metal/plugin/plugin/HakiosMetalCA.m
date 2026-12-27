@@ -11218,7 +11218,7 @@ hm_gmem_tile_wfi(void)
 	return (unsigned)on;
 }
 
-/* boot-arg metal_overlap=N (default 0 = off): CPU/GPU overlap. A command buffer's words went to the GPU only at -commit, so for
+/* boot-arg metal_overlap=N (default 80 since 2026-12-28; 0 = off): CPU/GPU overlap. A command buffer's words went to the GPU only at -commit, so for
  * the 5 to 30 ms a frame took to encode (167 draws, 29 us each, then "a buffer made to committed 12 ms on average") the core had
  * nothing of that frame, and was 50% busy while frames ran late (logs 112144, 111529). With N the plug-in gives each closed pass to
  * the GPU as soon as at least N draws have closed since the last slice, the rest at the commit; the fences complete in order, the
@@ -11234,7 +11234,7 @@ hm_overlap(void)
 		size_t size = sizeof(args) - 1;
 		const char *at;
 
-		n = 0;
+		n = 80;
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_overlap=")) != NULL) {
 			n = atoi(at + strlen("metal_overlap="));
 			if (n < 0) n = 0;

@@ -586,6 +586,7 @@ private:
     uint32_t sentWords_ = 0;                         // the words of stream_ already given to the GPU by early slices
     uint64_t overlapSeq_ = 0;                        // the queue's commit count when this buffer began (a commit since = no early slices)
     bool earlySubmitted_ = false;
+    std::string earlyError_;                         // (under queue_.lock_) async early-slice submit failure
     std::vector<std::unique_ptr<Bo>> earlyBos_;      // the early slices' memory, until the buffer completes
     std::vector<PassEnd> passEnds_;                  // where each closed pass ends in stream_, and the draws up to there (submit's slices)
     bool haveKernelTimes_ = false;
@@ -728,7 +729,22 @@ public:
         if (!on && submitThread_.get_id() != std::this_thread::get_id()) changed_.wait(g, [this] { return quit_ || pendingSubmits_ == 0; });
     }
     bool asyncSubmit() { std::lock_guard<std::mutex> g(lock_); return asyncSubmit_; }
+    void setOverlapAsync(bool on) { std::lock_guard<std::mutex> g(lock_); overlapAsync_ = on; }
 private:
+    struct EarlySlice {
+        std::shared_ptr<CommandBuffer> cb;
+        std::unique_ptr<Bo> bo;
+        std::vector<std::pair<uint32_t, uint32_t>> runs;
+        std::vector<BoUse> uses;
+    };
+    void earlySubmitter(const std::shared_ptr<bool>& orphaned);
+    void drainEarly(std::unique_lock<std::mutex>& g);
+    bool overlapAsync_ = false;
+    std::deque<EarlySlice> earlyQueue_;
+    size_t earlyPending_ = 0;
+    std::condition_variable earlyCv_;
+    std::shared_ptr<bool> orphanedEarly_ = std::make_shared<bool>(false);
+    std::thread earlyThread_;
     std::unique_ptr<Bo> takeCommandBo(size_t bytes, int* error);
 
     Gpu::QueueHold hold_;   // first: let go after every other member, the last of them to touch the Gpu
