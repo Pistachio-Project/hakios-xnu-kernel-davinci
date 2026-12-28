@@ -65,6 +65,12 @@ static cv_gen_entry_t cv_gens[CV_GEN_SLOTS];
 static unsigned cv_gen_next;
 static uint64_t global_gen = 1;
 
+uint64_t
+hakios_ui_cv_global_gen(void)
+{
+	return global_gen;
+}
+
 static cell_cache_entry_t cell_cache[CELL_CACHE_SLOTS];
 static unsigned cell_next_slot;
 
