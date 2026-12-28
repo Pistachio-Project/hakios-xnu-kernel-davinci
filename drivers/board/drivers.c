@@ -156,8 +156,8 @@ hakios_drivers_init(void)
 	if (CONFIG_HAPTIC_PMIC_LDO) {
 		hakios_haptic_ldo_init();  /* boot-arg haptic_ldo=N: the vibration motor on a PMIC's LDO; after the keys' driver, which holds the arbiter's lock */
 	}
-	if (CONFIG_IMU_LSM6DSO) {
-		hakios_imu_init();  /* boot-arg sensors=N: the motion sensor, the phone's orientation */
+	if (CONFIG_IMU_LSM6DSO || CONFIG_AUDIO_DSP) {
+		hakios_imu_init();  /* boot-arg sensors=N or adsp_see_hid=N: the motion sensor, the phone's orientation */
 	}
 	if (CONFIG_NFC_NQ) {
 		hakios_nfc_init();  /* boot-arg nfc=N: a look at the NFC controller, or tags polled for a minute */
