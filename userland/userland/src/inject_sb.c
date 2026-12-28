@@ -4110,6 +4110,71 @@ keyboard_reload_skip(void)
 }
 
 /*
+ * Skip Control Center drag stretch work (boot-arg sb_cc_stretch=0|1|2|3; default 3).
+ * bit 1: skip -[CCUIOverlayStatusBarPresentationProvider _applyPageStretch]
+ * bit 2: skip -[CCUIStretchApplier applyStretchTo:applyScale:applyTranslation:]
+ */
+static unsigned cc_page_skip_count;
+static unsigned cc_icon_skip_count;
+
+static void
+skip_cc_page_stretch(__unused id self, __unused SEL sel)
+{
+	unsigned n = ++cc_page_skip_count;
+
+	if (n == 1 || n == 64 || n == 256) {
+		say("hakios: sb_cc_stretch: _applyPageStretch skipped (%u)\n", n);
+	}
+}
+
+static void
+skip_cc_icon_stretch(__unused id self, __unused SEL sel, __unused id target, __unused BOOL scale, __unused BOOL translation)
+{
+	unsigned n = ++cc_icon_skip_count;
+
+	if (n == 1 || n == 64 || n == 256) {
+		say("hakios: sb_cc_stretch: applyStretchTo skipped (%u)\n", n);
+	}
+}
+
+static void
+cc_stretch_skip(const char *arguments)
+{
+	int mode = 0, page = 0, icon = 0;
+
+	if (boot_arg(arguments, "sb_cc_stretch=0")) {
+		return;
+	} else if (boot_arg(arguments, "sb_cc_stretch=1")) {
+		mode = 1;
+	} else if (boot_arg(arguments, "sb_cc_stretch=2")) {
+		mode = 2;
+	} else {
+		mode = 3;
+	}
+	if (mode & 1) {
+		Class cls = objc_getClass("CCUIOverlayStatusBarPresentationProvider");
+		Method m = cls ? class_getInstanceMethod(cls, sel_registerName("_applyPageStretch")) : NULL;
+		const char *enc = m ? method_getTypeEncoding(m) : NULL;
+
+		if (m != NULL && method_getNumberOfArguments(m) == 2 && enc != NULL && enc[0] == 'v') {
+			method_setImplementation(m, (IMP)skip_cc_page_stretch);
+			page = 1;
+		}
+	}
+	if (mode & 2) {
+		Class cls = objc_getClass("CCUIStretchApplier");
+		Method m = cls ? class_getInstanceMethod(cls, sel_registerName("applyStretchTo:applyScale:applyTranslation:")) : NULL;
+		const char *enc = m ? method_getTypeEncoding(m) : NULL;
+
+		if (m != NULL && method_getNumberOfArguments(m) == 5 && enc != NULL && enc[0] == 'v') {
+			method_setImplementation(m, (IMP)skip_cc_icon_stretch);
+			icon = 1;
+		}
+	}
+	say("hakios: sb_cc_stretch: mode=%d page=%d icon=%d\n", mode, page, icon);
+}
+
+/*
  * The card's clip held through the close gesture's end. When the finger lets go of an app being closed, SpringBoard
  * lays the switcher out for the end of the close -- the card's clipping view (_SBFActualClippingView) goes to its final
  * bounds, 414x414 of the 896 points the card is tall -- and commits that (-[SBFluidSwitcherGestureWorkspaceTransaction
@@ -4430,6 +4495,7 @@ hakios_springboard_init(void)
 
 			if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
 				control_center_fades(arguments);
+				cc_stretch_skip(arguments);
 			}
 		}
 		say("hakios: battery: SOC=%d%% battery=%d charger=%d charging=%d\n",
